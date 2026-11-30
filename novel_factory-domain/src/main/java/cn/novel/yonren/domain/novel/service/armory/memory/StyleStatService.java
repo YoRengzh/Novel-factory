@@ -326,15 +326,22 @@ public class StyleStatService {
     }
 
     /**
-     * 渲染正文侧疲劳词预警名单（前置注入正文 prompt）：把机械门禁的词表与红线提前亮给模型，
-     * 治"初稿必超标、靠修订擦屁股"——初稿就少犯，比每章烧一轮修订更省。
-     * 逼近阈值的词与修订侧同一判定口径（≥阈值-1）。
+     * 渲染正文侧疲劳词预警（前置注入正文 prompt）：
+     * 只提示当前已累计/逼近阈值的词与少量重点高频词，不再一次性倾倒全部 64 词字典诱发白熊效应。
      */
     public String renderContentFatigueBlacklist(StyleStatEntity stat) {
-        StringBuilder sb = new StringBuilder("【疲劳词预警名单】以下词受机械门禁监控（万能副词单章密度超 3 次/千字、")
-                .append("眼神套话全章合计 2 次、同一身体套话词条全章 2 次，即打回修订），本章写作请主动避免：");
-        for (String word : FATIGUE_WORDS) {
-            sb.append("、").append(word);
+        List<String> focusWords = new ArrayList<>();
+        if (stat != null && stat.getFatigueWords() != null && !stat.getFatigueWords().isEmpty()) {
+            stat.getFatigueWords().entrySet().stream()
+                    .filter(e -> e.getValue() != null && e.getValue() > 0)
+                    .sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
+                    .limit(8)
+                    .map(Map.Entry::getKey)
+                    .forEach(focusWords::add);
+        }
+        StringBuilder sb = new StringBuilder("【表达新鲜度提醒】叙述中少用刻板情绪副词、泛滥的眼神/喉结套话；保持动词与对话自然变化。");
+        if (!focusWords.isEmpty()) {
+            sb.append("本书近期需重点避开的熟词：").append(String.join("、", focusWords)).append("。");
         }
         List<String> nearLimit = nearLimitWords(stat);
         if (!nearLimit.isEmpty()) {
@@ -396,10 +403,8 @@ public class StyleStatService {
     }
 
     /**
-     * 提取高信息密度句作为本书文风指纹（正向激励，补"只有黑名单没有白名单"）：
-     * 仅"审校全票通过"（GateResult.CLEAN_PASS）的章节由调用方提取入库。
-     * 机械判据：句长 18-60、不含疲劳词；含数字者优先（硬信息密度信号），其次取更长句。
-     * 返回至多 {@link #FINGERPRINT_PER_CHAPTER} 条
+     * 提取高质感自然句作为本书文风指纹：
+     * 取消“含数字优先 + 越长越好”的报告腔激励，改抽中短节奏（18-45字附近）、不含阿拉伯数字统计与疲劳词的生动叙事句。
      */
     public List<String> extractFingerprints(String content) {
         if (StringUtils.isBlank(content)) {
@@ -418,8 +423,8 @@ public class StyleStatService {
             candidates.add(sentence);
         }
         candidates.sort(Comparator
-                .comparingInt((String s) -> containsDigit(s) ? 1 : 0).reversed()
-                .thenComparing(Comparator.comparingInt(String::length).reversed()));
+                .comparingInt((String s) -> containsDigit(s) ? 1 : 0)
+                .thenComparingInt(s -> Math.abs(s.length() - 30)));
         return candidates.stream().limit(FINGERPRINT_PER_CHAPTER).collect(Collectors.toList());
     }
 

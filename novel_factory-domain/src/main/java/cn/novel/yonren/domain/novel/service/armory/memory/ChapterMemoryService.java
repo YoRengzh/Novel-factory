@@ -864,22 +864,26 @@ public class ChapterMemoryService {
      * 无任何可提炼事实时返回空串（第 1 章前）
      */
     public String renderLedgerEdgeState(List<ChapterSummaryEntity> summaries) {
+        String facts = renderLedgerEdgeFacts(summaries);
+        return facts.isEmpty() ? "" :
+                "==== 以下为账本末态红线（截至上一章结束时的既成事实），关键持有物、伤势与修为不可吃设定；常规换场允许利落镜头硬切，不必逐帧流水账 ====\n"
+                        + facts;
+    }
+
+    /** 共用末态事实，不带面向具体提示词的标题或写作指令。 */
+    public String renderLedgerEdgeFacts(List<ChapterSummaryEntity> summaries) {
         if (summaries == null || summaries.isEmpty()) {
             return "";
         }
         List<ChapterSummaryEntity> ordered = ordered(summaries);
         ChapterSummaryEntity latest = ordered.get(ordered.size() - 1);
-        StringBuilder sb = new StringBuilder(
-                "==== 以下为账本末态红线（截至上一章结束时的既成事实），正文开场的人物位置、持有物、修为必须与其一致；位置/持有物变化必须有过渡描写，严禁无过渡跳变 ====\n");
-        int facts = 0;
+        StringBuilder sb = new StringBuilder();
         if (StringUtils.isNotBlank(latest.getTimePoint())) {
             sb.append("- 时间与地点：").append(latest.getTimePoint()).append("\n");
-            facts++;
         }
         String realm = latestCultivationRealm(ordered);
         if (StringUtils.isNotBlank(realm)) {
             sb.append("- 主角境界：").append(realm).append("\n");
-            facts++;
         }
         List<LedgerEntry> items = new ArrayList<>(buildLedger(ordered, ChapterSummaryEntity::getItemStates));
         items.sort(Comparator.comparing(LedgerEntry::getLastChapterNo,
@@ -891,9 +895,8 @@ public class ChapterMemoryService {
                 sb.append(item.getName()).append("（").append(item.getStatus()).append("）");
             }
             sb.append("\n");
-            facts++;
         }
-        return facts == 0 ? "" : sb.toString().trim();
+        return sb.toString().trim();
     }
 
     private void appendLedgerPromptLines(StringBuilder sb, String kind, List<LedgerEntry> entries) {
@@ -902,20 +905,26 @@ public class ChapterMemoryService {
         }
         sb.append("【").append(kind).append("账本】\n");
         for (LedgerEntry entry : entries) {
-            String status = entry.isReversalSuspect()
-                    ? "【复活存疑·待人工确认】" + entry.getStatus() : entry.getStatus();
-            String trajectory = trajectorySuffix(entry);
-            sb.append("- ").append(entry.getName()).append("：").append(status).append(trajectory);
-            // 来源章追溯：变化条目的章号已在轨迹后缀中，稳定条目在此标明状态出自哪一章
-            if (trajectory.isEmpty() && entry.getLastChapterNo() != null) {
-                sb.append("（来源：第").append(entry.getLastChapterNo()).append("章）");
-            }
-            // 存疑条目附证据原文供人工核对原文（正常条目不渲染，控制前缀体积）
-            if (entry.isReversalSuspect() && StringUtils.isNotBlank(entry.getEvidence())) {
-                sb.append("〔证据：").append(entry.getEvidence()).append("〕");
-            }
-            sb.append("\n");
+            sb.append("- ").append(renderLedgerEntry(entry)).append("\n");
         }
+    }
+
+    /** 渲染不带列表前缀的完整账本行；用作可信事实的调用方须先排除存疑条目。 */
+    public static String renderLedgerEntry(LedgerEntry entry) {
+        StringBuilder line = new StringBuilder().append(entry.getName()).append("：");
+        if (entry.isReversalSuspect()) {
+            line.append("【复活存疑·待人工确认】");
+        }
+        String trajectory = trajectorySuffix(entry);
+        line.append(entry.getStatus()).append(trajectory);
+        // 变化条目的章号已在轨迹后缀中；稳定条目另标来源章。
+        if (trajectory.isEmpty() && entry.getLastChapterNo() != null) {
+            line.append("（来源：第").append(entry.getLastChapterNo()).append("章）");
+        }
+        if (entry.isReversalSuspect() && StringUtils.isNotBlank(entry.getEvidence())) {
+            line.append("〔证据：").append(entry.getEvidence()).append("〕");
+        }
+        return line.toString();
     }
 
     /**

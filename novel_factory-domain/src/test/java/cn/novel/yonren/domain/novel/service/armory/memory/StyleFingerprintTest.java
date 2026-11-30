@@ -16,16 +16,17 @@ class StyleFingerprintTest {
     private final StyleStatService service = new StyleStatService();
 
     @Test
-    void extract_prefersDigitSentences_withinLengthBounds() {
+    void extract_prefersNaturalRhythmSentencesOverDigitSentences() {
         String content = "短句。"
                 + "他数了数袋里的灵石，整整320枚，够他在外门撑过半年。"
                 + "这是一句不带任何数字与疲劳词的普通叙述，长度刚好达到提取下限的标准。"
-                + "这一句实在太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长，超出上限不参与提取。";
+                + "这一句实在太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长太长，超出上限不参与提取。";
 
         List<String> picked = service.extractFingerprints(content);
 
         assertEquals(2, picked.size(), "单章至多 2 条");
-        assertTrue(picked.get(0).contains("320枚"), "含数字的信息密度句优先排在首位");
+        assertTrue(picked.get(0).contains("普通叙述"), "无数字且长度适中的自然句优先排在首位");
+        assertTrue(picked.get(1).contains("320枚"), "含数字句降顺位于其后");
     }
 
     @Test

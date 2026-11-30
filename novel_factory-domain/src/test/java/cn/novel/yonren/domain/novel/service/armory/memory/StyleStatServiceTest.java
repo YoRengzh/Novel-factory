@@ -101,30 +101,25 @@ class StyleStatServiceTest {
     }
 
     @Test
-    void renderContentFatigueBlacklist_listsFullCatalogAndNearLimitWords() {
-        // 逼近阈值（阈值-1）的词应被点名
+    void renderContentFatigueBlacklist_listsFocusAndNearLimitWords() {
+        // 逼近阈值（阈值-1）的词应被点名，不再倾倒全量 64 词字典诱发白熊效应
         for (int i = 0; i < StyleStatService.FATIGUE_THRESHOLD - 1; i++) {
             service.merge(stat, "一丝寒意。" + i);
         }
 
         String blacklist = service.renderContentFatigueBlacklist(stat);
 
-        assertTrue(blacklist.contains("疲劳词预警名单"));
-        // 全量词表在场（门禁词表三类各抽一个）
-        assertTrue(blacklist.contains("不禁"));
-        assertTrue(blacklist.contains("眼神复杂"));
-        assertTrue(blacklist.contains("喉结滚动"));
-        // 门禁红线文案与 StyleViolationPolicy 判据一致
-        assertTrue(blacklist.contains("3 次/千字"));
+        assertTrue(blacklist.contains("表达新鲜度提醒"));
+        assertTrue(blacklist.contains("本书近期需重点避开的熟词：一丝"));
         assertTrue(blacklist.contains("已逼近阈值的词"));
         assertTrue(blacklist.contains("一丝（全书已累计" + (StyleStatService.FATIGUE_THRESHOLD - 1) + "次）"));
     }
 
     @Test
     void renderContentFatigueBlacklist_noNearLimitOnFreshStat() {
-        // 新故事/空账本：只有全量词表，无逼近点名；null 账本同样不炸
+        // 新故事/空账本：只给品类提醒，无逼近点名与重点熟词；null 账本同样不炸
         String fresh = service.renderContentFatigueBlacklist(stat);
-        assertTrue(fresh.contains("疲劳词预警名单"));
+        assertTrue(fresh.contains("表达新鲜度提醒"));
         assertFalse(fresh.contains("已逼近阈值的词"));
         assertFalse(service.renderContentFatigueBlacklist(null).contains("已逼近阈值的词"));
     }

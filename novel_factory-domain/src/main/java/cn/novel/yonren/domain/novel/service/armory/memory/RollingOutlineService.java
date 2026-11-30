@@ -268,24 +268,17 @@ public class RollingOutlineService {
                 .append("  若两章的推进语可互换位置（把本章和上一章的顺序对调也读得通），说明推进写空了，必须重写；\n")
                 .append("  （实测反例：连续 4 章的推进都是「核心圈初步形成保护性默契」+ 各换场景——内容变了、档位语义没变，")
                 .append("   阅读观感就是整段停滞。档位语义级推进 = 新事实被知晓 / 新决定被做出，不是「又发生了一件事」。）\n")
-                .append("3.2 ⚠️ **每条推进必须写明由谁对谁的什么交锋承载**（盘问/拒绝/对峙/合作/撞见/被迫表态）——")
-                .append("**禁止**写成纯单人独处动作链（整理/比对/记录/发呆）或纯流程仪式（清点/封装/锁存/交接）：\n")
-                .append("  主线事实本身可以是单人认知推进，但**落点必须在人际接触中暴露**——")
-                .append("「主角独自推断出 X」的合法写法是「被同伴撞见推理痕迹，两人就『你到底在查什么』对峙，他在拒答中让 X 暴露」；")
-                .append("（实测反例：封存仪式章「清点→倒石灰→焊死→锁门→交钥匙」有两个人在场却无一句交锋，正文只写出 1055 字；")
-                .append("拆信推断章整章独处，全章有效对白 5 句。）\n")
-                .append("3.3 ⚠️ **每条推进必须以剧情线标签开头**，六选一：")
-                .append("【学习】（数学/竞赛/学业能力成长）/【本金】（某资产/家庭财务/资本积累与变现）")
-                .append("/【程序】（编程/技术工程/工具制作）/【悬疑】（暗线/旧案/异常事件）")
-                .append("/【关系】（同伴/家庭/情感）/【家庭】（父母线/亲情决策）；\n")
-                .append("  ⚠️ **主粮配额：学习+本金+程序 合计每段 ≥2 章**——本书的底色是硬核成长线，主粮不许缺席；\n")
-                .append("  主粮章的推进必须取自故事圣经章节目标时间表上该学段的**里程碑链条**")
-                .append("（如初一自学计算机与算法、初二重返省级联赛并拿到名次、竞赛奖金完成家庭财务正循环），")
-                .append("不得用「整理笔记/查规则/归档备案」类行政动作充数——那是事务不是成长；\n")
-                .append("  且**悬疑暗线每段至多半数、不得连续两章**——暗线信息可以改由主粮/关系场景承载")
-                .append("（如竞赛讨论中带出线索、同伴对话中暴露变化），")
-                .append("严禁整段连排暗线把主角自身的成长挤出舞台（实测 106-110 段暗线连排，学习线整段缺席；")
-                .append("106-120 十五章主粮仅 3 章、本金 0/程序 0——这是本纪律要拦截的头号问题）。\n")
+                .append("3.2 ⚠️ **每条推进须写出人物在具体动机与阻力下的真实抉择与局面变化**——")
+                .append("可以由交锋博弈、合作破局、暗流试探承载，也可以由改变后续行动的关键独处决断承载，")
+                .append("**避免**写成纯机械行政流程仪式（只见清点、签收、锁门、交接而不见人物取舍与波澜）。\n")
+                .append("3.3 ⚠️ **每条推进必须以通用剧情线标签开头**，四选一：")
+                .append("【主线】（核心主冲突、阶段关键目标与破局推进）/【成长】（能力、实力、资源、筹码或功法/技能的实质提升）")
+                .append("/【暗线】（伏笔、疑点调查、幕后隐情与线索试探）/【关系】（人物互动、情感羁绊、阵营联结与势力博弈）；\n")
+                .append("  ⚠️ **核心推进配额：主线 + 成长 合计每段 ≥2/5**——保证故事重心始终推进主干冲突与主角能力/筹码演变，不致脱靶；\n")
+                .append("  主线与成长章须落到故事大纲本阶段的核心里程碑链条上，")
+                .append("不得用“整理记录/日常走流程/原地复盘”类行政动作充数——那是事务不是推进；\n")
+                .append("  且**暗线每段至多半数、不得连续超过两章**——暗线信息可自然融入主线或关系场中推进，")
+                .append("避免整段连排暗线导致主干推进与角色成长长期缺席。\n")
                 .append("4. 整体必须与上方档位表相容：档位索引不得倒退，且每一章的推进应能对应到某个档位；\n")
                 .append("5. 不要输出 Markdown，不要输出解释文字。\n");
         return sb.toString();
@@ -294,31 +287,24 @@ public class RollingOutlineService {
     // ==================== 章级推进 · 线别纪律 ====================
 
     /**
-     * 章级推进允许的剧情线标签：主粮线（学习/本金/程序）受**下限**配额约束，
-     * 悬疑为暗线（受**上限**约束），关系/家庭为成长面（无配额，填满剩余空间）。
-     * 财务与技术推进使用独立标签，避免被归为家庭线后失去可观测性。
+     * 章级推进允许的通用剧情线标签：核心推进线（主线/成长）受下限配额约束，
+     * 暗线受上限约束，关系线填满人物与阵营互动空间（全题材通用，不绑定单书题材）。
      */
-    public static final Set<String> MAIN_LINE_TAGS = Set.of("学习", "悬疑", "关系", "家庭", "本金", "程序");
+    public static final Set<String> MAIN_LINE_TAGS = Set.of("主线", "成长", "暗线", "关系");
 
-    /** 主粮线标签：本书的底色是硬核成长（学业/资本/技术），配额下限见 {@link #mainLineDisciplineIssues} */
-    public static final Set<String> HARD_LINE_TAGS = Set.of("学习", "本金", "程序");
+    /** 核心推进线标签：主线与成长配额下限见 {@link #mainLineDisciplineIssues} */
+    public static final Set<String> HARD_LINE_TAGS = Set.of("主线", "成长");
 
-    /** 主粮配额下限分子/分母：每段主粮章 ≥ 总章数×2/5（5 章段即 ≥2 章），与悬疑上限（≤半数）对称 */
+    /** 核心推进配额下限分子/分母：每段 ≥ 总章数×2/5（5 章段即 ≥2 章） */
     public static final int HARD_LINE_MIN_NUMERATOR = 2;
     public static final int HARD_LINE_DENOMINATOR = 5;
 
-    /** 线别分布观测行的固定显示顺序（主粮在前）——Set 无序，观测行需要稳定可 diff */
-    private static final String[] TAG_DISPLAY_ORDER = {"学习", "本金", "程序", "悬疑", "关系", "家庭"};
+    /** 线别分布观测行的固定显示顺序（核心推进在前） */
+    private static final String[] TAG_DISPLAY_ORDER = {"主线", "成长", "暗线", "关系"};
 
     /**
-     * 章级推进的**线别纪律**机械校验：每条推进必须以剧情线标签开头；悬疑暗线
-     * 每段不得超过半数、不得连续两章；主粮线（学习/本金/程序）每段不得低于 2/5。
-     * 治两个方向——"整段滑进暗线、主角学习线蒸发"（上限）与"压掉暗线后空间被关系/家庭
-     * 吃掉、硬核主粮仍缺席"（下限，实测 106-120 主粮 3/15、本金 0、程序 0）。
-     *
-     * 返回违规清单（空 = 通过）。执法通道与聚焦补采同款：调用方（BuildStageBlueprintNode）
-     * 据此**带反馈重问一次**，仍不过则 WARN 留痕——蓝图层没有重试循环，
-     * 下游还有段计划的对话承载闸门作第二道兜底。
+     * 章级推进的**线别纪律**机械校验：每条推进必须以通用剧情线标签开头；
+     * 暗线每段不得超过半数或连续超过两章；核心推进线（主线/成长）每段不得低于 2/5。
      */
     public static List<String> mainLineDisciplineIssues(StageBlueprintEntity blueprint) {
         List<String> issues = new ArrayList<>();
@@ -334,7 +320,8 @@ public class RollingOutlineService {
         int suspense = 0;
         int hardLine = 0;
         Integer prevNo = null;
-        boolean prevSuspense = false;
+        int consecutiveDark = 0;
+        int streakStart = 0;
         for (StageBlueprintEntity.MainLineBeat beat : beats) {
             String advance = beat.getAdvance().trim();
             String tag = null;
@@ -345,38 +332,42 @@ public class RollingOutlineService {
                 }
             }
             if (tag == null) {
-                issues.add("第 " + beat.getChapterNo() + " 章推进未标剧情线标签"
-                        + "（须以【学习】/【本金】/【程序】/【悬疑】/【关系】/【家庭】之一开头）："
+                issues.add("第 " + beat.getChapterNo() + " 章推进未标通用剧情线标签"
+                        + "（须以【主线】/【成长】/【暗线】/【关系】之一开头）："
                         + brief(advance));
-                prevSuspense = false;
+                consecutiveDark = 0;
                 prevNo = beat.getChapterNo();
                 continue;
             }
             if (HARD_LINE_TAGS.contains(tag)) {
                 hardLine++;
             }
-            boolean isSuspense = "悬疑".equals(tag);
-            if (isSuspense) {
+            boolean isDark = "暗线".equals(tag);
+            if (isDark) {
                 suspense++;
-                if (prevSuspense && prevNo != null && beat.getChapterNo() == prevNo + 1) {
-                    issues.add("第 " + prevNo + "-" + beat.getChapterNo() + " 章悬疑暗线连续两章"
-                            + "——暗线信息须改由学习/关系场景承载");
+                if (prevNo != null && beat.getChapterNo() == prevNo + 1 && consecutiveDark > 0) {
+                    consecutiveDark++;
+                    if (consecutiveDark == 3) {
+                        issues.add("第 " + streakStart + "-" + beat.getChapterNo() + " 章暗线连续三章以上"
+                                + "——部分暗线信息应融入主线或关系场承载");
+                    }
+                } else {
+                    consecutiveDark = 1;
+                    streakStart = beat.getChapterNo();
                 }
+            } else {
+                consecutiveDark = 0;
             }
-            prevSuspense = isSuspense;
             prevNo = beat.getChapterNo();
         }
         if (suspense * 2 > beats.size()) {
-            issues.add("悬疑暗线里程碑 " + suspense + "/" + beats.size() + " 超过半数"
-                    + "——把其中一部分改为【学习】/【关系】承载同一信息");
+            issues.add("暗线里程碑 " + suspense + "/" + beats.size() + " 超过半数"
+                    + "——把其中一部分改由【主线】/【关系】场景承载同一信息");
         }
-        // 主粮下限：只有悬疑上限时，压出来的空间会被关系/家庭吃掉而非回到主粮——
-        // 实测 106-120 十五章主粮 3/15（学习）且本金 0、程序 0，其中 1 章还是行政事务。
-        // 上限治"暗线连排"，下限治"主粮蒸发"，两者必须成对存在
         if (hardLine * HARD_LINE_DENOMINATOR < beats.size() * HARD_LINE_MIN_NUMERATOR) {
-            issues.add("主粮线（学习/本金/程序）仅 " + hardLine + "/" + beats.size() + " 章，"
-                    + "低于配额下限 2/5——本书的底色是硬核成长线，每段至少 2 章必须由主粮承载"
-                    + "（推进取自章节目标时间表的里程碑链条，行政动作不算数）");
+            issues.add("核心推进线（主线/成长）仅 " + hardLine + "/" + beats.size() + " 章，"
+                    + "低于配额下限 2/5——每段至少 2/5 章必须落实主线或角色成长"
+                    + "（单纯行政走流程或重复摸鱼不算实质推进）");
         }
         return issues;
     }
@@ -427,12 +418,11 @@ public class RollingOutlineService {
         return "\n\n【上一版章级主线推进被机械驳回】以下问题必须修正（其余部分可保留）：\n- "
                 + String.join("；\n- ", issues)
                 + "\n\n修正要求（逐条执行，**不得只换措辞**）："
-                + "\n1. 每条推进以【学习】/【本金】/【程序】/【悬疑】/【关系】/【家庭】之一**开头**；"
-                + "\n2. 主粮线（学习/本金/程序）每段至少 2 章——不足时把对应章的推进改为由主粮承载，"
-                + "内容取自章节目标时间表的里程碑链条（竞赛/学业/某资产/技术），行政动作不算数；"
-                + "\n3. 悬疑暗线至多半数、不得连续两章——暗线信息不删，改由主粮/关系场景承载"
-                + "（如同伴讨论中带出线索、对峙中暴露变化）；"
-                + "\n4. 每条推进写明**由谁对谁的什么交锋承载**，禁止纯独处动作链与纯流程仪式；"
+                + "\n1. 每条推进以【主线】/【成长】/【暗线】/【关系】之一**开头**；"
+                + "\n2. 核心推进线（主线/成长）每段至少占 2/5——不足时把对应章的推进改由主线目标或实质成长承载，"
+                + "内容取自章节大纲本阶段的里程碑链条，纯事务走流程不算数；"
+                + "\n3. 暗线至多半数、不得连续超过两章——暗线信息不删，可融入主线或关系交锋中承载；"
+                + "\n4. 每条推进写出明确的人物动机、冲突阻力和局面变化，避免纯单调流程动作；"
                 + "\n5. 重新输出**完整** mainLineByChapter（章数与章号不变）。";
     }
 
@@ -899,8 +889,8 @@ public class RollingOutlineService {
                     sb.append("⚠️ 时间账重锚：正文实际在 ").append(anchorYear).append(" 年")
                             .append(anchorAge == null ? "" : "/" + anchorAge + " 岁")
                             .append("，大纲预算已按实际时间整体平移 ").append(shiftYears).append(" 年——")
-                            .append("下方【重锚预算】即本阶段的执行时间线。学校/竞赛/升学类里程碑**保留顺序**按重锚预算执行；")
-                            .append("某资产行情与真实历史事件**仍按真实年份**（不随平移）；原大纲年份只作里程碑顺序参考。\n");
+                            .append("下方【重锚预算】即本阶段的执行时间线。阶段成长类里程碑**保留顺序**按重锚预算执行；")
+                            .append("若涉及现实历史或固定外部事件年份则按客观年份执行；原大纲年份只作里程碑顺序参考。\n");
                 }
                 int shown = 0;
                 for (OutlineSegmentParser.OutlineSegment seg : outline.segments()) {
@@ -922,10 +912,9 @@ public class RollingOutlineService {
                     shown++;
                 }
                 if (shown > 0) {
-                    sb.append("【任务配比·硬约束】本阶段 tasks 必须把主粮线里程碑（竞赛/学业/某资产/技术）")
-                            .append("排进窗口内对应章——与章级主线推进的线别纪律同口径：主粮章（学习/本金/程序）")
-                            .append("每段 ≥2、悬疑暗线 ≤2（机械校验会驳回）；重锚预算内确实排不完的里程碑")
-                            .append("可顺延至后续段，但顺序不得乱、不得跳过。\n");
+                    sb.append("【任务配比·硬约束】本阶段 tasks 必须将核心主线与成长里程碑")
+                            .append("合理排进窗口内对应章——核心推进线（主线/成长）每段 ≥2/5、暗线不超过半数；")
+                            .append("当前窗口内确实排不完的里程碑可顺延至后续段，但顺序不得乱、不得跳过。\n");
                 }
             }
         }
@@ -1077,19 +1066,15 @@ public class RollingOutlineService {
                         + "改用认知与关系词（确认/摊牌/放手/默许/被说服/达成默契）。\n")
                 .append("  · 自检：把一条 task 里的动作部分删掉后，若只剩下\"信寄出去了\"这类流程结果，"
                         + "那它是流程不是里程碑，必须重写成它造成的认知或关系变化。\n")
-                .append("  · 2.1 ⚠️ **剧情线配比**：里程碑必须给主角的学习/能力/关系线留出明确份额——")
-                .append("悬疑/暗线类里程碑每段**至多半数且不得连续两章**，严禁整段连排暗线把主角自身的成长挤出舞台")
-                .append("（实测 106-110 段：封存仪式与拆信推断连排，竞赛/学业线整段缺席，评分 payoff/expectation 双低）。\n")
+                .append("  · 2.1 ⚠️ **剧情线配比**：里程碑必须给核心主线与角色成长留出充足份额——")
+                .append("暗线/支线探索每段**至多半数且不宜长期挤占主线**，避免整段连排暗线把主角自身主线推进挤出舞台。\n")
                 .append("3. carriedTasks：对【上一版阶段蓝图】中每条未完成任务逐条结转——已完成标\"完成\"，")
                 .append("部分推进标\"进行中\"并在 note 注明进展，决定不再推进标\"放弃\"并在 note 注明理由；")
                 .append("严禁静默丢弃未完成任务。若无上一版蓝图则输出空数组。\n")
                 .append("3.1 🚫 **冻结线红线**：若【上一版结转任务】中含\"静默期/冻结/禁止/不得推进\"字样的条目，")
                 .append("该剧情线本阶段**只允许结转，不得安排任何新任务**——严禁把它写进 tasks、exitConditions、")
-                .append("suspenseLadder 或 mainLineByChapter。实测反例（第 16 阶段）：结转清单明写"
-                        + "「虹镇线静默期：≤1次且必须是已封存状态余波、严禁新追查/新实物」，")
-                .append("模型却在 tasks 里安排了「角色甲透露虹镇旧事的新信息碎片」——把\"冻结\"读成了\"再注入一条\"，")
-                .append("于是第 140 章凭空多出地窖账册，与第 130 章\"铁箱已焊死封存\"的定案正面冲突。")
-                .append("冻结线的正确写法是：carriedTasks 里原样结转并保持\"进行中\"，tasks/exitConditions 里一个字都不提。\n")
+                .append("suspenseLadder 或 mainLineByChapter；正确做法是在 carriedTasks 里原样保持\"进行中\"，")
+                .append("不得把\"静默限制\"误读为新塞碎片推进，避免凭空出现与已封存/已了结前情矛盾的新实物或新案情。\n")
                 .append("4. 待回收伏笔可把相关条目编排进本阶段任务，但必须与剧情自然契合，严禁为清账强行回收。\n")
                 .append("5. entryConstraints：2-4 条本阶段开始时应已成立的局面事实（承接上一版蓝图任务状态与近章摘要），")
                 .append("必须是事实性陈述，将作为本阶段章节规划的护栏。\n")

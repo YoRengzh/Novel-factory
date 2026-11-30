@@ -373,7 +373,57 @@ public class ConsistencyIndexService {
         if (age == null || age < 1 || age > 18) {
             return "";
         }
-        String subject = leadingName(protagonist);
+        return renderOpeningAgeAnchor(leadingName(protagonist), age);
+    }
+
+    /** 首章审校只接受直接绑定主角的开篇设定，或主人公简介开头明确声明的年龄。 */
+    public static String renderAuditSettingsAgeAnchor(List<ChapterSummaryEntity> history,
+                                                       String worldSetting, String protagonist) {
+        if (history != null && !history.isEmpty()) {
+            return "";
+        }
+        String profile = nullToBlank(protagonist).strip();
+        Integer profileAge = findAuditAge(AUDIT_PROFILE_AGE, profile);
+        String name = null;
+        Matcher head = AUDIT_PROFILE_NAME.matcher(profile);
+        if (profileAge == null && head.lookingAt() && !AUDIT_AGE_TIME_SHIFT.matcher(head.group(1)).find()) {
+            name = head.group(1);
+            profileAge = findAuditAge(AUDIT_PROFILE_AGE, profile.substring(head.end()));
+        }
+
+        String role = "(?:主角|主人公)";
+        String subject = name == null ? role : "(?:" + role + "(?:\\h*[:：]?\\h*" + Pattern.quote(name)
+                + ")?|" + Pattern.quote(name) + ")";
+        // 不在逗号或冒号后另起一句，以保留“十年后，……”及换行标题的时间限定。
+        String start = "(?:\\A|[。！？!?；;.]|\\R)\\h*";
+        String opening = "(?:故事开始时|(?:故事)?开篇时?)";
+        String declaration = subject + AUDIT_AGE_SEPARATOR + AUDIT_AGE_FIELD;
+        String setting = nullToBlank(worldSetting).replaceAll("([，,：:])\\h*\\R\\s*", "$1");
+        Integer age = findAuditAge(Pattern.compile(start + "(?:故事|小说|本书)从\\h*" + declaration
+                + "\\h*时(?:开始|展开|讲起)" + AUDIT_AGE_END), setting);
+        if (age == null) {
+            age = findAuditAge(Pattern.compile(start + "(?:" + opening + AUDIT_AGE_SEPARATOR + ")?"
+                    + subject + AUDIT_AGE_SEPARATOR + "(?:(?:在)?" + opening + "\\h*)?"
+                    + AUDIT_AGE_FIELD + AUDIT_CHILD_STAGE + AUDIT_AGE_END), setting);
+        }
+        if (age == null) {
+            age = profileAge;
+        }
+        return age == null ? "" : renderOpeningAgeAnchor(name, age);
+    }
+
+    private static Integer findAuditAge(Pattern pattern, String text) {
+        Matcher matcher = pattern.matcher(text);
+        while (matcher.find()) {
+            Integer age = parseAgeNumber(matcher.group("age"));
+            if (age != null && age > 0) {
+                return age;
+            }
+        }
+        return null;
+    }
+
+    private static String renderOpeningAgeAnchor(String subject, int age) {
         return "【时序锚】" + (subject == null ? "主角" : subject) + "起始年龄：" + age
                 + "岁（来自故事设定；这是故事开篇的年龄，请按故事时间推算至本章，不得倒推变小）。\n"
                 + anchorConstraints();
@@ -401,6 +451,21 @@ public class ConsistencyIndexService {
     private static final Pattern SETTINGS_CHILD_AGE = Pattern.compile(
             "(\\d{1,2}|[一二三四五六七八九十]{1,3})\\s*岁\\s*的?\\s*(?:幼童|孩童|儿童|孩子|幼儿|婴儿|少年)"
                     + "|(?:年仅|年方)\\s*(\\d{1,2}|[一二三四五六七八九十]{1,3})\\s*岁");
+
+    // 审校只接受相邻的姓名/主角标识和明确年龄字段，不在身份、动作或亲属描述中跳词寻找年龄。
+    private static final String AUDIT_AGE_SEPARATOR = "\\h*[,，:：（(]?\\h*";
+    private static final String AUDIT_AGE_FIELD = "(?:(?:年龄\\h*[:：为是]?|年仅|年方|现年|今年|是(?:个|一名|一个)?)\\h*)?"
+            + "(?<age>[0-9]{1,2}|[一二三四五六七八九十]{1,3})\\h*岁";
+    private static final String AUDIT_CHILD_STAGE = "(?:\\h*的?\\h*(?:幼童|孩童|儿童|孩子|小孩|幼儿|婴儿|少年|少女|男孩|女孩))?";
+    private static final String AUDIT_AGE_END = "\\h*(?=$|[，,。；;！？!?）).]|\\R)";
+    private static final Pattern AUDIT_PROFILE_AGE = Pattern.compile(
+            "\\A" + AUDIT_AGE_SEPARATOR + AUDIT_AGE_FIELD + AUDIT_CHILD_STAGE + AUDIT_AGE_END);
+    private static final Pattern AUDIT_PROFILE_NAME = Pattern.compile(
+            "(?:(?:姓名|主角|主人公)\\h*[:：]\\h*)?([\\p{IsHan}·]{2,6}?|[A-Za-z][A-Za-z'’-]*)"
+                    + "(?=$|[\\h，,:：（(]|年仅|年方|现年|今年|年龄)");
+    private static final Pattern AUDIT_AGE_TIME_SHIFT = Pattern.compile(
+            "前世|上一世|来世|未来|将来|日后|之后|曾经|后来|明年|次年|成年后|长大后"
+                    + "|[0-9一二三四五六七八九十多几]+[年岁]后");
 
     /** 年龄数字解析：阿拉伯数字直读；中文数字支持 ≤ 九十九；解析失败返回 null */
     private static Integer parseAgeNumber(String raw) {

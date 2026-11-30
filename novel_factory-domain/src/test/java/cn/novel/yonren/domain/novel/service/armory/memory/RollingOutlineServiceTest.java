@@ -939,103 +939,98 @@ class RollingOutlineServiceTest {
 
     @Test
     void mainLineDisciplineFeedback_namesFixInstructions() {
-        String feedback = RollingOutlineService.mainLineDisciplineFeedback(List.of("第 106 章推进未标剧情线标签"));
+        String feedback = RollingOutlineService.mainLineDisciplineFeedback(List.of("第 106 章推进未标通用剧情线标签"));
 
-        assertTrue(feedback.contains("【学习】/【本金】/【程序】/【悬疑】/【关系】/【家庭】"), feedback);
-        assertTrue(feedback.contains("主粮线（学习/本金/程序）每段至少 2 章"), feedback);
-        assertTrue(feedback.contains("由谁对谁的什么交锋承载"), feedback);
-        assertTrue(feedback.contains("不得连续两章"), feedback);
+        assertTrue(feedback.contains("【主线】/【成长】/【暗线】/【关系】"), feedback);
+        assertTrue(feedback.contains("核心推进线（主线/成长）每段至少占 2/5"), feedback);
+        assertTrue(feedback.contains("不得连续超过两章"), feedback);
     }
 
-    /** 新标签【本金】【程序】合法且计入主粮配额：5 章里主粮 = 2 即达标（悬疑 ≤2、无连排） */
+    /** 通用标签【主线】【成长】合法且计入核心配额：5 章里主线/成长 = 2 即达标（暗线 ≤2、未超三连） */
     @Test
     void mainLineDiscipline_acceptsCapitalAndCodeTags() {
         StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【本金】甲向母亲逐笔对账某资产盈亏并被三问逼出资金规划",
-                "【关系】乙登门拜访甲家受到款待",
-                "【程序】甲独立写完第一个记账脚本并当众演示",
-                "【悬疑】丙带来旧案线索",
-                "【家庭】父母就旧物处置达成共识");
+                "【主线】甲当众应对对手刁难并拆穿伪证",
+                "【关系】乙登门拜访甲家达成试探性合作",
+                "【成长】甲炼成新技法/完成核心筹码积累",
+                "【暗线】丙带来旧案线索",
+                "【关系】团队就下一步分工达成共识");
 
         assertTrue(RollingOutlineService.mainLineDisciplineIssues(blueprint).isEmpty(),
                 RollingOutlineService.mainLineDistribution(blueprint));
     }
 
-    /**
-     * 主粮配额下限：学习/本金/程序不足 2/5 必须被拦。
-     * 仅有悬疑上限不能保证主粮份额，必须同时校验学习、本金与程序的配额下限。
-     */
+    /** 核心推进配额下限：主线/成长不足 2/5 必须被拦。 */
     @Test
     void mainLineDiscipline_flagsHardLineQuotaShortfall() {
         StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【悬疑】甲发现信封异常并独自记录",
+                "【暗线】甲发现信封异常并独自记录",
                 "【关系】甲乙就守密达成默契",
-                "【家庭】父母就封锁话题摊牌",
-                "【学习】甲完成一次限时练习",
-                "【悬疑】丙带来旧案线索");
+                "【关系】团队内部就立场摊牌",
+                "【主线】甲正面推开第一道阻碍",
+                "【暗线】丙带来旧案线索");
 
         List<String> issues = RollingOutlineService.mainLineDisciplineIssues(blueprint);
 
-        assertTrue(issues.stream().anyMatch(i -> i.contains("主粮线") && i.contains("1/5")),
-                "5 章仅 1 章主粮，应报配额不足：" + issues);
+        assertTrue(issues.stream().anyMatch(i -> i.contains("核心推进线") && i.contains("1/5")),
+                "5 章仅 1 章主线/成长，应报配额不足：" + issues);
     }
 
-    /** 无标签的推进必须逐章点名（治"封存仪式/拆信推断"式无主推进） */
+    /** 无标签的推进必须逐章点名 */
     @Test
     void mainLineDiscipline_flagsMissingTags() {
         StageBlueprintEntity blueprint = blueprintWithAdvances(
                 "角色甲封存证物，角色乙划下第七道杠",
                 "主角甲拆信比对反推出老厂区",
-                "【学习】角色庚挑明控分动机",
-                "【家庭】角色甲与角色乙就封锁话题摊牌");
+                "【主线】角色庚挑明对手动机",
+                "【关系】角色甲与角色乙就封锁话题摊牌");
 
         List<String> issues = RollingOutlineService.mainLineDisciplineIssues(blueprint);
 
         assertFalse(issues.isEmpty());
-        assertTrue(issues.stream().anyMatch(i -> i.contains("第 106 章") && i.contains("未标剧情线标签")),
+        assertTrue(issues.stream().anyMatch(i -> i.contains("第 106 章") && i.contains("未标通用剧情线标签")),
                 issues.toString());
-        assertTrue(issues.stream().anyMatch(i -> i.contains("第 107 章") && i.contains("未标剧情线标签")),
+        assertTrue(issues.stream().anyMatch(i -> i.contains("第 107 章") && i.contains("未标通用剧情线标签")),
                 issues.toString());
     }
 
-    /** 暗线超半数 + 暗线连排各自独立成违规（治 106-110 段学习线蒸发） */
+    /** 暗线超半数 + 暗线连续三章各自独立成违规 */
     @Test
     void mainLineDiscipline_flagsSuspenseQuotaAndRun() {
         StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【悬疑】甲发现信封异常并独自记录",
-                "【悬疑】乙盘问甲未果",
-                "【学习】甲完成一次限时练习",
-                "【悬疑】丙带来旧案线索");
+                "【暗线】甲发现异常并独自追踪",
+                "【暗线】乙试探甲未果",
+                "【暗线】丙带来旧案新疑点",
+                "【主线】甲推进关键交易");
 
         List<String> issues = RollingOutlineService.mainLineDisciplineIssues(blueprint);
 
         assertTrue(issues.stream().anyMatch(i -> i.contains("超过半数")), issues.toString());
-        assertTrue(issues.stream().anyMatch(i -> i.contains("连续两章") && i.contains("106-107")), issues.toString());
+        assertTrue(issues.stream().anyMatch(i -> i.contains("连续三章") && i.contains("106-108")), issues.toString());
     }
 
     @Test
     void mainLineDiscipline_passesBalancedTaggedBeats() {
         StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【学习】甲与乙就解题思路对峙",
-                "【悬疑】丙盘问甲的异常来源",
+                "【主线】甲与乙就核心线索交锋",
+                "【暗线】丙盘问甲的异常来源",
                 "【关系】甲乙就彼此守密达成默契",
-                "【学习】甲把方法迁移到新题型");
+                "【成长】甲突破关键瓶颈并检验成效");
 
         assertTrue(RollingOutlineService.mainLineDisciplineIssues(blueprint).isEmpty());
     }
 
-    /** 线别分布观测行：固定顺序主粮在前，未标计数兜底 */
+    /** 线别分布观测行：固定顺序核心推进在前，未标计数兜底 */
     @Test
     void mainLineDistribution_fixedOrderWithUntaggedTail() {
         StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【本金】甲对账",
+                "【主线】甲破局",
                 "无标签推进",
-                "【学习】甲刷题",
-                "【悬疑】线索",
-                "【家庭】摊牌",
+                "【成长】甲提升境界",
+                "【暗线】线索",
                 "【关系】默契");
 
-        assertEquals("学习1 本金1 程序0 悬疑1 关系1 家庭1 未标1",
+        assertEquals("主线1 成长1 暗线1 关系1 未标1",
                 RollingOutlineService.mainLineDistribution(blueprint));
     }
 

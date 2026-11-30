@@ -292,6 +292,43 @@ class ConsistencyIndexServiceTest {
     }
 
     @Test
+    void renderAuditSettingsAgeAnchor_readsAnAgeBoundToTheOpeningProtagonist() {
+        String anchor = ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(),
+                "邻居是个4岁的孩子。故事从林岚年仅6岁时开始。十年后，林岚年方十六岁。", "林岚");
+
+        assertTrue(anchor.contains("林岚起始年龄：6岁"));
+        assertTrue(ConsistencyIndexService.renderAuditSettingsAgeAnchor(null, "主角年仅六岁。", null)
+                .contains("主角起始年龄：6岁"));
+    }
+
+    @Test
+    void renderAuditSettingsAgeAnchor_readsOnlyABasicAgeAtStartOfProfile() {
+        assertTrue(ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(), null, "林岚，年仅六岁")
+                .contains("林岚起始年龄：6岁"));
+        assertTrue(ConsistencyIndexService.renderAuditSettingsAgeAnchor(null, null, "年龄：28岁，成年医师")
+                .contains("主角起始年龄：28岁"));
+        String sister = "陆远，成年医师，照顾年仅四岁的妹妹";
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(), null, sister));
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(), sister, "陆远"));
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(), "主角的妹妹年仅四岁。", "陆远"));
+    }
+
+    @Test
+    void renderAuditSettingsAgeAnchor_ignoresFutureAgesAndStopsAfterOpening() {
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(),
+                "十年后，林岚年方十六岁。林岚将在十七岁时离开故乡。", "林岚"));
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(), null,
+                "林岚十年后，年方十六岁"));
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(), null,
+                "林岚将满6岁。"));
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(List.of(),
+                "未来设定：\r\n主角年方十六岁。", "林岚"));
+        assertEquals("", ConsistencyIndexService.renderAuditSettingsAgeAnchor(
+                List.of(ChapterSummaryEntity.builder().chapterNo(1).build()),
+                "故事从林岚年仅6岁时开始。", "林岚，年仅六岁"));
+    }
+
+    @Test
     void renderTimeAnchor_picksLatestAgeFactAndFallsBackToSubjectName() {
         ChapterSummaryEntity ch10 = ChapterSummaryEntity.builder().chapterNo(10)
                 .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(

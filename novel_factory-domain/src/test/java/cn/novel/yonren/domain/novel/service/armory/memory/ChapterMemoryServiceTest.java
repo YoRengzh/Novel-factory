@@ -152,6 +152,21 @@ class ChapterMemoryServiceTest {
     }
 
     @Test
+    void renderLedgerEntry_matchesFullAuditLinesForStableAndChangedStates() {
+        List<ChapterSummaryEntity> summaries = List.of(
+                summary(1, states(state("小陈", "重伤"), state("赵阔", "留守"))),
+                summary(3, states(state("小陈", "痊愈"))));
+        List<LedgerEntry> entries = service.buildCharacterLedger(summaries);
+
+        String changed = ChapterMemoryService.renderLedgerEntry(byName(entries, "小陈"));
+        String stable = ChapterMemoryService.renderLedgerEntry(byName(entries, "赵阔"));
+        assertEquals("小陈：痊愈（第3章变化：重伤 → 痊愈）", changed);
+        assertEquals("赵阔：留守（来源：第1章）", stable);
+        assertEquals(List.of("【角色账本】", "- " + changed, "- " + stable),
+                service.renderLedgerPrompt(summaries).lines().toList());
+    }
+
+    @Test
     void ledger_deathReversalFlagsSuspectAndRendersEvidence() {
         // 死亡→非死亡且无明确复活描写：reversalSuspect 置位，渲染追加存疑标记与证据引用
         List<ChapterSummaryEntity> summaries = List.of(
@@ -160,6 +175,9 @@ class ChapterMemoryServiceTest {
 
         LedgerEntry wang = byName(service.buildCharacterLedger(summaries), "王五");
         assertTrue(wang.isReversalSuspect());
+        String line = ChapterMemoryService.renderLedgerEntry(wang);
+        assertEquals("王五：【复活存疑·待人工确认】伤势痊愈（第3章变化：重伤不治身亡 → 伤势痊愈）〔证据：王五活动了一下手臂〕", line);
+        assertTrue(service.renderLedgerPrompt(summaries).lines().anyMatch(("- " + line)::equals));
 
         String prefix = service.buildMemoryPrefix(summaries, null, null);
         assertTrue(prefix.contains("【复活存疑·待人工确认】"));
