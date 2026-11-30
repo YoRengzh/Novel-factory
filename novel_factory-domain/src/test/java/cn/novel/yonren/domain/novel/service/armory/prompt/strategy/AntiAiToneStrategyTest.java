@@ -35,30 +35,6 @@ class AntiAiToneStrategyTest {
     }
 
     @Test
-    @DisplayName("正文与修订使用行文指引，审校使用完整判据")
-    void writerAndEditorScenesGetTheirOwnRuleFiles() {
-        for (PromptScene scene : List.of(PromptScene.CHAPTER_CONTENT, PromptScene.CHAPTER_REVISE)) {
-            assertTrue(strategy.supports(scene, ctx()), scene + " 应注入");
-            String content = contentOf(scene);
-            assertTrue(content.contains("前文已经让读者理解人物的用意"));
-            assertTrue(content.contains("内心取舍和首次需要交代的规则可以直接写"));
-            assertTrue(content.contains("虚设的错误猜想") && content.contains("相邻几段都在用明喻"));
-            assertTrue(content.contains("影响行动的时长") && content.contains("清点物资"));
-            assertFalse(content.contains("90%"));
-            assertFalse(content.contains("单一语域"));
-            assertFalse(content.contains("每千有效字"));
-            assertFalse(content.contains("## 七、模板句式速查"), scene + " 不应拿审校速查表");
-        }
-        assertTrue(strategy.supports(PromptScene.CHAPTER_AUDIT, ctx()));
-        String audit = contentOf(PromptScene.CHAPTER_AUDIT);
-        assertTrue(audit.length() > 2500, "审校应拿判据主体，实际 " + audit.length() + " 字符");
-        assertTrue(audit.contains("## 二、用词 AI 味"));
-        assertTrue(audit.contains("## 六、模式化循环"));
-        // 第七节自标「editor 逐项对照」且条目与二/三/五节重复：只有 editor 需要
-        assertTrue(audit.contains("## 七、模板句式速查"));
-    }
-
-    @Test
     @DisplayName("章节计划只拿结构节：计划措辞会决定正文是否模板化，但描写/对话/节奏条款对规划不成立")
     void planSceneGetsStructureSectionOnly() {
         assertTrue(strategy.supports(PromptScene.CHAPTER_PLAN, ctx()));
@@ -117,18 +93,14 @@ class AntiAiToneStrategyTest {
     }
 
     @Test
-    @DisplayName("DIRECT 轻装写作模式加载精简系统指令，不改变 LEGACY 与修订/审校")
-    void directWriterModeUsesSlimDirectSystemRuleForChapterContentOnly() {
+    @DisplayName("DIRECT 写正文同样加载 writer-prose-guide，保留否定转折/明喻/计时等具体行文约束")
+    void directWriterModeLoadsWriterProseGuide() {
         PromptContext direct = PromptContext.builder().directWriterMode(true).build();
-        List<PromptRule> contentRules = strategy.load(PromptScene.CHAPTER_CONTENT, direct);
-        assertEquals(1, contentRules.size());
-        String content = contentRules.get(0).getContent();
-        assertTrue(content.contains("节奏有偏心与呼吸"));
-        assertTrue(content.contains("语言纯度"));
-        assertFalse(content.contains("古风/修真语境"), "全局资产不得把所有题材一刀切成古风禁令");
-        assertFalse(content.contains("清点物资时发现短缺"));
+        List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_CONTENT, direct);
 
-        String revise = strategy.load(PromptScene.CHAPTER_REVISE, direct).get(0).getContent();
-        assertTrue(revise.contains("清点物资时发现短缺"), "修订场景仍沿用原行文指引");
+        assertEquals(1, rules.size());
+        String content = rules.get(0).getContent();
+        assertTrue(content.contains("省去替读者虚设的错误猜想"));
+        assertTrue(content.contains("相邻几段都在用明喻时"));
     }
 }

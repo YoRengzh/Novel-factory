@@ -37,10 +37,10 @@ public class GenreMaterialStrategy implements PromptRuleStrategy {
     @Override
     public List<PromptRule> load(PromptScene scene, PromptContext ctx) {
         List<GenreType> genres = GenreType.matching(ctx.getTheme(), ctx.getStyle());
-        GenreType primary = genres.isEmpty() ? GenreType.DEFAULT : genres.get(0);
         if (PromptContext.isDirectWriter(scene, ctx)) {
-            return loadDirectStyleOnly(scene, ctx, genres, primary);
+            return loadDirectStyleAnchor(genres);
         }
+        GenreType primary = genres.isEmpty() ? GenreType.DEFAULT : genres.get(0);
         List<PromptRule> rules = new ArrayList<>();
         PromptRule styleRule = loadStyle(scene, ctx, primary);
         if (styleRule != null) {
@@ -78,18 +78,18 @@ public class GenreMaterialStrategy implements PromptRuleStrategy {
         return rules;
     }
 
-    /** 轻装正文模式按匹配题材顺次寻找纯正文语感切片，跳过题材风格论文与旧版对账范例。 */
-    private List<PromptRule> loadDirectStyleOnly(PromptScene scene, PromptContext ctx,
-                                                 List<GenreType> genres, GenreType primary) {
-        for (GenreType genre : genres) {
-            String anchor = fileLoader.load("styles/anchors/" + genre.getCode() + ".md");
+    /** DIRECT 正文只使用一份短语感参考，不回退到长文风或题材范例。 */
+    private List<PromptRule> loadDirectStyleAnchor(List<GenreType> genres) {
+        List<GenreType> candidates = new ArrayList<>(genres);
+        candidates.add(GenreType.DEFAULT);
+        for (GenreType genre : candidates) {
+            String code = genre.getCode();
+            String anchor = fileLoader.load("styles/anchors/" + code + ".md");
             if (anchor != null && !anchor.isBlank()) {
-                return List.of(new PromptRule("style-anchor-" + genre.getCode(),
-                        anchor, PromptRule.InjectPosition.USER_TAIL));
+                return List.of(new PromptRule("style-anchor-" + code, anchor, PromptRule.InjectPosition.USER_TAIL));
             }
         }
-        PromptRule styleRule = loadStyle(scene, ctx, primary);
-        return styleRule == null ? List.of() : List.of(styleRule);
+        return List.of();
     }
 
     private PromptRule loadStyle(PromptScene scene, PromptContext ctx, GenreType primary) {

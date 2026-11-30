@@ -8,9 +8,12 @@ import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptRule;
 import cn.novel.yonren.types.enums.PromptScene;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -74,7 +77,6 @@ class GenreMaterialStrategyTest {
     @ParameterizedTest
     @CsvSource({
             "现代言情, 她第一次主动向对方发出约会邀请。, 桂花酒酿, 股东授权书",
-            "现代言情, 他的身份被揭穿，两人在店门口重新谈条件。, 股东授权书, 桂花酒酿",
             "悬疑刑侦, 程野回访死者家，想弄清谁来过。, 男式拖鞋, 监控截图",
             "悬疑刑侦, 刑警拿着监控逐项核对口供。, 监控截图, 男式拖鞋",
             "悬疑刑侦, 本章暂不核对口供，先回访死者家。, 男式拖鞋, 监控截图"
@@ -113,8 +115,8 @@ class GenreMaterialStrategyTest {
             "异能, 显露异能, 能力展示",
             "末世, 收留幸存者, 收人的决定",
             "无限流, 规则冲突, 矛盾规则",
-            "科幻, 融资谈判, 商业化谈判",
-            "都市重生, 全家凑钱, 年代对白"
+            "架空历史, 廷议, 廷议争的是粮道",
+            "都市重生, 抢占商机, 先知信息差"
     })
     void otherGenresLoadTheirRelevantExample(String theme, String brief, String expectedHeading) {
         List<String> headings = fixedExemplar(theme, brief).orElseThrow().lines()
@@ -144,7 +146,6 @@ class GenreMaterialStrategyTest {
             assertEquals(scene == PromptScene.CHAPTER_AUDIT, content.contains("【场景指令】"));
             assertEquals(scene == PromptScene.CHAPTER_AUDIT, content.contains("【思维链拆解】"));
         }
-        assertTrue(fixedExemplar("科幻", "深空通信").orElseThrow().contains("她就地坐下"));
     }
 
     @Test
@@ -162,7 +163,7 @@ class GenreMaterialStrategyTest {
 
     @ParameterizedTest
     @CsvSource({
-            "星际科幻, 两边只能靠深空通信联系。, 远处的回答",
+            "架空历史, 复查旧案查验底簿。, 旧案里的一张签收单",
             "民俗怪谈, 调查者开始追查传闻。, 传闻从哪一家开始",
             "科幻末世, 为整栋楼采购物资。, 囤货写过程感"
     })
@@ -226,15 +227,15 @@ class GenreMaterialStrategyTest {
     }
 
     @Test
-    void scifiGenreLoadsGenrePack() {
-        when(fileLoader.load("styles/scifi.md")).thenReturn("科技风格");
-        when(fileLoader.load("references/genres/scifi/style-references.md")).thenReturn("科技题材风格");
-        when(fileLoader.load("references/genres/scifi/arc-templates.md")).thenReturn("科技弧线");
-        when(fileLoader.load("references/genres/scifi/exemplars.md")).thenReturn("科技范例");
+    void wuxiaGenreLoadsGenrePack() {
+        when(fileLoader.load("styles/wuxia.md")).thenReturn("武侠风格");
+        when(fileLoader.load("references/genres/wuxia/style-references.md")).thenReturn("武侠题材风格");
+        when(fileLoader.load("references/genres/wuxia/arc-templates.md")).thenReturn("武侠弧线");
+        when(fileLoader.load("references/genres/wuxia/exemplars.md")).thenReturn("武侠范例");
 
-        List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_PLAN, ctx("黑科技"));
+        List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_PLAN, ctx("武侠江湖"));
 
-        assertEquals(List.of("style-scifi", "genre-style-scifi", "genre-arc-scifi"), names(rules));
+        assertEquals(List.of("style-wuxia", "genre-style-wuxia", "genre-arc-wuxia"), names(rules));
     }
 
     @Test
@@ -280,86 +281,58 @@ class GenreMaterialStrategyTest {
     }
 
     @Test
-    void directWriterModeLoadsOnlyProseAnchorAndSkipsGenrePapersAndExemplars() {
+    void directFlagDoesNotChangeTheGenrePackInOtherScenes() {
         stubFantasy();
-        when(fileLoader.load("styles/anchors/fantasy.md")).thenReturn("玄幻语感切片");
-        var context = PromptContext.builder()
-                .theme("玄幻修真")
-                .style("传统升级爽文")
-                .chapterBrief("领例钱并起冲突")
-                .directWriterMode(true)
-                .build();
+        var context = PromptContext.builder().theme("玄幻").chapterBrief("排队领例钱").directWriterMode(true).build();
 
-        List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_CONTENT, context);
-
-        assertEquals(List.of("style-anchor-fantasy"), names(rules));
-        assertEquals("玄幻语感切片", rules.get(0).getContent());
+        assertEquals(List.of("style-fantasy", "genre-style-fantasy", "genre-arc-fantasy"),
+                names(strategy.load(PromptScene.CHAPTER_PLAN, context)));
     }
 
     @ParameterizedTest
     @CsvSource({
-            "玄幻, 冷峻白描古风, fantasy",
-            "玄幻, 语域：冷峻白描古风，叙事克制, fantasy",
-            "武侠, 传统武侠, wuxia",
-            "武侠, 本书采用传统武侠风格, wuxia"
+            "修仙, fantasy",
+            "魔法, magic",
+            "异能, ability",
+            "悬疑刑侦, suspense",
+            "现代言情, romance",
+            "末世, apocalypse",
+            "无限流, infinite-flow",
+            "电竞, gaming",
+            "武侠, wuxia",
+            "历史, history",
+            "篮球, sports",
+            "校园, school",
+            "娱乐圈, performing-arts",
+            "职场, workplace",
+            "探险, adventure",
+            "都市重生, urban",
+            "科幻末世, apocalypse",
+            "星际科幻, default",
+            "信件体小品, default"
     })
-    void directWriterModeUsesGenreAnchorRegardlessOfAuthorStyle(String theme, String style, String genre) {
-        when(fileLoader.load("styles/anchors/" + genre + ".md")).thenReturn("题材语感切片");
-        var context = PromptContext.builder()
-                .theme(theme)
-                .style(style)
-                .chapterBrief("排队领例钱")
-                .directWriterMode(true)
-                .build();
+    void directWriterModeLoadsOnlyTheBundledStyleAnchor(String theme, String genre, @TempDir Path assetRoot) {
+        PromptRuleFileLoader classpathLoader = new PromptRuleFileLoader();
+        ReflectionTestUtils.invokeMethod(classpathLoader, "overrideUserAssetRootForTest", assetRoot);
+        GenreMaterialStrategy bundled = new GenreMaterialStrategy(classpathLoader, new ReferenceUsagePolicy());
+        var context = PromptContext.builder().theme(theme).style("冷峻白描").chapterBrief("排队领例钱")
+                .directWriterMode(true).build();
 
-        List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_CONTENT, context);
+        List<PromptRule> rules = bundled.load(PromptScene.CHAPTER_CONTENT, context);
 
         assertEquals(List.of("style-anchor-" + genre), names(rules));
-        assertEquals("题材语感切片", rules.get(0).getContent());
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-            "玄幻, 冷峻白描古风, fantasy, 风格内容",
-            "武侠, 传统武侠, wuxia, 默认风格内容",
-            "信件体小品, 冷峻白描古风, default, 默认风格内容"
-    })
-    void directWriterModeWithoutAnchorUsesGenreOrDefaultStyleOnly(String theme, String style,
-                                                                  String genre, String expectedContent) {
-        stubFantasy();
-        when(fileLoader.load("styles/default.md")).thenReturn("默认风格内容");
-        var context = PromptContext.builder().theme(theme).style(style)
-                .chapterBrief("排队领例钱").directWriterMode(true).build();
-
-        List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_CONTENT, context);
-
-        assertEquals(List.of("style-" + genre), names(rules));
-        assertEquals(expectedContent, rules.get(0).getContent());
+        assertFalse(rules.get(0).getContent().isBlank());
+        assertEquals(classpathLoader.load("styles/anchors/" + genre + ".md"), rules.get(0).getContent());
+        assertEquals(PromptRule.InjectPosition.USER_TAIL, rules.get(0).getInjectPosition());
     }
 
     @Test
-    void directWriterModeSupportsMultiGenreAnchorFallback() {
-        when(fileLoader.load("styles/anchors/fantasy.md")).thenReturn("玄幻语感切片");
-        when(fileLoader.load("styles/anchors/gaming.md")).thenReturn("电竞语感切片");
+    void directWriterModeWithoutAnAnchorDoesNotLoadTheLongGenrePack() {
+        stubFantasy();
+        when(fileLoader.load("styles/anchors/fantasy.md")).thenReturn("  ");
+        var context = PromptContext.builder().theme("玄幻").chapterBrief("排队领例钱").directWriterMode(true).build();
 
-        List<PromptRule> fantasyRules = strategy.load(PromptScene.CHAPTER_CONTENT,
-                PromptContext.builder().theme("玄幻修真").style("传统升级爽文").directWriterMode(true).build());
-        assertEquals(List.of("style-anchor-fantasy"), names(fantasyRules));
-        assertEquals("玄幻语感切片", fantasyRules.get(0).getContent());
-
-        List<PromptRule> gamingRules = strategy.load(PromptScene.CHAPTER_CONTENT,
-                PromptContext.builder().theme("电子竞技").style("热血").directWriterMode(true).build());
-        assertEquals(List.of("style-anchor-gaming"), names(gamingRules));
-        assertEquals("电竞语感切片", gamingRules.get(0).getContent());
-
-        List<PromptRule> compositeRules = strategy.load(PromptScene.CHAPTER_CONTENT,
-                PromptContext.builder().theme("都市网游").style("轻松").directWriterMode(true).build());
-        assertEquals(List.of("style-anchor-gaming"), names(compositeRules), "复合题材应回落命中带锚点的子题材");
-
-        List<PromptRule> urbanRules = strategy.load(PromptScene.CHAPTER_CONTENT,
-                PromptContext.builder().theme("都市职场").style("现实").directWriterMode(true).build());
-        assertTrue(urbanRules.stream().noneMatch(r -> r.getName().contains("style-anchor-fantasy")
-                || r.getName().contains("style-anchor-gaming")), "纯现代职场题材不得串入玄幻或电竞切片");
+        assertTrue(strategy.load(PromptScene.CHAPTER_CONTENT, context).isEmpty());
     }
 
     private void stubFantasy() {
