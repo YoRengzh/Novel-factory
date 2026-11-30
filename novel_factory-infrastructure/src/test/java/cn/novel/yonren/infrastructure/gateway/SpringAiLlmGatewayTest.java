@@ -7,9 +7,32 @@ import cn.novel.yonren.domain.novel.service.armory.LlmRuntimeConfig;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.domain.novel.service.job.JobRegistry;
 import cn.novel.yonren.domain.novel.service.job.LlmBudgetFuse;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpRequest;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.client.ClientHttpRequestExecution;
+import org.springframework.http.client.ClientHttpRequestInterceptor;
+import org.springframework.http.client.ClientHttpResponse;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -86,6 +109,10 @@ class SpringAiLlmGatewayTest {
         anthropicApi.setProtocol("anthropic");
         assertNotEquals(SpringAiLlmGateway.chatModelCacheKey(api, summary),
                 SpringAiLlmGateway.chatModelCacheKey(anthropicApi, summary));
+        StoryVO.Module.AiApi customPath = api();
+        customPath.setCompletionsPath("/custom/chat/completions");
+        assertNotEquals(SpringAiLlmGateway.chatModelCacheKey(api, summary),
+                SpringAiLlmGateway.chatModelCacheKey(customPath, summary));
     }
 
     @Test
@@ -261,9 +288,383 @@ class SpringAiLlmGatewayTest {
                 + "{\"type\":\"thinking\",\"thinking\":\"t\"},"
                 + "{\"type\":\"text\",\"text\":\"上半段\"},{\"type\":\"text\",\"text\":\"下半段\"}]}";
         byte[] stripped = SpringAiLlmGateway.stripAnthropicThinking(body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        var root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(stripped);
+        var root = new ObjectMapper().readTree(stripped);
         assertEquals(1, root.get("content").size(), "多 text 块合并为单块");
         assertEquals("上半段下半段", root.get("content").get(0).get("text").asText());
+    }
+
+    @Test
+    void disableThinkingInjectsAllThreeParametersOnChatCompletions() throws Exception {
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
+                new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
+        StoryVO.Module.AiApi relayApi = new StoryVO.Module.AiApi();
+        relayApi.setBaseUrl("http://127.0.0.1:9527/v1");
+        relayApi.setApiKey("sk-test");
+        ClientHttpRequestInterceptor interceptor = gateway.chatInterceptor(relayApi, true);
+
+        List<JsonNode> sentBodies = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        byte[] rawBody = "{\"model\":\"deepseek-v4-pro\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+                .getBytes(StandardCharsets.UTF_8);
+
+        ClientHttpRequestExecution execution = (request, body) -> {
+            sentBodies.add(mapper.readTree(body));
+            return jsonResponse(200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+        };
+
+        try (ClientHttpResponse resp = interceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/chat/completions"), rawBody, execution)) {
+            assertEquals(200, resp.getStatusCode().value());
+        }
+
+        assertEquals(1, sentBodies.size());
+        JsonNode sent = sentBodies.get(0);
+        assertEquals("deepseek-v4-pro", sent.get("model").asText());
+        assertTrue(sent.has("messages"));
+        assertFalse(sent.get("enable_thinking").asBoolean());
+        assertEquals("disabled", sent.get("thinking").get("type").asText());
+        assertEquals("none", sent.get("reasoning_effort").asText());
+    }
+
+    private static final String CHAT_URL = "http://127.0.0.1:9527/v1/chat/completions";
+    private static final byte[] CHAT_REQUEST = "{\"model\":\"test-model\",\"messages\":[]}"
+            .getBytes(StandardCharsets.UTF_8);
+    private static final String UNKNOWN_THINKING = "{\"error\":\"unknown field thinking\"}";
+    private static final String UNSUPPORTED_ENABLE_THINKING = """
+            {"error":{"param":"enable_thinking","code":"unsupported_value","message":"Only true is accepted"}}
+            """;
+    private static final String CHAT_RESPONSE = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
+
+    @ParameterizedTest
+    @ValueSource(strings = {UNKNOWN_THINKING, "Unrecognized request argument supplied: 'thinking'",
+            "{\"error\":{\"message\":\"reasoning_effort=none is not supported by this model\"}}"})
+    void disableThinkingFallsBackFromAllToEnableThinkingOnlyOnExplicitRejection(String error) throws Exception {
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
+                new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
+        ClientHttpRequestInterceptor interceptor = gateway.chatInterceptor(api(), true);
+
+        List<JsonNode> sentBodies = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        AtomicInteger callCount = new AtomicInteger();
+        byte[] rawBody = "{\"model\":\"qwen3.7-plus\",\"messages\":[]}".getBytes(StandardCharsets.UTF_8);
+
+        ClientHttpRequestExecution execution = (request, body) -> {
+            sentBodies.add(mapper.readTree(body));
+            int n = callCount.incrementAndGet();
+            if (n == 1) {
+                return jsonResponse(400, error);
+            }
+            return jsonResponse(200, "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+        };
+
+        try (ClientHttpResponse first = interceptor.intercept(
+                stubRequest("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"), rawBody, execution)) {
+            assertEquals(200, first.getStatusCode().value());
+        }
+        try (ClientHttpResponse second = interceptor.intercept(
+                stubRequest("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"), rawBody, execution)) {
+            assertEquals(200, second.getStatusCode().value());
+        }
+
+        assertEquals(3, sentBodies.size(), "首次 400 后重试 1 次 + 后续请求直接复用降级策略共 3 次出网");
+        // 第 1 次：ALL
+        assertTrue(sentBodies.get(0).has("enable_thinking"));
+        assertTrue(sentBodies.get(0).has("thinking"));
+        assertTrue(sentBodies.get(0).has("reasoning_effort"));
+        // 第 2 次（重试）与第 3 次（记忆策略）：ENABLE_THINKING_ONLY
+        for (int i = 1; i <= 2; i++) {
+            JsonNode node = sentBodies.get(i);
+            assertFalse(node.get("enable_thinking").asBoolean());
+            assertFalse(node.has("thinking"));
+            assertFalse(node.has("reasoning_effort"));
+        }
+    }
+
+    @Test
+    void disableThinkingFallsBackToNoneAfterBothInjectedStrategiesAreRejected() throws Exception {
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
+                new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
+        ClientHttpRequestInterceptor interceptor = gateway.chatInterceptor(api(), true);
+
+        List<JsonNode> sentBodies = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        AtomicInteger callCount = new AtomicInteger();
+        byte[] rawBody = "{\"model\":\"glm-5.3\",\"messages\":[]}".getBytes(StandardCharsets.UTF_8);
+
+        ClientHttpRequestExecution execution = (request, body) -> {
+            sentBodies.add(mapper.readTree(body));
+            return switch (callCount.incrementAndGet()) {
+                case 1 -> jsonResponse(422, """
+                        {"detail":[{"type":"extra_forbidden","loc":["body","reasoning_effort"],
+                                    "msg":"Extra inputs are not permitted"}]}
+                        """);
+                case 2 -> jsonResponse(400, UNSUPPORTED_ENABLE_THINKING);
+                default -> jsonResponse(200, CHAT_RESPONSE);
+            };
+        };
+
+        try (ClientHttpResponse first = interceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/chat/completions"), rawBody, execution)) {
+            assertEquals(200, first.getStatusCode().value());
+        }
+        try (ClientHttpResponse second = interceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/chat/completions"), rawBody, execution)) {
+            assertEquals(200, second.getStatusCode().value());
+        }
+
+        assertEquals(4, sentBodies.size(), "首次尝试 ALL + 降级 ENABLE_THINKING_ONLY + 剥离 NONE + 后续直发 NONE 共 4 次");
+        for (int i = 2; i <= 3; i++) {
+            JsonNode node = sentBodies.get(i);
+            assertFalse(node.has("enable_thinking"));
+            assertFalse(node.has("thinking"));
+            assertFalse(node.has("reasoning_effort"));
+            assertEquals("glm-5.3", node.get("model").asText());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 401, 403, 404, 422, 429})
+    void ordinaryClientErrorsDoNotRetryOrChangeStrategy(int status) throws Exception {
+        ClientHttpRequestInterceptor interceptor = thinkingInterceptor();
+        String error = switch (status) {
+            case 400 -> "{\"error\":\"invalid field max_tokens: payload also contains thinking，请检查上限\"}";
+            case 422 -> "{\"error\":{\"param\":\"max_tokens\",\"code\":\"invalid_value\","
+                    + "\"message\":\"max_tokens too high; thinking is not supported here\"}}";
+            // 即使正文像注入参数错误，非参数校验状态也不能触发协商。
+            default -> UNKNOWN_THINKING;
+        };
+        List<JsonNode> sent = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        try (ClientHttpResponse response = interceptor.intercept(stubRequest(CHAT_URL), CHAT_REQUEST,
+                (request, body) -> {
+                    sent.add(mapper.readTree(body));
+                    ClientHttpResponse errorResponse = jsonResponse(status, error);
+                    errorResponse.getHeaders().set("x-request-id", "supplier-error");
+                    return errorResponse;
+                })) {
+            assertEquals(status, response.getStatusCode().value());
+            assertEquals(String.valueOf(status), response.getStatusText());
+            assertEquals("supplier-error", response.getHeaders().getFirst("x-request-id"));
+            assertEquals(error, new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8));
+        }
+        assertEquals(1, sent.size(), "普通客户端错误不应触发额外请求");
+        assertTrue(sent.get(0).has("reasoning_effort"));
+        assertNextRequestHasAllFields(interceptor);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 429, 500})
+    void unsuccessfulNegotiationPreservesTerminalErrorAndDoesNotCache(int terminalStatus) throws Exception {
+        ClientHttpRequestInterceptor interceptor = thinkingInterceptor();
+        String terminalError = switch (terminalStatus) {
+            // 第二次只注入 enable_thinking；服务端仍报 thinking 不构成当前字段被拒绝。
+            case 400 -> UNKNOWN_THINKING;
+            case 429 -> "{\"error\":\"rate limit reached\"}";
+            default -> "{\"error\":\"upstream failed after going to NONE\"}";
+        };
+        List<JsonNode> sent = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        try (ClientHttpResponse response = interceptor.intercept(stubRequest(CHAT_URL), CHAT_REQUEST,
+                (request, body) -> {
+                    sent.add(mapper.readTree(body));
+                    if (sent.size() == 1) {
+                        return jsonResponse(400, UNKNOWN_THINKING);
+                    }
+                    if (sent.size() == 2 && terminalStatus == 500) {
+                        return jsonResponse(400, UNSUPPORTED_ENABLE_THINKING);
+                    }
+                    return jsonResponse(terminalStatus, terminalError);
+                })) {
+            assertEquals(terminalStatus, response.getStatusCode().value());
+            assertEquals(terminalError, new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8));
+        }
+        assertEquals(terminalStatus == 500 ? 3 : 2, sent.size());
+        assertTrue(sent.get(0).has("thinking"));
+        assertFalse(sent.get(1).has("thinking"));
+        assertTrue(sent.get(1).has("enable_thinking"));
+        if (terminalStatus == 500) {
+            assertFalse(sent.get(2).has("enable_thinking"));
+        }
+        assertNextRequestHasAllFields(interceptor);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void concurrentSuccessfulNegotiationsNeverUndoOrLoseTheLowerStrategy(boolean slowReachesNone) throws Exception {
+        ClientHttpRequestInterceptor interceptor = thinkingInterceptor();
+        CountDownLatch slowReachedSuccess = new CountDownLatch(1);
+        CountDownLatch allowSlowToFinish = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            var slow = executor.submit(() -> {
+                try (ClientHttpResponse response = interceptor.intercept(stubRequest(CHAT_URL), CHAT_REQUEST,
+                        negotiate(slowReachesNone, () -> {
+                            slowReachedSuccess.countDown();
+                            awaitLatch(allowSlowToFinish);
+                        }))) {
+                    return response.getStatusCode().value();
+                }
+            });
+            awaitLatch(slowReachedSuccess);
+            try (ClientHttpResponse fast = interceptor.intercept(stubRequest(CHAT_URL), CHAT_REQUEST,
+                    negotiate(!slowReachesNone, () -> { }))) {
+                assertEquals(200, fast.getStatusCode().value());
+            }
+            allowSlowToFinish.countDown();
+            assertEquals(200, slow.get(5, TimeUnit.SECONDS).intValue());
+
+            try (ClientHttpResponse response = interceptor.intercept(stubRequest(CHAT_URL), CHAT_REQUEST,
+                    (request, body) -> {
+                        assertSame(CHAT_REQUEST, body, "两次成功的协商最终应记住 NONE");
+                        return jsonResponse(200, CHAT_RESPONSE);
+                    })) {
+                assertEquals(200, response.getStatusCode().value());
+            }
+        } finally {
+            allowSlowToFinish.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private ClientHttpRequestInterceptor thinkingInterceptor() {
+        return new SpringAiLlmGateway(1, 20, 600, new LlmRuntimeConfig(), mock(LlmBudgetFuse.class))
+                .chatInterceptor(api(), true);
+    }
+
+    private static void assertNextRequestHasAllFields(ClientHttpRequestInterceptor interceptor) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        try (ClientHttpResponse response = interceptor.intercept(stubRequest(CHAT_URL), CHAT_REQUEST,
+                (request, body) -> {
+                    JsonNode sent = mapper.readTree(body);
+                    assertTrue(sent.has("enable_thinking"));
+                    assertTrue(sent.has("thinking"));
+                    assertTrue(sent.has("reasoning_effort"));
+                    return jsonResponse(200, CHAT_RESPONSE);
+                })) {
+            assertEquals(200, response.getStatusCode().value());
+        }
+    }
+
+    private static ClientHttpRequestExecution negotiate(boolean reachesNone, Runnable beforeSuccess) {
+        var count = new AtomicInteger();
+        var mapper = new ObjectMapper();
+        return (request, body) -> {
+            JsonNode sent = mapper.readTree(body);
+            int attempt = count.incrementAndGet();
+            if (attempt == 1) {
+                assertTrue(sent.has("thinking"), "两条协商须从尚未更新的 ALL 开始");
+                return jsonResponse(400, UNKNOWN_THINKING);
+            }
+            if (attempt == 2 && reachesNone) {
+                assertTrue(sent.has("enable_thinking"));
+                return jsonResponse(400, UNSUPPORTED_ENABLE_THINKING);
+            }
+            assertFalse(sent.has("thinking"));
+            assertEquals(!reachesNone, sent.has("enable_thinking"));
+            beforeSuccess.run();
+            return jsonResponse(200, CHAT_RESPONSE);
+        };
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "等待并发协商超时");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void disableThinkingSkipsInjectionWhenDisabledOrNonChatPath() throws Exception {
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
+                new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
+        ObjectMapper mapper = new ObjectMapper();
+        byte[] rawBody = "{\"model\":\"qwen3.8-flash\",\"input\":\"hello\"}".getBytes(StandardCharsets.UTF_8);
+
+        List<JsonNode> sent = new ArrayList<>();
+        ClientHttpRequestExecution execution = (request, body) -> {
+            sent.add(mapper.readTree(body));
+            return jsonResponse(200, "{\"data\":[]}");
+        };
+
+        ClientHttpRequestInterceptor disabledInterceptor = gateway.chatInterceptor(api(), false);
+        try (ClientHttpResponse resp = disabledInterceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/chat/completions"), rawBody, execution)) {
+            assertEquals(200, resp.getStatusCode().value());
+        }
+
+        ClientHttpRequestInterceptor enabledInterceptor = gateway.chatInterceptor(api(), true);
+        try (ClientHttpResponse resp = enabledInterceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/embeddings"), rawBody, execution)) {
+            assertEquals(200, resp.getStatusCode().value());
+        }
+
+        assertEquals(2, sent.size());
+        for (JsonNode node : sent) {
+            assertFalse(node.has("enable_thinking"));
+            assertFalse(node.has("thinking"));
+            assertFalse(node.has("reasoning_effort"));
+        }
+    }
+
+    private static HttpRequest stubRequest(String url) {
+        URI uri = URI.create(url);
+        HttpHeaders headers = new HttpHeaders();
+        Map<String, Object> attrs = new ConcurrentHashMap<>();
+        return new HttpRequest() {
+            @Override
+            public HttpMethod getMethod() {
+                return HttpMethod.POST;
+            }
+
+            @Override
+            public URI getURI() {
+                return uri;
+            }
+
+            @Override
+            public Map<String, Object> getAttributes() {
+                return attrs;
+            }
+
+            @Override
+            public HttpHeaders getHeaders() {
+                return headers;
+            }
+        };
+    }
+
+    private static ClientHttpResponse jsonResponse(int status, String body) {
+        // 模拟真实客户端的一次性响应流，避免 getBody() 每次新建流掩盖错误信息丢失。
+        InputStream stream = new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+        HttpHeaders headers = new HttpHeaders();
+        headers.add(HttpHeaders.CONTENT_TYPE, "application/json");
+        return new ClientHttpResponse() {
+            @Override
+            public HttpStatusCode getStatusCode() {
+                return HttpStatusCode.valueOf(status);
+            }
+
+            @Override
+            public String getStatusText() {
+                return String.valueOf(status);
+            }
+
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public InputStream getBody() {
+                return stream;
+            }
+
+            @Override
+            public HttpHeaders getHeaders() {
+                return headers;
+            }
+        };
     }
 
     private StoryVO.Module.AiApi api() {

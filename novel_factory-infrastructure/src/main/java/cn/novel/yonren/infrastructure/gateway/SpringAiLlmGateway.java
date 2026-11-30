@@ -12,6 +12,7 @@ import cn.novel.yonren.domain.novel.service.job.JobRegistry;
 import cn.novel.yonren.domain.novel.service.job.LlmBudgetFuse;
 import cn.novel.yonren.types.enums.LlmProtocol;
 import cn.novel.yonren.types.enums.ModelScene;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.StringUtils;
@@ -44,6 +45,7 @@ import org.springframework.web.client.RestClient;
 import org.springframework.retry.support.RetryTemplate;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,8 +53,11 @@ import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 /**
  * LLM 网关的 Spring AI 适配实现：客户端构建、消息组装、参数覆盖等供应商细节全部收敛于此，
@@ -81,7 +86,7 @@ public class SpringAiLlmGateway implements LlmGateway {
     private final int maxAttempts;
     private final RetryTemplate retryTemplate;
 
-    /** 模型客户端缓存：protocol|baseUrl|apiKey|model|maxTokens -> ChatModel（三协议共用同一缓存） */
+    /** 模型客户端按有效端点与构建选项缓存，关闭思考兼容策略随实例存活（三协议共用同一缓存）。 */
     private final ConcurrentHashMap<String, ChatModel> chatModelCache = new ConcurrentHashMap<>();
 
     /**
@@ -396,7 +401,7 @@ public class SpringAiLlmGateway implements LlmGateway {
         // protocol 已在 api 上（effectiveApi 合成后即含场景协议），缓存键带上它才能区分
         // "同地址同模型、不同协议"的两个客户端
         return api.getProtocol() + "|" + api.getBaseUrl() + "|" + api.getApiKey() + "|" + api.getZeroDataRetention()
-                + "|" + selected.getModel() + "|" + selected.getMaxTokens()
+                + "|" + api.getCompletionsPath() + "|" + selected.getModel() + "|" + selected.getMaxTokens()
                 + "|" + selected.getEnableThinking() + "|" + selected.getTemperature();
     }
 
@@ -450,14 +455,9 @@ public class SpringAiLlmGateway implements LlmGateway {
                 apiBuilder.completionsPath(derived);
             }
         }
-        boolean dashscopeEndpoint = StringUtils.contains(
-                StringUtils.defaultString(selected.getBaseUrl(), api.getBaseUrl()), "dashscope");
-        if (Boolean.FALSE.equals(selected.getEnableThinking()) && dashscopeEndpoint) {
-            apiBuilder.restClientBuilder(chatRestClientBuilder(api, true));
-        } else {
-            // 未关闭思考的场景也必须挂超时，避免无限等待拖死 worker
-            apiBuilder.restClientBuilder(chatRestClientBuilder(api, false));
-        }
+        // 仅在显式关闭思考时尝试注入。供应商明确拒绝注入字段才逐级重试，成功后才记忆兼容策略。
+        boolean disableThinking = Boolean.FALSE.equals(selected.getEnableThinking());
+        apiBuilder.restClientBuilder(chatRestClientBuilder(api, disableThinking));
         OpenAiChatOptions.Builder optionBuilder = OpenAiChatOptions.builder()
                 .model(selected.getModel())
                 // JSON Mode：强制模型输出合法 JSON，治正文/摘要等场景的"输出截断/不闭合"格式翻车（零 token 成本）
@@ -679,51 +679,175 @@ public class SpringAiLlmGateway implements LlmGateway {
     }
 
 
+    private static final Set<String> PARAMETER_REJECTION_CODES = Set.of(
+            "unknown_parameter", "unrecognized_parameter", "unsupported_parameter", "invalid_parameter",
+            "invalidparameter", "unexpected_parameter", "invalid_value", "unsupported_value",
+            "extra_forbidden", "value_error", "value_error.extra");
+    private static final String PARAMETER_REJECTION = "(?:not (?:supported|allowed|permitted|accepted|recognized|valid)"
+            + "|does not support|cannot be disabled|must be enabled|unsupported|unrecognized|unknown|invalid|unexpected"
+            + "|extra (?:inputs?|fields?)(?: are)? not permitted)";
+    private static final Pattern PARAMETER_REJECTION_REASON = Pattern.compile(
+            "\\b" + PARAMETER_REJECTION + "\\b", Pattern.CASE_INSENSITIVE);
+
+    private enum ThinkingDisableStrategy {
+        ALL("enable_thinking|thinking|reasoning_effort"),
+        ENABLE_THINKING_ONLY("enable_thinking"),
+        NONE("");
+
+        private final Pattern parameter;
+        private final Pattern explicitRejection;
+
+        ThinkingDisableStrategy(String fields) {
+            String path = "(?:" + fields + ")(?:\\.[\\w-]+)*";
+            parameter = Pattern.compile("(?:body\\.)?" + path, Pattern.CASE_INSENSITIVE);
+            String field = "['\"`]?(?<![\\w.-])" + path + "(?![\\w-]|\\.[\\w-])['\"`]?";
+            String disabledValue = "(?:\\s*[:=]\\s*['\"`]?(?:false|disabled|none)\\b['\"`]?)?";
+            explicitRejection = Pattern.compile(
+                    "\\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)\\s+"
+                            + "(?:(?:request|input)\\s+)?(?:parameters?|fields?|arguments?|keys?|properties|values?(?:\\s+for)?)"
+                            + "(?:\\s+supplied)?\\s*[:=]?\\s*" + field
+                            + "|" + field + disabledValue + "(?:\\s+(?:is|are|was|value|parameter|field|disabled)\\b)*"
+                            + "(?:\\s+|\\s*:\\s*)" + PARAMETER_REJECTION + "\\b",
+                    Pattern.CASE_INSENSITIVE);
+        }
+
+        ThinkingDisableStrategy lessInjection() {
+            return this == ALL ? ENABLE_THINKING_ONLY : NONE;
+        }
+    }
+
+    private static boolean rejectsThinkingFields(byte[] body, ThinkingDisableStrategy strategy) {
+        try {
+            return rejectsThinkingFields(JSON.readTree(body), strategy);
+        } catch (IOException e) {
+            // 部分中转站以纯文本返回参数错误；仍要求字段名与拒绝措辞直接关联。
+            return strategy.explicitRejection.matcher(new String(body, StandardCharsets.UTF_8)).find();
+        }
+    }
+
+    private static boolean rejectsThinkingFields(JsonNode error, ThinkingDisableStrategy strategy) {
+        if (error == null) {
+            return false;
+        }
+        if (error.isTextual()) {
+            return strategy.explicitRejection.matcher(error.asText()).find();
+        }
+        if (error.isArray()) {
+            for (JsonNode detail : error) {
+                if (rejectsThinkingFields(detail, strategy)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!error.isObject()) {
+            return false;
+        }
+        String parameter = StringUtils.firstNonBlank(error.path("param").asText(null),
+                error.path("parameter").asText(null), error.path("field").asText(null));
+        var location = error.path("loc");
+        if (parameter == null && location.isArray() && "body".equals(location.path(0).asText())) {
+            parameter = location.path(1).asText(null);
+        }
+        if (parameter != null) {
+            // 有结构化定位时以它为准，不把错误正文中顺带提到的字段当成拒绝对象。
+            return strategy.parameter.matcher(parameter).matches()
+                    && (PARAMETER_REJECTION_CODES.contains(error.path("code").asText("").toLowerCase(Locale.ROOT))
+                        || PARAMETER_REJECTION_CODES.contains(error.path("type").asText("").toLowerCase(Locale.ROOT))
+                        || PARAMETER_REJECTION_REASON.matcher(error.path("message").asText("")).find()
+                        || PARAMETER_REJECTION_REASON.matcher(error.path("msg").asText("")).find());
+        }
+        return rejectsThinkingFields(error.get("error"), strategy)
+                || rejectsThinkingFields(error.get("message"), strategy)
+                || rejectsThinkingFields(error.get("detail"), strategy);
+    }
+
+    private static void rememberThinkingStrategy(AtomicReference<ThinkingDisableStrategy> ref,
+                                                 ThinkingDisableStrategy accepted) {
+        // 同一实例的并发请求可能从同一策略出发。只向少注入的方向提交已成功的策略。
+        ThinkingDisableStrategy current;
+        do {
+            current = ref.get();
+        } while (current.ordinal() < accepted.ordinal() && !ref.compareAndSet(current, accepted));
+    }
+
+    private static byte[] applyDisableThinking(byte[] body, ThinkingDisableStrategy strategy) throws IOException {
+        if (strategy == ThinkingDisableStrategy.NONE || body == null || body.length == 0) {
+            return body;
+        }
+        ObjectNode node = (ObjectNode) JSON.readTree(body);
+        node.put("enable_thinking", false);
+        if (strategy == ThinkingDisableStrategy.ALL) {
+            node.putObject("thinking").put("type", "disabled");
+            node.put("reasoning_effort", "none");
+        }
+        return JSON.writeValueAsBytes(node);
+    }
+
     private RestClient.Builder chatRestClientBuilder(StoryVO.Module.AiApi api, boolean disableThinking) {
-        // 本模型实例是否已确认拒绝 enable_thinking（强制思考模型如 glm-5.3/kimi-k3：注入即 400）。
-        // 记住后本实例后续请求直接跳过注入，省一次 400 往返；chatModel 缓存按配置建实例，状态随实例存活
-        AtomicBoolean injectionRejected = new AtomicBoolean(false);
-        ClientHttpRequestInterceptor interceptor = (request, body, execution) -> {
+        return baseRestClientBuilder().requestInterceptor(chatInterceptor(api, disableThinking));
+    }
+
+    ClientHttpRequestInterceptor chatInterceptor(StoryVO.Module.AiApi api, boolean disableThinking) {
+        AtomicReference<ThinkingDisableStrategy> strategyRef = new AtomicReference<>(
+                disableThinking ? ThinkingDisableStrategy.ALL : ThinkingDisableStrategy.NONE);
+        return (request, body, execution) -> {
             if (Boolean.TRUE.equals(api.getZeroDataRetention())) {
                 request.getHeaders().set("x-cmd-zdr", "1");
             }
             String path = request.getURI() == null ? null : request.getURI().getPath();
-            boolean chatPath = path != null && path.endsWith("/chat/completions");
-            boolean injectable = disableThinking && !injectionRejected.get() && chatPath;
-
+            if (path == null || !path.endsWith("/chat/completions")) {
+                return execution.execute(request, body);
+            }
+            ThinkingDisableStrategy start = strategyRef.get();
+            ThinkingDisableStrategy active = start;
             byte[] payload = body;
-            if (injectable && body != null && body.length > 0) {
+            if (active != ThinkingDisableStrategy.NONE && body != null && body.length > 0) {
                 try {
-                    ObjectNode node = (ObjectNode) JSON.readTree(body);
-                    node.put("enable_thinking", false);
-                    payload = JSON.writeValueAsBytes(node);
+                    payload = applyDisableThinking(body, active);
                 } catch (Exception e) {
-                    log.warn("注入 enable_thinking=false 失败，按原请求发送：{}", e.getMessage());
+                    log.warn("注入关闭思考参数失败，按原请求发送：{}", e.getMessage());
                 }
             }
-
+            boolean injected = payload != body;
             ClientHttpResponse response = execution.execute(request, payload);
-            // 自愈：强制思考模型对 enable_thinking=false 返回 4xx——去掉该参数
-            // 原样重试一次，并记住本实例后续跳过注入。重试走的是余下执行链，不会重新进入本拦截器成环
-            if (injectable && response.getStatusCode().is4xxClientError()) {
-                injectionRejected.set(true);
-                log.warn("enable_thinking 注入被供应商拒绝（HTTP {}），已去除该参数重试一次，"
-                        + "本模型实例后续请求不再注入（强制思考模型按供应商默认开启思考）",
-                        response.getStatusCode().value());
+            while (true) {
+                var status = response.getStatusCode();
+                if (status.is2xxSuccessful()) {
+                    if (active != start) {
+                        rememberThinkingStrategy(strategyRef, active);
+                    }
+                    return bufferAndExtractReasoning(response, false);
+                }
+                // 只把参数校验错误作为协商候选；429、鉴权、找不到模型等直接交给上层处理。
+                if (!injected || active == ThinkingDisableStrategy.NONE
+                        || (status.value() != 400 && status.value() != 422)) {
+                    return response;
+                }
+                byte[] errorBody;
+                try {
+                    errorBody = response.getBody().readAllBytes();
+                } catch (IOException e) {
+                    response.close();
+                    throw e;
+                }
+                // 响应流可能只能读一次。若不重试，把原始字节、状态和头交还 Spring AI 的错误处理器。
+                if (!rejectsThinkingFields(errorBody, active)) {
+                    return new BufferedClientHttpResponse(response, errorBody);
+                }
+                ThinkingDisableStrategy next = active.lessInjection();
+                try {
+                    payload = applyDisableThinking(body, next);
+                } catch (Exception e) {
+                    log.warn("构造关闭思考兼容请求失败，不再重试：{}", e.getMessage());
+                    return new BufferedClientHttpResponse(response, errorBody);
+                }
                 response.close();
-                ObjectNode stripped = (ObjectNode) JSON.readTree(payload);
-                stripped.remove("enable_thinking");
-                response = execution.execute(request, JSON.writeValueAsBytes(stripped));
+                log.warn("供应商拒绝关闭思考参数（HTTP {}），按 {} → {} 重试", status.value(), active, next);
+                active = next;
+                response = execution.execute(request, payload);
             }
-
-            // 响应侧：提取思考内容并剥离，交给 Spring AI 的永远是干净正文。
-            // 只处理 chat/completions（其余路径如 embeddings 无此字段，且不必缓冲）
-            if (!chatPath) {
-                return response;
-            }
-            return bufferAndExtractReasoning(response, false);
         };
-        return baseRestClientBuilder().requestInterceptor(interceptor);
     }
 
     /**
