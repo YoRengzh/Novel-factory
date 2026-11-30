@@ -41,7 +41,7 @@ story:
         temperature: 1.0 # 必须 1.0，理由见上方说明
         enable-thinking: true
       chapter-beats:
-        model: deepseek-v4.1-flash
+        model: qwen3.8-flash
         # 节拍输出上限需覆盖结构化正文与可能的思考开销，避免空输出触发额外降级调用。
         # 上限只是天花板，不改变实际输出量。
         max-tokens: 16384
@@ -55,12 +55,12 @@ story:
         temperature: 0.8 # 轻装写作模式搭配较高温度，释放情绪张力与自然口语
         enable-thinking: false
       chapter-rewrite:
-        model: qwen3.8-max
+        model: qwen3.7-plus
         max-tokens: 16384
         temperature: 0.7
         enable-thinking: false
       chapter-judge:
-        model: deepseek-v4.1-flash
+        model: qwen3.8-flash
         max-tokens: 1024
         temperature: 0.2
         enable-thinking: false
@@ -70,7 +70,7 @@ story:
         temperature: 0.1
         enable-thinking: false
       paragraph-audit:
-        model: deepseek-v4-flash
+        model: qwen3.7-plus
         max-tokens: 16384
         temperature: 0.1
         enable-thinking: false
@@ -80,17 +80,17 @@ story:
         temperature: 0.4
         enable-thinking: false
       summary:
-        model: deepseek-v4-flash
+        model: qwen3.8-flash
         max-tokens: 33768
         temperature: 0.2
         enable-thinking: false
       ledger-adjudicate:
-        model: deepseek-v4-flash
+        model: qwen3.8-flash
         max-tokens: 4096
         temperature: 0.1
         enable-thinking: false
       foreshadow-settlement:
-        model: deepseek-v4.1-flash
+        model: qwen3.8-flash
         max-tokens: 16384
         temperature: 0.1
         enable-thinking: false
@@ -105,7 +105,7 @@ story:
         temperature: 0.1
         enable-thinking: false
       ref-select:
-        model: deepseek-v4-flash
+        model: qwen3.8-flash
         max-tokens: 2048
         temperature: 0.1
         enable-thinking: false
@@ -251,7 +251,7 @@ story:
     rubric-version: v1
 
   plan:
-    branches: 2
+    branches: 1
     rolling-single-chapter: true
 
   # 动态参考资料选择器（skill 式按需注入）：索引交给 LLM 挑选，命中的资料全文注入

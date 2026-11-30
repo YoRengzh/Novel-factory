@@ -2,6 +2,8 @@ package cn.novel.yonren.domain.novel.config;
 
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.service.armory.llm.ModelFallbackChain;
+import cn.novel.yonren.types.enums.ModelScene;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -103,7 +105,7 @@ class StoryPropertiesBindingTest {
         // 结构校验：每个场景模型名必须落在可调用模型集合内，提前拦截拼错调用名导致的运行期 404。
         // 具体用哪个模型允许随时手调，不在断言范围内。
         // 带日期后缀的快照档与无后缀别名都有效，一并收录以兼容固定版本配置。
-        var callable = java.util.Set.of("deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash",
+        var callable = java.util.Set.of("deepseek-v3.2", "deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash",
                 "qwen3.7-plus", "qwen3.7-plus-2026-05-26", "qwen3.7-max-2026-05-20",
                 "qwen3.7-max-2026-06-08",
                 // 兼容 chapter-plan 的快照模型名。
@@ -123,11 +125,10 @@ class StoryPropertiesBindingTest {
                 // 兼容不同供应商的命名空间模型名，白名单不限制当前供应商选择。
                 "deepseek/deepseek-v4.1-flash", "zai-org/GLM-5.3", "google/gemini-3.8-flash",
                 "Qwen/Qwen3.8-Max",
-        // glm-5.3 的思考在独立 reasoning_content 字段；不同供应商的同名模型需分别配置。
-       // 强制思考模型的 enable_thinking 被 4xx 拒绝时，网关拦截器会自愈去除。
-        // kimi-k3 强制思考且温度必须为 1.0；其他 temperature 会被 400 拒绝，
-        // 场景配置必须显式配 temperature: 1.0。
-        "glm-5.3");
+                // glm-5.3 的思考在独立 reasoning_content 字段；不同供应商的同名模型需分别配置。
+                // 强制思考模型明确拒绝关闭思考字段时，网关才尝试去除被拒绝的参数。
+                // kimi-k3 强制思考且温度必须为 1.0，其他 temperature 会被 400 拒绝。
+                "glm-5.3");
         for (Map.Entry<String, StoryVO.Module.ChatModel> entry : sceneModels.entrySet()) {
             StoryVO.Module.ChatModel model = entry.getValue();
             assertTrue(model != null && callable.contains(model.getModel()),
@@ -169,10 +170,30 @@ class StoryPropertiesBindingTest {
         // 只会静默不启用兜底——"兜底静默失效"恰恰是挂机时最难发现的那类故障
         var fallback = module.getFallbackModel();
         assertNotNull(fallback, "story.module.fallback-model 未绑定成功（检查 yml 缩进）");
-        assertTrue(fallback.getModel() != null && !fallback.getModel().isBlank(),
-                "兜底模型名不应为空");
+        assertEquals("deepseek-v4.1-flash", fallback.getModel(), "全局兜底应恢复仓库原有型号");
+        assertTrue(callable.contains(fallback.getModel()), "兜底模型名必须在可调用名单内");
         // 兜底必须自带输出上限：异族模型的上限与主模型常不同，沿用会直接 400
         assertNotNull(fallback.getMaxTokens(), "兜底模型应显式配置 max-tokens");
+
+        // 从实际绑定的 YAML 建链：每个场景的主模型都必须保留，兜底不能因同名同站被去重。
+        for (ModelScene scene : ModelScene.values()) {
+            var primary = sceneModels.get(scene.getConfigKey());
+            assertNotNull(primary, "场景未绑定：" + scene.getConfigKey());
+            assertFallbackChain(module, scene, primary);
+        }
+        assertNotNull(module.getChatModel(), "全局聊天模型应绑定成功");
+        assertTrue(callable.contains(module.getChatModel().getModel()), "全局聊天模型名必须在可调用名单内");
+        assertFallbackChain(module, null, module.getChatModel());
+    }
+
+    private static void assertFallbackChain(StoryVO.Module module, ModelScene scene, StoryVO.Module.ChatModel primary) {
+        var fallback = module.getFallbackModel();
+        var chain = ModelFallbackChain.build(module, scene, primary);
+        assertEquals(List.of(primary.getModel(), fallback.getModel()),
+                chain.stream().map(StoryVO.Module.ChatModel::getModel).toList(),
+                "主模型 → 全局兜底必须为两站：" + (scene == null ? "全局" : scene.getConfigKey()));
+        assertEquals(fallback.getMaxTokens(), chain.get(1).getMaxTokens(), "兜底必须使用独立的输出上限");
+        assertEquals(fallback.getEnableThinking(), chain.get(1).getEnableThinking(), "兜底必须保持独立的思考设置");
     }
 
     @Test
