@@ -13,9 +13,11 @@ public final class PlanAdherencePolicy {
     public static final double LOW_COVERAGE_THRESHOLD = 0.6;
     /** 关键事件核心要素命中的最短公共子串长度（与修订闸门同口径） */
     private static final int KEY_EVENT_MIN_MATCH = 4;
+    /** 达到该长度的公共片段无需另查实义字数量 */
+    private static final int KEY_EVENT_BULK_MATCH = 6;
 
     /**
-     * 关键事件覆盖率：正文中可检出（LCS ≥ 4 字）的事件数 / 有效事件总数；无关键事件视为全覆盖
+     * 关键事件覆盖率：正文中整条命中或通过部分匹配的事件数 / 有效事件总数；无关键事件视为全覆盖
      */
     public static double coverage(List<String> keyEvents, String content) {
         List<String> events = validEvents(keyEvents);
@@ -55,26 +57,45 @@ public final class PlanAdherencePolicy {
         for (String event : uncovered) {
             sb.append("- ").append(event).append("\n");
         }
-        sb.append("请重点核对以上事件：若确属缺失，按 BLOCKING（关键事件缺失）上报并给出去向；")
-                .append("若正文已用不同措辞落实了该事件（本核对按词面匹配，可能误报），忽略本条，严禁为凑数捏造问题。");
+        sb.append("请按审校契约核对以上线索；词面预警本身不是交付结论，也不决定严重度。")
+                .append("若正文已用不同措辞落实了该事件，忽略本条，严禁为凑数捏造问题。");
         return sb.toString();
     }
 
+    /** 仅含常见虚词和无实义衔接字的字符集：防止“他和她一起”“在他的房间”这类4字噪声被误算为事件覆盖 */
+    private static final String FUNCTIONAL_CHARS = "的他她它们这那在是从把被与和并将向对又也都很就着了过";
+
     /**
-     * 判断正文是否覆盖了某条关键事件：先剥离括号注释（"回收第N章埋设的XX"类执行提示，不要求字面落入正文），
-     * 再计算正文与关键事件的「最长公共连续子串」；≥ KEY_EVENT_MIN_MATCH 即视为覆盖。
-     * 关键事件本身极短（不足阈值）时退化为整段 contains，保留严格语义。
+     * 判断正文是否覆盖了某条关键事件：先剥离括号注释，再检查整条事件是否命中；
+     * 部分命中时，任一连续公共片段达到 6 字，或达到 4–5 字且至少含 3 个实义字，即视为覆盖。
      * （与修订采纳闸门同口径；ChapterReviseService 委托本方法）
      */
     public static boolean covered(String normalizedContent, String keyEvent) {
         String event = stripParenthetical(keyEvent).replaceAll("\\s+", "");
-        if (event.isEmpty()) {
+        if (event.isEmpty() || StringUtils.contains(normalizedContent, event)) {
             return true;
         }
-        if (event.length() < KEY_EVENT_MIN_MATCH) {
-            return normalizedContent.contains(event);
+        if (normalizedContent == null || normalizedContent.length() < KEY_EVENT_MIN_MATCH) {
+            return false;
         }
-        return longestCommonSubstring(normalizedContent, event) >= KEY_EVENT_MIN_MATCH;
+        for (int start = 0; start <= event.length() - KEY_EVENT_MIN_MATCH; start++) {
+            int limit = Math.min(KEY_EVENT_BULK_MATCH, event.length() - start);
+            int substantive = 0;
+            for (int length = 1; length <= limit; length++) {
+                char c = event.charAt(start + length - 1);
+                if (Character.isLetterOrDigit(c) && FUNCTIONAL_CHARS.indexOf(c) < 0) {
+                    substantive++;
+                }
+                if (length == KEY_EVENT_BULK_MATCH || (length >= KEY_EVENT_MIN_MATCH && substantive >= 3)) {
+                    // 同一起点只需查最短合格片段：更长的公共片段必然包含它。
+                    if (normalizedContent.contains(event.substring(start, start + length))) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
     }
 
     /** 剥离全角/半角括号及其内容（括号内是"回收第N章埋设的XX"类执行提示，不要求字面落入正文） */

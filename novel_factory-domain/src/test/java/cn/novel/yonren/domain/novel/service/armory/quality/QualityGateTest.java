@@ -1,5 +1,11 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
+import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
+import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfileSet;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict;
@@ -18,6 +24,7 @@ import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.service.armory.prompt.WritingContractPolicy;
 import org.mockito.ArgumentCaptor;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.service.armory.audit.AuditEvidence;
 import cn.novel.yonren.domain.novel.service.armory.audit.AuditSampleService;
 import cn.novel.yonren.domain.novel.service.armory.audit.ChapterAuditService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
@@ -129,7 +136,7 @@ class QualityGateTest {
     void unknownDeliveryDoesNotTriggerBlindRevisionEvenWithOtherBlocking() {
         enableDelivery(Mode.ENFORCE);
         item.setKeyEvents(List.of("交付药签"));
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     var result = blockingResult();
                     result.setDeliveryReview(DeliveryReviewPolicy.unavailable(inv.getArgument(8), "核验结果漏项"));
@@ -200,7 +207,7 @@ class QualityGateTest {
         assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
         assertTrue(result.deliveryReview().passed());
         assertTrue(result.unresolvedBlocking().isEmpty());
-        verify(chapterAuditService, times(1)).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, times(1)).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterAuditService, times(1)).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(), any(), anyList(), any());
     }
 
@@ -235,7 +242,7 @@ class QualityGateTest {
         item.setKeyEvents(List.of("交付药签"));
         chapterContent.setContent("交付药签，拿到回执。");
         var original = ChapterManuscript.of(chapterContent);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     var result = blockingResult();
                     result.setDeliveryReview(deliveryReport(inv.getArgument(8),
@@ -246,7 +253,8 @@ class QualityGateTest {
                 .thenReturn(new ChapterReviseService.ReviseResult(RevisionDecisionEntity.builder().accepted(true)
                         .reason("修改").reviewCandidates(List.of("交付药签")).build(),
                         ChapterContentEntity.builder().chapterNo(1).title("新标题").content("只剩几句结果。").build()));
-        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(), any(), anyList(), any()))
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
                 .thenAnswer(inv -> new ChapterAuditService.FixVerification(List.of(ChapterIssueEntity.builder()
                         .dimension(ChapterAuditService.PLAN_INTEGRITY_DIMENSION).severity("BLOCKING").build()), false,
                         deliveryReport(inv.getArgument(9), CausalVerdict.Status.ISSUE)));
@@ -264,7 +272,7 @@ class QualityGateTest {
         enableDelivery(Mode.ENFORCE);
         item.setKeyEvents(List.of("交付药签"));
         chapterContent.setContent("交付药签，拿到回执。");
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     var result = blockingResult();
                     result.setDeliveryReview(deliveryReport(inv.getArgument(8), CausalVerdict.Status.PASS));
@@ -289,7 +297,7 @@ class QualityGateTest {
     }
 
     private void stubDeliveryAudit(CausalVerdict.Status status) {
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenAnswer(inv -> AuditResultEntity.builder().issues(List.of())
                         .deliveryReview(deliveryReport(inv.getArgument(8), status)).build());
     }
@@ -311,33 +319,33 @@ class QualityGateTest {
 
         assertTrue(qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null)
                 .unresolvedBlocking().isEmpty());
-        verify(chapterAuditService, never()).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, never()).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
     void chapterBelow1500Characters_noLongerBlocking_proceedsToAudit() {
         // 字数不足改为仅告警（拒收只会逼模型注水，密度信号改由摘要回灌规划层治本）
         audit.setEnforceMinimumChapterLength(true);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
 
         GateResult result = qualityGate.auditAndReviseIfEnabled(
                 command, item, chapterContent, List.of(), styleStat, 1, null);
 
         assertTrue(result.unresolvedBlocking().isEmpty(), "短章不再是 BLOCKING");
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
     void chapterAt1500Characters_continuesToAudit() {
         audit.setEnforceMinimumChapterLength(true);
         chapterContent.setContent("字".repeat(1500));
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
 
         assertTrue(qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null)
                 .unresolvedBlocking().isEmpty());
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
@@ -353,12 +361,12 @@ class QualityGateTest {
         assertTrue(result.unresolvedBlocking().isEmpty());
         assertEquals("原文", chapterContent.getContent(), "短章保留原稿");
         verify(chapterReviseService, never()).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
-        verify(chapterAuditService, never()).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, never()).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
     void auditNoIssues_returnsCleanPass() {
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
 
         GateResult result = qualityGate.auditAndReviseIfEnabled(
@@ -371,7 +379,7 @@ class QualityGateTest {
 
     @Test
     void onlyMinorIssues_returnsMinorResidue_withoutRevise() {
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder()
                         .issues(List.of(ChapterIssueEntity.builder().severity("MINOR").description("小瑕疵").build()))
                         .build());
@@ -389,7 +397,7 @@ class QualityGateTest {
     @Test
     void blocking_withReviseDisabled_returnsBlockingAndRecordsSample() {
         revise.setEnabled(false);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any())).thenReturn(blockingResult());
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any())).thenReturn(blockingResult());
 
         GateResult result =
                 qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
@@ -428,7 +436,7 @@ class QualityGateTest {
         revise.setEnabled(true);
         when(styleStatService.crossChapterDialogueRepeats(any(), any()))
                 .thenReturn(List.of("「那句话还会不会兑现？」"));
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(new cn.novel.yonren.domain.novel.service.armory.revise.ChapterReviseService.ReviseResult(
@@ -447,9 +455,10 @@ class QualityGateTest {
     @Test
     void planIntegrityCandidateUnfixed_rollsBackAcceptedRevisionAndStopsRetry() {
         revise.setMaxAttempts(3);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
-        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(), any(), anyList()))
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
                 .thenAnswer(inv -> {
                     // 真实服务会把候选合成 plan-integrity 条目再送复核；mock 直接返回未修复结论。
                     List<ChapterIssueEntity> unfixed = new java.util.ArrayList<>();
@@ -473,14 +482,16 @@ class QualityGateTest {
 
         assertEquals("原文", chapterContent.getContent(), "计划事件未获复核时不得保留修订稿");
         assertTrue(!result.unresolvedBlocking().isEmpty());
-        assertEquals(1, result.reviseRounds());
-        verify(chapterReviseService, times(1)).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
+        assertEquals(3, result.reviseRounds());
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        verify(chapterReviseService, times(3)).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), feedbackCaptor.capture());
+        assertTrue(feedbackCaptor.getAllValues().get(1).contains("破坏关键计划事件被撤回"));
     }
 
     @Test
     void planAdjustmentRequired_keepsOriginalAndDoesNotRetry() {
         revise.setMaxAttempts(3);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(new ChapterReviseService.ReviseResult(
@@ -502,7 +513,7 @@ class QualityGateTest {
     @Test
     void blocking_reviseAccepted_reAuditClean_replacesContent_returnsRevisedPass() {
         // A3 复审验证化：复审=verifyFixes 逐条验证（空列表=全部已修复），不再是第二次全章 audit
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
                 .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
@@ -520,9 +531,66 @@ class QualityGateTest {
         assertTrue(result.isLowConfidencePass());
         assertEquals("修订标题", chapterContent.getTitle());
         assertEquals("修订正文", chapterContent.getContent());
-        verify(chapterAuditService, times(1)).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, times(1)).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterAuditService, times(1)).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
         verify(auditSampleService, never()).record(any(), anyInt(), any(), anyString(), anyList(), anyInt(), any(), anyString());
+    }
+
+    @Test
+    void missingPlannedEndingReachesRevisionWithDeliveryOff() {
+        item.setEndingHook("执事认出药签是假货");
+        chapterContent.setContent("执事看也不看，把药签收进抽屉。");
+        String revised = "执事端起油灯照过药签，当场认出它是假货。";
+        LlmGateway llm = installRealAudit("""
+                {"issues":[{"dimension":"hook","severity":"BLOCKING","evidence":"执事看也不看，把药签收进抽屉。",
+                "planEvidence":"执事认出药签是假货","description":"章末落点未兑现"}]}
+                """);
+        when(llm.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"hook","severity":"BLOCKING","evidence":"执事看也不看，把药签收进抽屉。",
+                "planEvidence":"执事认出药签是假货","description":"章末落点未兑现"}]}
+                """, "{\"verdicts\":[{\"index\":1,\"fixed\":true,\"evidence\":\"当场认出它是假货\"}]}");
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(RevisionDecisionEntity.builder().accepted(true).build(),
+                        new ChapterContentEntity(1, "修订标题", revised)));
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(DeliveryReview.Status.NOT_CHECKED, result.deliveryReview().status());
+        assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
+        assertEquals(revised, chapterContent.getContent());
+    }
+
+    @Test
+    void scopedRevisionRedactsNewSecretsButKeepsOriginalAuditEvidence() {
+        String hidden = "红色石匣";
+        when(chapterMemoryService.buildSecrecyGuard(anyList(), any())).thenReturn(new ChapterMemoryService.SecrecyGuard(
+                List.of(hidden), "【本章禁泄清单】" + hidden));
+        when(chapterMemoryService.buildAuditForeshadowList(anyList())).thenReturn(List.of("伏笔答案是" + hidden));
+        when(chapterMemoryService.renderLedgerEdgeState(anyList())).thenReturn("柜里放着" + hidden);
+        var issue = ChapterIssueEntity.builder().severity("BLOCKING").dimension("foreshadow")
+                .evidence("原文").planEvidence(hidden).description("不要公开" + hidden).suggestion("移除" + hidden).build();
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(new AuditResultEntity(List.of(issue)));
+        var context = cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.scoped(
+                "只可写柜门；远期参考：" + hidden, null, ChapterManuscript.of(chapterContent), null, false);
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
+                .thenAnswer(call -> {
+                    List<ChapterIssueEntity> issues = call.getArgument(3);
+                    assertFalse(issues.get(0).toString().contains(hidden));
+                    assertFalse(java.util.Objects.toString(call.getArgument(4), "").contains(hidden));
+                    assertFalse(java.util.Objects.toString(call.getArgument(5), "").contains(hidden));
+                    cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext scoped = call.getArgument(9);
+                    assertTrue(scoped.writerUserPrompt().contains("只可写柜门"));
+                    assertFalse(scoped.writerUserPrompt().contains(hidden));
+                    return new ChapterReviseService.ReviseResult(RevisionDecisionEntity.builder().accepted(false).build(), null);
+                });
+        revise.setMaxAttempts(1);
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null, context);
+
+        assertEquals(List.of(issue), result.unresolvedBlocking());
+        assertEquals(hidden, issue.getPlanEvidence(), "传给修订的是副本，不修改内部原始证据");
+        verify(chapterReviseService).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any());
     }
 
     @Test
@@ -531,8 +599,8 @@ class QualityGateTest {
         command.setStoryContextEntity(StoryContextEntity.builder().worldSetting(rule).build());
         var original = ChapterManuscript.of(chapterContent);
         var initial = blockingResult();
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), contains(rule)))
-                .thenReturn(initial);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(),
+                any(AuditEvidence.class))).thenReturn(initial);
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(new ChapterReviseService.ReviseResult(
                         RevisionDecisionEntity.builder().accepted(true).build(),
@@ -540,10 +608,11 @@ class QualityGateTest {
         var introduced = ChapterIssueEntity.builder().severity("BLOCKING").dimension("continuity")
                 .evidence("五分钟后再次启动能力。").factEvidence(rule).description("冷却期内再次启动").build();
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(),
-                any(cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.class)))
+                any(cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.class), anyList(), any(), any(AuditEvidence.class)))
                 .thenAnswer(inv -> {
                     cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext verificationContext = inv.getArgument(7);
-                    assertTrue(verificationContext.authorFacts().contains(rule));
+                    AuditEvidence evidence = inv.getArgument(10);
+                    assertTrue(evidence.authorFacts().stream().anyMatch(source -> source.contains(rule)));
                     assertEquals(original, verificationContext.original());
                     return new ChapterAuditService.FixVerification(List.of(introduced), false, null, true);
                 });
@@ -555,6 +624,139 @@ class QualityGateTest {
         assertEquals(1, result.reviseRounds());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"OBSERVE", "APPLY", "future APPLY"})
+    void auditUsesFullEstablishedSourcesButNeverTreatsPlansOrDesignAsFacts(String mode) {
+        revise.setEnabled(false);
+        String body = "林岚说：五分钟后又启动了符阵，契书一直留在北室。";
+        String authorRule = "符阵每次停止后必须冷却十五分钟。";
+        String backstory = "契书昨夜被送到南室。";
+        String correction = "签押人是顾青。";
+        String age = "林岚年龄：九岁";
+        String design = "林岚决不向执事透露暗号。";
+        String outline = "卷末林岚成为北城城主。";
+        String future = "林岚将在城外获得石印。";
+        String laterSummary = "林岚第二次接过铜钥。";
+        String uncertain = "林岚似乎已经见过长老。";
+        String ledger = "药签始终由药师保管。";
+        String ledgerWarning = "某物疑似从未交割。";
+        var profile = new CharacterDecisionProfile("lan", "林岚", false, null, null, null, null, design, null,
+                null, CharacterDecisionProfile.Source.MODEL_DESIGN, mode.equals("OBSERVE")
+                        ? CharacterDecisionProfile.Adoption.DRAFT : CharacterDecisionProfile.Adoption.AUTO_APPLIED);
+        var cards = new CharacterDecisionProfileSet(1, "rev", "hash", mode.startsWith("future") ? 9 : 1, List.of(profile));
+        var authoring = new StoryAuthoringSnapshot(2, "rev", "hash", 2, java.util.Map.of(), List.of(
+                new StoryAuthoringSnapshot.Entry("correction", StoryAuthoringSnapshot.Kind.CHARACTER, "顾青",
+                        StoryAuthoringSnapshot.Operation.EXTRACTION_CORRECTION, null, correction, "更正签押人", 1, "h",
+                        "顾青在契书末页签字。", 2, StoryAuthoringSnapshot.Status.AUTHOR_CORRECTED),
+                new StoryAuthoringSnapshot.Entry("intent", StoryAuthoringSnapshot.Kind.ITEM, "石印",
+                        StoryAuthoringSnapshot.Operation.FUTURE_INTENT, null, future, null, null, null, null, 2,
+                        StoryAuthoringSnapshot.Status.INTENT)), null);
+        command.setStoryContextEntity(StoryContextEntity.builder()
+                .worldSetting("山外有旧渡口。".repeat(100) + authorRule).outline(outline)
+                .characterDepthMode(mode.replace("future ", "")).characterDecisionProfiles(cards).storyAuthoring(authoring).build());
+        chapterContent.setChapterNo(4);
+        chapterContent.setContent(body);
+        var history = ChapterSummaryEntity.builder().chapterNo(1)
+                .summary("旧市逐渐平静。".repeat(70) + backstory + "油灯一夜没熄。".repeat(70))
+                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("NUMBER", "林岚年龄", "九岁", "林岚", null)))
+                .pendingConsistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("TERM", "长老", uncertain, null, null)))
+                .build();
+        var committed = List.of(history);
+        when(chapterMemoryService.buildCharacterLedger(committed)).thenReturn(List.of(
+                new cn.novel.yonren.domain.novel.model.valobj.LedgerEntry("药签", ledger, 1, 1, null, null, false)));
+        when(chapterMemoryService.renderLedgerPrompt(committed)).thenReturn(ledgerWarning);
+        List<String> supported = List.of(authorRule, backstory, correction, age, ledger);
+        List<String> unsupported = List.of(design, outline, future, laterSummary, uncertain, ledgerWarning);
+        String json = java.util.stream.Stream.concat(supported.stream(), unsupported.stream())
+                .map(fact -> auditConflict(body, fact)).collect(java.util.stream.Collectors.joining(",", "{\"issues\":[", "]}"));
+        LlmGateway llm = installRealAudit(json);
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent,
+                List.of(history, ChapterSummaryEntity.builder().chapterNo(4).summary(laterSummary).build()), styleStat, 4, null);
+
+        assertEquals(supported, result.unresolvedBlocking().stream().map(ChapterIssueEntity::getFactEvidence).toList());
+        assertEquals(unsupported, GateFeedbackPolicy.pendingVerificationOf(result, ChapterManuscript.of(chapterContent))
+                .stream().map(ChapterIssueEntity::getFactEvidence).toList());
+        ArgumentCaptor<LlmCall> call = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llm).complete(any(), call.capture());
+        String prompt = call.getValue().getUserPrompt();
+        for (String notRendered : List.of(authorRule, backstory, design, outline, future, laterSummary)) {
+            assertFalse(prompt.contains(notRendered), notRendered);
+        }
+        assertTrue(prompt.contains(correction));
+        assertTrue(prompt.contains(age));
+    }
+
+    @Test
+    void currentAuthorCorrectionSupersedesOnlyItsBoundLedgerEntry() {
+        revise.setEnabled(false);
+        String stale = "钥匙：锁在密室（来源：第1章）";
+        String established = "账簿：锁在密室（来源：第1章）";
+        String correction = "钥匙交由管家保管";
+        var authoring = new StoryAuthoringSnapshot(2, "rev", "hash", 2, java.util.Map.of(), List.of(
+                new StoryAuthoringSnapshot.Entry("correction", StoryAuthoringSnapshot.Kind.ITEM, "钥匙",
+                        StoryAuthoringSnapshot.Operation.EXTRACTION_CORRECTION, "锁在密室", correction, null, 1, "source-hash",
+                        "钥匙交由管家保管，到账房登记。", 2, StoryAuthoringSnapshot.Status.AUTHOR_CORRECTED)), null);
+        command.setStoryContextEntity(StoryContextEntity.builder().storyAuthoring(authoring)
+                .worldSetting("世界设定。".repeat(200)).protagonist("主人公简介。".repeat(200))
+                .characterProfiles("人物档案。".repeat(200)).perspective("视角要求。".repeat(200)).build());
+        var prior = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash("source-hash").summary(stale).itemStates(List.of(
+                new ChapterSummaryEntity.StateEntry("钥匙", "锁在密室", null),
+                new ChapterSummaryEntity.StateEntry("账簿", "锁在密室", null))).build();
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "chapterMemoryService",
+                new ChapterMemoryService(new cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService()));
+        chapterContent.setChapterNo(2);
+        String body = "钥匙和账簿都被搬去了码头。";
+        chapterContent.setContent(body);
+        LlmGateway llm = installRealAudit("{\"issues\":[" + auditConflict(body, stale) + ","
+                + auditConflict(body, established) + "," + auditConflict(body, correction) + "]}");
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(prior), styleStat, 2, null);
+
+        assertEquals(List.of(established, correction), result.unresolvedBlocking().stream()
+                .map(ChapterIssueEntity::getFactEvidence).toList());
+        var call = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llm).complete(any(), call.capture());
+        String prompt = call.getValue().getUserPrompt();
+        assertTrue(prompt.contains(correction));
+        assertTrue(prompt.contains("- " + established));
+        assertFalse(prompt.contains("- " + stale));
+    }
+
+    @Test
+    void openingAgeAnchorReadsEstablishedSettingNotTheFutureOutline() {
+        revise.setEnabled(false);
+        chapterContent.setContent("林岚今年八岁。 ");
+        String fabricatedAge = "主角起始年龄：4岁";
+        String establishedAge = "林岚起始年龄：6岁";
+        command.setStoryContextEntity(StoryContextEntity.builder().outline("终卷回忆一个4岁的孩子。")
+                .worldSetting("故事从林岚年仅6岁时开始。 ").protagonist("林岚").build());
+        LlmGateway llm = installRealAudit("{\"issues\":[" + auditConflict("林岚今年八岁。", fabricatedAge) + ","
+                + auditConflict("林岚今年八岁。", establishedAge) + "]}");
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(List.of(establishedAge), result.unresolvedBlocking().stream().map(ChapterIssueEntity::getFactEvidence).toList());
+        assertEquals(fabricatedAge, result.semanticMinors().get(0).getFactEvidence());
+        ArgumentCaptor<LlmCall> call = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llm).complete(any(), call.capture());
+        assertFalse(call.getValue().getUserPrompt().contains("4岁的孩子"));
+    }
+
+    private LlmGateway installRealAudit(String response) {
+        LlmGateway llm = org.mockito.Mockito.mock(LlmGateway.class);
+        when(llm.complete(any(), any(LlmCall.class))).thenReturn(response);
+        command.setStoryVO(new StoryVO());
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "chapterAuditService", new ChapterAuditService(llm));
+        return llm;
+    }
+
+    private static String auditConflict(String body, String fact) {
+        return """
+                {"dimension":"continuity","severity":"BLOCKING","evidence":"%s","factEvidence":"%s","description":"正文与资料冲突"}
+                """.formatted(body, fact);
+    }
+
     @Test
     void revisionKeepsInitialMinorStatisticsButInvalidatesItsWritingFeedback() {
         var minor = ChapterIssueEntity.builder().severity("MINOR").dimension("aesthetic")
@@ -562,7 +764,7 @@ class QualityGateTest {
         var original = ChapterManuscript.of(chapterContent);
         var issues = new java.util.ArrayList<>(blockingResult().getIssues());
         issues.add(minor);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().issues(issues).build());
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
                 .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
@@ -578,7 +780,7 @@ class QualityGateTest {
         assertTrue(GateFeedbackPolicy.feedbackMinorsFor(result,
                 ChapterManuscript.of(chapterContent)).isEmpty());
         assertEquals(1, GateFeedbackPolicy.feedbackMinorsFor(result, original).size());
-        verify(chapterAuditService, times(1)).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, times(1)).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterAuditService, times(1)).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
     }
 
@@ -587,7 +789,7 @@ class QualityGateTest {
         // 验证"没跑成"必须与"确认未修复"分开——原先两者都走"未修复"，
         // 于是一次网关抖动会被记成质量债，再回灌给写手当作"你上一章犯的错"。
         // 本用例锁定两件事：①标记透出；②内容侧偏向不变（仍算未通过、不放行未验证的稿）
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
                 .thenAnswer(inv -> new ChapterAuditService.FixVerification(
@@ -609,7 +811,7 @@ class QualityGateTest {
     void blocking_reviseAccepted_reAuditStillBlocking_maxAttemptsExhausted_returnsBlockingAndRecordsSample() {
         revise.setMaxAttempts(2);
         // 首审 BLOCKING；两轮复核均确认未修复（verifyFixes 原样回传入参=全部未修复）；两轮修订均被采纳
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
                 .thenAnswer(inv -> new ChapterAuditService.FixVerification(
@@ -624,7 +826,7 @@ class QualityGateTest {
 
         assertEquals(1, result.unresolvedBlocking().size());
         assertEquals("修订正文", chapterContent.getContent(), "轮次耗尽后保留最后一版采纳稿");
-        verify(chapterAuditService, times(1)).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, times(1)).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterAuditService, times(2)).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
         verify(chapterReviseService, times(2)).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
         verify(auditSampleService).record(any(), anyInt(), any(), anyString(), anyList(), anyInt(), any(), anyString());
@@ -634,7 +836,7 @@ class QualityGateTest {
     void blocking_reviseAccepted_thenSecondRoundClean_returnsEmpty() {
         revise.setMaxAttempts(2);
         // 第一轮复核确认未修复（回传入参），第二轮复核全部已修复（空列表）
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
                 .thenAnswer(inv -> new ChapterAuditService.FixVerification(
@@ -649,7 +851,7 @@ class QualityGateTest {
                 qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
 
         assertTrue(result.unresolvedBlocking().isEmpty());
-        verify(chapterAuditService, times(1)).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, times(1)).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterAuditService, times(2)).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
         verify(chapterReviseService, times(2)).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
         verify(auditSampleService, never()).record(any(), anyInt(), any(), anyString(), anyList(), anyInt(), any(), anyString());
@@ -657,7 +859,7 @@ class QualityGateTest {
 
     @Test
     void blocking_reviseRejected_keepsOriginal_returnsBlockingAndRecordsSample() {
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any())).thenReturn(blockingResult());
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any())).thenReturn(blockingResult());
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(new ChapterReviseService.ReviseResult(
                         RevisionDecisionEntity.builder().accepted(false).reason("修订不如原稿").build(),
@@ -687,8 +889,46 @@ class QualityGateTest {
 
         assertTrue(result.unresolvedBlocking().isEmpty(), "修订稿清除违规后应闭环");
         assertEquals("他写下那段推导，随后便把它忘了。", chapterContent.getContent());
-        verify(chapterAuditService, never()).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, never()).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterReviseService).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"pass", "conflict", "degraded"})
+    void mechanicalOnlyRevisionNeedsContinuityVerification(String outcome) {
+        chapterContent.setContent("他在第一章里把药签交给执事。");
+        var original = ChapterManuscript.of(chapterContent);
+        String revised = "pass".equals(outcome) ? "他把药签交给执事。" : "他把药签收入了袖中。";
+        var context = cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.scoped(
+                "写作依据", null, original, null, false);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).build(), new ChapterContentEntity(1, "修订标题", revised)));
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(),
+                any(cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.class), anyList(), any(), any(AuditEvidence.class)))
+                .thenAnswer(inv -> {
+                    assertEquals(List.of(), inv.getArgument(3));
+                    cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext verification = inv.getArgument(7);
+                    assertEquals(original, verification.original());
+                    return new ChapterAuditService.FixVerification(List.of(), "degraded".equals(outcome), null,
+                            "conflict".equals(outcome));
+                });
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null, context);
+
+        assertFalse(result.auditVerifyDegraded(), "被丢弃的尝试不能把保留稿的已确认问题标成未验证");
+        if ("pass".equals(outcome)) {
+            assertEquals(revised, chapterContent.getContent());
+            assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
+        } else {
+            assertEquals(original, ChapterManuscript.of(chapterContent));
+            assertFalse(result.unresolvedBlocking().isEmpty());
+            assertEquals(GateResult.PassGrade.DEBT, result.grade());
+        }
+        verify(chapterAuditService).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(),
+                any(cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.class), anyList(), any(), any(AuditEvidence.class));
     }
 
     @Test
@@ -787,7 +1027,7 @@ class QualityGateTest {
     void styleClean_noLlmAuditIssues_returnsEmpty() {
         // 干净正文：机械门禁与 LLM 审校均零命中，不触发修订
         chapterContent.setContent("他推开门，看见桌上的信。信封没有落款，只有一枚烧焦的蜡印。");
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
 
         assertTrue(qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null)
@@ -797,7 +1037,7 @@ class QualityGateTest {
 
     @Test
     void blocking_reviseThrows_keepsOriginal_returnsBlockingAndRecordsSample() {
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any())).thenReturn(blockingResult());
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any())).thenReturn(blockingResult());
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenThrow(new RuntimeException("修订服务爆炸"));
 
@@ -824,7 +1064,7 @@ class QualityGateTest {
         assertEquals(1, result.unresolvedBlocking().size());
         assertEquals("foreshadow", result.unresolvedBlocking().get(0).getDimension());
         assertTrue(result.unresolvedBlocking().get(0).getEvidence().contains("那枚玉佩实为关键凭证×1"));
-        verify(chapterAuditService, never()).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService, never()).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
@@ -832,14 +1072,19 @@ class QualityGateTest {
         // 禁泄 prompt 块要同时注入审校（判变相泄露）与修订（防修订引入泄露）
         when(chapterMemoryService.buildSecrecyGuard(anyList(), any())).thenReturn(new ChapterMemoryService.SecrecyGuard(
                 List.of("事故背后另有主使"), "【本章禁泄清单】事故背后另有主使"));
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), anyString(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), anyString(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
         audit.setEnabled(true);
 
         qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
 
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(),
-                contains("【本章禁泄清单】"), any(), any());
+        ArgumentCaptor<AuditEvidence> evidence = ArgumentCaptor.forClass(AuditEvidence.class);
+        ArgumentCaptor<String> guard = ArgumentCaptor.forClass(String.class);
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(),
+                guard.capture(), any(), evidence.capture());
+        assertTrue(evidence.getValue().secrecyPrompt().contains("【本章禁泄清单】"));
+        assertEquals(List.of("事故背后另有主使"), evidence.getValue().secrecyTerms());
+        assertFalse(guard.getValue().contains("【本章禁泄清单】"));
     }
 
     @Test
@@ -848,7 +1093,7 @@ class QualityGateTest {
                 .style("细腻思辨，允许完整内心讲述").perspective("第三人称限知")
                 .tone("沉静克制").build();
         command.setStoryContextEntity(context);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(new ChapterReviseService.ReviseResult(
@@ -859,7 +1104,7 @@ class QualityGateTest {
 
         ArgumentCaptor<String> auditGuard = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> revisionContext = ArgumentCaptor.forClass(String.class);
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(), auditGuard.capture(), any(), any());
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), auditGuard.capture(), any(), any());
         verify(chapterReviseService).revise(any(), any(), any(), anyList(), any(), revisionContext.capture(), any(), anyInt(), any());
         for (String prompt : List.of(auditGuard.getValue(), revisionContext.getValue())) {
             assertTrue(prompt.contains("【语言与时代语域检查】"), "保留旧标题兼容");
@@ -874,13 +1119,13 @@ class QualityGateTest {
         // 大纲偏离检测：覆盖率 < 60% 时给审校注入加审预警（不直接 BLOCKING）
         item.setKeyEvents(List.of("小陈在藏经阁偶得上古残卷", "陆瑶察觉宗门长老的异动"));
         chapterContent.setContent("他推开门，看见桌上的信。信封没有落款，只有一枚烧焦的蜡印。");
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
         audit.setEnabled(true);
 
         qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
 
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(),
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(),
                 contains("【计划覆盖预警】"), any(), any());
     }
 
@@ -889,26 +1134,26 @@ class QualityGateTest {
         // 覆盖率达标（含 4 字以上公共片段视为覆盖）不注入预警
         item.setKeyEvents(List.of("小陈在藏经阁偶得上古残卷"));
         chapterContent.setContent("小陈在藏经阁偶得上古残卷，指尖抚过封皮上斑驳的纹路。");
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
         audit.setEnabled(true);
 
         qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
 
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(),
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(),
                 org.mockito.AdditionalMatchers.not(contains("【计划覆盖预警】")), any(), any());
     }
 
     @Test
     void noKeyEvents_noAdherenceHint() {
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
         audit.setEnabled(true);
 
         qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
 
         // guard 可能合法携带其它预警（如密度预警），只断言不含计划覆盖预警
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(),
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(),
                 org.mockito.AdditionalMatchers.not(contains("【计划覆盖预警】")), any(), any());
     }
 
@@ -1037,12 +1282,12 @@ class QualityGateTest {
         chapterContent.setContent(content.toString());
         assertEquals(1, DialoguePresencePolicy.missingScenes(item.getDialogueScenes(), content.toString()).size(),
                 "等价改写刻意不命中词面规则");
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
 
         GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
         assertTrue(result.unresolvedBlocking().isEmpty());
-        verify(chapterAuditService).audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
+        verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
         verify(chapterReviseService, never()).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
     }
 
@@ -1105,7 +1350,7 @@ class QualityGateTest {
         original.append("「既然记着，这个也记上。」");
         chapterContent.setContent(original.toString());
         String repaired = original + "\n「嗯。」";
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().issues(List.of(ChapterIssueEntity.builder()
                         .dimension("plan-adherence").severity("BLOCKING")
                         .description("场景要求乙明确接受任务，但正文没有其回应或接受结果")
@@ -1159,7 +1404,7 @@ class QualityGateTest {
         audit.setEnforceCollapseFloor(true);
         revise.setEnabled(true);
         chapterContent.setContent("字".repeat(674));
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(new ChapterReviseService.ReviseResult(
@@ -1185,7 +1430,7 @@ class QualityGateTest {
         audit.setEnforceCollapseFloor(true);
         revise.setMaxAttempts(1);
         revise.setEnabled(true);
-        when(chapterAuditService.audit(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
                 .thenReturn(blockingResult());
         when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
                 .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));

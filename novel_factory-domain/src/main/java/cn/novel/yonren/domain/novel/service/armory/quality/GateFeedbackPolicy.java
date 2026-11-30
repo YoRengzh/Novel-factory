@@ -26,4 +26,21 @@ public final class GateFeedbackPolicy {
                         && EvidenceMatch.contained(issue.getEvidence(), content))
                 .toList();
     }
+
+    /**
+     * T3 待核实疑点分流：因原句引用未完全对齐而被降级标记为「待核实：」的条目。
+     * 不触发本轮修订（零额外 token），也不当作确定事实写进写作禁忌，
+     * 而是保留给观测日志、批次体检报告与可选的跨章核对提示，避免问题彻底蒸发。
+     */
+    public static List<ChapterIssueEntity> pendingVerificationOf(GateResult result, ChapterManuscript manuscript) {
+        if (result == null || manuscript == null || result.semanticFeedbackHash() == null
+                || !result.semanticFeedbackHash().equals(manuscript.hash()) || result.semanticMinors() == null) {
+            return List.of();
+        }
+        return result.semanticMinors().stream()
+                .filter(issue -> issue != null && "MINOR".equalsIgnoreCase(issue.getSeverity())
+                        && issue.getDescription() != null
+                        && issue.getDescription().stripLeading().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX))
+                .toList();
+    }
 }

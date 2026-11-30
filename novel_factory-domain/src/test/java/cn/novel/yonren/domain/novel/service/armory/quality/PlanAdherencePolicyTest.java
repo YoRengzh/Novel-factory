@@ -5,12 +5,12 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 大纲偏离检测测试：覆盖口径与修订闸门一致（LCS ≥ 4 字）；
- * 括号注释剥离、低覆盖预警渲染、空事件全覆盖
+ * 大纲偏离检测测试：与修订闸门共用事件覆盖口径；括号注释剥离、低覆盖预警渲染、空事件全覆盖
  */
 class PlanAdherencePolicyTest {
 
@@ -18,6 +18,43 @@ class PlanAdherencePolicyTest {
     void exactContainment_covered() {
         assertTrue(PlanAdherencePolicy.covered("小陈在藏经阁偶得上古残卷，指尖抚过封皮。",
                 "小陈在藏经阁偶得上古残卷"));
+    }
+
+    @Test
+    void exactShortEvent_coveredBeforeNoiseFilter() {
+        // “他把门关了”只有“门关”两个实义字，但归一化后整条事件命中。
+        assertEquals(1.0, PlanAdherencePolicy.coverage(List.of("他把门关了（风停后）"), "风停了。他把门\n关了。"));
+    }
+
+    @Test
+    void lowInformationPartialOverlap_notCovered() {
+        assertFalse(PlanAdherencePolicy.covered("他和她一起走进灯市。", "他和她一起焚毁密信"));
+    }
+
+    @Test
+    void meaningfulOverlap_countsDespiteTwoLongerLowInformationMatches() {
+        String event = "他和她一起查获密信就把它藏好";
+        String noise = "他和她一起来到驿站。伙计找到匣子就把它藏好了。";
+
+        assertTrue(PlanAdherencePolicy.covered(noise + "掌柜当场查获密信，随手塞进柜里。", event));
+        assertFalse(PlanAdherencePolicy.covered(noise, event));
+    }
+
+    @Test
+    void partialMatch_doesNotJoinAcrossLowInformationSubstring() {
+        assertFalse(PlanAdherencePolicy.covered("他和她一起走进灯市。士卒焚毁密信。",
+                "焚毁他和她一起密信"));
+    }
+
+    @Test
+    void partialMatch_allowsFiveCharactersWithThreeSubstantiveCharacters() {
+        // “门是反着锁”的两个四字窗口都只有两个实义字。
+        assertTrue(PlanAdherencePolicy.covered("侧门是反着锁上的。", "库门是反着锁紧的"));
+    }
+
+    @Test
+    void partialMatch_allowsSixCharactersEvenWithLowInformation() {
+        assertTrue(PlanAdherencePolicy.covered("他和她一起在灯市散步。", "他和她一起在城门查获密信"));
     }
 
     @Test

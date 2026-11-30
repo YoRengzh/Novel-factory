@@ -290,6 +290,14 @@ public final class DeliveryReviewPolicy {
         return null;
     }
 
+    /** 常规审校和逐项验收使用同一组义务字段，不把意图、人物名或背景当成必交付事项。 */
+    public static boolean citesObligation(ChapterPlanItemEntity item, String normalizedQuote) {
+        return StringUtils.isNotBlank(normalizedQuote) && contract(item).targets().values().stream()
+                .flatMap(target -> target.fields().entrySet().stream())
+                .anyMatch(field -> isObligationField(field.getKey())
+                        && EvidenceMatch.normalize(field.getValue()).contains(normalizedQuote));
+    }
+
     private static boolean isObligationField(String field) {
         if (field == null) return false;
         if (field.startsWith("keyEvents[") || field.equals("outcome") || field.equals("function")) return true;

@@ -16,13 +16,16 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.entity.StyleStatEntity;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.service.armory.audit.AuditEvidence;
 import cn.novel.yonren.domain.novel.service.armory.audit.AuditSampleService;
 import cn.novel.yonren.domain.novel.service.armory.audit.ChapterAuditService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
 import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService;
 import cn.novel.yonren.domain.novel.service.armory.revise.ChapterReviseService;
 import cn.novel.yonren.domain.novel.service.armory.prompt.WritingContractPolicy;
+import cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -174,9 +177,13 @@ public class QualityGate {
                     styleIssues.size(), blockingOf(styleIssues).size(), nonBlockingOf(styleIssues).size(),
                     styleIssues.stream().map(ChapterIssueEntity::getDescription).toList());
         }
-        // 伏笔保密边界（机械兜底）：已埋未揭伏笔的谜底关键词逐字命中即 BLOCKING，
-        // 揭示章（计划关键事件带回收/揭示意图）在清单构建侧豁免；prompt 块交审校判"变相泄露"
-        ChapterMemoryService.SecrecyGuard secrecyGuard = chapterMemoryService.buildSecrecyGuard(summaries, item);
+        // 审校材料只看本章之前的已提交摘要；提示词渲染与证据核验分别消费。
+        List<ChapterSummaryEntity> history = summaries == null ? List.of() : summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < globalNo)
+                .sorted(java.util.Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
+                .toList();
+        // 已登记的禁泄限制是独立来源，不能从普通伏笔清单或前情反推出限制。
+        ChapterMemoryService.SecrecyGuard secrecyGuard = chapterMemoryService.buildSecrecyGuard(history, item);
         List<ChapterIssueEntity> secrecyIssues = (chapterContent == null || secrecyGuard.isEmpty()) ? List.of()
                 : SecrecyViolationPolicy.check(chapterContent.getContent(), secrecyGuard.keywords());
         if (!secrecyIssues.isEmpty()) {
@@ -307,39 +314,36 @@ public class QualityGate {
             return GateResult.of(mechanicalBlocking, 0, mechanicalMinor, 0).withDeliveryReview(deliveryReview);
         }
 
-        String ledgerPrompt = chapterMemoryService.renderLedgerPrompt(summaries);
-        // 账本末态红线置顶：位置/持有物/修为的对齐锚点，审校比对与修订改写方向共用
-        //（治连续 9 章 consistency 债复发的"正文开头 vs 账本末态"衔接错位）
-        String edgeState = chapterMemoryService.renderLedgerEdgeState(summaries);
-        if (StringUtils.isNotBlank(edgeState)) {
-            ledgerPrompt = edgeState + (ledgerPrompt == null ? "" : "\n\n" + ledgerPrompt);
+        StoryContextEntity storyContext = requestParameter == null ? null : requestParameter.getStoryContextEntity();
+        var corrections = authorCorrections(storyContext, globalNo);
+        List<String> supersededFacts = new java.util.ArrayList<>();
+        List<String> historyFacts = historyFacts(history, globalNo, corrections, supersededFacts);
+        String ledgerPrompt = chapterMemoryService.renderLedgerPrompt(history);
+        if (StringUtils.isNotBlank(ledgerPrompt) && !supersededFacts.isEmpty()) {
+            ledgerPrompt = ledgerPrompt.lines().filter(line -> !line.startsWith("- ")
+                            || !supersededFacts.contains(line.substring(2)))
+                    .collect(java.util.stream.Collectors.joining("\n"));
         }
-        // 审校比对清单：剔除已熔断冻结的未填伏笔——未填不再构成审校的回收义务，且封顶防百章后线性膨胀
-        String foreshadowing = String.join("\n", chapterMemoryService.buildAuditForeshadowList(summaries));
-        // 审校输入 guard：禁泄清单（LLM 判变相泄露）+ 计划覆盖预警 + 内容密度预警 + 章节编号元信息预警（加审）
-        // + 时序锚：把主角年龄摆进审校视野——否则"婴儿写数论证明"这类
-        // 能力越界在审校侧完全不可见（此前 26 章 10 条 issue 全是位置/持有物类琐碎项）
+        String edgeState = chapterMemoryService.renderLedgerEdgeState(history);
+        ledgerPrompt = joinBlocks(edgeState, ledgerPrompt);
+        String foreshadowing = String.join("\n", chapterMemoryService.buildAuditForeshadowList(history));
         String registerContract = renderRegisterContract(requestParameter);
-        // 时序锚：摘要锚优先；新书首段（无摘要）回退设定兜底锚——否则审校年龄判据因 guard 无锚而不触发
-        String timeAnchor = ConsistencyIndexService.renderTimeAnchor(summaries);
-        if (StringUtils.isBlank(timeAnchor)) {
-            var storyCtx = requestParameter == null ? null : requestParameter.getStoryContextEntity();
-            if (storyCtx != null) {
-                timeAnchor = ConsistencyIndexService.renderSettingsAgeAnchorIfNoSummaries(summaries,
-                        storyCtx.getWorldSetting(), storyCtx.getProtagonist(), storyCtx.getOutline());
-            }
+        String timeAnchor = ConsistencyIndexService.renderTimeAnchor(history);
+        if (StringUtils.isBlank(timeAnchor) && storyContext != null) {
+            timeAnchor = ConsistencyIndexService.renderAuditSettingsAgeAnchor(history,
+                    storyContext.getWorldSetting(), storyContext.getProtagonist());
         }
-        String auditGuard = joinBlocks(
-                joinBlocks(joinBlocks(secrecyGuard.promptBlock(), adherenceHint), chapterRefHint),
-                joinBlocks(joinBlocks(registerContract, timeAnchor), characterProfileHint(requestParameter)));
-        String authorFacts = renderAuthorFacts(requestParameter == null ? null : requestParameter.getStoryContextEntity(), globalNo);
-        String factSources = joinBlocks(authorFacts, timeAnchor);
+        String auditGuard = joinBlocks(joinBlocks(adherenceHint, chapterRefHint), registerContract);
+        AuditEvidence auditEvidence = new AuditEvidence(authorFacts(storyContext, corrections), timeAnchor,
+                historyFacts, WriterContextSupport.recentSynopsis(history, globalNo),
+                secrecyGuard.promptBlock(), secrecyGuard.keywords(), supersededFacts);
         boolean scoped = writerContext != null && writerContext.scope() != RewriteContext.Scope.LEGACY;
         String reviseForeshadowing = scoped ? registerContract
                 : joinBlocks(joinBlocks(foreshadowing, secrecyGuard.promptBlock()), registerContract);
 
         // 审校调用在 try 之外：解析/重试均失败时 AppException 直接终止本批
-        List<ChapterIssueEntity> currentBlocking = new java.util.ArrayList<>(mechanicalBlocking);
+        List<ChapterIssueEntity> currentMechanicalBlocking = new java.util.ArrayList<>(mechanicalBlocking);
+        List<ChapterIssueEntity> currentSemanticBlocking = new java.util.ArrayList<>();
         int minorCount = 0;
         List<ChapterIssueEntity> semanticMinors = List.of();
         String semanticFeedbackHash = null;
@@ -351,10 +355,10 @@ public class QualityGate {
         String planAdjustmentReason = null;
         if (auditEnabled()) {
             semanticFeedbackHash = ChapterManuscript.of(chapterContent).hash();
-            AuditResultEntity auditResult = chapterAuditService.audit(requestParameter.getStoryVO(), item,
+            AuditResultEntity auditResult = chapterAuditService.auditWithEvidence(requestParameter.getStoryVO(), item,
                     chapterContent.getContent(), ledgerPrompt, foreshadowing, styleStat, globalNo, auditGuard,
                     deliveryContract == null ? null : deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext),
-                    factSources);
+                    auditEvidence);
             if (deliveryContract != null) {
                 deliveryReview = DeliveryReviewPolicy.ensureBound(auditResult == null ? null : auditResult.getDeliveryReview(),
                         item, ChapterManuscript.of(chapterContent), deliveryMode == Mode.ENFORCE);
@@ -364,14 +368,24 @@ public class QualityGate {
                     auditVerifyDegraded = true;
                 }
             }
-            currentBlocking.addAll(blockingOf(auditResult));
-            currentBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
+            currentSemanticBlocking.addAll(blockingOf(auditResult));
+            currentSemanticBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
             minorCount = minorOf(auditResult);
             // P2 审校反馈回灌：语义 MINOR 清单随 GateResult 传出（验证化复审不产出新 MINOR，以首审为准）
             semanticMinors = semanticMinorsOf(auditResult);
+            List<ChapterIssueEntity> pendingObs = GateFeedbackPolicy.pendingVerificationOf(
+                    GateResult.of(List.of(), minorCount, mechanicalMinor, 0, semanticMinors, auditVerifyDegraded)
+                            .withSemanticFeedbackHash(semanticFeedbackHash),
+                    ChapterManuscript.of(chapterContent));
+            if (!pendingObs.isEmpty()) {
+                log.info("第 {} 章存在 {} 条【待核实】审校疑点（零修订 token，已保留观测记录）：{}",
+                        globalNo, pendingObs.size(),
+                        pendingObs.stream().map(ChapterIssueEntity::getDescription).toList());
+            }
         }
-        // UNKNOWN 不驱动盲目重写；严格模式由 Worker 保全当前稿后阻止提交。
-        if (deliveryReview.unknown()) {
+        List<ChapterIssueEntity> currentBlocking = mergeBlocking(currentMechanicalBlocking, currentSemanticBlocking);
+        // 观察态报告不阻止有独立证据的问题进入修订；严格态仍须先完成验收。
+        if (deliveryReview.enforced() && deliveryReview.unknown()) {
             return GateResult.of(currentBlocking, minorCount, mechanicalMinor, 0, semanticMinors, auditVerifyDegraded)
                     .withSemanticFeedbackHash(semanticFeedbackHash).withDeliveryReview(deliveryReview);
         }
@@ -402,13 +416,22 @@ public class QualityGate {
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             reviseRounds = attempt;
             ChapterReviseService.ReviseResult reviseResult;
+            String scopedLedger = scoped ? buildScopedLedgerForRevise(edgeState, ledgerPrompt,
+                    joinBlocks(auditEvidence.authorExcerpt(), timeAnchor), currentBlocking) : ledgerPrompt;
+            List<String> hidden = scoped ? secrecyGuard.keywords() : List.of();
+            List<ChapterIssueEntity> reviseIssues = hidden.isEmpty() ? currentBlocking
+                    : currentBlocking.stream().map(issue -> redactIssue(issue, hidden)).toList();
+            RewriteContext reviseContext = hidden.isEmpty() ? writerContext : new RewriteContext(
+                    redactSecrecy(writerContext.writerUserPrompt(), hidden),
+                    redactSecrecy(writerContext.writerSystemPrompt(), hidden), writerContext.original(),
+                    writerContext.cancellationCheck(), redactSecrecy(writerContext.authorFacts(), hidden), writerContext.scope());
             try {
                 reviseResult = writerContext == null ? chapterReviseService.revise(
                         requestParameter.getStoryVO(), item, chapterContent.getContent(),
                         currentBlocking, ledgerPrompt, reviseForeshadowing, styleStat, globalNo, previousRejectionReason)
                         : chapterReviseService.revise(requestParameter.getStoryVO(), item, chapterContent.getContent(),
-                            currentBlocking, scoped ? null : ledgerPrompt, reviseForeshadowing, styleStat, globalNo,
-                        previousRejectionReason, writerContext);
+                            reviseIssues, redactSecrecy(scopedLedger, hidden), redactSecrecy(reviseForeshadowing, hidden),
+                            styleStat, globalNo, redactSecrecy(previousRejectionReason, hidden), reviseContext);
                 if (writerContext != null) writerContext.checkCancellation();
             } catch (Exception e) {
                 cn.novel.yonren.domain.novel.service.armory.llm.LlmLocalRejectionException.rethrowIfPresent(e);
@@ -442,6 +465,8 @@ public class QualityGate {
                 String contentBeforeRevision = chapterContent.getContent();
                 String titleBeforeRevision = chapterContent.getTitle();
                 List<ChapterIssueEntity> minorBeforeRevision = mechanicalMinor;
+                List<ChapterIssueEntity> mechanicalBeforeRound = new java.util.ArrayList<>(currentMechanicalBlocking);
+                List<ChapterIssueEntity> semanticBeforeRound = new java.util.ArrayList<>(currentSemanticBlocking);
                 DeliveryReview deliveryBeforeRevision = deliveryReview;
                 boolean degradedBeforeRevision = auditVerifyDegraded;
                 // 标题非空才覆盖：定向补丁刻意不带标题（它只动正文局部），
@@ -500,44 +525,45 @@ public class QualityGate {
                 }
                 // 降档项以最终稿重扫结果为准：修订可能清掉或改变文风问题，留旧版记录会误导观测层
                 mechanicalMinor = nonBlockingOf(rescan);
-                List<ChapterIssueEntity> newBlocking = new java.util.ArrayList<>(blockingOf(rescan));
-                List<ChapterIssueEntity> blockingBeforeRound = new java.util.ArrayList<>(currentBlocking);
+                List<ChapterIssueEntity> nextMechanicalBlocking = new java.util.ArrayList<>(blockingOf(rescan));
+                List<ChapterIssueEntity> nextSemanticBlocking = new java.util.ArrayList<>();
                 boolean planCandidateUnfixed = false;
                 boolean introducedFactConflict = false;
+                boolean continuityUnchecked = false;
                 List<ChapterIssueEntity> revisedExplanationIssues = List.of();
-                if (auditEnabled()) {
-                    // A3 复审验证化（docs/enhancement-plan.md）：复审不再全章重审——开放任务方差大，
-                    // 二轮翻案即"修订拉锯"；改为逐条验证上一轮 BLOCKING 是否已修复（未确认已修复=仍未修复）。
-                    // 机械门禁重扫（上方 rescan）照旧兜住修订稿新引入的硬伤。
-                    // 保留首审统计；本轮编辑反馈只核对有双引文支持的意图复述。
-                    // 没有计划完整性候选时走原调用形态，保持既有复验入口不变。
-                    List<String> candidates = reviseResult.decision() == null
-                            ? List.of() : reviseResult.decision().getReviewCandidates();
-                    boolean hasCandidates = candidates != null && !candidates.isEmpty();
+                List<String> candidates = reviseResult.decision() == null
+                        ? List.of() : reviseResult.decision().getReviewCandidates();
+                boolean hasCandidates = candidates != null && !candidates.isEmpty();
+                boolean needsContinuity = writerContext != null || auditEvidence.hasContinuityEvidence();
+                boolean needsLlmVerify = auditEnabled()
+                        && (!currentSemanticBlocking.isEmpty() || hasCandidates || deliveryContract != null || needsContinuity);
+                if (needsLlmVerify) {
+                    // 机械项已经重扫；只把语义问题和独立的既成事实证据交给复审。
                     RewriteContext verificationContext = null;
-                    if (writerContext != null || StringUtils.isNotBlank(factSources)) {
+                    if (needsContinuity || hasCandidates) {
                         var beforeRevision = new ChapterManuscript(globalNo, titleBeforeRevision, contentBeforeRevision);
                         verificationContext = writerContext == null
-                                ? new RewriteContext(null, null, beforeRevision, null, factSources)
-                                : writerContext.forVerification(beforeRevision, factSources);
+                                ? new RewriteContext(null, null, beforeRevision)
+                                : writerContext.forVerification(beforeRevision, null);
                     }
-                    ChapterAuditService.FixVerification verification = deliveryContract != null
-                            ? chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
-                                    chapterContent.getContent(), currentBlocking, ledgerPrompt, styleStat, globalNo,
-                                    verificationContext, candidates == null ? List.of() : candidates,
-                                    deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext))
-                            : !hasCandidates
-                            ? (verificationContext == null ? chapterAuditService.verifyFixes(
-                                    requestParameter.getStoryVO(), item, chapterContent.getContent(),
-                                    currentBlocking, ledgerPrompt, styleStat, globalNo)
-                                    : chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
-                                    chapterContent.getContent(), currentBlocking, ledgerPrompt, styleStat, globalNo,
-                                    verificationContext))
-                            : chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
-                                    chapterContent.getContent(), currentBlocking, ledgerPrompt, styleStat, globalNo,
-                                    verificationContext, candidates);
+                    ChapterAuditService.FixVerification verification;
+                    if (verificationContext != null) {
+                        verification = chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
+                                chapterContent.getContent(), currentSemanticBlocking, ledgerPrompt, styleStat, globalNo,
+                                verificationContext, hasCandidates ? candidates : List.of(),
+                                deliveryContract == null ? null : deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext),
+                                auditEvidence);
+                    } else if (deliveryContract != null) {
+                        verification = chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
+                                chapterContent.getContent(), currentSemanticBlocking, ledgerPrompt, styleStat, globalNo,
+                                null, List.of(), deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext));
+                    } else {
+                        verification = chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
+                                chapterContent.getContent(), currentSemanticBlocking, ledgerPrompt, styleStat, globalNo);
+                    }
                     // 验证没跑成 ≠ 没修好：逐项交付结论不能由旧 fixed=true 或词面命中替代。
                     auditVerifyDegraded = verification == null || verification.degraded();
+                    continuityUnchecked = deliveryMode == Mode.OFF && verificationContext != null && auditVerifyDegraded;
                     introducedFactConflict = verification != null && verification.introducedFactConflict();
                     if (!auditVerifyDegraded) {
                         revisedExplanationIssues = verification.explanationIssues();
@@ -553,27 +579,38 @@ public class QualityGate {
                         }
                     }
                     // 完整性候选独立维度；新的交付问题只从同稿报告重算，不能沿用旧稿的问题证据。
-                    List<ChapterIssueEntity> unfixed = verification == null ? currentBlocking : verification.unfixed();
+                    List<ChapterIssueEntity> unfixed = verification == null ? currentSemanticBlocking : verification.unfixed();
                     for (ChapterIssueEntity issue : unfixed) {
                         if (ChapterAuditService.PLAN_INTEGRITY_DIMENSION.equals(issue.getDimension())) {
                             planCandidateUnfixed = true;
                         } else if (deliveryContract == null || !DeliveryReviewPolicy.isDeliveryIssue(issue)) {
-                            newBlocking.add(issue);
+                            nextSemanticBlocking.add(issue);
                         }
                     }
-                    newBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
+                    nextSemanticBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
                 }
-                // 修订破坏计划完整性或引入有证据的事实矛盾时，恢复与原稿同版的审校结果。
-                if (planCandidateUnfixed || introducedFactConflict) {
+                List<ChapterIssueEntity> newBlocking = mergeBlocking(nextMechanicalBlocking, nextSemanticBlocking);
+                // 修订引入明确冲突或未完成必要复核时，恢复与原稿同版的审校结果。
+                if (planCandidateUnfixed || introducedFactConflict || continuityUnchecked) {
                     chapterContent.setContent(contentBeforeRevision);
                     chapterContent.setTitle(titleBeforeRevision);
-                    currentBlocking = blockingBeforeRound;
+                    currentMechanicalBlocking = mechanicalBeforeRound;
+                    currentSemanticBlocking = semanticBeforeRound;
+                    currentBlocking = mergeBlocking(currentMechanicalBlocking, currentSemanticBlocking);
                     mechanicalMinor = minorBeforeRevision;
                     deliveryReview = deliveryBeforeRevision;
                     auditVerifyDegraded = degradedBeforeRevision;
+                    if (continuityUnchecked) {
+                        log.warn("AUDIT_VERIFY_DEGRADED 第 {} 章第 {}/{} 轮的连续性复核未完成，已撤回该次修订；保留原稿及其审校结论",
+                                globalNo, attempt, maxAttempts);
+                        break;
+                    }
+                    previousRejectionReason = introducedFactConflict
+                            ? "上一轮修订因直接引入新的事实矛盾被撤回，本轮须回到原问题做最小修正，严禁改动无关既成事实"
+                            : "上一轮修订因删除或破坏关键计划事件被撤回，本轮必须在保留所有关键事件的前提下修复问题";
                     log.warn("第 {} 章第 {}/{} 轮撤回修订，原因：{}", globalNo, attempt, maxAttempts,
                             introducedFactConflict ? "引入新的事实矛盾" : "计划完整性复核未通过");
-                    break;
+                    continue;
                 }
                 if (!revisedExplanationIssues.isEmpty()) {
                     semanticMinors = revisedExplanationIssues;
@@ -589,11 +626,13 @@ public class QualityGate {
                     return GateResult.of(List.of(), minorCount, mechanicalMinor, attempt, semanticMinors, auditVerifyDegraded)
                     .withSemanticFeedbackHash(semanticFeedbackHash).withDeliveryReview(deliveryReview);
                 }
+                currentMechanicalBlocking = nextMechanicalBlocking;
+                currentSemanticBlocking = nextSemanticBlocking;
                 currentBlocking = newBlocking;
                 log.warn("第 {} 章第 {}/{} 轮复审仍发现 BLOCKING 问题 {} 条，继续修订",
                         globalNo, attempt, maxAttempts, currentBlocking.size());
-                previousRejectionReason = "修订稿已通过采纳闸门，但复审仍发现 BLOCKING 问题："
-                        + reviseResult.decision().getReason();
+                previousRejectionReason = "上一轮修订虽通过基础格式闸门，但以下 BLOCKING 问题仍未修复，须按新引文定位改净："
+                        + summarizeBlockingReasons(currentBlocking);
             } else {
                 log.info("第 {} 章第 {}/{} 轮修订未采纳，保留当前稿，原因：{}", globalNo, attempt, maxAttempts,
                         reviseResult.decision().getReason());
@@ -724,48 +763,184 @@ public class QualityGate {
                 .toList();
     }
 
-    /**
-     * 人物档案锚（代词与既定事实），注入审校 guard。
-     *
-     * 审校需要作者声明的人物事实作为对照，才能核对代词、学段与亲属等身份信息。
-     * 没有事实锚时不能凭叙事印象判定身份冲突。
-     */
-    private static String characterProfileHint(ArmoryCommandEntity requestParameter) {
-        StoryContextEntity ctx = requestParameter == null ? null : requestParameter.getStoryContextEntity();
-        String profiles = ctx == null ? null : ctx.getCharacterProfiles();
-        if (StringUtils.isBlank(profiles)) {
-            return null;
-        }
-        return "【人物档案·代词与既定事实】（作者声明的事实锚，判定时以此为准）\n" + profiles
-                + "\n与档案冲突的写法属**事实矛盾**：代词用错（把女角色写成「他」）、"
-                + "班级/年级/志愿写错、亲属关系写错、已声明的事实被改写——"
-                + "核实两处引文和直接矛盾后记 BLOCKING。";
+    private static List<StoryAuthoringSnapshot.Entry> authorCorrections(StoryContextEntity context, int globalNo) {
+        var authoring = context == null ? null : context.getStoryAuthoring();
+        if (authoring == null || globalNo < authoring.effectiveFromChapter()) return List.of();
+        return authoring.entries().stream()
+                .filter(entry -> entry.operation() == StoryAuthoringSnapshot.Operation.EXTRACTION_CORRECTION
+                        && entry.status() == StoryAuthoringSnapshot.Status.AUTHOR_CORRECTED
+                        && globalNo >= entry.effectiveFromChapter()
+                        && entry.sourceChapter() != null && entry.sourceChapter() < globalNo)
+                .toList();
     }
 
-    private static String renderAuthorFacts(StoryContextEntity context, int globalNo) {
-        if (context == null) return null;
-        StringBuilder facts = new StringBuilder();
+    private static List<String> authorFacts(StoryContextEntity context, List<StoryAuthoringSnapshot.Entry> corrections) {
+        if (context == null) return List.of();
+        List<String> facts = new java.util.ArrayList<>();
+        // 生效纠错的摘录优先；大纲、未来意图、人物设计卡不是既成事实。
+        for (var entry : corrections) {
+            appendFactSource(facts, "作者纠错 · " + entry.entityName() + " · 来源第 " + entry.sourceChapter() + " 章",
+                    entry.after());
+        }
+        for (var entry : corrections) {
+            appendFactSource(facts, "纠错引文", entry.evidence());
+        }
         appendFactSource(facts, "世界观", context.getWorldSetting());
         appendFactSource(facts, "主人公", context.getProtagonist());
         appendFactSource(facts, "人物档案", context.getCharacterProfiles());
         appendFactSource(facts, "视角", context.getPerspective());
-        var authoring = context.getStoryAuthoring();
-        if (authoring != null && globalNo >= authoring.effectiveFromChapter()) {
-            for (var entry : authoring.entries()) {
-                if (entry.operation() == StoryAuthoringSnapshot.Operation.EXTRACTION_CORRECTION
-                        && entry.status() == StoryAuthoringSnapshot.Status.AUTHOR_CORRECTED
-                        && globalNo >= entry.effectiveFromChapter()) {
-                    appendFactSource(facts, "作者纠错 · " + entry.entityName() + " · 来源第 " + entry.sourceChapter() + " 章",
-                            entry.after());
+        return facts;
+    }
+
+    private List<String> historyFacts(List<ChapterSummaryEntity> history, int globalNo,
+                                      List<StoryAuthoringSnapshot.Entry> corrections, List<String> supersededFacts) {
+        List<String> facts = new java.util.ArrayList<>();
+        if (history.isEmpty()) return facts;
+        for (ChapterSummaryEntity summary : history) {
+            facts.add(summary.getSummary());
+            facts.add(summary.getTimePoint());
+            facts.add(summary.getPlacePoint());
+            facts.add(summary.getCultivationRealm());
+            if (summary.getVerifiableDetails() != null) facts.addAll(summary.getVerifiableDetails());
+            if (summary.getConsistencyFacts() != null) {
+                for (var fact : summary.getConsistencyFacts()) {
+                    if (fact == null || StringUtils.isAnyBlank(fact.getSubject(), fact.getValue())) continue;
+                    facts.add(fact.getSubject() + "：" + fact.getValue());
+                    facts.add(fact.getEvidence());
                 }
             }
         }
-        return facts.toString();
+        var matchedCorrections = corrections.stream()
+                .filter(entry -> StringUtils.isNotBlank(entry.before()) && !java.util.Objects.equals(entry.before(), entry.after()))
+                .filter(entry -> cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService
+                        .isCurrentCorrection(entry, history))
+                .toList();
+        appendLedgerFacts(facts, supersededFacts, matchedCorrections, StoryAuthoringSnapshot.Kind.CHARACTER,
+                chapterMemoryService.buildCharacterLedger(history));
+        appendLedgerFacts(facts, supersededFacts, matchedCorrections, StoryAuthoringSnapshot.Kind.ITEM,
+                chapterMemoryService.buildLedger(history, ChapterSummaryEntity::getItemStates));
+        appendLedgerFacts(facts, supersededFacts, matchedCorrections, StoryAuthoringSnapshot.Kind.FACTION,
+                chapterMemoryService.buildLedger(history, ChapterSummaryEntity::getFactionStates));
+        // 人物状态从已提交、已核对的增量重建，不从有预算的投影或未解决状态诊断取引文。
+        var projection = CharacterStateProjector.project(history, globalNo);
+        projection.facts().forEach((id, fact) -> {
+            if (!projection.unresolvedIds().contains(id)) {
+                facts.add(fact.key() + "：" + fact.value());
+                facts.add(fact.evidence());
+                facts.add(fact.acquisition());
+            }
+        });
+        return facts;
     }
 
-    private static void appendFactSource(StringBuilder facts, String label, String content) {
+    private static void appendLedgerFacts(List<String> facts, List<String> supersededFacts,
+                                          List<StoryAuthoringSnapshot.Entry> corrections, StoryAuthoringSnapshot.Kind kind,
+                                          List<cn.novel.yonren.domain.novel.model.valobj.LedgerEntry> ledger) {
+        for (var entry : ledger) {
+            if (entry.isReversalSuspect()) continue;
+            String line = ChapterMemoryService.renderLedgerEntry(entry);
+            if (corrections.stream().anyMatch(correction -> correction.kind() == kind
+                    && java.util.Objects.equals(correction.entityName(), entry.getName())
+                    && java.util.Objects.equals(correction.before(), entry.getStatus())
+                    && java.util.Objects.equals(correction.sourceChapter(), entry.getLastChapterNo()))) {
+                supersededFacts.add(line);
+                supersededFacts.add(entry.getName() + "：" + entry.getStatus());
+                continue;
+            }
+            facts.add(line);
+            facts.add(entry.getEvidence());
+        }
+    }
+
+    private static List<ChapterIssueEntity> mergeBlocking(List<ChapterIssueEntity> first,
+                                                          List<ChapterIssueEntity> second) {
+        List<ChapterIssueEntity> merged = new java.util.ArrayList<>(
+                (first == null ? 0 : first.size()) + (second == null ? 0 : second.size()));
+        if (first != null) merged.addAll(first);
+        if (second != null) merged.addAll(second);
+        return merged;
+    }
+
+    private static ChapterIssueEntity redactIssue(ChapterIssueEntity issue, List<String> hidden) {
+        return ChapterIssueEntity.builder().dimension(issue.getDimension()).severity(issue.getSeverity())
+                .evidence(redactSecrecy(issue.getEvidence(), hidden))
+                .contextEvidence(redactSecrecy(issue.getContextEvidence(), hidden))
+                .factEvidence(redactSecrecy(issue.getFactEvidence(), hidden))
+                .planEvidence(redactSecrecy(issue.getPlanEvidence(), hidden))
+                .description(redactSecrecy(issue.getDescription(), hidden))
+                .suggestion(redactSecrecy(issue.getSuggestion(), hidden)).build();
+    }
+
+    private static String redactSecrecy(String text, List<String> hidden) {
+        if (text == null) return null;
+        for (String word : hidden) {
+            if (StringUtils.isNotBlank(word)) text = text.replace(word, "〔本章未公开信息〕");
+        }
+        return text;
+    }
+
+    private static String buildScopedLedgerForRevise(String edgeState, String ledgerPrompt, String factSources,
+                                                      List<ChapterIssueEntity> blockingIssues) {
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.isNotBlank(edgeState)) {
+            sb.append(edgeState).append("\n\n");
+        }
+        if (StringUtils.isNotBlank(factSources)) {
+            sb.append("【审校对照设定与时序依据】\n").append(clipText(factSources, 1200)).append("\n\n");
+        }
+        if (StringUtils.isNotBlank(ledgerPrompt) && blockingIssues != null && !blockingIssues.isEmpty()) {
+            StringBuilder matched = new StringBuilder();
+            String[] lines = ledgerPrompt.split("\n");
+            for (String line : lines) {
+                if (StringUtils.isBlank(line)) continue;
+                for (ChapterIssueEntity issue : blockingIssues) {
+                    if (issue == null) continue;
+                    String factEv = issue.getFactEvidence();
+                    String desc = issue.getDescription();
+                    if ((StringUtils.isNotBlank(factEv) && line.contains(factEv.substring(0, Math.min(8, factEv.length()))))
+                            || (StringUtils.isNotBlank(desc) && line.startsWith("- ") && containsEntityToken(line, desc))) {
+                        matched.append(line).append("\n");
+                        break;
+                    }
+                }
+                if (matched.length() > 1400) break;
+            }
+            if (matched.length() > 0) {
+                sb.append("【本轮问题命中的相关账本条目】\n").append(matched);
+            }
+        }
+        String res = sb.toString().trim();
+        return res.isEmpty() ? null : res;
+    }
+
+    private static boolean containsEntityToken(String ledgerLine, String desc) {
+        int colon = ledgerLine.indexOf('：');
+        int start = ledgerLine.startsWith("- ") ? 2 : 0;
+        if (colon > start) {
+            String name = ledgerLine.substring(start, colon).trim();
+            return name.length() >= 2 && desc.contains(name);
+        }
+        return false;
+    }
+
+    private static String summarizeBlockingReasons(List<ChapterIssueEntity> blocking) {
+        if (blocking == null || blocking.isEmpty()) return "";
+        return blocking.stream()
+                .filter(java.util.Objects::nonNull)
+                .limit(3)
+                .map(i -> "[" + StringUtils.defaultString(i.getDimension()) + "] "
+                        + StringUtils.abbreviate(StringUtils.defaultString(i.getDescription()), 80))
+                .collect(java.util.stream.Collectors.joining("；"));
+    }
+
+    private static String clipText(String text, int maxChars) {
+        if (StringUtils.isBlank(text) || text.length() <= maxChars) return text;
+        return text.substring(0, maxChars) + "…";
+    }
+
+    private static void appendFactSource(List<String> facts, String label, String content) {
         if (StringUtils.isNotBlank(content)) {
-            facts.append(label).append("：\n").append(content).append("\n");
+            facts.add(label + "：\n" + content);
         }
     }
 

@@ -1,9 +1,8 @@
 package cn.novel.yonren.domain.novel.service.armory.audit;
 
 /**
- * 审校 prompt 变体开关（A/B 校准骨架，见 docs/enhancement-plan.md A 系列）：
- * A = 现行判据（默认，生产行为与历史逐字一致）；B = 实验分支（A2 目录化判据落地处）。
- * 生产路径不设置该属性时恒为 A——开关默认无害，不构成运行时行为分叉
+ * 审校 prompt 变体开关：
+ * B = 编号判据目录 + 三态锚样例（默认）；A = 经典简洁判据（通过 -Daudit.prompt.variant=A 回退）。
  */
 public final class AuditPromptVariant {
 
@@ -13,7 +12,7 @@ public final class AuditPromptVariant {
     }
 
     public static String active() {
-        return System.getProperty(SYSTEM_PROPERTY, "A");
+        return System.getProperty(SYSTEM_PROPERTY, "B");
     }
 
     public static boolean isB() {

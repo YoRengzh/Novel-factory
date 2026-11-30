@@ -69,7 +69,7 @@ class ChapterAuditServiceTest {
             }
             assertTrue(prompt.contains("边界="), "三态锚样例缺失——颗粒度对齐靠样例不靠先验");
             assertTrue(prompt.contains("判据编号"), "MINOR 标注判据编号的输出规则缺失");
-            assertTrue(prompt.contains("仅限以下四类硬伤"), "severity 白名单不得被目录改动");
+            assertTrue(prompt.contains("仅限以下五类客观硬伤"), "判据目录与严重度白名单应一致");
         } finally {
             System.clearProperty(AuditPromptVariant.SYSTEM_PROPERTY);
         }
@@ -77,13 +77,147 @@ class ChapterAuditServiceTest {
 
     @Test
     void prompt_variantA_hasNoCatalog() {
-        String prompt = service.buildPrompt(
-                ChapterPlanItemEntity.builder().chapterNo(1).title("标题").goal("目标")
-                        .keyEvents(List.of("事件")).build(),
-                "正文内容", null, null, null, 1, null);
+        System.setProperty(AuditPromptVariant.SYSTEM_PROPERTY, "A");
+        try {
+            String prompt = service.buildPrompt(
+                    ChapterPlanItemEntity.builder().chapterNo(1).title("标题").goal("目标")
+                            .keyEvents(List.of("事件")).build(),
+                    "正文内容", null, null, null, 1, null);
 
-        assertFalse(prompt.contains("判据目录"), "A 分支（生产默认）不得注入目录");
-        assertTrue(prompt.contains("宁可漏报不可错报"), "severity 标准必须保留");
+            assertFalse(prompt.contains("判据目录"), "显式切到 A 分支时不得注入目录");
+            assertTrue(prompt.contains("事实硬伤有据必报"), "三档分流 severity 标准必须保留");
+        } finally {
+            System.clearProperty(AuditPromptVariant.SYSTEM_PROPERTY);
+        }
+    }
+
+    @Test
+    void audit_keepsOmissionHardDefectWithLedgerAnchor_andUpdatesUnfixedEvidence() {
+        String body = "上一场刚落败，下一行他便神清气爽地领了奖赏。";
+        String ledger = "伤势：第2章变化：重伤卧床 → 已痊愈";
+        String json = "{\"issues\":[{\"dimension\":\"continuity\",\"severity\":\"BLOCKING\","
+                + "\"evidence\":\"下一行他便神清气爽地领了奖赏\",\"factEvidence\":\"重伤卧床 → 已痊愈\","
+                + "\"description\":\"伤势痊愈缺少过程，直接跳过恢复阶段\"}]}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json,
+                "{\"verdicts\":[{\"index\":1,\"fixed\":false,\"evidence\":\"新稿中仍写他神清气爽领奖\"}]}");
+
+        AuditResultEntity audited = service.audit(storyVO(), planItem(), body, ledger, null, null, 3);
+        assertEquals("BLOCKING", audited.getIssues().get(0).getSeverity(), "缺失过程硬伤命中账本变化条目不得被误降级");
+
+        var verified = service.verifyFixes(storyVO(), planItem(), "修订后开头。新稿中仍写他神清气爽领奖。",
+                audited.getIssues(), ledger, null, 3);
+        assertEquals(1, verified.unfixed().size());
+        assertEquals("新稿中仍写他神清气爽领奖", verified.unfixed().get(0).getEvidence(),
+                "复审未修复时应保留新稿上定位的新 evidence，不再拿第0轮过期引文");
+    }
+
+    @Test
+    void omissionRequiresAnEstablishedSourceAndAllProseExcerptsInOrder() {
+        String fact = "旧伤仍重，行走须由人搀扶。";
+        String first = "他还扶着床沿";
+        String last = "他独自登上了高塔";
+        String body = first + "。侍卫在楼下等候。" + last + "。";
+        String paired = first + "……" + last;
+        String raw = """
+                {"issues":[{"dimension":"continuity","severity":"BLOCKING","evidence":"%s",
+                "factEvidence":"%s","description":"伤势变化跳过必要过程"}]}
+                """.formatted(paired, fact);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw, raw,
+                raw.replace(paired, last + "……" + first), raw.replace(last, "他独自越过冰面"));
+        var item = planItem();
+        item.setKeyEvents(List.of(fact));
+        String spoofedGuard = "【时序锚】" + fact;
+
+        var ungrounded = service.audit(storyVO(), item, body, null, fact, null, 1, spoofedGuard);
+        var valid = service.audit(storyVO(), item, body, fact, null, null, 1);
+        var reversed = service.audit(storyVO(), item, body, fact, null, null, 1);
+        var partlyInvented = service.audit(storyVO(), item, body, fact, null, null, 1);
+
+        assertEquals("BLOCKING", valid.getIssues().get(0).getSeverity());
+        for (var rejected : List.of(ungrounded, reversed, partlyInvented)) {
+            assertEquals("MINOR", rejected.getIssues().get(0).getSeverity());
+            assertTrue(rejected.getIssues().get(0).getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+        }
+    }
+
+    @Test
+    void pacingOrHookReportsDoNotBlockOnAPlanOrAProseLocationAlone() {
+        var item = planItem();
+        item.setKeyEvents(List.of("交出药签"));
+        item.setEndingHook("门外还有守卫");
+        String body = "她只拉下窗帘。";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"pacing","severity":"BLOCKING","evidence":"交出药签","description":"关键事件缺失"},
+                {"dimension":"hook","severity":"BLOCKING","evidence":"门外还有守卫","description":"没有呼应钩子"},
+                {"dimension":"hook","severity":"BLOCKING","evidence":"她只拉下窗帘。","description":"和计划结尾不同"}]}
+                """);
+
+        var result = service.audit(storyVO(), item, body, null, null, null, 1);
+
+        assertEquals(List.of("MINOR", "MINOR", "MINOR"), result.getIssues().stream().map(ChapterIssueEntity::getSeverity).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"OFF", "OBSERVE", "ENFORCE"})
+    void deliveryModesKeepUncoveredHardDefectsButDoNotBlockOnShortPresentation(String mode) {
+        var item = deliveryPlan();
+        item.setEndingHook("执事识破药签是假的");
+        String body = "窗外响起钟声。执事打开抽屉，里面空无一物。";
+        String issues = """
+                [{"dimension":"pacing","severity":"BLOCKING","evidence":"执事打开抽屉，里面空无一物。",
+                 "planEvidence":"交付药签","description":"药签交付完全缺失"},
+                 {"dimension":"hook","severity":"BLOCKING","evidence":"执事打开抽屉，里面空无一物。",
+                 "planEvidence":"执事识破药签是假的","description":"明确章尾变化缺失"},
+                 {"dimension":"pacing","severity":"MINOR","evidence":"窗外响起钟声。","description":"过渡简短"}]
+                """;
+        var request = "OFF".equals(mode) ? null : new DeliveryReviewPolicy.Request(DeliveryReviewPolicy.contract(item),
+                new ChapterManuscript(1, item.getTitle(), body), "ENFORCE".equals(mode));
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("{\"issues\":" + issues + (request == null ? "}"
+                : ",\"deliveryChecks\":[" + missingDeliveryCheck() + "]}"));
+
+        var result = auditDelivery(item, body, request);
+
+        assertEquals("ENFORCE".equals(mode) ? List.of("hook") : List.of("pacing", "hook"), result.getIssues().stream()
+                .filter(issue -> "BLOCKING".equals(issue.getSeverity())).map(ChapterIssueEntity::getDimension).toList());
+        assertTrue(result.getIssues().stream().anyMatch(issue -> "MINOR".equals(issue.getSeverity())));
+    }
+
+    @Test
+    void sceneStepCanGroundAReportedGapButCharacterIntentionCannot() {
+        var item = planItem();
+        item.setSchemaVersion(2);
+        var step = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
+                "执事", "对照账簿核验药签", null, null, null, List.of());
+        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                List.of(), List.of(step), null, List.of());
+        item.setScenes(List.of(new ScenePlan("desk", List.of("执事"), "想找到赃物", "夜已深", List.of(),
+                "执事作出是否放行的决定", "作出决定", List.of(), null, null, causality)));
+        String body = "执事没有翻账簿，挥手让门房放行。";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"pacing","severity":"BLOCKING","evidence":"%s",
+                 "planEvidence":"对照账簿核验药签","description":"缺少决定性的核验步骤"},
+                {"dimension":"pacing","severity":"BLOCKING","evidence":"%s",
+                 "planEvidence":"想找到赃物","description":"未找到赃物"}]}
+                """.formatted(body, body));
+
+        var result = service.audit(storyVO(), item, body, null, null, null, 1);
+
+        assertEquals(List.of("BLOCKING", "MINOR"), result.getIssues().stream().map(ChapterIssueEntity::getSeverity).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"凶手身份留到下章揭晓。", "林岚不得不揭晓凶手身份。"})
+    void revealEvidenceDistinguishesDeferralFromAffirmativeDuty(String plan) {
+        var item = planItem();
+        item.setSuspenseBeat(plan);
+        String body = "林岚认出了凶手，说就是顾青。";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"foreshadow","severity":"BLOCKING","evidence":"%s",
+                "planEvidence":"%s","description":"提前揭晓凶手身份"}]}
+                """.formatted(body, plan));
+
+        var result = service.audit(storyVO(), item, body, null, null, null, 1);
+        assertEquals(plan.contains("下章") ? "BLOCKING" : "MINOR", result.getIssues().get(0).getSeverity());
     }
 
     @Test
@@ -121,13 +255,12 @@ class ChapterAuditServiceTest {
 
     @Test
     void prompt_injectsAbilityBoundaryCriterionOnlyWhenTimeAnchorPresent() {
-        // 机械层测不了"阶段越界的能力展示"。时序锚由 guard 带入，
-        // 有时序锚才要求审校查阶段越界；无锚时不输出，避免让模型去猜一个不存在的锚。
+        // 只有单独传入的时序来源触发阶段核对；混合 guard 即使使用同一标题也只是提示。
         ChapterPlanItemEntity item = ChapterPlanItemEntity.builder().chapterNo(26).title("标题").goal("目标")
                 .keyEvents(List.of("事件")).build();
-
-        String with = service.buildPrompt(item, "正文", null, null, null, 26,
-                "【时序锚】角色丙年龄：十一个月（第16章摘要记录）。");
+        String anchor = "【时序锚】角色丙年龄：十一个月（第16章摘要记录）。";
+        String with = service.buildPrompt(item, "正文", null, null, null, 26, null, null,
+                new AuditEvidence(List.of(), anchor, List.of(), null, null, List.of()));
         assertTrue(with.contains("能力与阶段边界"), "有时序锚时必须要求审校查能力边界");
         assertTrue(with.contains("本书明确允许的认知超前、特殊能力与表达媒介必须保留"),
                 "已建立的认知超前和特殊能力不能被年龄常识抹平");
@@ -136,7 +269,7 @@ class ChapterAuditServiceTest {
         assertFalse(with.contains("可被他人在事后解读出具体含义"), "不得按载体形式一刀切禁展示");
         assertFalse(with.contains("多次重复"), "不得规定固定确认套路");
 
-        String without = service.buildPrompt(item, "正文", null, null, null, 26, null);
+        String without = service.buildPrompt(item, "正文", null, null, null, 26, anchor);
         assertFalse(without.contains("能力与阶段边界"), "无锚时不输出该判据");
         assertTrue(without.contains("年龄/能力越界归入第 1 类"), "BLOCKING 归类说明常驻（条件满足时才适用）");
     }
@@ -159,6 +292,35 @@ class ChapterAuditServiceTest {
         org.mockito.Mockito.verify(llmGateway, org.mockito.Mockito.times(1)).complete(any(), call.capture());
         assertTrue(call.getValue().getUserPrompt().contains("修订影响范围连续性核对"));
         assertTrue(call.getValue().getUserPrompt().contains("药签已经交给执事"));
+    }
+
+    @Test
+    void continuityVerificationRunsWithNoOldBlockers() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"verdicts":[],"continuityChecked":true,"introducedConflicts":[
+                 {"description":"已交出的药签无依据重现","evidence":"他从袖里取出药签",
+                  "factEvidence":"他把药签交给执事"}]}
+                """);
+        var context = new RewriteContext(null, null, new ChapterManuscript(1, "标题", "他把药签交给执事。"));
+
+        var result = service.verifyFixes(storyVO(), planItem(), "他从袖里取出药签。", List.of(), null, null, 1, context);
+
+        assertFalse(result.degraded());
+        assertTrue(result.introducedFactConflict());
+        assertEquals(1, result.unfixed().size());
+        assertTrue(capturedCalls(1).get(0).getUserPrompt().contains("verdicts=[]"));
+    }
+
+    @Test
+    void continuityVerificationWithNoOldBlockersRequiresExplicitCoverage() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("{\"verdicts\":[]}");
+        var context = new RewriteContext(null, null, new ChapterManuscript(1, "标题", "他把药签交给执事。"));
+
+        var result = service.verifyFixes(storyVO(), planItem(), "他离开药铺。", List.of(), null, null, 1, context);
+
+        assertTrue(result.degraded());
+        assertTrue(result.unfixed().isEmpty());
+        capturedCalls(2);
     }
 
     @Test
@@ -192,6 +354,27 @@ class ChapterAuditServiceTest {
     }
 
     @Test
+    void auditDoesNotUseUnfulfilledPlansAsEstablishedFacts() {
+        String planned = "药签已交给执事保管。";
+        String body = "他从袖里取出药签。";
+        var item = planItem();
+        item.setKeyEvents(List.of(planned));
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"continuity","severity":"BLOCKING","description":"药签去向矛盾",
+                 "evidence":"他从袖里取出药签。","factEvidence":"药签已交给执事保管。"}]}
+                """);
+
+        var planOnly = service.audit(storyVO(), item, body, null, planned, null, 1,
+                "【本章禁泄清单】\n" + planned);
+        var confirmed = service.audit(storyVO(), item, body, planned, null, null, 1);
+
+        var pending = planOnly.getIssues().get(0);
+        assertEquals("MINOR", pending.getSeverity());
+        assertTrue(pending.getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+        assertEquals("BLOCKING", confirmed.getIssues().get(0).getSeverity());
+    }
+
+    @Test
     void auditRequiresTheCurrentChapterLimitAndBodyQuoteForEarlyReveal() {
         String limit = "林长渊怀疑两处煞气同源，但来不及确认。";
         var item = planItem();
@@ -215,6 +398,60 @@ class ChapterAuditServiceTest {
         assertEquals("MINOR", inventedLimit.getIssues().get(0).getSeverity());
         assertEquals("MINOR", bodyWithSuspicion.getIssues().get(0).getSeverity());
         assertTrue(capturedCalls(3).get(0).getUserPrompt().contains("planEvidence 逐字引用"));
+    }
+
+    @Test
+    void historicalSuspicionAndPlainPlanAreNotRevealLimitsButActualSecrecyIs() {
+        String history = "林岚此前只是怀疑两处煞气同源。";
+        String goal = "林岚不久便确认两处煞气同源。";
+        String body = "他已查明两处煞气都来自南井。";
+        String term = "南井是两处煞气的共同源头";
+        String restriction = "旧矿白雾（第2章埋）→ 禁泄：" + term;
+        String raw = """
+                {"issues":[{"dimension":"foreshadow","severity":"BLOCKING","evidence":"%s",
+                "planEvidence":"%s","description":"写出了来源"}]}
+                """;
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw.formatted(body, history),
+                raw.formatted(body, goal), raw.formatted(body, "旧矿白雾"), raw.formatted(body, restriction));
+        var item = planItem();
+        item.setGoal(goal);
+        var evidence = new AuditEvidence(List.of(), null, List.of(history), "【近章前情】\n" + history,
+                "【本章禁泄清单】\n- " + restriction, List.of(term));
+        List<String> severities = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            var result = service.auditWithEvidence(storyVO(), item, body, null, history + "\n旧矿白雾", null,
+                    1, "【近章前情】\n" + history, null, evidence);
+            severities.add(result.getIssues().get(0).getSeverity());
+        }
+
+        assertEquals(List.of("MINOR", "MINOR", "MINOR", "BLOCKING"), severities);
+    }
+
+    @Test
+    void revisionVerificationUsesFullEvidenceAndIgnoresPromptOnlyLedgerAndDesign() {
+        String rule = "每次停止后须冷却十五分钟。";
+        String design = "符阵从来只能在晴天运作。";
+        String evidenceQuote = "五分钟后，雨中符阵又亮了。";
+        String raw = """
+                {"verdicts":[],"continuityChecked":true,"introducedConflicts":[
+                  {"evidence":"%s","factEvidence":"%s","description":"修订引入事实冲突"}]}
+                """;
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw.formatted(evidenceQuote, design),
+                raw.formatted(evidenceQuote, rule));
+        var writer = new RewriteContext("【人物决策设计】" + design, null,
+                new ChapterManuscript(1, "原标题", "他刚停下符阵。"));
+        var typed = new AuditEvidence(List.of("符阵设定。".repeat(160) + rule), null, List.of(), null, null, List.of());
+
+        var rejected = service.verifyFixes(storyVO(), planItem(), evidenceQuote, List.of(), design, null, 1,
+                writer, List.of(), null, typed);
+        var grounded = service.verifyFixes(storyVO(), planItem(), evidenceQuote, List.of(), design, null, 1,
+                writer, List.of(), null, typed);
+
+        assertFalse(rejected.degraded());
+        assertFalse(rejected.introducedFactConflict());
+        assertTrue(grounded.introducedFactConflict());
+        assertEquals(rule, grounded.unfixed().get(0).getFactEvidence());
+        assertFalse(capturedCalls(2).get(1).getUserPrompt().contains(rule));
     }
 
     @Test
@@ -377,14 +614,12 @@ class ChapterAuditServiceTest {
     }
 
     @Test
-    void verify_toleratesNullOrBlankContent() {
-        ChapterIssueEntity issue = blocking("老执事忽然宣布洛恩的魔力耗尽");
-
-        service.verifyEvidence(result(issue), null, 1);
-        service.verifyEvidence(result(issue), "   ", 1);
-
-        // 无正文可比对时不做校验，保持原判定
-        assertEquals("BLOCKING", issue.getSeverity());
+    void verify_downgradesBlockingWhenNoBodyCanBeQuoted() {
+        for (String body : new String[]{null, "   "}) {
+            ChapterIssueEntity issue = blocking("老执事忽然宣布洛恩的魔力耗尽");
+            service.verifyEvidence(result(issue), body, 1);
+            assertEquals("MINOR", issue.getSeverity());
+        }
     }
 
     // ---- 同次请求的固定计划交付核验：网关均为 mock，不调用真实模型 ----
@@ -514,8 +749,8 @@ class ChapterAuditServiceTest {
         var result = auditDelivery(item, DELIVERED, deliveryRequest(item, DELIVERED));
 
         assertFalse(result.isAuditUnavailable());
-        assertEquals("保全问题", result.getIssues().get(0).getDescription());
-        assertEquals("MINOR", result.getIssues().get(0).getSeverity(), "旧七维证据降级继续有效");
+        assertEquals(ChapterIssueEntity.PENDING_FACT_PREFIX + "保全问题", result.getIssues().get(0).getDescription());
+        assertEquals("MINOR", result.getIssues().get(0).getSeverity(), "无证据的钩子争议保全为待核实，不阻塞");
         assertTrue(result.getDeliveryReview().unknown());
         capturedCalls(2);
     }
@@ -680,18 +915,20 @@ class ChapterAuditServiceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"A", "B"})
-    void deliveryPromptKeepsStrictMissingProcessBoundaryWithoutChangingOffPrompt(String variant) {
+    void deliveryPromptKeepsStrictMissingProcessBoundaryOutsideSevenDimensionAudit(String variant) {
         System.setProperty(AuditPromptVariant.SYSTEM_PROPERTY, variant);
         try {
             var item = deliveryPlan();
             String on = service.buildPrompt(item, DELIVERED, null, null, null, 1, null, deliveryRequest(item, DELIVERED));
             String off = service.buildPrompt(item, DELIVERED, null, null, null, 1, null);
-            assertTrue(on.contains("必要过程与结果已兑现但表达简短/衔接偏快 = MINOR"));
-            assertTrue(on.contains("计划承诺的必要过程未兑现属于交付缺失"));
-            assertTrue(on.contains("不强制对白、动作展示或扩写"));
-            assertFalse(on.contains("交锋整段缺失 → MINOR"));
-            assertFalse(on.contains("关键事件出现了但展开不足/衔接偏快 = MINOR"));
-            assertTrue(off.contains("关键事件出现了但展开不足/衔接偏快 = MINOR"));
+            assertTrue(on.contains("严格验收清单已覆盖的同一交付缺失只填 deliveryChecks"));
+            assertTrue(on.contains("清单未覆盖的明确结尾落点仍由 hook 核对"));
+            assertTrue(off.contains("有据的必要交付缺失在七维 issues 中报告"));
+            assertTrue(off.contains("已用简写、讲述、静场、心理或等效描写交付的"));
+            for (String prompt : List.of(on, off)) {
+                assertTrue(prompt.contains("节奏或结尾与计划不同本身不构成 BLOCKING"));
+                assertFalse(prompt.contains("钩子有呼应但力度偏弱 = MINOR，完全未触及或冲突 = BLOCKING"));
+            }
             assertFalse(off.contains("deliveryChecks"), "OFF 不暗中请求新核验清单");
         } finally {
             System.clearProperty(AuditPromptVariant.SYSTEM_PROPERTY);
@@ -936,7 +1173,7 @@ class ChapterAuditServiceTest {
 
     private ChapterIssueEntity blocking(String evidence) {
         return ChapterIssueEntity.builder()
-                .dimension("hook")
+                .dimension("aesthetic")
                 .severity("BLOCKING")
                 .evidence(evidence)
                 .build();

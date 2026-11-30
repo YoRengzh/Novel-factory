@@ -34,7 +34,7 @@ public class ChapterIssueEntity {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private String factEvidence;
 
-    /** 本章明确的揭晓上限原句，来源是当前计划。 */
+    /** 当前计划中明确的交付义务或揭晓上限原句。 */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private String planEvidence;
 

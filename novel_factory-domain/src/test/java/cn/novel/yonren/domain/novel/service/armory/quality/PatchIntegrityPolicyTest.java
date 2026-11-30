@@ -28,10 +28,29 @@ class PatchIntegrityPolicyTest {
         assertEquals(List.of(event), PatchIntegrityPolicy.lostEvents(original, patched, List.of(event)));
     }
 
+    @Test
+    @DisplayName("关键事件：补丁删掉原稿整条命中的短事件 → 零损失闸门拒绝")
+    void check_rejectsLossOfExactShortEvent() {
+        String event = "他把门关了";
+        PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(
+                "风停了。他把门关了。", "风停了。", List.of(event), List.of(), 0, 0);
+
+        assertFalse(verdict.acceptable());
+        assertEquals(List.of(event), verdict.lostEvents());
+    }
+
+    @Test
+    @DisplayName("关键事件：两处低信息重合保留，但补丁删掉了真正命中的短片段 → 计损失")
+    void lostEvents_countsLossOfMeaningfulOverlapDespiteTwoLongerNoiseMatches() {
+        String event = "他和她一起查获密信就把它藏好";
+        String patched = "他和她一起来到驿站。伙计找到匣子就把它藏好了。";
+        String original = patched + "掌柜当场查获密信，随手塞进柜里。";
+
+        assertEquals(List.of(event), PatchIntegrityPolicy.lostEvents(original, patched, List.of(event)));
+    }
+
     /**
-     * 夹具陷阱（写给后来人）：覆盖率判据是 LCS ≥ 4，**4 个字偶然重合就算仍被覆盖**。
-     * 第一版夹具里原稿与补丁稿都含"角色乙把"，于是"事件已丢失"被判成"仍覆盖"——* 这个阈值是有意的（正文会把关键事件转写成剧情，判据太严会把已覆盖的误判为缺失），
-     * 但写夹具时必须避开这种偶然重合，否则用例会静默放行。
+     * 夹具须避开偶然重合：例如原稿和补丁稿若都含“角色乙把”，这 4 个字中有 3 个实义字，仍算覆盖。
      */
     @Test
     @DisplayName("关键事件：原稿本就没覆盖 → 不算损失（修订无从恢复从未存在的内容）")

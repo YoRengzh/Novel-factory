@@ -41,7 +41,9 @@ import java.util.Objects;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * 章节审校服务：对单章正文做七维度审校，输出结构化 issue 列表。
@@ -49,7 +51,7 @@ import java.util.stream.Collectors;
  * 创作规则（反 AI 味、钩子技巧）对审校模型有害无益。
  * 审校是质量门：OFF 解析/修复均失败时抛 AppException；启用交付核验则返回 UNKNOWN 与可保全的七维结论，
  * 整体首审不可用显式标记 auditUnavailable（绝不把失败当成零问题通过）。
- * BLOCKING 仅限四类硬伤；事实矛盾还须核对正文与既定事实两处引文。证据不足降级 MINOR——
+ * BLOCKING 仅限五类硬伤；事实矛盾还须核对正文与既定事实两处引文。证据不足降级 MINOR——
  * 防 severity 通胀稀释修订与质量债治理链路（程度问题混入 BLOCKING 的典型症状：
  * 修订反复不达标、债务同维度每章复发且永不核销）
  */
@@ -149,9 +151,17 @@ public class ChapterAuditService {
                                    String ledgerPrompt, String foreshadowing, StyleStatEntity styleStat,
                                    int globalNo, String guard, DeliveryReviewPolicy.Request deliveryRequest,
                                    String authorFacts) {
+        return auditWithEvidence(storyVO, item, content, ledgerPrompt, foreshadowing, styleStat, globalNo, guard,
+                deliveryRequest, AuditEvidence.legacy(authorFacts, ledgerPrompt));
+    }
+
+    public AuditResultEntity auditWithEvidence(StoryVO storyVO, ChapterPlanItemEntity item, String content,
+                                               String ledgerPrompt, String foreshadowing, StyleStatEntity styleStat,
+                                               int globalNo, String guard, DeliveryReviewPolicy.Request deliveryRequest,
+                                               AuditEvidence evidence) {
         if (deliveryRequest != null) {
             return auditWithDelivery(storyVO, item, content, ledgerPrompt, foreshadowing, styleStat,
-                    globalNo, guard, deliveryRequest, authorFacts);
+                    globalNo, guard, deliveryRequest, evidence);
         }
         for (int attempt = 1; attempt <= 2; attempt++) {
             checkCancellation(null, null);
@@ -159,7 +169,7 @@ public class ChapterAuditService {
                 // maxTokens/temperature 不再硬编码，由 scene-models 的 audit 场景配置驱动
                 String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
                         .userPrompt(buildPrompt(item, content, ledgerPrompt, foreshadowing, styleStat, globalNo, guard,
-                                null, authorFacts))
+                                null, evidence))
                         .label("audit-第" + globalNo + "章")
                         .scene(ModelScene.CHAPTER_AUDIT)
                         .build());
@@ -175,7 +185,7 @@ public class ChapterAuditService {
                 if (result != null) {
                     int issueCount = result.getIssues() == null ? 0 : result.getIssues().size();
                     log.info("章节审校完成，chapterNo: {}, issues: {}", globalNo, issueCount);
-                    verifyEvidence(result, content, ledgerPrompt, authorFacts, item, globalNo);
+                    verifyEvidence(result, content, evidence, item, globalNo, null);
                     return result;
                 }
                 log.warn("章节审校第 {}/2 次输出无法解析，chapterNo: {}", attempt, globalNo);
@@ -195,7 +205,7 @@ public class ChapterAuditService {
     private AuditResultEntity auditWithDelivery(StoryVO storyVO, ChapterPlanItemEntity item, String content,
                                                 String ledgerPrompt, String foreshadowing, StyleStatEntity styleStat,
                                                 int globalNo, String guard, DeliveryReviewPolicy.Request request,
-                                                String authorFacts) {
+                                                AuditEvidence evidence) {
         checkCancellation(request, null);
         if (!requestMatches(request, item, content, globalNo)) {
             AuditResultEntity unavailable = new AuditResultEntity();
@@ -214,7 +224,7 @@ public class ChapterAuditService {
             try {
                 raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
                         .userPrompt(withRetryDiagnostic(buildPrompt(item, content, ledgerPrompt, foreshadowing,
-                                styleStat, globalNo, guard, request, authorFacts), diagnostic))
+                                styleStat, globalNo, guard, request, evidence), diagnostic))
                         .label("audit-第" + globalNo + "章")
                         .scene(ModelScene.CHAPTER_AUDIT)
                         .build());
@@ -230,11 +240,9 @@ public class ChapterAuditService {
             try {
                 JsonNode root = readStrictObject(raw);
                 // 只有完整 JSON 内显式且有效的 issues 才是可保全的首审结果；缺字段不能默认 []。
-                AuditResultEntity parsed = new AuditResultEntity(readIssues(root, "issues"));
-                verifyEvidence(parsed, content, ledgerPrompt, authorFacts, item, globalNo);
-                latestAudit = parsed;
+                latestAudit = new AuditResultEntity(readIssues(root, "issues"));
                 List<CausalVerdict> checks = readDeliveryChecks(root);
-                parsed.setDeliveryChecks(checks);
+                latestAudit.setDeliveryChecks(checks);
                 review = DeliveryReviewPolicy.consume(request, checks);
                 diagnostic = reviewDiagnostic(review);
             } catch (Exception invalid) {
@@ -245,6 +253,7 @@ public class ChapterAuditService {
             }
             checkCancellation(request, null);
             if (!review.unknown()) {
+                verifyEvidence(latestAudit, content, evidence, item, globalNo, review);
                 latestAudit.setDeliveryReview(review);
                 log.info("章节审校及交付核验完成，chapterNo: {}, issues: {}, delivery: {}",
                         globalNo, latestAudit.getIssues().size(), review.status());
@@ -256,6 +265,8 @@ public class ChapterAuditService {
         if (latestAudit == null) {
             latestAudit = new AuditResultEntity();
             latestAudit.setAuditUnavailable(true);
+        } else {
+            verifyEvidence(latestAudit, content, evidence, item, globalNo, review);
         }
         // UNKNOWN 不是空问题，更不是内容缺陷；保全最近有效七维结论，不借 JSON repair 授权通过。
         latestAudit.setDeliveryReview(review);
@@ -384,12 +395,13 @@ public class ChapterAuditService {
                        int globalNo,
                        String guard,
                        DeliveryReviewPolicy.Request deliveryRequest) {
-        return buildPrompt(item, content, ledgerPrompt, foreshadowing, styleStat, globalNo, guard, deliveryRequest, null);
+        return buildPrompt(item, content, ledgerPrompt, foreshadowing, styleStat, globalNo, guard,
+                deliveryRequest, AuditEvidence.legacy(null, ledgerPrompt));
     }
 
-    private String buildPrompt(ChapterPlanItemEntity item, String content, String ledgerPrompt, String foreshadowing,
-                               StyleStatEntity styleStat, int globalNo, String guard,
-                               DeliveryReviewPolicy.Request deliveryRequest, String authorFacts) {
+    String buildPrompt(ChapterPlanItemEntity item, String content, String ledgerPrompt, String foreshadowing,
+                       StyleStatEntity styleStat, int globalNo, String guard,
+                       DeliveryReviewPolicy.Request deliveryRequest, AuditEvidence evidence) {
         StringBuilder sb = new StringBuilder();
         sb.append(deliveryRequest == null
                         ? "你是小说流水线审校员。阅读本章正文，从以下七个维度发现问题，只输出结构化 issue 列表。"
@@ -405,25 +417,26 @@ public class ChapterAuditService {
                 .append("\n- pacing：暴露、揭示和悬念密度是否服务作者计划；不设每章暴露点数量上限。")
                 .append("\n- character：主角是否与既定目标一致地行动；允许被动观察、等待与消化，")
                 .append("只在人物无理由地失去既有目标或判断时才记问题。");
-        // 年龄/能力边界需语义审校：时序锚由 guard 带进来，
-        // 无锚时不输出该判据（避免让模型去猜一个不存在的锚）。
-        if (StringUtils.isNotBlank(guard) && guard.contains("【时序锚】")) {
-            sb.append("\n- character【能力与阶段边界·对照上方时序锚，必查】：动作、语言、书写、专注时长与精细操作")
+        boolean hasTimeAnchor = StringUtils.isNotBlank(evidence.timeAnchor());
+        if (hasTimeAnchor || !evidence.authorFacts().isEmpty()) {
+            sb.append("\n- character【能力与阶段边界·必查】：动作、语言、书写、专注时长与精细操作")
                     .append("须符合本书已建立的年龄、伤势、训练与特殊能力。")
                     .append("本书明确允许的认知超前、特殊能力与表达媒介必须保留，不用年龄常识抹平；")
                     .append("本书未建立的新能力或新媒介不能临场发明来解题。")
                     .append("他人从行动、物证或交流中得出结论需要足够证据，但不规定必须观察几次，")
-                    .append("也不要求固定的“留意→起疑→试探”顺序。")
-                    // 时序锚是年龄数值的唯一依据：判罚必须逐字引用锚原文，
-                    // 不得推算或使用锚中未记录的年龄，以免把合法行为误判为违规。
-                    .append("**年龄数值的唯一依据是上方【时序锚】原文**：判罚涉及年龄时必须逐字引用锚中写明的数字，")
-                    .append("严禁推算、改写或使用锚中不存在的年龄值（锚记\"四岁\"时，\"一岁半\"\"三岁\"等一律无效）；")
-                    .append("若认为锚本身与近章剧情/账本冲突，按 MINOR 提示核对，不得按臆测的年龄记 BLOCKING；")
-                    .append("同理，时间点判定也只以上方时序锚与近章摘要记载的时点为准，禁止臆造未记载的时间。")
-                    .append("时间线一致性口径：**不再验收“时间是否推进到位”**——")
+                    .append("也不要求固定的“留意→起疑→试探”顺序。");
+            if (hasTimeAnchor) {
+                // 时序锚是年龄数值的唯一依据：判罚必须逐字引用锚原文，
+                // 不得推算或使用锚中未记录的年龄，以免把合法行为误判为违规。
+                sb.append("**年龄数值的唯一依据是下方【时序锚】原文**：判罚涉及年龄时必须逐字引用锚中写明的数字，")
+                        .append("严禁推算、改写或使用锚中不存在的年龄值（锚记\"四岁\"时，\"一岁半\"\"三岁\"等一律无效）；")
+                        .append("若认为锚本身与近章剧情/账本冲突，按 MINOR 提示核对，不得按臆测的年龄记 BLOCKING；")
+                        .append("同理，时间点判定也只以时序锚与近章剧情摘要记载的时点为准，禁止臆造未记载的时间。");
+            }
+            sb.append("时间线一致性口径：**不再验收“时间是否推进到位”**——")
                     .append("本章不跨时间、全程同一天，或连续多章同一天，都属正常，**不得**以")
                     .append("“无时间流逝痕迹”“未写过渡”记违规；")
-                    .append("只查**时间线是否自相矛盾**：正文若出现与【时序锚】或近章摘要已确立时点")
+                    .append("只查**时间线是否自相矛盾**：正文若出现与已确立时点")
                     .append("相冲突的表述（如主角已上高中却写“小学三年级”、已入秋却写“盛夏蝉鸣”），")
                     .append("按事实矛盾记 BLOCKING；未声明推进时正文出现大于 1 个月的时间跳跃且无任何过渡，")
                     .append("同样按事实矛盾记 BLOCKING（防的是“无声跳月吞线”，不是“跳月本身”）。");
@@ -448,14 +461,13 @@ public class ChapterAuditService {
         sb.append(DISCLOSURE_REVIEW);
         if (deliveryRequest == null) {
             sb.append(DeliveryReviewPolicy.verificationReviewInstructions())
-                    .append("\n旧协议仍只输出七维 issues；按原事实矛盾/关键事件缺失判据报告具体问题，")
-                    .append("不得为此凭空要求新核验清单或制造新评分维度。");
+                    .append("\n未启用逐项交付核验：不输出额外清单；有据的必要交付缺失在七维 issues 中报告。");
+        } else if (deliveryRequest.enforced()) {
+            sb.append("\n严格验收清单已覆盖的同一交付缺失只填 deliveryChecks；清单未覆盖的明确结尾落点仍由 hook 核对。");
+        } else {
+            sb.append("\n交付清单为观察记录；有据的必要交付缺失仍在七维 issues 中报告。");
         }
-
-        if (StringUtils.isNotBlank(ledgerPrompt)) {
-            sb.append("\n\n【当前账本】\n").append(ledgerPrompt);
-        }
-        appendAuthorFacts(sb, authorFacts);
+        appendEvidenceExcerpts(sb, ledgerPrompt, evidence);
         if (StringUtils.isNotBlank(foreshadowing)) {
             sb.append("\n\n【待回收伏笔】\n").append(foreshadowing);
         }
@@ -478,8 +490,8 @@ public class ChapterAuditService {
                 .append(deliveryRequest == null ? LEGACY_AUDIT_FORMAT : CONVERTER.getFormat());
         if (deliveryRequest != null) {
             sb.append("\n只返回一个完整 JSON 对象，issues 与 deliveryChecks 必须分别显式提供数组，不能省略或用 null。")
-                    .append("issues=[] 只表示七维没有问题，不能代替固定清单的 PASS；交付问题仅放 deliveryChecks，")
-                    .append("不要混入七维 issues，也不受旧七维证据降级或 BLOCKING 数量锚点限制。")
+                    .append("issues=[] 只表示七维没有问题，不能代替固定清单的 PASS；")
+                    .append("清单结论不受七维证据降级或 BLOCKING 数量锚点限制。")
                     .append("deliveryReview、auditUnavailable、核验状态及版本 hash 由本地决定，不要输出或自报。")
                     .append("禁止重复键、尾随说明或截断 JSON。");
         }
@@ -492,7 +504,7 @@ public class ChapterAuditService {
      */
     private String criteriaVariantA(boolean deliveryEnabled) {
         StringBuilder sb = new StringBuilder();
-        sb.append("\n\nseverity 判定标准（必须严格遵守，宁可漏报不可错报）：");
+        sb.append("\n\nseverity 判定标准（事实硬伤有据必报，主观程度问题一律归 MINOR）：");
         appendSeverityStandards(sb, deliveryEnabled);
         sb.append("\n\n输出要求：");
         appendOutputRequirements(sb, false);
@@ -504,7 +516,7 @@ public class ChapterAuditService {
      * 在 A 的 severity 标准之上，把七维度从"抽象名词"升级为编号判据目录 + 三态锚样例——
      * 把模型从"自由裁量"变成"对号入座"：MINOR 必须标注触发的判据编号，颗粒度才可对齐、
      * 噪声（AuditEvalHarnessTest 的 flip rate）才可按编号归因。样例全部一句话、borderline 钉死 MINOR。
-     * 判据语义与 severity 白名单严格对齐：BLOCKING 仍仅限四类硬伤，目录不新增 BLOCKING 通道。
+     * 判据语义与 severity 白名单严格对齐：BLOCKING 仍仅限五类硬伤，目录不新增 BLOCKING 通道。
      */
     private String criteriaVariantB(boolean deliveryEnabled) {
         StringBuilder sb = new StringBuilder();
@@ -535,15 +547,13 @@ public class ChapterAuditService {
                 .append("不合格=连续多章以死战开篇且没有任何消化，也与计划功能不符 → MINOR(P1)");
         sb.append("\ncontinuity（叙事连贯）")
                 .append("\n- N1 场景跳变：时间/地点切换无过渡句，相邻段落无法建立时空连续性")
-                .append(deliveryEnabled
-                        ? "\n- N2 衔接偏快：必要过程已兑现但表达简短属于程度问题；计划承诺的必要过程缺失由 deliveryChecks 独立核验"
-                        : "\n- N2 动作断裂：上一拍\"拔剑\"下一拍\"收剑入鞘\"，中间的交锋过程缺失")
+                .append("\n- N2 衔接偏快：必要过程已兑现但表达简短属于程度问题；确有矛盾的事实断档须核对正文与既成事实")
                 .append("\n- N3 指代悬空：代词/称谓的所指需要读者回翻两段以上才能确定")
                 .append("\n  样例：通过=\"翌日清晨，他推开宗门大门\"衔接新场景；")
                 .append("边界=场景切换只有半句过渡、需读者猜测时序 → MINOR(N1)；")
                 .append(deliveryEnabled
-                        ? "样例=交锋有可理解的必要过程、仅衔接偏快 → MINOR(N2)；仅报胜负而计划要求的决定性过程缺席 → deliveryChecks ISSUE，不降为 MINOR"
-                        : "不合格=上段\"拔剑\"下段已\"还剑入鞘\"、交锋整段缺失 → MINOR(N2)（强）");
+                        ? "仅报胜负而计划要求的决定性过程缺席 → 独立交付核验。"
+                        : "只在计划列到的过程未出现，不当成既定事实断档。 ");
         sb.append("\nforeshadow（伏笔健康）")
                 .append("\n- F1 变相泄底：未直接命中【本章禁泄清单】关键词，但线索组合足以让读者推出谜底")
                 .append("（关键词直泄由机械层拦截为 BLOCKING，此处只判变相泄露）")
@@ -555,7 +565,7 @@ public class ChapterAuditService {
                         : "边界=回收过程压缩到一句带过但因果可循 → MINOR(F2)；")
                 .append("不合格=第N章伏笔在本章对话中被一句闲谈无意揭穿 → MINOR(F1)（强）");
         sb.append("\nhook（钩子质量）")
-                .append("\n- K1 结尾冲突/未触及：正文结尾与计划结尾悬念明显冲突或完全未触及 → BLOCKING")
+                .append("\n- K1 结尾冲突/未触及：只有明确要交付的章末变化缺席或被写成相反结果，才构成缺口；呈现方式不同不算")
                 .append("\n- K2 总结式收尾：结尾只重复已知结论或空泛拔高，且与计划落点无关；")
                 .append("计划本就要求闭合、感悟或余韵时不因此记问题")
                 .append("\n- K3 钩子弱化：计划要求未决点，但正文没有把它交付清楚；落在心理活动本身不算弱化")
@@ -573,50 +583,40 @@ public class ChapterAuditService {
                 .append("边界=1-2 句情绪命名但有处境支撑 → 不记 A2；")
                 .append("不合格=连续 5 句\"他感到恐惧，恐惧中带着愤怒，愤怒之下是委屈\" → MINOR(A3)；")
                 .append("与当前场景无关的机制说明书腔 → MINOR(A4)（强）");
-        sb.append("\n扫描纪律：逐维度对照编号检查后再输出；同一现象命中多条编号时取最具体的一条；宁漏勿滥。");
-        sb.append("\n\nseverity 判定标准（必须严格遵守，宁可漏报不可错报）：");
+        sb.append("\n扫描纪律：逐维度对照编号检查后再输出；同一现象命中多条编号时取最具体的一条；客观硬伤有几条报几条，程度性瑕疵一律归 MINOR 不触发修订。");
+        sb.append("\n\nseverity 判定标准（事实硬伤有据必报，主观程度问题一律归 MINOR）：");
         appendSeverityStandards(sb, deliveryEnabled);
         sb.append("\n\n输出要求：");
         appendOutputRequirements(sb, true);
         return sb.toString();
     }
 
-    /** severity 标准（A/B 共享）：BLOCKING 四类白名单 + MINOR 界定 + 降级规则 + 数量锚点 */
+    /** severity 标准（A/B 共享）：BLOCKING 五类白名单 + 三档分流（硬伤必拦 / 程度问题归 MINOR / 待核实留痕） */
     private void appendSeverityStandards(StringBuilder sb, boolean deliveryEnabled) {
-        sb.append("\n- BLOCKING：仅限以下四类硬伤，且必须能在正文中指出确切位置——")
-                .append("\n  1) 事实矛盾（dimension 用 consistency、character 或 continuity）：正文与既定事实直接冲突。")
-                .append("\n     evidence 引用本章连续原句，factEvidence 引用已确认设定、当前账本或本章另一处明确陈述的连续原句。")
-                .append("两句必须描述同一事实的两个不相容版本；引用须逐字复制，不能用省略号拼接。")
-                .append("作者有据纠错优先于旧账本；出处彼此冲突、条件未知或只有推断时记 MINOR，描述以「待核实：」开头。")
-                .append("资料中的写法建议、计划中的未来事件、正文中人物的猜测或撒谎不能证明已发生事实。")
-                .append("\n     例：设定规定冷却十五分钟，正文明确五分钟后再次启动是冲突；")
-                .append("没交代间隔只记待核实；冷却时采取普通应对，无再次启动则不报。")
-                .append("\n     账本中标注了状态变化轨迹（第N章变化：旧 → 新）的，该变化必须在正文中有对应的过程描写，")
-                .append("凭空变化（伤势无端消失、位置无端转移、死者复活等）同样按事实矛盾处理；")
-                .append("\n     人物在场状态：同一连续场景（同一天/同一夜/同一地点）内，角色离场后又出场、")
-                .append("或出场位置与账本最后记录不符，而正文无归来/折返等过渡描写的，按事实矛盾处理——")
-                .append("账本当前状态自洽不等于豁免，离场又出场必须有过场交代；")
-                .append(deliveryEnabled
-                        ? "\n  2) 关键交付缺失：计划承诺的事件或必要过程未兑现；在 deliveryChecks 独立报告，不重复填入七维 issues；"
-                        : "\n  2) 关键事件缺失（pacing）：本章计划列出的关键事件在正文中完全未出现；")
-                .append("\n  3) endingHook 未呼应（hook）：正文结尾与计划安排的事件、反应或新认识明显冲突或完全未触及；")
-                .append("结尾该有的变化已经写进场景时，不要求人物或旁白再总结一次意义；")
-                .append("\n  4) 视角或知情越界：叙事越出设定视角用 aesthetic；明确提前揭晓用 foreshadow，并提供正文和计划引文。")
-                .append("\n- MINOR：一切程度性问题——铺垫不足、钩子力度偏弱、衔接略跳、节奏偏快、表述不够精准、")
-                .append("临场冲击被削弱、细节交代不充分、文风与疲劳词等。只记录，不触发修订。")
-                .append(deliveryEnabled
-                        ? "\n- 降级边界：必要过程与结果已兑现但表达简短/衔接偏快 = MINOR；只宣布结果、计划承诺的必要过程未兑现属于交付缺失，不能按展开不足降级。"
-                        : "\n- 降级规则：关键事件出现了但展开不足/衔接偏快 = MINOR，不算缺失；")
-                .append("钩子有呼应但力度或明确度不足 = MINOR，不算未呼应；")
-                .append("\"-虽不算硬矛盾，但……\"式的观察一律 = MINOR。")
-                .append("\n- 数量锚点：BLOCKING 通常为 0~1 条；判不准时一律降为 MINOR。")
-                .append("\n- 年龄/能力越界归入第 1 类\"事实矛盾\"（不是新的第五类）：当【时序锚】或作者设定明确了")
-                .append("年龄、伤势、训练与特殊能力边界，而正文让它表现出本书未建立的媒介、能力或知识时，")
-                .append("才是与既成事实直接冲突，记 BLOCKING；本书明确允许的认知超前、特殊能力与表达媒介必须保留。");
+        sb.append("\n- BLOCKING（触发局部修订）：仅限以下五类客观硬伤——")
+                .append("\n  1) 事实矛盾（dimension 用 consistency、character 或 continuity）：正文与确立的设定、时序、实际前情、账本或正文另一处直接冲突。")
+                .append("evidence 和 factEvidence 各引用一处连续原句，不能拼接；作者有据纠错优先于旧账本。")
+                .append("出处彼此冲突或证据未齐时记 MINOR，描述以「待核实：」开头。")
+                .append("写作建议、大纲、人物决策设计、未来计划和人物的猜测或撒谎不能证明已发生的事实。")
+                .append("例：设定规定冷却十五分钟，正文明确五分钟后再次启动才是冲突；间隔未交代只记待核实。")
+                .append("\n  2) 既成状态的过程断档（continuity）：例如伤势无端消失、人物已离场却无依据又出现在同一连续场景。")
+                .append("evidence 引用实际跳过处的正文原句（允许省略号连接有序的连续原句），factEvidence 引用确立的状态或时点。")
+                .append("常规剪接或时序已自洽的简写不是断档；计划与普通伏笔清单不证明应有的事实变化。")
+                .append("\n  3) 明确提前揭晓（foreshadow）：须有正文定论与本章明确的揭晓上限或登记的禁泄限制；分别填 evidence、planEvidence。")
+                .append("\n  4) 严重视角越界（aesthetic）：严格限知/第一人称下整段钻入非视角人物内心或暴露其秘密，引用正文。")
+                .append("\n  5) 必要交付缺失：计划明确要求的关键事件、决定性过程或章末变化完全未写，或写成相反结果。")
+                .append("用 pacing 报关键事件/过程，用 hook 报章末落点；planEvidence 逐字引用具体义务，")
+                .append("evidence 引用呈现相反结果或缺口附近的正文原句；不能引用不存在的文字。")
+                .append("已用简写、讲述、静场、心理或等效描写交付的，不为凑篇幅或更换结尾形式而修订。")
+                .append("\n- MINOR：程度性与文风问题——铺垫略短、钩子力度偏弱、衔接偏快但过程已交付、顺手成功、")
+                .append("带外部观察锚点的轻度神态揣测、表述不够精准、AI 解释腔与疲劳词等。只记录，不为这些问题强行升格。")
+                .append("\n- 节奏或结尾与计划不同本身不构成 BLOCKING。")
+                .append("结尾该有的变化已经写进场景时，不要求人物或旁白再总结一次意义。")
+                .append("\n- 判定纪律：只报告真实存在的问题；客观硬伤有几条如实报几条（不人为限制上限，也不把程度问题凑数成 BLOCKING）。")
+                .append("\n- 年龄/能力越界归入第 1 类：只有已确立的年龄、伤势、训练或能力边界与正文直接冲突，才记 BLOCKING；")
+                .append("本书明确允许的认知超前、特殊能力与表达媒介必须保留。 ");
         if (deliveryEnabled) {
-            sb.append("\n- 上述宁漏勿滥、MINOR 降级和目录样例仅约束七维 issues，不能覆盖固定交付清单的严格判据。")
-                    .append("每项按计划实际义务判断，不强制对白、动作展示或扩写；允许讲述、静场和计划许可的具体概述。")
-                    .append("交付证据不足用 UNKNOWN，不能因 issues=[] 或 BLOCKING 数量锚点省略/改成 PASS。");
+            sb.append("\n固定清单逐项核验实际义务，不因七维结论省略。交付证据不足用 UNKNOWN，不能因 issues=[] 改成 PASS。 ");
         }
     }
 
@@ -638,45 +638,43 @@ public class ChapterAuditService {
     }
 
     void verifyEvidence(AuditResultEntity result, String content, int globalNo) {
-        verifyEvidence(result, content, null, null, null, globalNo);
+        verifyEvidence(result, content, AuditEvidence.legacy(null, null), null, globalNo, null);
     }
 
-    private void verifyEvidence(AuditResultEntity result, String content, String ledgerPrompt, String authorFacts,
-                                ChapterPlanItemEntity item, int globalNo) {
-        if (result == null || result.getIssues() == null || StringUtils.isBlank(content)) {
-            return;
-        }
+    private void verifyEvidence(AuditResultEntity result, String content, AuditEvidence evidence,
+                                ChapterPlanItemEntity item, int globalNo, DeliveryReview deliveryReview) {
+        if (result == null || result.getIssues() == null) return;
         String normalizedContent = EvidenceMatch.normalize(content);
-        String normalizedLedger = EvidenceMatch.normalize(ledgerPrompt);
-        String normalizedAuthorFacts = EvidenceMatch.normalize(authorFacts);
-        result.setIssues(result.getIssues().stream().filter(issue -> issue != null)
+        List<String> facts = evidence.factSources().map(EvidenceMatch::normalize).toList();
+        result.setIssues(result.getIssues().stream().filter(Objects::nonNull)
                 .filter(issue -> !isExplanationIssue(issue) || acceptExplanation(issue, normalizedContent))
+                .filter(issue -> !duplicatesEnforcedDelivery(issue, deliveryReview))
                 .toList());
         for (ChapterIssueEntity issue : result.getIssues()) {
-            if (issue == null || !"BLOCKING".equalsIgnoreCase(issue.getSeverity())) {
+            if (!"BLOCKING".equalsIgnoreCase(issue.getSeverity())) continue;
+            if (isDeliveryDimension(issue)) {
+                if (!hasDeliveryGapEvidence(issue, normalizedContent, item)) {
+                    markPending(issue, "节奏或结尾待核对", "只修正有据的交付缺口；已兑现内容不要求改写法或补篇幅。");
+                }
                 continue;
             }
-            if (issue.getPlanEvidence() != null) {
+            if (issue.getPlanEvidence() != null || "foreshadow".equalsIgnoreCase(issue.getDimension())) {
                 if (!"foreshadow".equalsIgnoreCase(issue.getDimension())
-                        || !hasKnowledgeProgressEvidence(issue, normalizedContent, item)) {
-                    issue.setSeverity("MINOR");
-                    issue.setDescription(ChapterIssueEntity.PENDING_FACT_PREFIX
-                            + StringUtils.defaultIfBlank(issue.getDescription(), "涉嫌提前揭晓"));
-                    issue.setSuggestion("核对正文原句和本章明确的揭晓上限。");
+                        || !hasKnowledgeProgressEvidence(issue, normalizedContent, item, evidence)) {
+                    markPending(issue, "涉嫌提前揭晓", "核对正文原句和本章明确的揭晓上限。");
                 }
                 continue;
             }
             if (isFactIssue(issue)) {
-                String description = StringUtils.defaultIfBlank(issue.getDescription(), "涉嫌与既定事实冲突").stripLeading();
-                boolean pending = description.startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX);
-                if (pending || !hasFactEvidence(issue, normalizedContent, normalizedLedger, normalizedAuthorFacts, "")) {
-                    issue.setSeverity("MINOR");
-                    if (!pending) {
-                        issue.setDescription(ChapterIssueEntity.PENDING_FACT_PREFIX + description);
-                    }
-                    issue.setSuggestion("先核对正文和既定事实的原句，再决定是否修改。");
-                    log.info("第 {} 章事实矛盾证据不足，转待核实（{}）", globalNo, issue.getDimension());
+                boolean pending = StringUtils.defaultString(issue.getDescription()).stripLeading()
+                        .startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX);
+                if (!pending && !evidence.supersedes(issue.getFactEvidence())
+                        && (hasFactEvidence(issue, normalizedContent, facts)
+                        || hasOmissionEvidence(issue, normalizedContent, facts))) {
+                    continue;
                 }
+                markPending(issue, "涉嫌与既定事实冲突", "先核对正文和既定事实的原句，再决定是否修改。");
+                log.info("第 {} 章事实矛盾证据不足，转待核实（{}）", globalNo, issue.getDimension());
                 continue;
             }
             if (EvidenceMatch.segmentsContained(issue.getEvidence(), normalizedContent)) continue;
@@ -684,6 +682,42 @@ public class ChapterAuditService {
             log.info("第 {} 章 BLOCKING 证据校验未通过，已降级 MINOR（{}）：{}",
                     globalNo, issue.getDimension(), StringUtils.abbreviate(issue.getEvidence(), 200));
         }
+    }
+
+    private static boolean isDeliveryDimension(ChapterIssueEntity issue) {
+        return "pacing".equalsIgnoreCase(issue.getDimension()) || "hook".equalsIgnoreCase(issue.getDimension());
+    }
+
+    private static boolean duplicatesEnforcedDelivery(ChapterIssueEntity issue, DeliveryReview review) {
+        if (review == null || !review.enforced() || review.unknown() || !isDeliveryDimension(issue)
+                || !"BLOCKING".equalsIgnoreCase(issue.getSeverity())) return false;
+        String quote = EvidenceMatch.normalize(issue.getPlanEvidence());
+        // 独立章末落点不是现有清单的验收对象。仅去掉同一引文、已有有效核验结论的事件问题。
+        return "pacing".equalsIgnoreCase(issue.getDimension()) && hasSubstantiveText(quote)
+                && review.checks().stream().anyMatch(check -> check.verdict() != CausalVerdict.Status.UNKNOWN
+                        && quote.equals(EvidenceMatch.normalize(check.planEvidence())));
+    }
+
+    private static boolean hasDeliveryGapEvidence(ChapterIssueEntity issue, String content, ChapterPlanItemEntity item) {
+        if (item == null || StringUtils.isNotBlank(issue.getFactEvidence())
+                || StringUtils.isBlank(issue.getDescription())
+                || issue.getDescription().stripLeading().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX)) return false;
+        String plan = EvidenceMatch.normalize(issue.getPlanEvidence());
+        String body = EvidenceMatch.normalize(issue.getEvidence());
+        if (!hasSubstantiveText(plan) || plan.equals(body) || !hasOrderedBodyExcerpts(body, content)) return false;
+        if ("hook".equalsIgnoreCase(issue.getDimension())) {
+            return continuousQuote(plan, EvidenceMatch.normalize(item.getEndingHook()));
+        }
+        return DeliveryReviewPolicy.citesObligation(item, plan);
+    }
+
+    private static void markPending(ChapterIssueEntity issue, String fallback, String suggestion) {
+        issue.setSeverity("MINOR");
+        String description = StringUtils.defaultIfBlank(issue.getDescription(), fallback).stripLeading();
+        if (!description.startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX)) {
+            issue.setDescription(ChapterIssueEntity.PENDING_FACT_PREFIX + description);
+        }
+        issue.setSuggestion(suggestion);
     }
 
     private static boolean isExplanationIssue(ChapterIssueEntity issue) {
@@ -726,33 +760,103 @@ public class ChapterAuditService {
                 || "character".equalsIgnoreCase(issue.getDimension()) || "continuity".equalsIgnoreCase(issue.getDimension());
     }
 
-    private static boolean hasFactEvidence(ChapterIssueEntity issue, String content, String ledger,
-                                           String authorFacts, String original) {
+    private static boolean hasFactEvidence(ChapterIssueEntity issue, String content, List<String> facts) {
         String bodyQuote = EvidenceMatch.normalize(issue.getEvidence());
         String sourceQuote = EvidenceMatch.normalize(issue.getFactEvidence());
         if (!continuousQuote(bodyQuote, content) || bodyQuote.equals(sourceQuote)) return false;
-        if (continuousQuote(sourceQuote, authorFacts) || continuousQuote(sourceQuote, ledger)
-                || continuousQuote(sourceQuote, original)) return true;
+        if (quotesFact(sourceQuote, facts)) return true;
         if (!continuousQuote(sourceQuote, content)) return false;
         return content.indexOf(bodyQuote) + bodyQuote.length() <= content.lastIndexOf(sourceQuote)
                 || content.indexOf(sourceQuote) + sourceQuote.length() <= content.lastIndexOf(bodyQuote);
     }
 
-    private static boolean continuousQuote(String quote, String source) {
-        return !quote.isEmpty() && source.contains(quote) && quote.codePoints().anyMatch(Character::isLetterOrDigit);
+    /** 缺失过程没有可引用的缺失句：允许用实际断点的有序原句定位，但仍须逐字引用既成事实。 */
+    private static boolean hasOmissionEvidence(ChapterIssueEntity issue, String content, List<String> facts) {
+        String sourceQuote = EvidenceMatch.normalize(issue.getFactEvidence());
+        String bodyQuote = EvidenceMatch.normalize(issue.getEvidence());
+        return isOmissionIssue(issue) && !bodyQuote.equals(sourceQuote) && quotesFact(sourceQuote, facts)
+                && hasOrderedBodyExcerpts(bodyQuote, content);
     }
 
+    private static boolean isOmissionIssue(ChapterIssueEntity issue) {
+        String desc = StringUtils.defaultString(issue.getDescription());
+        return desc.contains("缺失") || desc.contains("缺少过程") || desc.contains("未出现")
+                || desc.contains("未交代") || desc.contains("跳过") || desc.contains("跳月") || desc.contains("过渡");
+    }
+
+    private static boolean hasOrderedBodyExcerpts(String quote, String content) {
+        if (continuousQuote(quote, content)) return true;
+        String[] excerpts = quote.split("…+|\\.{3,}", -1);
+        if (excerpts.length < 2) return false;
+        int from = 0;
+        for (String excerpt : excerpts) {
+            if (excerpt.codePoints().noneMatch(Character::isLetterOrDigit)) return false;
+            int position = content.indexOf(excerpt, from);
+            if (position < 0) return false;
+            from = position + excerpt.length();
+        }
+        return true;
+    }
+
+    private static boolean quotesFact(String quote, List<String> facts) {
+        return hasSubstantiveText(quote) && facts.stream().anyMatch(source -> source.contains(quote));
+    }
+
+    private static boolean continuousQuote(String quote, String source) {
+        return hasSubstantiveText(quote) && source.contains(quote);
+    }
+
+    private static boolean hasSubstantiveText(String quote) {
+        return quote.codePoints().anyMatch(Character::isLetterOrDigit);
+    }
+
+    // 机械层只确认引文出处及明确的限制措辞；人物、事项及是否越界仍由语义审校判断。
+    private static final String REVEAL_ACTION =
+            "(?:揭[晓示开露穿]|泄[露底]|确认|查明|坐实|知道|知晓|知情|得知|认出|识破|点破|说破|明说|说出|明言|亮明)";
+    private static final String LATER_CHAPTER = "(?:下(?:一)?章|后续章节?|本章之后|第[0-9一二三四五六七八九十百]+章)";
+    private static final Pattern AFFIRMATIVE_REVEAL = Pattern.compile(
+            "并不是不|并非不|不是不|不得不|不能不|不可不|未尝不");
+    private static final Pattern REVEAL_LIMIT = Pattern.compile(
+            "(?:只(?:能|可|许|允许|到|停留在)?|仅(?:能|可|限于)?|最多|至多|仍(?:然)?|暂(?:时)?只?|保持|停留在|止于)"
+                    + "(?:是|在|在于)?(?:察觉|怀疑|猜测|推测|起疑|待查|未知|疑点|不确定)"
+                    + "|(?:(?:不得|不能|不可|不准|不许|不允许|不应|禁止|严禁|不要|暂不|尚未|仍未|未能|没有|来不及|并未|避免)"
+                    + "(?!阻止|拦住|妨碍|阻拦|避免|禁止)[^。；！？、，,;.!?]{0,12}|不(?:作|予|再)?|未|尚不)" + REVEAL_ACTION
+                    + "|(?:(?:留到|留待|留至|延至|推迟到|等到)" + LATER_CHAPTER + "(?:才|再|方可)?|"
+                    + LATER_CHAPTER + "(?:才|再|方可))[^。；！？、，,;.!?]{0,8}" + REVEAL_ACTION);
+
     private static boolean hasKnowledgeProgressEvidence(ChapterIssueEntity issue, String content,
-                                                        ChapterPlanItemEntity item) {
+                                                        ChapterPlanItemEntity item, AuditEvidence evidence) {
         String body = EvidenceMatch.normalize(issue.getEvidence());
         String plan = EvidenceMatch.normalize(issue.getPlanEvidence());
-        if (item == null || StringUtils.isNotBlank(issue.getFactEvidence())
-                || body.equals(plan) || !continuousQuote(body, content)) {
-            return false;
+        if (StringUtils.isNotBlank(issue.getFactEvidence()) || body.equals(plan) || !continuousQuote(body, content)
+                || !hasSubstantiveText(plan)) return false;
+        if (hasSecrecyRestriction(plan, evidence)) return true;
+        if (item == null || !isRevealLimit(plan)) return false;
+        Stream<String> limits = Stream.of(item.getSuspenseBeat(), item.getGoal(), item.getEndingHook());
+        if (item.getKeyEvents() != null) limits = Stream.concat(limits, item.getKeyEvents().stream());
+        if (item.getScenes() != null) {
+            limits = Stream.concat(limits, item.getScenes().stream().filter(Objects::nonNull).map(scene -> scene.outcome()));
         }
-        return continuousQuote(plan, EvidenceMatch.normalize(item.getSuspenseBeat()))
-                || item.getScenes() != null && item.getScenes().stream().filter(Objects::nonNull)
-                        .anyMatch(scene -> continuousQuote(plan, EvidenceMatch.normalize(scene.outcome())));
+        String quote = plan.replaceFirst("[。；！？、，,;.!?]+$", "");
+        return hasSubstantiveText(quote) && limits.map(EvidenceMatch::normalize)
+                .filter(field -> continuousQuote(plan, field))
+                .flatMap(field -> Arrays.stream(field.split("[。；！？;.!?]+")))
+                .anyMatch(clause -> clause.contains(quote) && isRevealLimit(clause));
+    }
+
+    private static boolean isRevealLimit(String text) {
+        // 「不得不揭晓」是要求揭晓，不允许其中第二个“不”被识别为禁止。
+        return REVEAL_LIMIT.matcher(AFFIRMATIVE_REVEAL.matcher(text).replaceAll("须")).find();
+    }
+
+    private static boolean hasSecrecyRestriction(String quote, AuditEvidence evidence) {
+        List<String> terms = evidence.secrecyTerms().stream().map(EvidenceMatch::normalize).toList();
+        if (terms.contains(quote)) return true;
+        // 允许整行禁泄条目，但不允许引用表头、历史线索描述或解释性文字冒充限制。
+        return quote.contains("禁泄：") && terms.stream().anyMatch(quote::contains)
+                && StringUtils.defaultString(evidence.secrecyPrompt()).lines()
+                .filter(line -> line.contains("→ 禁泄："))
+                .anyMatch(line -> continuousQuote(quote, EvidenceMatch.normalize(line)));
     }
 
     private static void appendKnowledgeReview(StringBuilder sb, ChapterPlanItemEntity item) {
@@ -760,20 +864,34 @@ public class ChapterAuditService {
                 .append("\n【知情程度核对】逐条核对计划明确要求暂留在怀疑、待查或未知的线索。")
                 .append("只有同一人物、同一事项在正文中被当作已经坐实，且超过本章明确上限，")
                 .append("才以 foreshadow/BLOCKING 报告提前揭晓。evidence 引用正文定论原句，")
-                .append("planEvidence 逐字引用本章悬念进度或场景结果里的限制。")
+                .append("planEvidence 逐字引用本章悬念进度、关键事件或场景结果中明确限制揭晓的原句，或【本章禁泄清单】中登记的限制或谜底词。")
+                .append("不能引用上章的怀疑、普通待回收伏笔、当前计划中的叙事目标或写作提示来代替本章限制。")
                 .append("planEvidence 只用于这类问题，不作为已发生事实的 factEvidence。")
                 .append("也检查内心叙述的确定程度：‘特征相似，得再查’是推测；")
                 .append("只有相似特征却无保留地断言‘两件东西出自同一个人’，并把共同来源作为已知前提，是确认。")
                 .append("同章稍后才出现的证据也不能授权较早的定论。发现越界时指出哪一句提前、谁最早能从哪一场获知；")
                 .append("同时核对作者是否允许读者先知，读者知情不能算作人物知情。")
-                .append("限知视角若直接写到旁人的内心，逐字引用越界句并说明当前视角能看到的依据。")
-                .append("单纯的视角跳入按 MINOR 记录；影响揭晓程度时仍按本章揭晓上限核对。")
+                .append("限知视角若直接写到旁人的内心，逐字引用越界句并说明当前视角能看到的依据：")
+                .append("严格限知/第一人称下整段直接描写配角内心独白或暴露非视角人物隐藏秘密的，按 aesthetic/BLOCKING 报告；")
+                .append("带有外部观察锚点的揣测或偶发半句轻微滑坡按 MINOR 记录；影响揭晓程度时仍按本章揭晓上限核对。")
                 .append("推测、误信、谎言和计划允许且有新依据的确认不报；摘要、待核记录与未来计划不能当成获知依据。");
     }
 
-    private static void appendAuthorFacts(StringBuilder sb, String authorFacts) {
-        if (StringUtils.isNotBlank(authorFacts)) {
-            sb.append("\n\n【已确认设定与作者纠错】\n").append(authorFacts);
+    private static void appendEvidenceExcerpts(StringBuilder sb, String ledgerPrompt, AuditEvidence evidence) {
+        if (StringUtils.isNotBlank(ledgerPrompt)) {
+            sb.append("\n\n【当前账本】\n").append(StringUtils.abbreviate(ledgerPrompt, 6000));
+        }
+        if (!evidence.authorFacts().isEmpty()) {
+            sb.append("\n\n【已确认设定与作者纠错】\n").append(evidence.authorExcerpt());
+        }
+        if (StringUtils.isNotBlank(evidence.timeAnchor())) {
+            sb.append("\n\n").append(evidence.timeAnchor());
+        }
+        if (StringUtils.isNotBlank(evidence.backstoryExcerpt())) {
+            sb.append("\n\n").append(evidence.backstoryExcerpt());
+        }
+        if (StringUtils.isNotBlank(evidence.secrecyPrompt())) {
+            sb.append("\n\n").append(evidence.secrecyPrompt());
         }
     }
 
@@ -890,34 +1008,36 @@ public class ChapterAuditService {
                                        List<ChapterIssueEntity> blocking, String ledgerPrompt, StyleStatEntity styleStat,
                                        int globalNo, RewriteContext writerContext, List<String> reviewCandidates,
                                        DeliveryReviewPolicy.Request request) {
+        return verifyFixes(storyVO, item, revisedContent, blocking, ledgerPrompt, styleStat, globalNo,
+                writerContext, reviewCandidates, request,
+                AuditEvidence.legacy(writerContext == null ? null : writerContext.authorFacts(), ledgerPrompt));
+    }
+
+    public FixVerification verifyFixes(StoryVO storyVO, ChapterPlanItemEntity item, String revisedContent,
+                                       List<ChapterIssueEntity> blocking, String ledgerPrompt, StyleStatEntity styleStat,
+                                       int globalNo, RewriteContext writerContext, List<String> reviewCandidates,
+                                       DeliveryReviewPolicy.Request request, AuditEvidence evidence) {
         List<String> candidates = reviewCandidates == null
                 ? List.of() : reviewCandidates.stream().filter(StringUtils::isNotBlank).toList();
-        // 无计划完整性候选时保持原调用形态（既有注入点与测试桩不受影响）。
-        if (candidates.isEmpty()) {
-            return request == null
-                    ? verifyFixesInternal(storyVO, item, revisedContent, blocking, ledgerPrompt, styleStat, globalNo,
-                            writerContext)
-                    : verifyFixesWithDelivery(storyVO, item, revisedContent, blocking, ledgerPrompt, globalNo,
-                            writerContext, request);
-        }
         List<ChapterIssueEntity> checks = new ArrayList<>(blocking == null ? List.of() : blocking);
         for (String event : candidates) {
             checks.add(ChapterIssueEntity.builder().dimension(PLAN_INTEGRITY_DIMENSION).severity("BLOCKING")
                     .description("修订后计划事件完整性：该事件被保留，或有事实依据地修正而不是被直接删除：" + event)
                     .evidence(event).build());
         }
-        var verificationContext = writerContext != null ? writerContext : new RewriteContext(null, null, null);
+        RewriteContext verificationContext = writerContext == null && !candidates.isEmpty()
+                ? new RewriteContext(null, null, null) : writerContext;
         return request == null
-                ? verifyFixesInternal(storyVO, item, revisedContent, checks, ledgerPrompt, styleStat, globalNo,
-                        verificationContext)
+                ? verifyFixesInternal(storyVO, item, revisedContent, checks, ledgerPrompt, globalNo,
+                        verificationContext, evidence)
                 : verifyFixesWithDelivery(storyVO, item, revisedContent, checks, ledgerPrompt, globalNo,
-                        verificationContext, request);
+                        verificationContext, request, evidence);
     }
 
     private FixVerification verifyFixesWithDelivery(StoryVO storyVO, ChapterPlanItemEntity item, String revisedContent,
-                                                    List<ChapterIssueEntity> blocking, String ledgerPrompt, int globalNo,
-                                                    RewriteContext writerContext, DeliveryReviewPolicy.Request request) {
-        List<ChapterIssueEntity> checks = new ArrayList<>(blocking == null ? List.of() : blocking);
+                                                    List<ChapterIssueEntity> checks, String ledgerPrompt, int globalNo,
+                                                    RewriteContext writerContext, DeliveryReviewPolicy.Request request,
+                                                    AuditEvidence evidence) {
         checkCancellation(request, writerContext);
         if (!requestMatches(request, item, revisedContent, globalNo)) {
             return new FixVerification(checks, true, DeliveryReviewPolicy.unavailable(request,
@@ -932,7 +1052,7 @@ public class ChapterAuditService {
             try {
                 raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
                         .userPrompt(withRetryDiagnostic(buildFixVerifyPrompt(checks, revisedContent, ledgerPrompt,
-                                item, writerContext, request), diagnostic))
+                                item, writerContext, request, evidence), diagnostic))
                         .label("audit-verify-第" + globalNo + "章")
                         .scene(ModelScene.CHAPTER_AUDIT)
                         .build());
@@ -953,7 +1073,7 @@ public class ChapterAuditService {
                 unfixed = resolveUnfixed(checks, output.getVerdicts(), revisedContent, globalNo);
                 if (writerContext != null) {
                     introducedFactConflict = addIntroducedConflicts(unfixed, output.getIntroducedConflicts(),
-                            revisedContent, ledgerPrompt, writerContext, item, globalNo);
+                            revisedContent, writerContext, item, evidence, globalNo);
                     explanationIssues = checkedExplanationIssues(output, revisedContent);
                 }
                 review = DeliveryReviewPolicy.consume(request, output.getDeliveryChecks());
@@ -1014,9 +1134,9 @@ public class ChapterAuditService {
     }
 
     private FixVerification verifyFixesInternal(StoryVO storyVO, ChapterPlanItemEntity item, String revisedContent,
-                                       List<ChapterIssueEntity> blocking, String ledgerPrompt, StyleStatEntity styleStat,
-                                       int globalNo, cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext writerContext) {
-        if (blocking == null || blocking.isEmpty()) {
+                                                List<ChapterIssueEntity> checks, String ledgerPrompt, int globalNo,
+                                                RewriteContext writerContext, AuditEvidence evidence) {
+        if (checks.isEmpty() && writerContext == null) {
             return FixVerification.verified(List.of());
         }
         for (int attempt = 1; attempt <= 2; attempt++) {
@@ -1024,14 +1144,14 @@ public class ChapterAuditService {
             try {
                 // 温度/模型由 scene-models 的 audit 场景配置驱动（与首审同一模型族）
                 String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
-                        .userPrompt(buildFixVerifyPrompt(blocking, revisedContent, ledgerPrompt, item, writerContext))
+                        .userPrompt(buildFixVerifyPrompt(checks, revisedContent, ledgerPrompt, item, writerContext, null, evidence))
                         .label("audit-verify-第" + globalNo + "章")
                         .scene(ModelScene.CHAPTER_AUDIT)
                         .build());
                 FixCheckOutput output = JsonParseFallback.parse(raw, FIX_CONVERTER::convert);
                 checkCancellation(null, writerContext);
                 if (output != null && output.getVerdicts() != null) {
-                    List<ChapterIssueEntity> unfixed = resolveUnfixed(blocking, output.getVerdicts(), revisedContent, globalNo);
+                    List<ChapterIssueEntity> unfixed = resolveUnfixed(checks, output.getVerdicts(), revisedContent, globalNo);
                     boolean introducedFactConflict = false;
                     if (writerContext != null) {
                         if (!Boolean.TRUE.equals(output.getContinuityChecked()) || output.getIntroducedConflicts() == null) {
@@ -1039,10 +1159,10 @@ public class ChapterAuditService {
                             continue;
                         }
                         introducedFactConflict = addIntroducedConflicts(unfixed, output.getIntroducedConflicts(),
-                                 revisedContent, ledgerPrompt, writerContext, item, globalNo);
+                                 revisedContent, writerContext, item, evidence, globalNo);
                     }
                     log.info("修订验证完成，chapterNo: {}, 待验证 {} 条，未修复 {} 条",
-                            globalNo, blocking.size(), unfixed.size());
+                            globalNo, checks.size(), unfixed.size());
                     return new FixVerification(unfixed, false, null, introducedFactConflict,
                             writerContext == null ? List.of() : checkedExplanationIssues(output, revisedContent));
                 }
@@ -1058,26 +1178,31 @@ public class ChapterAuditService {
         // 可 grep AUDIT_VERIFY_DEGRADED 定位本批哪些章是"未验证"而非"未修复"
         log.warn("AUDIT_VERIFY_DEGRADED 修订验证彻底失败，chapterNo: {}，"
                 + "按保守处理带回 {} 条 BLOCKING（标记为【未验证】，不得记入质量债）",
-                globalNo, blocking.size());
-        return new FixVerification(new ArrayList<>(blocking), true);
+                globalNo, checks.size());
+        return new FixVerification(new ArrayList<>(checks), true);
     }
 
     private boolean addIntroducedConflicts(List<ChapterIssueEntity> unfixed, List<ChapterIssueEntity> conflicts,
-                                          String revisedContent, String ledgerPrompt,
-                                          RewriteContext writerContext, ChapterPlanItemEntity item, int globalNo) {
+                                           String revisedContent, RewriteContext writerContext, ChapterPlanItemEntity item,
+                                           AuditEvidence evidence, int globalNo) {
         String content = EvidenceMatch.normalize(revisedContent);
-        String ledger = EvidenceMatch.normalize(ledgerPrompt);
-        String authorFacts = EvidenceMatch.normalize(writerContext.authorFacts());
-        String original = writerContext.original() == null ? "" : EvidenceMatch.normalize(writerContext.original().content());
+        List<String> facts = Stream.concat(evidence.factSources(), writerContext.original() == null
+                        ? Stream.empty() : Stream.of(writerContext.original().content()))
+                .map(EvidenceMatch::normalize).toList();
         int before = unfixed.size();
         for (ChapterIssueEntity conflict : conflicts) {
-            if (conflict == null || StringUtils.isBlank(conflict.getDescription())
-                    || !continuousQuote(EvidenceMatch.normalize(conflict.getEvidence()), content)) {
-                throw new IllegalArgumentException("introducedConflicts 缺少描述或连续原文证据未命中修订稿");
+            if (conflict == null || StringUtils.isBlank(conflict.getDescription())) {
+                throw new IllegalArgumentException("introducedConflicts 缺少描述或正文证据");
             }
+            String quote = EvidenceMatch.normalize(conflict.getEvidence());
             boolean knowledgeProgress = conflict.getPlanEvidence() != null;
-            boolean supported = knowledgeProgress ? hasKnowledgeProgressEvidence(conflict, content, item)
-                    : hasFactEvidence(conflict, content, ledger, authorFacts, original);
+            if (!continuousQuote(quote, content)
+                    && (knowledgeProgress || !isOmissionIssue(conflict) || !hasOrderedBodyExcerpts(quote, content))) {
+                throw new IllegalArgumentException("introducedConflicts 原文证据未命中修订稿");
+            }
+            boolean supported = knowledgeProgress ? hasKnowledgeProgressEvidence(conflict, content, item, evidence)
+                    : !evidence.supersedes(conflict.getFactEvidence())
+                            && (hasFactEvidence(conflict, content, facts) || hasOmissionEvidence(conflict, content, facts));
             if (!supported) {
                 log.info("第 {} 章修订新增冲突待核实，未命中既定事实的连续原句", globalNo);
                 continue;
@@ -1114,6 +1239,18 @@ public class ChapterAuditService {
                 if (!EvidenceMatch.segmentsContained(verdict.evidence(), normalizedContent)) {
                     log.info("第 {} 章复核 UNFIXED 证据未命中修订稿（按仍未修复处理，留痕）：{}",
                             globalNo, StringUtils.abbreviate(verdict.evidence(), 100));
+                } else {
+                    unfixed.add(ChapterIssueEntity.builder()
+                            .dimension(issue.getDimension())
+                            .severity(issue.getSeverity())
+                            .evidence(verdict.evidence())
+                            .factEvidence(issue.getFactEvidence())
+                            .planEvidence(issue.getPlanEvidence())
+                            .contextEvidence(issue.getContextEvidence())
+                            .description(issue.getDescription())
+                            .suggestion(issue.getSuggestion())
+                            .build());
+                    continue;
                 }
             }
             unfixed.add(issue);
@@ -1123,16 +1260,15 @@ public class ChapterAuditService {
 
     private String buildFixVerifyPrompt(List<ChapterIssueEntity> blocking, String revisedContent,
                                         String ledgerPrompt, ChapterPlanItemEntity item,
-                                        cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext writerContext) {
-        return buildFixVerifyPrompt(blocking, revisedContent, ledgerPrompt, item, writerContext, null);
-    }
-
-    private String buildFixVerifyPrompt(List<ChapterIssueEntity> blocking, String revisedContent,
-                                        String ledgerPrompt, ChapterPlanItemEntity item,
-                                        RewriteContext writerContext, DeliveryReviewPolicy.Request request) {
+                                        RewriteContext writerContext, DeliveryReviewPolicy.Request request,
+                                        AuditEvidence evidence) {
         StringBuilder sb = new StringBuilder();
-        sb.append("你是审校复核员。修订稿声称已修复以下 ").append(blocking.size())
-                .append(" 条 BLOCKING 问题。逐条核对修订稿，判定每条是否已修复。");
+        if (blocking.isEmpty()) {
+            sb.append("你是审校复核员。本轮没有旧 BLOCKING 条目，输出 verdicts=[]，仍须完成下方连续性或交付核验。");
+        } else {
+            sb.append("你是审校复核员。修订稿声称已修复以下 ").append(blocking.size())
+                    .append(" 条 BLOCKING 问题。逐条核对修订稿，判定每条是否已修复。");
+        }
         for (int i = 0; i < blocking.size(); i++) {
             ChapterIssueEntity issue = blocking.get(i);
             sb.append("\n").append(i + 1).append(". 【").append(nullToBlank(issue.getDimension()))
@@ -1144,7 +1280,8 @@ public class ChapterAuditService {
                 sb.append("\n   既定事实原句：").append(issue.getFactEvidence());
             }
             if (StringUtils.isNotBlank(issue.getPlanEvidence())) {
-                sb.append("\n   本章揭晓上限原句：").append(issue.getPlanEvidence());
+                sb.append("foreshadow".equalsIgnoreCase(issue.getDimension()) ? "\n   本章揭晓上限原句：" : "\n   本章交付义务原句：")
+                        .append(issue.getPlanEvidence());
             }
         }
         sb.append("\n\n判定口径：")
@@ -1166,21 +1303,19 @@ public class ChapterAuditService {
         if ((request != null || writerContext != null) && item.getScenes() != null && !item.getScenes().isEmpty()) {
             sb.append("\n\n").append(ScenePlanPolicy.render(item.getScenes()));
         }
-        if (StringUtils.isNotBlank(ledgerPrompt)) {
-            sb.append("\n\n【当前账本】\n").append(ledgerPrompt);
-        }
+        appendEvidenceExcerpts(sb, ledgerPrompt, evidence);
         if (writerContext != null) {
             appendKnowledgeReview(sb, item);
             sb.append("\n【修订影响范围连续性核对】只核对修订涉及的时间、位置、物品身份与去向、承诺履行和保密状态，")
                     .append("能力的启动、停止及冷却条件，人物当时掌握的信息，")
                     .append("以及这些改动前后的直接衔接。不以引文存在证明因果成立。")
-                    .append("只有修订直接引入的明确矛盾才报告。evidence 引用修订稿连续原句，factEvidence 逐字引用已确认设定、")
-                    .append("当前账本、修订稿另一处事实或修订前已成立且应保留的事实。冻结写作依据中的资料建议不可作为出处。")
+                    .append("只有修订直接引入的明确矛盾才报告。evidence 引用修订稿连续原句；确有过程断档，可用省略号连接有序原句。")
+                    .append("factEvidence 逐字引用已确认设定、时序、实际前情、当前账本、修订稿另一处事实或修订前已成立且应保留的事实。")
+                    .append("冻结写作依据中的大纲、设计卡、未兑现计划和资料建议不可作为出处。")
                     .append("修订明确新引入的提前揭晓也放入 introducedConflicts，改用 planEvidence。")
                     .append("正常解决旧问题、人物猜测、间隔不明或仅仅写得简短都不是新增矛盾。")
                     .append("\n【计划完整性核验】标记为“修订后计划事件完整性”的条目，只有事件仍以不同措辞交付、")
                     .append("或依据冻结事实作了合法修正才可判 fixed；直接删除、只留片段或拿不准均判 false。");
-            appendAuthorFacts(sb, writerContext.authorFacts());
             if (StringUtils.isNotBlank(writerContext.writerUserPrompt())) {
                 sb.append("\n【冻结写作依据】\n").append(writerContext.writerUserPrompt());
             }
