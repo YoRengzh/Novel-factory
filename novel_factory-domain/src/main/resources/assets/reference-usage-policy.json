@@ -69,13 +69,10 @@
     "cross-chapter-tables": {
       "group": "technique",
       "scenes": [
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
         "CHAPTER_AUDIT"
       ],
       "purposes": [
         "STORY_PLANNING",
-        "PROSE_EXPRESSION",
         "QUALITY_REVIEW"
       ],
       "types": [
@@ -1353,90 +1350,10 @@
         "romance"
       ],
       "chapterKeywordsByHeading": {
-        "范例一：甜点场景（心动用细节，不写爱字）": [
+        "范例一：甜点场景（心动可以用细节，不一定要写爱字）": [
           "暗生情愫", "互生好感", "暧昧升温", "试探心意", "暧昧试探", "主动示好",
           "主动邀约", "发出约会邀请", "第一次约会", "相约吃饭", "默默照顾", "贴心照料"
-        ],
-        "范例二：甜虐拉扯（先给糖再收紧）": [
-          "甜虐拉扯", "感情拉扯", "先甜后虐", "隐瞒身份", "隐瞒身世", "揭穿身份",
-          "身份暴露", "身份被揭穿", "拆穿谎言", "谎言被拆穿", "信任动摇", "信任危机", "当面质问"
         ]
-      }
-    },
-    "references/genres/scifi/style-references.md": {
-      "group": "genre",
-      "scenes": [
-        "SETTING_DRAFT",
-        "CHAPTER_PLAN",
-        "STAGE_BLUEPRINT",
-        "VOLUME_BLUEPRINT",
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
-        "CHAPTER_AUDIT"
-      ],
-      "purposes": [
-        "STYLE_GUIDANCE"
-      ],
-      "types": [
-        "STYLE",
-        "PRINCIPLE"
-      ],
-      "genres": [
-        "scifi"
-      ],
-      "targetFields": [
-        "style",
-        "tone",
-        "perspective",
-        "targetAudience",
-        "outline",
-        "chapterGoal"
-      ]
-    },
-    "references/genres/scifi/arc-templates.md": {
-      "group": "genre",
-      "scenes": [
-        "CHAPTER_PLAN",
-        "STAGE_BLUEPRINT",
-        "VOLUME_BLUEPRINT"
-      ],
-      "purposes": [
-        "STORY_PLANNING"
-      ],
-      "types": [
-        "TEMPLATE"
-      ],
-      "genres": [
-        "scifi"
-      ]
-    },
-    "references/genres/scifi/exemplars.md": {
-      "group": "genre",
-      "scenes": [
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
-        "CHAPTER_AUDIT"
-      ],
-      "purposes": [
-        "PROSE_EXPRESSION",
-        "QUALITY_REVIEW"
-      ],
-      "types": [
-        "EXEMPLAR"
-      ],
-      "genres": [
-        "scifi"
-      ],
-      "chapterKeywordsByHeading": {
-        "范例一：技术攻关写失败与消耗（不写灵光一闪）": [
-          "技术攻关", "实验失败", "实验受挫", "试验失败", "排查实验异常", "排查实验故障",
-          "排查异常数据", "复核实验数据", "重做实验", "验证实验假设", "调整实验参数", "样机调试"
-        ],
-        "范例二：商业化谈判写结构（股权、控制权、陷阱）": [
-          "融资谈判", "投资谈判", "商业化谈判", "股权谈判", "谈判融资条款", "投资条款",
-          "融资条款", "技术授权谈判", "董事会否决权", "谈判控制权", "争夺公司控制权"
-        ],
-        "远处的回答": ["星际通信", "星际通讯", "深空通信", "延迟通信", "通信延迟", "光速延迟", "地火通信", "等待地球回信", "接收延迟信号", "等待深空回信"]
       }
     },
     "references/genres/suspense/style-references.md": {
@@ -1590,10 +1507,6 @@
         "范例二：先知信息差的变现（账目感与代价）": [
           "利用前世记忆", "抢占商机", "预判商机", "先知变现", "信息差变现",
           "提前布局生意", "盘下铺面", "核对启动资金", "筹措本钱", "调研地段商机"
-        ],
-        "范例三：年代对白与家人互动（温情不煽情，反对有理由）": [
-          "商量借钱", "家人凑钱", "全家凑钱", "核对家庭开支", "商量家用",
-          "商量生计", "买断工龄", "合买车辆", "动用家里积蓄", "家庭账本", "家人反对创业"
         ]
       }
     },
@@ -1868,108 +1781,6 @@
           "查证旧档",
           "平反旧案",
           "取证过堂"
-        ],
-        "范例三：内宅对账与查月例（名分与账册博弈）": [
-          "内宅查账",
-          "核对月例",
-          "掌管中馈",
-          "查验管事账本",
-          "清点府库账目",
-          "虚报开支",
-          "克扣月银",
-          "内宅整顿规矩",
-          "盘查对牌"
-        ]
-      }
-    },
-    "references/genres/war/style-references.md": {
-      "group": "genre",
-      "scenes": [
-        "SETTING_DRAFT",
-        "CHAPTER_PLAN",
-        "STAGE_BLUEPRINT",
-        "VOLUME_BLUEPRINT",
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
-        "CHAPTER_AUDIT"
-      ],
-      "purposes": [
-        "STYLE_GUIDANCE"
-      ],
-      "types": [
-        "STYLE",
-        "PRINCIPLE"
-      ],
-      "genres": [
-        "war"
-      ],
-      "targetFields": [
-        "style",
-        "tone",
-        "perspective",
-        "targetAudience",
-        "outline",
-        "chapterGoal"
-      ]
-    },
-    "references/genres/war/arc-templates.md": {
-      "group": "genre",
-      "scenes": [
-        "CHAPTER_PLAN",
-        "STAGE_BLUEPRINT",
-        "VOLUME_BLUEPRINT"
-      ],
-      "purposes": [
-        "STORY_PLANNING"
-      ],
-      "types": [
-        "TEMPLATE"
-      ],
-      "genres": [
-        "war"
-      ]
-    },
-    "references/genres/war/exemplars.md": {
-      "group": "genre",
-      "scenes": [
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
-        "CHAPTER_AUDIT"
-      ],
-      "purposes": [
-        "PROSE_EXPRESSION",
-        "QUALITY_REVIEW"
-      ],
-      "types": [
-        "EXEMPLAR"
-      ],
-      "genres": [
-        "war"
-      ],
-      "chapterKeywordsByHeading": {
-        "范例一：夺桥之前（先算条件，再写决心）": [
-          "战前部署",
-          "阵前部署",
-          "制定突袭方案",
-          "夜袭部署",
-          "布置火力掩护",
-          "夺取要隘",
-          "抢占桥头",
-          "攻坚部署",
-          "下达作战命令",
-          "分配突击任务"
-        ],
-        "范例二：军议上的两套账（方案都可核算）": [
-          "召开军议",
-          "帐中议事",
-          "商议战守",
-          "争论追击还是固守",
-          "核算军粮",
-          "评估粮道",
-          "研判敌情",
-          "主将裁决",
-          "作战会议",
-          "讨论撤退方案"
         ]
       }
     },
@@ -2061,97 +1872,6 @@
           "赛前备战会",
           "拆解对手",
           "敲定战术"
-        ]
-      }
-    },
-    "references/genres/farm-food/style-references.md": {
-      "group": "genre",
-      "scenes": [
-        "SETTING_DRAFT",
-        "CHAPTER_PLAN",
-        "STAGE_BLUEPRINT",
-        "VOLUME_BLUEPRINT",
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
-        "CHAPTER_AUDIT"
-      ],
-      "purposes": [
-        "STYLE_GUIDANCE"
-      ],
-      "types": [
-        "STYLE",
-        "PRINCIPLE"
-      ],
-      "genres": [
-        "farm-food"
-      ],
-      "targetFields": [
-        "style",
-        "tone",
-        "perspective",
-        "targetAudience",
-        "outline",
-        "chapterGoal"
-      ]
-    },
-    "references/genres/farm-food/arc-templates.md": {
-      "group": "genre",
-      "scenes": [
-        "CHAPTER_PLAN",
-        "STAGE_BLUEPRINT",
-        "VOLUME_BLUEPRINT"
-      ],
-      "purposes": [
-        "STORY_PLANNING"
-      ],
-      "types": [
-        "TEMPLATE"
-      ],
-      "genres": [
-        "farm-food"
-      ]
-    },
-    "references/genres/farm-food/exemplars.md": {
-      "group": "genre",
-      "scenes": [
-        "CHAPTER_CONTENT",
-        "CHAPTER_REVISE",
-        "CHAPTER_AUDIT"
-      ],
-      "purposes": [
-        "PROSE_EXPRESSION",
-        "QUALITY_REVIEW"
-      ],
-      "types": [
-        "EXEMPLAR"
-      ],
-      "genres": [
-        "farm-food"
-      ],
-      "chapterKeywordsByHeading": {
-        "范例一：抢在雨前（农时与人手）": [
-          "抢农时",
-          "雨前抢栽",
-          "雨前抢收",
-          "找人换工",
-          "商量换工",
-          "借牛耕地",
-          "赶种秧苗",
-          "雇短工抢收",
-          "田间抢种",
-          "劳力紧缺"
-        ],
-        "范例二：一桌席面（工序先于夸赞）": [
-          "承办喜宴",
-          "操办席面",
-          "掌勺宴席",
-          "排菜工序",
-          "后厨出岔子",
-          "宴席帮厨",
-          "控火失误",
-          "出菜补救",
-          "大席掌勺",
-          "赶制宴席"
         ]
       }
     },
