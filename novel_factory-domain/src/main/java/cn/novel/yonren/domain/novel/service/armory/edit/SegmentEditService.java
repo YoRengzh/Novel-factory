@@ -73,6 +73,7 @@ public class SegmentEditService {
                 .totalChapters(baseContext == null ? null : baseContext.getTotalChapters())
                 .chapterType(baseContext == null ? null : baseContext.getChapterType())
                 .chapterBrief(baseContext == null ? null : baseContext.getChapterBrief())
+                .skipDynamicReferences(true)
                 .build();
 
         String prompt = buildPrompt(action, selected, request);

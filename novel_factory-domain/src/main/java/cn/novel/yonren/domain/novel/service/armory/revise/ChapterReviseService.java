@@ -21,7 +21,9 @@ import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmLocalRejectionException;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.alibaba.fastjson2.JSON;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -34,6 +36,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -53,11 +56,14 @@ public class ChapterReviseService {
                     JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
                             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build());
 
+    private static final JsonMapper STATUS_MAPPER = JsonMapper.builder()
+            .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
+
     /** 先解析完成状态，再解析正文/补丁，避免 JSON 降级解析把明确拒绝吞成可采纳稿。 */
     private static final BeanOutputConverter<CompletionStatus> STATUS_CONVERTER =
-            new BeanOutputConverter<>(CompletionStatus.class,
-                    JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
-                            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build());
+            new BeanOutputConverter<>(CompletionStatus.class, STATUS_MAPPER);
 
     private static final double MIN_LENGTH_RATIO = 0.8;
 
@@ -72,9 +78,18 @@ public class ChapterReviseService {
      */
     private static final int REVISE_ALLOWED_EVENT_LOSS = 1;
 
+    /** 修订专用 System Prompt：严格聚焦外科最小化修复与 JSON 契约，避免复用写手放开张力的 System 指令导致越改越偏 */
+    private static final String REVISE_SYSTEM_PROMPT =
+            "你是小说流水线精准审校修订员。"
+                    + "\n核心职责："
+                    + "\n1. 严格围绕待修复的 BLOCKING 问题进行最小范围修订，保留原文的文气、视角与未命中问题的所有段落；"
+                    + "\n2. 一切事实裁决以可信冻结设定、账本与场景证据为准，不编造不存在的取回过程、能力或历史承诺；"
+                    + "\n3. 必须严格遵循本轮任务指定的 JSON 输出契约（定向补丁 JSON 或整章修订 JSON），不要输出纯文本正文或额外解释。"
+                    + "\n4. 账本与审校意见只用于核对，不授权补写未公开的谜底或提前确认；保留已出现的线索和本章允许的知情程度。";
+
     /** 整章重写形态的任务头 */
     private static final String TASK_HEADER_REWRITE =
-            "你是小说流水线修订员。请根据下方的 BLOCKING 问题，对原稿进行最小化修订。"
+            "你是小说修订员。请根据下方的 BLOCKING 问题，对原稿进行最小化修订。"
                     + "\n修订原则："
                     + "\n1. 只修 issue 指向的问题；"
                     + "\n2. 未被 issue 覆盖的段落保持原样；"
@@ -82,7 +97,7 @@ public class ChapterReviseService {
 
 
     private static final String TASK_HEADER_PATCH =
-            "你是小说流水线修订员。请先判断下面的 BLOCKING 问题能否用**最小范围的定向补丁**修掉。"
+            "你是小说修订员。请先判断下面的 BLOCKING 问题能否用**最小范围的定向补丁**修掉。"
                     + "\n\n【定向补丁是什么】你只给出「原文锚点 → 替换文本」，程序会把原稿中的该锚点替换掉。"
                     + "补丁之外的正文一个字都不会被改动——所以你不需要、也无法通过补丁做整章性调整。"
                     + "\n\n【输出规则】"
@@ -135,6 +150,7 @@ public class ChapterReviseService {
                 styleStat, globalNo, previousRejectionReason, null);
     }
 
+    /** scoped 调用的 issues、账本和上一轮反馈须由调用方先按原稿与写手材料遮蔽未公开信息。 */
     public ReviseResult revise(StoryVO storyVO, ChapterPlanItemEntity item, String originalContent,
                                List<ChapterIssueEntity> blockingIssues, String ledgerPrompt, String foreshadowing,
                                StyleStatEntity styleStat, int globalNo, String previousRejectionReason,
@@ -183,7 +199,9 @@ public class ChapterReviseService {
                     diagnostic = patch.outcome().failureReason();
                     log.info("第 {} 章第 {}/2 次定向补丁未采纳，原因：{}", globalNo, attempt, diagnostic);
                     if (attempt == 2) {
-                        return new ReviseResult(buildRejected("两次定向补丁未采纳，保留原稿：" + diagnostic), null);
+                        rewriteReason = "两次定向补丁技术失败（" + diagnostic + "），自动回退最小范围整章修订以彻底修复问题";
+                        log.info("第 {} 章两次定向补丁均未采纳，按契约自动回退整章重写：{}", globalNo, diagnostic);
+                        break;
                     }
                 }
             }
@@ -191,7 +209,7 @@ public class ChapterReviseService {
             // maxTokens/temperature 不再硬编码，由 scene-models 的 revise 场景配置驱动
             if (writerContext != null) writerContext.checkCancellation();
             String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
-                    .systemPrompt(writerContext == null ? null : writerContext.writerSystemPrompt())
+                    .systemPrompt(REVISE_SYSTEM_PROMPT)
                     .userPrompt(buildPrompt(item, originalContent, blockingIssues, ledgerPrompt,
                             foreshadowing, styleStat, globalNo, rewriteReason, false, writerContext))
                     .label("revise-第" + globalNo + "章")
@@ -216,7 +234,8 @@ public class ChapterReviseService {
                 return new ReviseResult(buildRejected("修订稿无法解析或 content 为空"), null);
             }
 
-            String gateReason = runGates(originalContent, revised, item, styleStat, globalNo, blockingIssues);
+            String gateReason = runGates(originalContent, revised, item, styleStat, globalNo,
+                    blockingIssues, isScoped(writerContext));
             if (gateReason != null) {
                 log.warn("章节修订未通过采纳闸门，chapterNo: {}，原因：{}", globalNo, gateReason);
                 return new ReviseResult(buildRejected(gateReason), null);
@@ -256,7 +275,7 @@ public class ChapterReviseService {
                 + "不要从残稿反推历史；能力、物品、地点、承诺和保密状态必须与原始上下文一致。"
                 + "保留作者原有风格、视角和语气，事实修正优先，不把不成立的计划圆成新能力。"
                 + "\n" + WritingContractPolicy.renderEditorialScope()
-                + renderPlanWhenMissing(item, globalNo, writerContext.writerUserPrompt())
+                + renderPlanWhenMissing(item, globalNo, writerContext)
                 + "\n" + COMPLETION_RULE
                 + "\n待修问题：" + JSON.toJSONString(blockingIssues)
                 + (StringUtils.isBlank(previousRejectionReason) ? "" : "\n上一轮未采纳原因：" + previousRejectionReason)
@@ -264,7 +283,7 @@ public class ChapterReviseService {
                 + "；不能完成时{\"completed\":false,\"reason\":\"冲突及依据，计划需调整\"}";
         try {
             String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
-                    .systemPrompt(writerContext.writerSystemPrompt()).userPrompt(prompt)
+                    .systemPrompt(REVISE_SYSTEM_PROMPT).userPrompt(prompt)
                     .label("collapse-rewrite-第" + globalNo + "章").scene(ModelScene.CHAPTER_REVISE).build());
             writerContext.checkCancellation();
             rejectIfIncomplete(raw);
@@ -281,6 +300,14 @@ public class ChapterReviseService {
             if (events != null) {
                 var missing = PatchIntegrityPolicy.lostEvents(String.join("\n", events), revised.getContent(), events);
                 if (!missing.isEmpty()) return new ReviseResult(buildRejected("坍缩重写缺失计划事件：" + String.join("；", missing)), null);
+            }
+            var styleBlocking = cn.novel.yonren.domain.novel.service.armory.quality.StyleViolationPolicy
+                    .check(revised.getContent()).stream()
+                    .filter(i -> i != null && "BLOCKING".equalsIgnoreCase(i.getSeverity()))
+                    .map(ChapterIssueEntity::getDescription)
+                    .toList();
+            if (!styleBlocking.isEmpty()) {
+                return new ReviseResult(buildRejected("坍缩重写触发硬性文风/元信息门禁：" + String.join("；", styleBlocking)), null);
             }
             return new ReviseResult(RevisionDecisionEntity.builder().attempted(true).accepted(true)
                     .reviewCandidates(missingEvents(originalContent, revised.getContent(), item))
@@ -334,7 +361,7 @@ public class ChapterReviseService {
         if (writerContext != null) writerContext.checkCancellation();
         try {
             raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
-                    .systemPrompt(writerContext == null ? null : writerContext.writerSystemPrompt())
+                    .systemPrompt(REVISE_SYSTEM_PROMPT)
                     .userPrompt(buildPrompt(item, originalContent, blockingIssues, ledgerPrompt,
                             foreshadowing, styleStat, globalNo, previousRejectionReason, true, writerContext))
                     .label("patch-第" + globalNo + "章")
@@ -386,7 +413,8 @@ public class ChapterReviseService {
             // 套用成功但等于空操作。若放过，就会把"什么也没修"当成"修完了"，还白烧一次复审
             return patchFailure("补丁未改变任何内容");
         }
-        String gateReason = runGates(originalContent, patchedEntity(outcome.content()), item, styleStat, globalNo, blockingIssues);
+        String gateReason = runGates(originalContent, patchedEntity(outcome.content()), item, styleStat, globalNo,
+                blockingIssues, isScoped(writerContext));
         if (gateReason != null) {
             return patchFailure("补丁未过采纳闸门：" + gateReason);
         }
@@ -437,7 +465,6 @@ public class ChapterReviseService {
         }
         StringBuilder result = new StringBuilder();
         int cursor = 0;
-        boolean skipped = false;
         for (int first = 0; first < spans.size();) {
             LocatedPatch initial = spans.get(first);
             int start = original.lastIndexOf('\n', initial.start() - 1) + 1;
@@ -450,18 +477,15 @@ public class ChapterReviseService {
             String after = renderPatches(original, start, end, spans.subList(first, next));
             result.append(original, cursor, start);
             if (PatchIntegrityPolicy.introducesDanglingParagraph(before, after)) {
-                result.append(before);
-                skipped = true;
-            } else {
-                result.append(after);
+                return new PatchOutcome(null, "补丁删改后在段落内留下残段，请扩大锚点覆盖完整语义段（当前段首片段："
+                        + StringUtils.abbreviate(before.replace('\n', ' '), 32) + "）");
             }
+            result.append(after);
             cursor = end;
             first = next;
         }
         String patched = result.append(original, cursor, original.length()).toString();
-        return skipped && original.equals(patched)
-                ? new PatchOutcome(null, "补丁删句后留下残段")
-                : new PatchOutcome(patched, null);
+        return new PatchOutcome(patched, null);
     }
 
     private static int paragraphEnd(String original, int from) {
@@ -521,8 +545,14 @@ public class ChapterReviseService {
      * 组装修订 prompt：两种形态只差**任务头**与**输出 schema**，中段的业务上下文完全共用
      * （章节计划、关键事件红线、账本、伏笔、待修问题、机械违规点），避免两处各写一份而漂移
      */
-    private String renderPlanWhenMissing(ChapterPlanItemEntity item, int globalNo, String writerPrompt) {
-        if (StringUtils.contains(writerPrompt, "\n第 " + globalNo + " 章计划：")) {
+    private static boolean isScoped(RewriteContext writerContext) {
+        return writerContext != null && writerContext.scope() != RewriteContext.Scope.LEGACY;
+    }
+
+    private String renderPlanWhenMissing(ChapterPlanItemEntity item, int globalNo, RewriteContext writerContext) {
+        // scoped 冻结材料由写手侧划定可见范围，缺失也不能回退到未按知情范围筛选的计划。
+        if (isScoped(writerContext) || (writerContext != null
+                && StringUtils.contains(writerContext.writerUserPrompt(), "\n第 " + globalNo + " 章计划："))) {
             return "";
         }
         String scenes = ScenePlanPolicy.renderForWriting(item);
@@ -554,7 +584,7 @@ public class ChapterReviseService {
         StringBuilder sb = new StringBuilder();
         boolean hasWriterContext = writerContext != null && StringUtils.isNotBlank(writerContext.writerUserPrompt());
         if (hasWriterContext) {
-            sb.append("【冻结的原始写作上下文】仅作为作者范围与事实基线；本轮交付以下方修订任务和完成状态规则为准。\n")
+            sb.append("【冻结的原始写作上下文】仅作为作者范围与事实基线；本轮交付格式以下方修订任务与 JSON 契约为准。\n")
                     .append(writerContext.writerUserPrompt()).append("\n\n");
         }
         sb.append(patchMode ? TASK_HEADER_PATCH : TASK_HEADER_REWRITE)
@@ -575,7 +605,7 @@ public class ChapterReviseService {
             sb.append("\n【风格观测边界】风格统计仅供已定位修订处参考，不据此扩大修订范围；")
                     .append("未列为本轮 BLOCKING 的表达保持原样，不为了换词而补写环境、心理或比喻。");
         }
-        sb.append(renderPlanWhenMissing(item, globalNo, hasWriterContext ? writerContext.writerUserPrompt() : null));
+        sb.append(renderPlanWhenMissing(item, globalNo, writerContext));
         // 守住真实场景完整性，但不把词面预检说成事实裁决，不能为计划伪造能力或历史。
         if (item.getKeyEvents() != null && !item.getKeyEvents().isEmpty()) {
             sb.append("\n\n【关键事件红线】可信事实成立的关键事件与场景结果必须保留：")
@@ -586,33 +616,13 @@ public class ChapterReviseService {
         }
 
         if (StringUtils.isNotBlank(ledgerPrompt)) {
-            sb.append("\n\n【当前账本】\n").append(ledgerPrompt);
+            sb.append("\n\n【当前账本与事实依据】\n").append(ledgerPrompt);
         }
-        if (StringUtils.isNotBlank(foreshadowing)) {
-            sb.append("\n\n【待回收伏笔】\n").append(foreshadowing);
-        }
+        appendForeshadowingAndRegister(sb, foreshadowing, isScoped(writerContext));
 
         sb.append("\n\n【待修复的 BLOCKING 问题】\n");
         int idx = 1;
         for (ChapterIssueEntity issue : blockingIssues) {
-            if (writerContext != null && writerContext.scope() != RewriteContext.Scope.LEGACY
-                    && ("foreshadow".equalsIgnoreCase(issue.getDimension()) || StringUtils.isNotBlank(issue.getPlanEvidence()))) {
-                sb.append(idx++).append(". 核对下列正文是否让人物提前知道或确认了本段材料尚未给出证据的事。")
-                        .append("保留已有线索与人物当时可以作出的判断。\n");
-                String evidence = StringUtils.defaultString(issue.getEvidence());
-                if (StringUtils.isNotBlank(evidence) && originalContent.contains(evidence)) {
-                    sb.append("   原稿位置：").append(evidence).append("\n");
-                } else {
-                    // 机械禁泄证据为已在稿中出现的「词×次数」，只回送实际出现的位置。
-                    for (String hit : evidence.split("、")) {
-                        String term = hit.replaceFirst("×\\d+$", "");
-                        if (StringUtils.isNotBlank(term) && originalContent.contains(term)) {
-                            sb.append("   原稿位置：").append(term).append("\n");
-                        }
-                    }
-                }
-                continue;
-            }
             sb.append(idx++).append(". [").append(issue.getDimension()).append("] ")
                     .append(issue.getDescription())
                     .append("\n   evidence：").append(nullToBlank(issue.getEvidence()))
@@ -622,8 +632,17 @@ public class ChapterReviseService {
                 sb.append("   既定事实原句：").append(issue.getFactEvidence()).append("\n");
             }
             if (StringUtils.isNotBlank(issue.getPlanEvidence())) {
-                sb.append("   本章揭晓上限原句：").append(issue.getPlanEvidence()).append("\n");
-                sb.append("   保留已有线索和人物判断，改回本章允许的知情程度。\n");
+                boolean revealLimit = "foreshadow".equalsIgnoreCase(issue.getDimension());
+                sb.append(revealLimit ? "   本章揭晓上限原句：" : "   本章交付义务原句：")
+                        .append(issue.getPlanEvidence()).append("\n");
+                if (revealLimit) {
+                    sb.append("   保留已有线索和人物判断，改回本章允许的知情程度，不要剧透尚未发生章节的内容。\n");
+                }
+            }
+            if ("foreshadow".equalsIgnoreCase(issue.getDimension()) || StringUtils.isNotBlank(issue.getPlanEvidence())) {
+                for (String fragment : literalManuscriptFragments(originalContent, issue.getEvidence())) {
+                    sb.append("   原稿定位：").append(fragment).append('\n');
+                }
             }
         }
         // aesthetic 也可能来自语义审校；有 evidence 不等于程序已确认每一词都违规。
@@ -659,12 +678,51 @@ public class ChapterReviseService {
         return sb.toString();
     }
 
+    /** 审校证据可宽松匹配；修订锚点只展示原稿中可直接逐字查找的片段。 */
+    private static List<String> literalManuscriptFragments(String original, String evidence) {
+        if (original == null || StringUtils.isBlank(evidence)) {
+            return List.of();
+        }
+        if (original.contains(evidence) && evidence.codePoints().anyMatch(Character::isLetterOrDigit)) {
+            return List.of(evidence);
+        }
+        var fragments = new java.util.LinkedHashSet<String>();
+        for (String span : evidence.split("[，。；、！？：,;!?:\\r\\n]+|…+|\\.{3,}")) {
+            String fragment = span.strip().replaceFirst("×\\d+$", "").strip();
+            if (!original.contains(fragment)) {
+                fragment = fragment.replaceAll("^[\"'“‘「『]+|[\"'”’」』]+$", "").strip();
+            }
+            if (fragment.codePoints().anyMatch(Character::isLetterOrDigit) && original.contains(fragment)) {
+                fragments.add(fragment);
+            }
+        }
+        return List.copyOf(fragments);
+    }
+
+    private static void appendForeshadowingAndRegister(StringBuilder sb, String foreshadowing, boolean scoped) {
+        if (StringUtils.isBlank(foreshadowing)) {
+            return;
+        }
+        int idx = foreshadowing.indexOf("【语言与时代语域检查】");
+        // scoped 的伏笔边界只来自写作材料与已遮蔽的 issue，不能追加审校专用账本。
+        if (!scoped) {
+            String fPart = idx < 0 ? foreshadowing : foreshadowing.substring(0, idx).trim();
+            if (StringUtils.isNotBlank(fPart)) {
+                sb.append("\n\n【待回收伏笔与禁泄边界】\n").append(fPart);
+            }
+        }
+        if (idx >= 0) {
+            sb.append("\n\n").append(foreshadowing.substring(idx).trim());
+        }
+    }
+
     private String runGates(String originalContent,
                             ChapterContentEntity revised,
                             ChapterPlanItemEntity item,
                             StyleStatEntity styleStat,
                             int globalNo,
-                            List<ChapterIssueEntity> blockingIssues) {
+                            List<ChapterIssueEntity> blockingIssues,
+                            boolean scoped) {
         // 1. 字数闸（硬）：修订稿腰斩 = 内容缺失，不是风格问题
         if (revised.getContent().length() < originalContent.length() * MIN_LENGTH_RATIO) {
             return "修订稿字数不足原稿 " + (int) (MIN_LENGTH_RATIO * 100) + "%";
@@ -704,7 +762,10 @@ public class ChapterReviseService {
             // 与段落密度挤水路径共用同一份实现——两处各写一份正是漂移的来源
             List<String> missing = PatchIntegrityPolicy.lostEvents(originalContent, revised.getContent(), keyEvents);
             if (missing.size() > REVISE_ALLOWED_EVENT_LOSS) {
-                return "修订稿缺失关键事件：" + String.join("；", missing);
+                // 闸门诊断会回送补丁模型；词面命中不代表完整计划原句已经对写手可见。
+                return scoped
+                        ? "修订稿缺失 " + missing.size() + " 条关键事件，请保留原稿已交付的事件与场景结果"
+                        : "修订稿缺失关键事件：" + String.join("；", missing);
             }
             if (!missing.isEmpty()) {
                 log.info("第 {} 章修订有 {} 条关键事件词面覆盖变化，按既有硬伤修正容忍线交后续语义复核；"
@@ -739,11 +800,39 @@ public class ChapterReviseService {
 
     private static void rejectIfIncomplete(String raw) {
         CompletionStatus status = JsonParseFallback.parse(raw, STATUS_CONVERTER::convert);
+        if (status == null) {
+            status = readTruncatedRefusal(raw);
+        }
         if (status != null && Boolean.FALSE.equals(status.getCompleted())) {
             throw new IncompleteRevision("修订未完成/拒绝：" + StringUtils.defaultIfBlank(
                     java.util.Objects.toString(status.getReason(), null),
                     "未提供冲突依据，需核实事实与计划；计划需调整后再处理"));
         }
+    }
+
+    /** 只读取原始 JSON 中已经完整的顶层状态；若后续字段被截断，之前读到的拒绝仍有效。 */
+    private static CompletionStatus readTruncatedRefusal(String raw) {
+        String json = StringUtils.stripToEmpty(raw).replaceFirst("(?i)^```(?:json)?\\s*", "");
+        CompletionStatus status = new CompletionStatus();
+        try (JsonParser parser = STATUS_MAPPER.createParser(json)) {
+            if (parser.nextToken() != JsonToken.START_OBJECT) {
+                return null;
+            }
+            while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                String field = parser.currentName();
+                JsonToken value = parser.nextToken();
+                if ("completed".equals(field) && value == JsonToken.VALUE_FALSE) {
+                    status.setCompleted(false);
+                } else if ("reason".equals(field) && value != null) {
+                    status.setReason(STATUS_MAPPER.readValue(parser, Object.class));
+                } else {
+                    parser.skipChildren();
+                }
+            }
+        } catch (IOException truncatedOrInvalid) {
+            // 不修补半截理由，也不从补丁/正文的字符串或嵌套对象中猜测完成状态。
+        }
+        return Boolean.FALSE.equals(status.getCompleted()) ? status : null;
     }
 
     private StyleStatEntity deepCopy(StyleStatEntity stat) {

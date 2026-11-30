@@ -118,7 +118,7 @@ class ChapterCandidateServiceTest {
                 "prompt", chapterContent, clean, List.of(), StyleStatEntity.builder().build(), 1, null);
 
         assertSame(clean, result);
-        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
     }
 
     @Test
@@ -142,7 +142,7 @@ class ChapterCandidateServiceTest {
 
         assertSame(lowConfidenceGate, result);
         assertEquals("原稿", chapterContent.getTitle());
-        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
     }
 
     @Test
@@ -163,7 +163,7 @@ class ChapterCandidateServiceTest {
         assertEquals(longIncumbent, chapterContent.getContent(), "缩水挑战者不得替换原稿");
         verify(candidateSampleService).record(any(), eq(1), anyString(), eq("challenger-mechanical-reject"),
                 any(), any(), any(), any(), any());
-        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
     }
 
     @Test

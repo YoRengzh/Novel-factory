@@ -28,9 +28,9 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class PlanBranchService {
 
-    /** 稳健线变体：因果链稳妥、连续性优先；只输出方向建议（小 JSON），不输出完整章节计划 */
-    private static final String VARIANT_A = "\n\n【规划视角A·稳健线】本稿按最稳妥的因果链推进："
-            + "优先连续性与账本一致，冲突升级克制，不引入额外结构冒险。"
+    /** 稳健线变体：按人物动机与自然因果节奏推进；只输出方向建议（小 JSON），不输出完整章节计划 */
+    private static final String VARIANT_A = "\n\n【规划视角A·因果推进线】本稿按清晰的因果链与人物真实动机推进："
+            + "优先连续性与既定设定一致，让冲突随人物选择自然升级，不做生硬跳转。"
             + "基于以上视角，只输出【方向建议】JSON（严禁输出完整章节计划，只给方向）："
             + "{\"structure\":\"本段建议的叙事结构（如起承转合/多线并进）\","
             + "\"direction\":\"2-3 句方向概述：本段关键冲突如何推进、节奏如何安排\","

@@ -27,14 +27,11 @@ public final class WriterContextSupport {
     private WriterContextSupport() {
     }
 
-    public static String edgeState(ChapterMemoryService memory, List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity> summaries) {
-        String edge = memory.renderLedgerEdgeState(summaries);
-        if (StringUtils.isBlank(edge)) {
-            return "";
-        }
-        // 末态红线是程序对齐标签，正文模型只需事实和约束，不需要"第4档前缀"等内部措辞。
-        return edge.replace("==== 以下为账本末态红线（截至上一章结束时的既成事实），正文开场的人物位置、持有物、修为必须与其一致；位置/持有物变化必须有过渡描写，严禁无过渡跳变 ====",
-                "【截至上一章末的物理状态】人物位置、持有物、修为须连续；变化须有实际过程。");
+    public static String edgeState(ChapterMemoryService memory, List<ChapterSummaryEntity> summaries) {
+        String facts = memory.renderLedgerEdgeFacts(summaries);
+        return StringUtils.isBlank(facts) ? "" :
+                "【截至上一章末的核心状态】关键物品、伤势、修为须保持连续；常规地点切换可利落剪接转场，不必逐帧描写走路或开关门。\n"
+                        + facts;
     }
 
     /** 伏笔只保留与本章计划有文本关联的条目；无关联时不用全量账本占据正文注意力。 */
@@ -133,17 +130,25 @@ public final class WriterContextSupport {
         return opening + " … " + tail;
     }
 
-    /** 首章没有历史状态，需要最小世界与人物设定；续写不重复整份大纲。 */
+    /** 首章给开篇完整核心设定；第2章及以后仍保留精简常驻核心设定卡（~550字内），防止跨章失忆。 */
     public static String initialFacts(cn.novel.yonren.domain.novel.model.entity.StoryContextEntity story,
                                       List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity> summaries) {
-        if (story == null || summaries != null && !summaries.isEmpty()) {
+        if (story == null) {
             return "";
         }
-        StringBuilder text = new StringBuilder("【开篇必要设定】只使用与本章场景有关的部分，不在开头集中讲解。\n");
-        appendClipped(text, "世界与处境", story.getWorldSetting());
-        appendClipped(text, "主人公", story.getProtagonist());
-        appendClipped(text, "主要人物", story.getCharacterProfiles());
-        return text.length() > 30 ? text.toString() : "";
+        boolean continuation = summaries != null && !summaries.isEmpty();
+        if (!continuation) {
+            StringBuilder text = new StringBuilder("【开篇必要设定】只使用与本章场景有关的部分，不在开头集中讲解。\n");
+            appendClipped(text, "世界与处境", story.getWorldSetting(), INITIAL_SETTING_CLIP_CHARS);
+            appendClipped(text, "主人公", story.getProtagonist(), INITIAL_SETTING_CLIP_CHARS);
+            appendClipped(text, "主要人物", story.getCharacterProfiles(), INITIAL_SETTING_CLIP_CHARS);
+            return text.length() > 30 ? text.toString() : "";
+        }
+        StringBuilder compact = new StringBuilder("【常驻核心设定锚·不可违背，严禁在正文中复读】\n");
+        appendClipped(compact, "世界规则与处境", story.getWorldSetting(), 200);
+        appendClipped(compact, "主人公锚点", story.getProtagonist(), 180);
+        appendClipped(compact, "主要人物与代词", story.getCharacterProfiles(), 180);
+        return compact.length() > 32 ? compact.toString() : "";
     }
 
     public static String memories(List<StoryMemoryService.RecallHit> hits) {
@@ -176,8 +181,12 @@ public final class WriterContextSupport {
     }
 
     private static void appendClipped(StringBuilder text, String label, String value) {
+        appendClipped(text, label, value, INITIAL_SETTING_CLIP_CHARS);
+    }
+
+    private static void appendClipped(StringBuilder text, String label, String value, int maxChars) {
         if (StringUtils.isNotBlank(value)) {
-            text.append(label).append("：").append(clipAtBoundary(value, INITIAL_SETTING_CLIP_CHARS)).append('\n');
+            text.append(label).append("：").append(clipAtBoundary(value, maxChars)).append('\n');
         }
     }
 

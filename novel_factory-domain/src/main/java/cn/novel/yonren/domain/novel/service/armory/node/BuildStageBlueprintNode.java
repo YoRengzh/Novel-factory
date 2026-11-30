@@ -532,8 +532,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         if (blueprint == null || blueprint.getStartChapter() == null || blueprint.getEndChapter() == null) {
             return;
         }
-        int hardTotal = dynamicContext.getMaxChapterCount() == null
-                ? blueprint.getEndChapter() : dynamicContext.getMaxChapterCount();
+        Integer bookCap = dynamicContext.getMaxChapterCount();
+        // 缺少全书上限时，阶段末章仅作本次补采的排期边界，不能据此认定全书收官。
+        int hardTotal = bookCap == null ? blueprint.getEndChapter() : bookCap;
         List<ForeshadowScheduleEntity> schedules = dynamicContext.getForeshadowSchedules() != null
                 ? dynamicContext.getForeshadowSchedules() : new ArrayList<>();
         // 幂等守卫：同一阶段已经有排期表就跳过（重跑同一阶段/检查点恢复后重入时不该重复补采）。
@@ -546,6 +547,13 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         }
         List<ForeshadowScheduleEntity.ScheduleItem> carried =
                 ForeshadowScheduleEntity.carriableItems(ForeshadowScheduleEntity.latestOf(schedules));
+        // 搁置条目仍结转跟踪，但只有可在末阶段实际兑现的排期才能替代补采。
+        if (bookCap != null && bookCap <= blueprint.getEndChapter()
+                && carried.stream().anyMatch(item -> canPayOffInFinalStage(item, blueprint.getStartChapter(), bookCap))) {
+            log.info("伏笔兑现排期表：第{}阶段已近全书末章且有可兑现的结转排期，跳过冗余补采",
+                    blueprint.getStageNo());
+            return;
+        }
 
         List<ForeshadowScheduleEntity.ScheduleItem> fresh =
                 askSchedule(requestParameter, dynamicContext, storyContext, promptContext, blueprint, hardTotal, carried);
@@ -594,6 +602,17 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                 && i.getPayoffChapter() > blueprint.getEndChapter()).count();
         log.info("伏笔兑现排期表（第{}阶段）：新增 {} 条 + 结转 {} 条 = {} 条，其中跨阶段 {} 条",
                 blueprint.getStageNo(), fresh.size(), carried.size(), merged.size(), crossStage);
+    }
+
+    private static boolean canPayOffInFinalStage(ForeshadowScheduleEntity.ScheduleItem item, int start, int end) {
+        Integer plant = item.getPlantChapter();
+        Integer payoff = item.getPayoffChapter();
+        if (item.parked() || StringUtils.isBlank(item.getIntent()) || plant == null || payoff == null
+                || payoff <= plant || payoff < start || payoff > end) {
+            return false;
+        }
+        return ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())
+                || (ForeshadowScheduleEntity.STATUS_PLANNED.equals(item.getStatus()) && plant >= start);
     }
 
     /** 单次排期补采调用（含解析）——供"质量不合格重问一次"复用 */

@@ -6,10 +6,12 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
 import cn.novel.yonren.domain.novel.service.armory.memory.RollingOutlineService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard;
@@ -81,6 +83,7 @@ public class ChapterPlanPromptService {
 
     private static final int FACT_REFERENCE_LIMIT = 12;
     private static final int FACT_REFERENCE_PRIORITY = 3;
+    private static final String CHARACTER_FACT_MARKER = "【人物状态】";
 
     /** 低密度判定：有效字符低于该值视为"计划供给不足"（与全局 1500 参考线一致） */
     private static final int LOW_DENSITY_CHARS = 1500;
@@ -160,7 +163,21 @@ public class ChapterPlanPromptService {
             planBlocks.add(new PromptBudgetGuard.Block("可引用的正式事实", FACT_REFERENCE_PRIORITY, false,
                     FactReferenceSource.render(factReferences)));
         }
-        sb.append(promptBudgetGuard.assemblePlanInput(startNo, planBlocks));
+        String characterFacts = renderCharacterFacts(dynamicContext.getChapterSummaries(), startNo);
+        if (!characterFacts.isEmpty()) {
+            planBlocks.add(new PromptBudgetGuard.Block("可引用人物状态", FACT_REFERENCE_PRIORITY, false, characterFacts));
+        }
+        String planInput = promptBudgetGuard.assemblePlanInput(startNo, planBlocks);
+        boolean characterFactsVisible = !characterFacts.isEmpty() && planInput.endsWith(characterFacts);
+        if (!characterFacts.isEmpty() && !characterFactsVisible) {
+            // 极小预算下，守门器可能强制截断唯一可用的块；不把半个表头或编号交给模型。
+            String firstLine = StringUtils.substringBefore(planInput, "\n");
+            if (firstLine.startsWith(CHARACTER_FACT_MARKER) || CHARACTER_FACT_MARKER.startsWith(firstLine)) {
+                planBlocks.remove(planBlocks.size() - 1);
+                planInput = promptBudgetGuard.assemblePlanInput(startNo, planBlocks);
+            }
+        }
+        sb.append(planInput);
         sb.append(StoryAuthoringService.renderGuidance(planStoryContext, startNo,
                 endNo == null ? startNo : endNo));
         if (cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings.applies(planStoryContext)) {
@@ -183,10 +200,9 @@ public class ChapterPlanPromptService {
                 sb.append("\n【逐章人物驱动推演】紧接上一章实际正文结尾与刚暴露的人物隐患或矛盾，先推演在场各方当下的私心、说话脾气与信息盲区，")
                         .append("让立场的真实摩擦碰撞出本章局面；各场景的 intention/resistance/outcome 只写可拍成画面的具体行动与客观结果，")
                         .append("避免写“消化奇遇、确立方向”这类抽象总结语。")
-                        .append("严禁连续多章死守同一地点重复同类小动作（如连章反复验废药），严禁把冲突写成背诵宗门条文与审批流程；每章须推进实质性局面变化（换场、矛盾升级、利益真交割或新危机爆发），不要把一场能演完的冲突硬拆成多章挤牙膏。")
+                        .append("严禁连续多章死守同一地点重复同类小动作（如连章重复相同排查动作），严禁把冲突写成机械背诵条文与审批流程；每章须推进实质性局面变化（换场、矛盾升级、利益真交割或新危机爆发），不要把一场能演完的冲突硬拆成多章挤牙膏。")
                         .append("时间间隔、人物往返路程与“昨夜/今日”称呼必须与上一章末尾严格自洽；")
-                        .append("物品名称使用自然称呼，不要把品相或状态描述拼成生造专有名词（如“尚可青芝”）；")
-                        .append("knowledgeRefs 与 requires 只能填上方【可引用的正式事实】中的 character-fact- 编号，严禁填入物品名或人名；")
+                        .append("物品名称使用自然称呼，不要把成色、品相或状态修饰词生拼成专有名词；")
                         .append("场景动作与人物转述必须写清具体人名，避免“让他去看”这类模糊代词导致正文错配主语。");
             }
         }
@@ -223,23 +239,20 @@ public class ChapterPlanPromptService {
                     .append("「本章结束时核心悬念所处的档位」的**原文**，逐字取自下方【悬念推进锚】的档位表。")
                     .append("规范：不得缺失、索引不得倒退。粗档位不是逐章节拍，允许多章同档；")
                     .append("但只有每章 mainLineAdvance 已与蓝图逐字对表，且去掉章号/线名/档位等标签后仍非空、非重复，")
-                    .append("才能豁免同档停留及 suspenseBeat 重复门禁。不同推进写在 mainLineAdvance，并在 keyEvents 中落地，")
+                    .append("才能豁免同档停留及 suspenseBeat 重复门禁。实际推进以 scenes 为准，")
                     .append("不要给 suspenseBeat 追加文字制造差异。无蓝图或缺少可核验细推进时保留原门禁：")
                     .append("相邻 suspenseBeat 不得重复，非 transition 章不得连续 3 章停在同一档。")
                     .append("**严禁把'产生怀疑 → 自我否定 → 回到原点'当成推进**；")
                     .append("不要为了机械换档提前揭谜，也不要原地循环。");
         }
-        // 8.2 章级主线推进：与 8.1 的两个维度——8.1 是纵向"走到第几格"，
-        // 8.2 是横向"这一章主线做了什么"。档位只有 3-6 档覆盖整个阶段，多章共用同一档是常态，
-        // 单靠档位无法区分相邻两章，故必须另给章级内容并要求逐字落地。
+        // 粗档位用于排序，章级主线原文用于追溯；两者均不替代场景的实际行动和结果。
         if (blueprint != null && blueprint.getMainLineByChapter() != null
                 && !blueprint.getMainLineByChapter().isEmpty()) {
-            sb.append("\n8.2 ⚠️ mainLineAdvance——**章级主线推进**：每章必须回填本章在主线上的推进，")
+            sb.append("\n").append(MAINLINE_REQUIREMENT_MARKER).append("——**蓝图原文追溯**：")
                     .append("**逐字取自**下方【章级主线推进】块中对应章号的原文。")
-                    .append("规范：不得改写、不得自行替换或追加解释；去掉章号/线名/档位等标签后，各章不得重复——")
+                    .append("不得改写、替换或追加解释；去掉章号/线名/档位等标签后，各章不得重复——")
                     .append("缺章或雷同会被机械驳回并要求重新规划。")
-                    .append("注意与 8.1 的分工：suspenseBeat 记「本章结束时的档位」（纵向），")
-                    .append("mainLineAdvance 记「本章主线做了什么」（横向），两者都要填。");
+                    .append(ChapterPlanChecks.MAIN_LINE_SCENE_GUIDANCE);
         }
         sb.append("\n9. 不要输出 Markdown，不要输出解释文字");
         if (blueprint != null && blueprint.getEntryConstraints() != null && !blueprint.getEntryConstraints().isEmpty()) {
@@ -260,7 +273,7 @@ public class ChapterPlanPromptService {
                 sb.append("\n  ").append(i + 1).append(". ").append(ladder.get(i));
             }
             sb.append("\n规则：档位不得缺失、索引**不得倒退**；")
-                    .append("同档的逐章差异写入 mainLineAdvance，不是给 suspenseBeat 堆字。")
+                    .append("逐章的实际变化写在 scenes，不给 suspenseBeat 堆字，也不改写 mainLineAdvance。")
                     .append("只有蓝图逐字对表且去标签后非空、非重复的细推进，才能允许连续同档并复用档位原文；")
                     .append("缺少上述证据时保留原重复/同档门禁。同粗档本身不等于语义停滞，也不要求提前揭谜。")
                     .append("注意'产生怀疑又被自我否定圆回'**不算推进**。");
@@ -282,10 +295,7 @@ public class ChapterPlanPromptService {
             appendForeshadowScheduleBlock(sb, dynamicContext.getForeshadowSchedules(), startNo, endNo,
                     settlementListedIntents(dynamicContext.getForeshadowSettlements(), startNo));
         }
-        // 密度反馈：前文有"料少字少"的章节时，责令本段计划提高事件密度（治本的反注水）
-        appendDensityFeedback(sb, dynamicContext.getChapterSummaries(), isDirectWriterMode());
-        // 对白坍缩反馈：前文有"篇幅够、事件也在，但角色不开腔"的章节时，责令本段把冲突写进台词
-        appendDialogueCollapseFeedback(sb, dynamicContext.getChapterSummaries());
+        // 移除先报统计又自我否定的 density / dialogueCollapse 冗余观测块，减轻 25K~42K 规划噪声
         // 伏笔长度反馈：伏笔"埋了就收"是长篇读起来浅的直接原因；
         // 埋多长由计划决定，所以必须在规划层治，写手无权改
         appendForeshadowSpanFeedback(sb, dynamicContext.getChapterSummaries());
@@ -345,21 +355,24 @@ public class ChapterPlanPromptService {
                 .append("先由人物已知信息、目标、当前压力与可用资源决定行动，再形成场景结果；既成事实与能力限制高于预想情节。")
                 .append("可选 causality 提供 actors（character/want/pressure/knowledgeRefs/resources/belief/voiceAndTics/tactic）、")
                 .append("steps（actor/action/responder/response/because/requires）、terms、constraints 与 verificationObligations。")
-                .append("voiceAndTics 与 tactic 均可省略。voiceAndTics 是本场说话腔调或小动作的参考（≤25字），写成人物说话的基调，不写成需要每次出场都重复的固定动作；")
+                .append("voiceAndTics 与 tactic 均可省略。voiceAndTics 是本场说话腔调或小动作的参考（≤25字），写成人物的口吻、用词习惯或态度基调，不写成需要每次出场都重复的固定动作，也禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令；")
                 .append("tactic 仅在当场的说话或应对方式会影响交锋时填写，坦白、认错、直接请求和迂回试探都可以，按人物处境决定。")
-                .append("knowledgeRefs 仅引用上方人物 factId，belief 可以错误而不改变世界事实；")
-                .append("constraints 用真实 FactReference 描述物品/世界能力前提。")
+                .append(characterFactsVisible
+                        ? "knowledgeRefs 与 steps.requires 只接受字符串数组：仅填本次输入【人物状态】中实际列出的 character-fact- 编号；核对编号归属，不把一人的认知交给另一人，没有适用编号就填 []；"
+                        : "本次输入没有可引用的人物事实编号，knowledgeRefs 与 steps.requires 如需填写，一律填 []；")
+                .append("禁止填裸人名、物品名或正式事实的对象/键；belief 可以错误而不改变世界事实。")
+                .append("正式事实引用放在 entryStates 或 constraints；constraints 用真实 FactReference 描述物品/世界能力前提。")
                 .append("entryStates 与 constraints 的**每个元素都必须是 FactReference 对象**，")
                 .append("必须包含完整六字段 ledger/chapterNo/manuscriptHash/subject/status/evidence，元素形状见下方单列示例。")
-                .append("实际引用必须从本次输入提供的真实来源逐字段原样复制；没有完整可核验来源时 entryStates=[]、constraints=[]。")
-                .append("**禁止写成裸字符串**（如 [\"后山浅采牌只许外围\"]），")
+                .append("实际引用必须从本次输入提供的真实来源逐字段原样复制；没有完整可核验来源时 entryStates=[]、constraints=[]，普通场景无需强依赖历史事实时也留空，不要花精力抄长哈希。")
+                .append("**禁止写成裸字符串**（如仅写一句约束文本），")
                 .append("禁止为凑字段编造章号、manuscriptHash、状态或正文引文；拟发生的场景结果不能充当历史来源。")
-                .append("steps 只写决定性行动及回应，because 说明为什么改变决定，requires 引用依赖事实；")
+                .append("steps 只写决定性行动及回应，because 说明为什么改变决定；")
                 .append("无必要因果说明时可省略，不填配额。")
-                .append("交易才用 terms：offerer/receiver/consideration/payment，以及实际相关的 verificationBy/deadline/onFailure；")
+                .append("仅有正式交易或赌约时才填 terms：offerer/receiver/consideration/payment（普通互动直接省略）；")
                 .append("无偿可明确写无偿，不擅自补出承诺。")
-                .append("本场确有核验任务时才声明 verificationObligations，每项明确 verifier（核验者）、subject（被验主体）、")
-                .append("item（被验项目）、criterion（判定标准）、resultUse（结果如何影响决定）；核验者和被验主体须在场，可自验。")
+                .append("仅在确有考核/验伪/查证剧情时才声明 verificationObligations（日常或战斗场景留空），每项明确 verifier（查验者）、subject（对象）、")
+                .append("item（待证实事项）、criterion（凭据依据）、resultUse（影响后续决定）；双方须在场。")
                 .append("核验必须绑定原主体、项目与标准，查出对手的问题不能代替证明主角达标；")
                 .append("对手心虚、退让、认可、围观喝彩或人物自述均不能自动兑现核验。")
                 .append("allowedAlternative 选填，只复制作者指令或既定规则明确授权的替代和适用条件；")
@@ -425,6 +438,22 @@ public class ChapterPlanPromptService {
         return sb.toString();
     }
 
+    /** 仅列已提交、非待核且落在本段起点之前的人物事实；保持与因果预检同一投影口径。 */
+    private static String renderCharacterFacts(List<ChapterSummaryEntity> history, int beforeChapter) {
+        if (history == null || history.isEmpty()) return "";
+        var projection = CharacterStateProjector.projection(history, beforeChapter, null,
+                CharacterStateProjector.DEFAULT_MAX_FACTS, CharacterStateProjector.DEFAULT_MAX_CHARS);
+        String facts = CharacterFactReferences.from(projection, beforeChapter).stream()
+                .map(reference -> projection.confirmedFacts().get(reference.subject()))
+                .filter(fact -> fact.state() != CharacterEffect.State.FORGOTTEN
+                        && fact.state() != CharacterEffect.State.WITHDRAWN)
+                .map(fact -> "- " + fact.factId() + "｜" + fact.character() + "｜" + fact.kind() + "/" + fact.state()
+                        + "｜" + fact.key() + "：" + fact.value())
+                .collect(Collectors.joining("\n"));
+        return facts.isEmpty() ? "" : CHARACTER_FACT_MARKER
+                + "只代表该人物已确认的状态；BELIEF 是信念，不等于事实，意图或请求不等于承诺。\n" + facts;
+    }
+
     /** 按题材生成世界语言约束；只有玄幻题材才出现仙侠词表，其他题材保持中性。 */
     private String renderWorldLanguageRule(DefaultArmoryFactory.DynamicContext dynamicContext) {
         StoryContextEntity context = dynamicContext.getStoryContextEntity();
@@ -440,7 +469,7 @@ public class ChapterPlanPromptService {
                 .append("时间安排不能与已确立时间线矛盾，确实跨时间时交代衔接，不要求为了推进时间增加事件。");
         if (genre == GenreType.FANTASY) {
             rule.append("玄幻/仙侠题材可使用灵气、阵纹、符箓、灵脉、宗门、长老、法宝等既有设定词，")
-                    .append("不得用握手信号、加密信号、波形数据、服务器、协议、分布式节点、灰度、缓存、日志等程序员术语替代世界内概念；")
+                    .append("保持世界观语汇纯粹，严禁混入现代计算机网络、工程调度或工业技术黑话充当世界内概念；")
                     .append("若主角设定允许，此类术语只可作为短促的心理类比出现在正文，不进入计划事件名词。");
         }
         return rule.toString();
@@ -554,8 +583,8 @@ public class ChapterPlanPromptService {
                 .append("\n2. **禁止约定式伏笔**：不要把兑现日写进埋设章的计划里（如'后天带合同登门'）。")
                 .append("改为只埋**信息缺口**（一句反常的话、一个未解释的物件），让读者自己去猜，")
                 .append("兑现时机由后续段落的规划决定，而不是埋设时就定死；")
-                .append("\n3. **延迟满足**：若某条伏笔本可立即兑现，优先让它**先发酵一到两章**——")
-                .append("中途安排一次'接近真相但被打断'的推进，再兑现。");
+                .append("\n3. **自然延迟满足**：若某条伏笔本可立即兑现，优先让它**先沉淀一到两章**——")
+                .append("通过人物处境变化或实质性的新线索/新阻力拉出悬念张力，暂不展开时保持克制，绝不强行编造廉价“被打断”戏注水。");
     }
 
     static void appendMainLineBlock(StringBuilder sb, StageBlueprintEntity blueprint,

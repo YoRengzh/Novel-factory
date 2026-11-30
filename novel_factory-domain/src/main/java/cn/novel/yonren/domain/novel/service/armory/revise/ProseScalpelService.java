@@ -2,6 +2,7 @@ package cn.novel.yonren.domain.novel.service.armory.revise;
 
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
@@ -9,6 +10,7 @@ import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
 import cn.novel.yonren.domain.novel.service.armory.prompt.WritingContractPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.PatchIntegrityPolicy;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
@@ -22,6 +24,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 /**
@@ -70,13 +73,14 @@ public class ProseScalpelService {
             if (validPatches.isEmpty()) {
                 return null;
             }
+            List<String> keyEvents = item == null ? null : item.getKeyEvents();
             List<String> anchors = buildAnchors(item, content);
-            String patched = applySafely(content, validPatches, anchors, chapterNo);
+            String patched = applySafely(content, validPatches, keyEvents, anchors, chapterNo);
             if (patched == null || patched.equals(content)) {
                 return null;
             }
             patched = patched.replaceAll("\n{3,}", "\n\n").strip();
-            if (!passesIntegrityAndLength(content, patched, anchors, chapterNo)) {
+            if (!passesIntegrityAndLength(content, patched, keyEvents, anchors, chapterNo)) {
                 return null;
             }
             log.info("第 {} 章去解释刮油刀完成：原 {} 字 → 精修后 {} 字",
@@ -108,12 +112,12 @@ public class ProseScalpelService {
         return result;
     }
 
-    /** 锁 2：优先批量套用并过完整性校验；若整体校验不通过或锚点重叠，则逐条安全试套，只跳过越界补丁。 */
+    /** 锁 2：优先批量套用并过完整性校验（含关键事件与人物/数字锚点零丢失）；若整体校验不通过或锚点重叠，则逐条安全试套。 */
     private String applySafely(String content, List<ChapterReviseService.Patch> validPatches,
-                               List<String> anchors, int chapterNo) {
+                               List<String> keyEvents, List<String> anchors, int chapterNo) {
         ChapterReviseService.PatchOutcome batch = ChapterReviseService.applyPatchesKeepingParagraphs(content, validPatches);
         if (batch.applied()
-                && PatchIntegrityPolicy.check(content, batch.content(), null, anchors, 0, 0).acceptable()) {
+                && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()) {
             return batch.content();
         }
         String current = content;
@@ -124,9 +128,9 @@ public class ProseScalpelService {
                 continue;
             }
             String candidate = single.content();
-            PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(current, candidate, null, anchors, 0, 0);
+            PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(current, candidate, keyEvents, anchors, 0, 0);
             if (!verdict.acceptable()) {
-                log.info("第 {} 章跳过破坏实体/数字锚点的单条刮油补丁：{}", chapterNo, verdict.reason());
+                log.info("第 {} 章跳过破坏关键事件/实体/数字锚点的单条刮油补丁：{}", chapterNo, verdict.reason());
                 continue;
             }
             current = candidate;
@@ -139,12 +143,16 @@ public class ProseScalpelService {
         List<String> anchors = new ArrayList<>(
                 PatchIntegrityPolicy.characterAnchors(item == null ? null : item.getCharacters()));
         anchors.addAll(PatchIntegrityPolicy.numberAnchors(original));
+        if (item != null && StringUtils.isNotBlank(item.getEndingHook())) {
+            anchors.addAll(PatchIntegrityPolicy.numberAnchors(item.getEndingHook()));
+        }
         return anchors;
     }
 
-    /** 锁 3 & 锁 4：事实完整性（人名+数字零丢失）与长度底线（≥原稿80%且≥坍缩硬底线）。 */
-    private boolean passesIntegrityAndLength(String original, String patched, List<String> anchors, int chapterNo) {
-        PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(original, patched, null, anchors, 0, 0);
+    /** 锁 3 & 锁 4：事实与关键事件完整性（零丢失）与长度底线（≥原稿80%且≥坍缩硬底线）。 */
+    private boolean passesIntegrityAndLength(String original, String patched, List<String> keyEvents,
+                                             List<String> anchors, int chapterNo) {
+        PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(original, patched, keyEvents, anchors, 0, 0);
         if (!verdict.acceptable()) {
             log.info("第 {} 章刮油补丁被完整性锁拦截，保留原稿：{}", chapterNo, verdict.reason());
             return false;
@@ -162,12 +170,15 @@ public class ProseScalpelService {
     }
 
     private static String buildPrompt(String content, int maxPatches, StoryContextEntity story, int chapterNo) {
+        String mechanicalHint = renderMechanicalStyleHint(content);
         return """
                 你是资深网文主编，只做一件事：在不改变剧情、不改动任何引号内人物对白、不新增任何词句的前提下，用定向删除/缩句刮掉正文里残余的“AI解释腔”。
                 %s%s
 
                 只处理以下五类问题（最多给出 %d 条补丁）：
-                1. 引号外的“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，直接保留或改写成干净的 B（replacement 长度必须严格短于或等于 anchor）。
+                1. 引号外的“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B；
+                   “是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A（replacement 长度不得超过 anchor）。
+                   同理处理无“而”字变体（“不是A，是B”“不是A。是B。”“不像A，更像B”）：若前文并无人持有误解 A，删去虚设的否定前半句，直接保留肯定陈述 B。
                 2. 动作或对白已经演明白后画蛇添足的动机复盘、心理账本、自我复盘与预告清单（如“免了小过，后面一定有别的事等着”“把能看到的东西在心里过了一遍”）、围观心思点破或战略演讲句：整句直接删除（replacement 设为空串 ""），或只留极短过渡词。
                 3. 人物（尤其是配角）刚露面时的年龄、修为、资历、性格等静态档案介绍，打断节奏的突兀背景百科科普句，以及与推动剧情无关的物件/场景图鉴式冗余细描：删除静态说明，保留现场动作与对白。
                 4. 限知视角下，删除越界解读配角内心或给神态贴标签的冗余说明，按当前视角保留可感知的动作、停顿、神态与对白。保留作者已经授权的切换场景及其中有用的信息。
@@ -181,10 +192,86 @@ public class ProseScalpelService {
                 - 没有明显问题时输出 {"patches":[]}。
 
                 只输出 JSON：{"patches":[{"anchor":"原稿逐字唯一片段","replacement":"删减后文本或空串"}]}
-
+                %s
                 【待精修正文】
                 """.formatted(WritingContractPolicy.renderPerspective(story == null ? null : story.getPerspective()),
-                        StoryAuthoringService.renderGuidance(story, chapterNo, chapterNo), maxPatches) + content;
+                        StoryAuthoringService.renderGuidance(story, chapterNo, chapterNo), maxPatches, mechanicalHint) + content;
+    }
+
+    private static String renderMechanicalStyleHint(String content) {
+        NarrativeStylePolicy.Observations obs = NarrativeStylePolicy.inspect(content);
+        int effectiveChars = ChapterLengthPolicy.effectiveCharacterCount(content);
+        List<ChapterIssueEntity> styleIssues = obs.issues(effectiveChars);
+        if (styleIssues.isEmpty()) {
+            return "";
+        }
+        boolean overNegativeTurn = false;
+        boolean overSimile = false;
+        boolean overClosestSimile = false;
+        boolean overBreathTiming = false;
+        boolean overSummaryCue = false;
+        StringBuilder sb = new StringBuilder("\n【本章机械定位的高频重复句式（按需定点清理）】\n");
+        for (ChapterIssueEntity issue : styleIssues) {
+            if (issue == null || StringUtils.isBlank(issue.getDescription())) {
+                continue;
+            }
+            String desc = issue.getDescription();
+            sb.append("- ").append(desc).append('\n');
+            if (desc.startsWith("否定转折")) {
+                overNegativeTurn = true;
+            } else if (desc.startsWith("明喻")) {
+                overSimile = true;
+            } else if (desc.contains("邻近") && desc.contains("明喻")) {
+                overClosestSimile = true;
+            } else if (desc.startsWith("按息计时")) {
+                overBreathTiming = true;
+            } else if (desc.startsWith("旁白小结")) {
+                overSummaryCue = true;
+            }
+        }
+        if (overNegativeTurn) {
+            appendSampleLine(sb, "否定转折候选", obs.negativeTurns());
+        }
+        if (overSimile) {
+            appendSampleLine(sb, "明喻候选", obs.similes());
+        }
+        if ((overSimile || overClosestSimile) && obs.closestSimiles().size() >= 3) {
+            appendSampleLine(sb, "邻近扎堆明喻", obs.closestSimiles());
+        }
+        if (overBreathTiming) {
+            appendSampleLine(sb, "按息计时候选", obs.breathTimings());
+        }
+        if (overSummaryCue) {
+            appendSampleLine(sb, "旁白小结候选", obs.summaryCues());
+        }
+        sb.append("清理边界（严格遵守只删不扩且不删人物/数字/事件）：\n");
+        if (overSimile || overClosestSimile) {
+            sb.append("- 超标明喻：保留最准确、带来新感官信息的 2~3 处，其余只重复已知状态的明喻（“像……/……似的”）删去多余喻体分句，保留本体直写；\n");
+        }
+        if (overBreathTiming) {
+            sb.append("- 超标按“息”计时：保留真正影响行动/冷却/倒计时的明确时限，普通停顿/等待中的“站了五息/停了半息”删去多余计时词；\n");
+        }
+        if (overNegativeTurn) {
+            sb.append("- 超标否定转折：对照第 1 类规则逐处删去虚设否定前半句；\n");
+        }
+        if (overSummaryCue) {
+            sb.append("- 超标旁白小结：删除重复读者已知结论的总结句，保留带来新信息或情绪落点的句子。\n");
+        }
+        return sb.toString();
+    }
+
+    private static void appendSampleLine(StringBuilder sb, String label, List<String> rawSamples) {
+        if (rawSamples == null || rawSamples.isEmpty()) {
+            return;
+        }
+        List<String> unique = new ArrayList<>(new LinkedHashSet<>(rawSamples));
+        int limit = Math.min(6, unique.size());
+        sb.append("  ").append(label).append("示例（").append(unique.size()).append(" 处）：");
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(" ｜ ");
+            sb.append(StringUtils.abbreviate(unique.get(i).strip(), 60));
+        }
+        sb.append('\n');
     }
 
     private PatchEnvelope readEnvelope(String raw) {

@@ -36,11 +36,16 @@ public class PromptContext {
      * 本次实际重生成的目标字段（设定草稿场景使用）。
      * 为空表示整份生成；非空时资料资格只保留与这些字段相关的条目。
      */
+    @Builder.Default
     private List<String> targetFields = List.of();
 
-    /** 轻装正文模式（DIRECT）：正文写手仅接收极简文风锚点与视角边界，跳过冗长规则手册与动态写作教材。 */
+    /** 轻装正文模式（DIRECT）：正文复用写作规则与动态参考选择，题材层仅加载短语感锚点。 */
     @Builder.Default
     private boolean directWriterMode = false;
+
+    /** 跳过动态参考教材检索与注入（如阅读页 200 字选段编辑，无需挂 12K 全量写作教材）。 */
+    @Builder.Default
+    private boolean skipDynamicReferences = false;
 
     public static boolean isDirectWriter(PromptScene scene, PromptContext ctx) {
         return scene == PromptScene.CHAPTER_CONTENT && ctx != null && ctx.isDirectWriterMode();

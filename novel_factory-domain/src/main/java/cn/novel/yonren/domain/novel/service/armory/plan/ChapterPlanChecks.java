@@ -241,12 +241,17 @@ public final class ChapterPlanChecks {
         return issues.isEmpty() ? null : String.join("；", issues);
     }
 
+    static final String MAIN_LINE_SCENE_GUIDANCE = "mainLineAdvance 只作蓝图原文追溯，不代表事件已经发生。"
+            + "实际推进以 scenes 为准：若蓝图细目与已发生事实、人物认知或能力冲突，不重演旧事件，不推翻既成事实；"
+            + "在 intention/resistance/outcome 写清承接后的行动、阻力和结果，"
+            + "用 function 或 causality.steps[].because 交代调整依据，不新增字段。";
+
     public static String suspenseFeedback(String issue) {
         return "\n\n【上一版计划被机械驳回】以下问题必须修正（其余部分可保留）：\n- " + issue
                 + "\n\n修正要求（逐条执行，**不得只换措辞**）："
                 + "\n1. suspenseBeat 只填本章结束时的档位表原文，不得缺失或倒退；"
-                + "\n2. 不同推进写在 mainLineAdvance，必须**逐字取自**蓝图对应章号的原文，去掉章号/线名/档位等标签后"
-                + "仍须非空且不重复，并在 keyEvents 中落地；不要给 suspenseBeat 追加文字绕过校验；"
+                + "\n2. mainLineAdvance 必须**逐字取自**蓝图对应章号的原文，去掉章号/线名/档位等标签后"
+                + "仍须非空且不重复。" + MAIN_LINE_SCENE_GUIDANCE + "不要给 suspenseBeat 追加文字绕过校验；"
                 + "\n3. 只有上述细推进已通过蓝图对表和去重，才允许连续多章使用同一粗档及同一句 suspenseBeat。"
                 + "无蓝图、缺字段、不匹配或雷同均不享受豁免，保留原同档门禁；不要为换档提前揭谜；"
                 + "\n4. 重新输出**完整**计划（章数不变），不得自行改写蓝图来消除重复。";
@@ -591,11 +596,10 @@ public final class ChapterPlanChecks {
         return "\n\n【上一版计划的章级主线推进被机械驳回】以下问题必须修正：\n- " + issue
                 + "\n\n修正要求（逐条执行）："
                 + "\n1. 每一章的 mainLineAdvance 必须**逐字取自**上方【章级主线推进】块中该章的原文，"
-                + "不得改写、不得自行替换；"
-                + "\n2. 若你判断蓝图的安排不合理，**仍要先逐字落地**——蓝图是长视野决策，"
-                + "单章落地时无权改写它；确需调整请在该章 keyEvents 里补充说明，而不是改 mainLineAdvance；"
+                + "不得改写、替换或追加解释；"
+                + "\n2. " + MAIN_LINE_SCENE_GUIDANCE
                 + "\n3. 各章 mainLineAdvance 去掉章号/线名/档位等标签后不得重复；"
-                + "suspenseBeat 只填粗档原文，差异写在 mainLineAdvance，不要靠追加一句说明或提前揭谜换档；"
+                + "suspenseBeat 只填粗档原文，不要靠追加一句说明或提前揭谜换档；"
                 + "\n4. 重新输出**完整**计划（章数不变）。";
     }
 
@@ -745,11 +749,10 @@ public final class ChapterPlanChecks {
                 + "\n1. 同一场景或同一物理动作（取信/折信/塞信/收进本子这类流程）只允许占用段内**一章**："
                 + "已在前章做过的动作，在后章不得再完整做一遍——要么合并到前章，要么让后章从"
                 + "「动作已经完成」的状态直接进戏；"
-                + "\n2. 同一件主线推进不得排给两章：以蓝图逐章的 mainLineAdvance 为准，"
-                + "把重复的 keyEvents 改为承载本章独有的推进，不得自行改写蓝图或仅因同粗档就提前揭谜；"
+                + "\n2. 把重复的动作或结果改在 scenes 内，不另写 keyEvents；" + MAIN_LINE_SCENE_GUIDANCE
                 + "\n3. 在档位原文之后**追加一句话**并不能让两章变成不同的推进——"
-                + "suspenseBeat 可在细推进通过核验后复用粗档原文；不同推进写在 mainLineAdvance，"
-                + "逐字取自蓝图并在 keyEvents 中落地，不要改写档位或追加文字冒充差异；"
+                + "suspenseBeat 可在细推进通过核验后复用粗档原文；mainLineAdvance 仍逐字取自蓝图，"
+                + "不要改写档位或追加文字冒充差异，也不要仅因同粗档就提前揭谜；"
                 + "\n4. 重新输出**完整**计划（章数不变）。";
     }
 

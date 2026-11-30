@@ -103,6 +103,83 @@ class ProseScalpelServiceTest {
     }
 
     @Test
+    void promptKeepsAffirmedClauseInBothContrastDirections() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn("{\"patches\":[]}");
+        ProseScalpelService service = new ProseScalpelService(gateway, enabledProps(8));
+
+        service.trim(new StoryVO.Module(), item(), longManuscript(), 1);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B"));
+        assertTrue(prompt.contains("“是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A"));
+        assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不像A，更像B”"));
+        assertFalse(prompt.contains("【本章机械定位的高频重复句式"));
+    }
+
+    @Test
+    void injectsMechanicalStyleFindingsIntoPromptWhenOverused() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn("{\"patches\":[]}");
+        String overloaded = ("他不是怕了，是手腕发麻。不是毒，是雾气。不是风。是脚步。\n\n"
+                + "刀锋像冰一样冷，声音像铁一样沉，雾气像水一样涌过来，影子像鬼一样晃。\n\n"
+                + "他在门口等了五息，停了三息，又过了半息才推门。\n\n") + longManuscript();
+
+        new ProseScalpelService(gateway, enabledProps(8)).trim(new StoryVO.Module(), item(), overloaded, 2);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("【本章机械定位的高频重复句式"));
+        assertTrue(prompt.contains("否定转折候选"));
+        assertTrue(prompt.contains("明喻候选"));
+        assertTrue(prompt.contains("按息计时候选"));
+    }
+
+    @Test
+    void onlyInjectsOverusedMechanicalStyleFamiliesWithoutFlaggingNormalSentences() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn("{\"patches\":[]}");
+        String onlyBreathOverused = ("他不是胆小，是没带武器。油灯下的火光像豆子一样晃了晃。\n\n"
+                + "他在门口等了五息，停了三息，又过了半息才推门。\n\n") + longManuscript();
+
+        new ProseScalpelService(gateway, enabledProps(8)).trim(new StoryVO.Module(), item(), onlyBreathOverused, 2);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("按息计时候选"));
+        assertTrue(prompt.contains("超标按“息”计时"));
+        assertFalse(prompt.contains("否定转折候选"));
+        assertFalse(prompt.contains("明喻候选"));
+        assertFalse(prompt.contains("邻近扎堆明喻"));
+        assertFalse(prompt.contains("超标明喻"));
+        assertFalse(prompt.contains("超标否定转折"));
+    }
+
+    @Test
+    void flagsClosestSimilesOnlyWhenClusterReachesThreshold() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn("{\"patches\":[]}");
+        String clusteredOnly = "刀锋像冰一样冷。声音像铁一样沉。眼神像鹰一样锐。\n\n"
+                + longManuscript()
+                + "院外山风灌进棚里，油灯晃出一圈昏影，苏尘收起药篮，转身往北屋走去。".repeat(20);
+
+        new ProseScalpelService(gateway, enabledProps(8)).trim(new StoryVO.Module(), item(), clusteredOnly, 3);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("邻近扎堆明喻示例（3 处）"));
+        assertTrue(prompt.contains("超标明喻"));
+        assertFalse(prompt.contains("明喻候选示例"));
+        assertFalse(prompt.contains("否定转折候选示例"));
+        assertFalse(prompt.contains("按息计时候选示例"));
+    }
+
+    @Test
     void rejectsPatchesThatDropCharacterOrNumericFacts() {
         LlmGateway gateway = mock(LlmGateway.class);
         String original = "苏尘手里只有 1280 块灵石。\n\n" + longManuscript();

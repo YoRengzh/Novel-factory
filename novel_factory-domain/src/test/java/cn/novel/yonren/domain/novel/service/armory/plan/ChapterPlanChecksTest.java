@@ -6,6 +6,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
+import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import com.alibaba.fastjson2.JSON;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cn.novel.yonren.types.enums.ChapterType;
@@ -437,6 +438,23 @@ class ChapterPlanChecksTest {
         assertTrue(issue.contains("与蓝图不符"), issue);
     }
 
+    @Test
+    void validateMainLineAdvance_acceptsOriginalTraceWithContinuityAdjustmentOnlyInScenes() {
+        String blueprintText = "苏尘首次得知浅采牌仅限外围";
+        String actualOutcome = "苏尘把外围药圃划进采集路线";
+        var scene = new ScenePlan("ch-11-s1", List.of("苏尘"), "照浅采牌限制重新选路", "内山小径不得进入",
+                List.of(), actualOutcome, "承接：苏尘前章已读过牌背，不再重演第一次获知", List.of(), null, null);
+        var item = ChapterPlanItemEntity.builder().chapterNo(11).schemaVersion(2).title("改道")
+                .goal("按现有限制确定路线").mainLineAdvance(blueprintText).scenes(List.of(scene)).build();
+        var planned = List.of(planned(11, blueprintText));
+
+        assertDoesNotThrow(() -> ChapterPlanChecks.validateSegmentStructure(List.of(item), 1, 11));
+        assertNull(ChapterPlanChecks.validateMainLineAdvance(List.of(item), planned));
+        assertNull(item.getKeyEvents(), "v2 输入不需要另写一份事件数组");
+        item.setMainLineAdvance(actualOutcome);
+        assertTrue(ChapterPlanChecks.validateMainLineAdvance(List.of(item), planned).contains("与蓝图不符"));
+    }
+
     /** 逐字对表不能退化为前缀命中：附加一句解释不构成蓝图核验。 */
     @Test
     void validateMainLineAdvance_rejectsTrailingExplanation() {
@@ -483,6 +501,11 @@ class ChapterPlanChecksTest {
 
         assertTrue(feedback.contains("第 11 章"), feedback);
         assertTrue(feedback.contains("逐字取自"), "必须说清正确的做法：" + feedback);
+        assertTrue(feedback.contains("mainLineAdvance 只作蓝图原文追溯"), feedback);
+        assertTrue(feedback.contains("蓝图细目与已发生事实、人物认知或能力冲突"), feedback);
+        assertTrue(feedback.contains("intention/resistance/outcome"), feedback);
+        assertTrue(feedback.contains("function 或 causality.steps[].because"), feedback);
+        assertFalse(feedback.contains("keyEvents"), feedback);
     }
 
     private static final List<String> COARSE_LADDER = List.of("双方不知身份", "一方起疑并保留证据", "公开摊牌");
@@ -730,11 +753,12 @@ class ChapterPlanChecksTest {
     }
 
     @Test
-    void suspenseFeedback_directsFineProgressToMainLineRatherThanBeatPadding() {
+    void suspenseFeedback_keepsBlueprintTraceAndMovesActualProgressToScenes() {
         String feedback = ChapterPlanChecks.suspenseFeedback("第 3 章停留门禁");
 
         assertTrue(feedback.contains("第 3 章"), feedback);
-        assertTrue(feedback.contains("不同推进写在 mainLineAdvance"), feedback);
+        assertTrue(feedback.contains("mainLineAdvance 只作蓝图原文追溯"), feedback);
+        assertTrue(feedback.contains("实际推进以 scenes 为准"), feedback);
         assertTrue(feedback.contains("逐字取自"), feedback);
         assertTrue(feedback.contains("去掉章号/线名/档位"), feedback);
         assertTrue(feedback.contains("不要给 suspenseBeat 追加文字"), feedback);

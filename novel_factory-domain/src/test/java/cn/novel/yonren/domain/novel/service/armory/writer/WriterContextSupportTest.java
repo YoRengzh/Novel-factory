@@ -1,8 +1,10 @@
 package cn.novel.yonren.domain.novel.service.armory.writer;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -12,6 +14,37 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WriterContextSupportTest {
+    @Test
+    void edgeStateUsesDirectGuidanceWithTheSameLedgerFacts() {
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        var summary = ChapterSummaryEntity.builder().chapterNo(2)
+                .timePoint("昨夜，药铺外间").cultivationRealm("炼气三层")
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("青铜钥匙", "沈砚持有", null)))
+                .build();
+        var summaries = List.of(summary);
+
+        String direct = WriterContextSupport.edgeState(memory, summaries);
+        String ledger = memory.renderLedgerEdgeState(summaries);
+
+        assertTrue(direct.startsWith("【截至上一章末的核心状态】"));
+        assertTrue(direct.contains("关键物品、伤势、修为须保持连续"));
+        assertTrue(direct.contains("常规地点切换可利落剪接转场"));
+        assertFalse(direct.contains("账本末态红线"));
+        assertTrue(ledger.startsWith("==== 以下为账本末态红线"));
+        assertEquals(List.of("- 时间与地点：昨夜，药铺外间", "- 主角境界：炼气三层", "- 持有关键物：青铜钥匙（沈砚持有）"),
+                direct.lines().skip(1).toList());
+        assertEquals(ledger.lines().skip(1).toList(), direct.lines().skip(1).toList());
+    }
+
+    @Test
+    void edgeStateOmitsBothHeadingsWhenThereAreNoFacts() {
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        var summaries = List.of(ChapterSummaryEntity.builder().chapterNo(1).summary("无可提取事实").build());
+
+        assertEquals("", WriterContextSupport.edgeState(memory, summaries));
+        assertEquals("", memory.renderLedgerEdgeState(summaries));
+        assertEquals("", WriterContextSupport.edgeState(memory, List.of()));
+    }
     @Test
     void suspiciousResurrectionIsNotAnEstablishedOpeningFact() {
         var memory = Mockito.mock(ChapterMemoryService.class);
@@ -57,7 +90,9 @@ class WriterContextSupportTest {
 
         String ch2 = WriterContextSupport.initialFacts(story, List.of(
                 cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(1).summary("已写").build()));
-        assertEquals("", ch2);
+        assertTrue(ch2.contains("【常驻核心设定锚"));
+        assertTrue(ch2.contains("主人公锚点：苏尘是个外门杂役。"));
+        assertTrue(ch2.length() < 620, "第2章起常驻设定卡必须精简控制体积");
     }
 
     @Test

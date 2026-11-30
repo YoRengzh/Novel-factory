@@ -47,10 +47,10 @@ class WriterContextAssemblerTest {
                 "依据考校结果判定资格", "考校", List.of(), "报名廊", null, causality);
         String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
 
-        assertTrue(text.contains("被核验对象：苏尘"));
-        assertTrue(text.contains("须实际核验的项目：基础法术"));
-        assertTrue(text.contains("判定标准：独立完成一次施法"));
-        assertFalse(text.contains("明确允许的替代"));
+        assertTrue(text.contains("求证对象：苏尘"));
+        assertTrue(text.contains("需查实事项：基础法术"));
+        assertTrue(text.contains("凭据/判断依据：独立完成一次施法"));
+        assertFalse(text.contains("允许的变通条件"));
     }
 
     @Test
@@ -226,7 +226,7 @@ class WriterContextAssemblerTest {
         assertTrue(text.contains("苏尘此刻以为：以为这是普通青穗草"));
         assertTrue(text.contains("关键动作：苏尘：将病苗登记废苗簿"));
         assertTrue(text.contains("对方反应：刘全：脸色铁青收手"));
-        assertTrue(text.contains("被核验对象：苏尘"));
+        assertTrue(text.contains("求证对象：苏尘"));
         assertFalse(text.contains("行动依据"));
         assertFalse(text.contains("价值冲突"));
         assertFalse(text.contains("放弃的做法"));
@@ -283,10 +283,30 @@ class WriterContextAssemblerTest {
         assertFalse(text.contains("周贵承受的压力"));
         assertFalse(text.contains("周贵此刻以为"));
         assertTrue(text.contains("周贵外在意图（借动作、眼神与话锋体现）：摸清苏尘来历"));
-        assertTrue(text.contains("周贵戏底暗线（供拿捏潜台词、停顿与话中带刺；限知视角下通过外在言行演出来，不写成全知内心独白或静态简历）：压力：在药园资历浅怕担责；此刻以为：草药来历可疑"));
+        assertTrue(text.contains("周贵顾忌与底牌（限知视角下通过动作、神态或言行自然流露，不必刻意阴阳怪气；不写成全知内心独白或静态简历）：压力：在药园资历浅怕担责；此刻以为：草药来历可疑"));
         assertTrue(text.contains("周贵本场腔调或小动作（写作参考）：说话慢半拍爱敲案边，公事口吻藏私心"));
         assertTrue(text.contains("周贵当场说话或应对方式（写作参考）：假借核查药畦损耗顺路试探，绝不直说想压价"));
         assertTrue(text.contains("苏尘当场说话或应对方式（写作参考）：直接承认漏登账册，当面请管事给一次补登机会"));
         assertTrue(text.contains("周贵可用资源：值夜册子"));
+    }
+
+    @Test
+    void filtersOutTerseSentenceDirectivesFromVoiceAndTicsWhileKeepingTone() {
+        var actorMixed = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "黎恩", "换滤芯", "时间紧", List.of(), List.of("雾核"), "以为能换到",
+                "说话短，先算数量，不露急", "先问价");
+        var actorOnlyTerse = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "私兵", "封路", "命令", List.of(), List.of("锁链"), "目标可疑",
+                "短句，动作短促，惜字如金", "合围");
+        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                List.of(actorMixed, actorOnlyTerse), List.of(), null, List.of(), List.of());
+        var scene = new ScenePlan("s-1", List.of("黎恩", "私兵"), "试探", "封路",
+                List.of(), "被拦", "交锋", List.of(), "裂口", null, causality);
+
+        String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
+
+        assertTrue(text.contains("黎恩本场腔调或小动作（写作参考）：先算数量，不露急"));
+        assertFalse(text.contains("说话短"));
+        assertFalse(text.contains("私兵本场腔调或小动作"));
     }
 }

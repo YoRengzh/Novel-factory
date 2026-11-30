@@ -17,6 +17,7 @@ import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
 import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.types.enums.ModelScene;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -81,7 +82,7 @@ class ChapterReviseServiceTest {
         assertTrue(captor.getValue().getLabel().startsWith("collapse-rewrite"));
         assertTrue(captor.getValue().getUserPrompt().contains("【冻结人物卡】"));
         assertTrue(captor.getValue().getUserPrompt().contains("不规定对白句数"));
-        assertEquals("【原写手规则】", captor.getValue().getSystemPrompt());
+        assertTrue(captor.getValue().getSystemPrompt().contains("审校修订员"));
     }
 
     @Test
@@ -402,14 +403,16 @@ class ChapterReviseServiceTest {
     @Test
     void styleOnlyPatchCannotIntroduceDenseTurnsButFactCorrectionsStillReachReview() {
         String extra = "不是冷，是痛。不是催促，是告别。不是打量，是试探。";
-        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
-                "{\"patches\":[{\"anchor\":\"他坐下了。\",\"replacement\":\"" + extra + "\"}]}");
+        String badPatch = "{\"patches\":[{\"anchor\":\"他坐下了。\",\"replacement\":\"" + extra + "\"}]}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(badPatch, badPatch,
+                "{\"chapterNo\":1,\"title\":\"测试章\",\"content\":\"小陈拔剑，事件A发生，" + extra + "事件B随后发生。\"}");
         var issue = blockingIssue();
         issue.setDimension("aesthetic");
         var editorial = patchService().revise(storyVO(), planItem(), PATCH_ORIGINAL,
                 List.of(issue), null, null, emptyStyleStat(), 1, null);
         assertFalse(editorial.decision().isAccepted());
         assertTrue(editorial.decision().getReason().contains("否定转折"));
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(badPatch);
         issue.setDimension("consistency");
         var factual = patchService().revise(storyVO(), planItem(), PATCH_ORIGINAL,
                 List.of(issue), null, null, emptyStyleStat(), 1, null);
@@ -489,82 +492,99 @@ class ChapterReviseServiceTest {
     }
 
     @Test
-    void patch_keepsOriginal_whenAnchorAppearsMoreThanOnce() {
-        // 锚点不唯一 → 无法确定该改哪一处，整份作废（套错位置比不修更糟）
+    void patch_fallsBackToRewrite_whenAnchorAppearsMoreThanOnceTwice() {
         String original = "事件A发生。他坐下了。事件B发生。他坐下了。";
         String json = "{\"patches\":[{\"anchor\":\"他坐下了。\",\"replacement\":\"他坐稳了。\"}]}";
-        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json, json, REWRITE_JSON);
 
         ChapterReviseService.ReviseResult result = patchService().revise(
                 storyVO(), planItem(), original,
                 List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
 
-        assertPatchRejected(result, "锚点在原稿中出现多次");
+        assertPatchFallbackRewriteAccepted(result, "锚点在原稿中出现多次");
     }
 
     @Test
-    void patch_keepsOriginal_whenAnchorsOverlap() {
-        // 一个锚点套住另一个 → "谁先改"会改变结果，拒绝套用
+    void patch_fallsBackToRewrite_whenAnchorsOverlapTwice() {
         String original = "事件A发生。他坐下了。事件B发生。";
         String json = "{\"patches\":["
                 + "{\"anchor\":\"事件A发生。他坐下了。\",\"replacement\":\"事件A发生。他坐下了，手按在剑柄上。\"},"
                 + "{\"anchor\":\"他坐下了。\",\"replacement\":\"他坐稳了。\"}]}";
-        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json, json, REWRITE_JSON);
 
         ChapterReviseService.ReviseResult result = patchService().revise(
                 storyVO(), planItem(), original,
                 List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
 
-        assertPatchRejected(result, "补丁锚点互相重叠");
+        assertPatchFallbackRewriteAccepted(result, "补丁锚点互相重叠");
     }
 
     @Test
-    void patch_keepsOriginal_whenPatchChangesNothing() {
-        // 空操作补丁：套用"成功"但正文一字未变。若放过，会把"什么也没修"当成"修完了"
+    void patch_fallsBackToRewrite_whenPatchChangesNothingTwice() {
         String json = "{\"patches\":[{\"anchor\":\"他坐下了。\",\"replacement\":\"他坐下了。\"}]}";
-        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json, json, REWRITE_JSON);
 
         ChapterReviseService.ReviseResult result = patchService().revise(
                 storyVO(), planItem(), PATCH_ORIGINAL,
                 List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
 
-        assertPatchRejected(result, "补丁未改变任何内容");
+        assertPatchFallbackRewriteAccepted(result, "补丁未改变任何内容");
     }
 
     @Test
-    void patch_keepsOriginal_whenPatchedTextFailsGate() {
-        // 补丁把大段正文删掉 → 字数闸挡住。补丁与整章重写走的是同一套闸门，没有豁免
+    void patch_fallsBackToRewrite_whenPatchedTextFailsGateTwice() {
         String json = "{\"patches\":[{\"anchor\":\"小陈拔剑，事件A发生，事件B随后发生。\",\"replacement\":\"\"}]}";
-        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json, json, REWRITE_JSON);
 
         ChapterReviseService.ReviseResult result = patchService().revise(
                 storyVO(), planItem(), PATCH_ORIGINAL,
                 List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
 
-        assertPatchRejected(result, "补丁未过采纳闸门");
+        assertPatchFallbackRewriteAccepted(result, "补丁未过采纳闸门");
     }
 
     @Test
-    void patch_retriesTruncatedJsonAndKeepsOriginalOnUnexplainedEmptyPlan() {
+    void patch_retriesTruncatedJsonAndFallsBackToRewriteOnUnexplainedEmptyPlan() {
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
-                "{\"rewriteReason\":\"需要重排场景\",\"patches\":[", "{\"patches\":[]}");
+                "{\"rewriteReason\":\"需要重排场景\",\"patches\":[", "{\"patches\":[]}", REWRITE_JSON);
 
         ChapterReviseService.ReviseResult result = patchService().revise(
                 storyVO(), planItem(), PATCH_ORIGINAL,
                 List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
 
-        assertFalse(result.decision().isAccepted());
-        assertNull(result.revisedContent());
-        assertTrue(result.decision().getReason().contains("空补丁未说明"));
-        assertTrue(patchCalls().get(1).getUserPrompt().contains("补丁 JSON 无法解析"));
+        assertTrue(result.decision().isAccepted());
+        ArgumentCaptor<LlmCall> calls = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway, org.mockito.Mockito.times(3)).complete(any(), calls.capture());
+        assertTrue(calls.getAllValues().get(1).getUserPrompt().contains("补丁 JSON 无法解析"));
+        assertTrue(calls.getAllValues().get(2).getUserPrompt().contains("空补丁未说明"));
     }
 
-    private void assertPatchRejected(ChapterReviseService.ReviseResult result, String reason) {
-        assertFalse(result.decision().isAccepted());
-        assertNull(result.revisedContent());
-        assertTrue(result.decision().getReason().contains("保留原稿"));
-        assertTrue(result.decision().getReason().contains(reason));
-        assertTrue(patchCalls().get(1).getUserPrompt().contains(reason));
+    @Test
+    void patch_rejectsInsteadOfSilentlyDropping_whenDanglingParagraphDetected() {
+        String original = "事件A发生。\n\n他坐下了，盯着窗外。\n\n事件B随后发生。";
+        var outcome = ChapterReviseService.applyPatchesKeepingParagraphs(original, List.of(
+                patch("盯着窗外。", ""), patch("事件B随后发生。", "事件B很快发生。")));
+        assertFalse(outcome.applied(), "任意补丁触发残段保护时禁止静默吞掉部分补丁后仍返回 applied=true");
+        assertTrue(outcome.failureReason().contains("残段"));
+    }
+
+    private ChapterReviseService.Patch patch(String anchor, String replacement) {
+        ChapterReviseService.Patch p = new ChapterReviseService.Patch();
+        p.setAnchor(anchor);
+        p.setReplacement(replacement);
+        return p;
+    }
+
+    private void assertPatchFallbackRewriteAccepted(ChapterReviseService.ReviseResult result, String reason) {
+        assertTrue(result.decision().isAccepted());
+        assertNotNull(result.revisedContent());
+        ArgumentCaptor<LlmCall> calls = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway, org.mockito.Mockito.times(3)).complete(any(), calls.capture());
+        assertEquals("patch-第1章", calls.getAllValues().get(0).getLabel());
+        assertEquals("patch-第1章", calls.getAllValues().get(1).getLabel());
+        assertEquals("revise-第1章", calls.getAllValues().get(2).getLabel());
+        assertTrue(calls.getAllValues().get(1).getUserPrompt().contains(reason));
+        assertTrue(calls.getAllValues().get(2).getUserPrompt().contains(reason));
     }
 
     private List<LlmCall> patchCalls() {
@@ -630,13 +650,37 @@ class ChapterReviseServiceTest {
         verify(llmGateway).complete(any(), captor.capture());
         String prompt = captor.getValue().getUserPrompt();
         assertTrue(prompt.contains(context.writerUserPrompt()));
-        assertEquals(context.writerSystemPrompt(), captor.getValue().getSystemPrompt());
+        assertTrue(captor.getValue().getSystemPrompt().contains("审校修订员"));
+        assertFalse(prompt.contains("不要输出 JSON、代码块或任何解释说明"));
         assertTrue(prompt.contains(ScenePlanPolicy.render(item.getScenes())));
         assertTrue(prompt.contains("可信冻结事实"));
         assertTrue(prompt.contains("不编造取回过程"));
         assertTrue(prompt.contains("不改写历史稿"));
         assertTrue(prompt.contains(WritingContractPolicy.renderEditorialScope()));
         assertFalse(prompt.contains("至多 1 次"));
+    }
+
+    @Test
+    void patchPromptLabelsOnlyLiteralManuscriptFragmentsEvenWhenEvidencePartiallyMatches() {
+        String first = "小陈把刻痕按在旧信背面";
+        String second = "他听见门外响了两声木梆";
+        String fabricated = "随后金匣突然说出血契真名";
+        String original = first + "。他吹灭了油灯。" + second + "。";
+        String evidence = first + "……" + fabricated + "，" + second;
+        var issue = ChapterIssueEntity.builder().dimension("foreshadow").severity("BLOCKING")
+                .description("可能提前揭晓").evidence(evidence).planEvidence("只可怀疑匣子有问题").build();
+        when(llmGateway.complete(any(), any(LlmCall.class)))
+                .thenReturn("{\"completed\":false,\"reason\":\"证据不足\"}");
+
+        patchService().revise(storyVO(), planItem(), original, List.of(issue), null, null,
+                null, 1, null);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("evidence：" + evidence), "仍可核对审校提供的原始证据");
+        assertEquals(List.of("原稿定位：" + first, "原稿定位：" + second), prompt.lines()
+                .map(String::stripLeading).filter(line -> line.startsWith("原稿定位：")).toList());
     }
 
     @Test
@@ -650,6 +694,131 @@ class ChapterReviseServiceTest {
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(llmGateway).complete(any(), captor.capture());
         assertTrue(captor.getValue().getUserPrompt().contains(ScenePlanPolicy.render(item.getScenes())));
+    }
+
+    @Test
+    void scopedPatchAndRewriteSendOnlyWriterPlanAndRevisionEvidence() {
+        String visibleIncident = "小陈听见柜里有响动";
+        String frozenFact = "当铺的木柜一直锁着";
+        String revealLimit = "小陈只可怀疑柜里有东西，不能确认来历";
+        String original = PATCH_ORIGINAL + visibleIncident + "。" + "字".repeat(810);
+        String planSecret = "账房先生的真身是白鹤";
+        String auditSecret = "禁泄谜底是铜钟密约";
+        String writerOutputRule = "不要输出 JSON、代码块或任何解释说明";
+        ChapterPlanItemEntity item = planItem();
+        item.setSuspenseBeat(planSecret);
+        item.setKeyEvents(List.of("事件A", planSecret));
+        RewriteContext context = RewriteContext.scoped("【写手可见章纲】" + revealLimit + "\n【冻结设定】" + frozenFact,
+                writerOutputRule, new ChapterManuscript(1, "测试章", original), null, false);
+        // QualityGate 决定反馈与事实的可见范围；修订按收到的安全文本渲染，不补回原始章纲或审校账本。
+        var issue = ChapterIssueEntity.builder().dimension("foreshadow").severity("BLOCKING")
+                .description("人物提前确认柜中物件来历").evidence(visibleIncident + "……[未公开信息已遮蔽]")
+                .suggestion("只保留对响动的怀疑").factEvidence(frozenFact).planEvidence(revealLimit).build();
+        String ledger = "【相关账本条目】木柜仍锁着，钥匙由掌柜保管";
+        String register = "【语言与时代语域检查】\n只用当铺约定的称谓";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                "{\"patches\":[],\"rewriteReason\":\"需要一起调整开场与结尾的事件顺序\"}",
+                JSON.toJSONString(new ChapterContentEntity(1, "测试章", original)));
+
+        var result = patchService().revise(storyVO(), item, original, List.of(issue), ledger,
+                "【审校用禁泄清单】" + auditSecret + "\n\n" + register, null, 1, null, context);
+
+        assertTrue(result.decision().isAccepted());
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway, org.mockito.Mockito.times(2)).complete(any(), captor.capture());
+        LlmCall patch = captor.getAllValues().get(0);
+        LlmCall rewrite = captor.getAllValues().get(1);
+        assertEquals("patch-第1章", patch.getLabel());
+        assertEquals("revise-第1章", rewrite.getLabel());
+        for (LlmCall call : captor.getAllValues()) {
+            assertEquals(ModelScene.CHAPTER_REVISE, call.getScene());
+            String prompt = call.getUserPrompt();
+            String fullRequest = call.getSystemPrompt() + "\n" + prompt;
+            assertTrue(call.getSystemPrompt().contains("审校修订员"));
+            assertFalse(fullRequest.contains(writerOutputRule));
+            assertFalse(fullRequest.contains(planSecret));
+            assertFalse(fullRequest.contains(auditSecret));
+            assertTrue(prompt.contains(context.writerUserPrompt()));
+            assertTrue(prompt.contains(original));
+            assertTrue(prompt.contains(ledger));
+            assertTrue(prompt.contains(register));
+            assertTrue(prompt.contains("[foreshadow] " + issue.getDescription()));
+            assertTrue(prompt.contains("evidence：" + issue.getEvidence()));
+            assertTrue(prompt.contains("suggestion：" + issue.getSuggestion()));
+            assertTrue(prompt.contains("既定事实原句：" + frozenFact));
+            assertTrue(prompt.contains("本章揭晓上限原句：" + revealLimit));
+            assertEquals(List.of("原稿定位：" + visibleIncident), prompt.lines().map(String::stripLeading)
+                    .filter(line -> line.startsWith("原稿定位：")).toList());
+            assertTrue(prompt.contains("{\"completed\":false,\"reason\":"));
+        }
+        assertTrue(patch.getUserPrompt().contains("逐字存在、且只出现一次"));
+        assertTrue(patch.getUserPrompt().contains("\"patches\":[{\"anchor\":"));
+        assertFalse(patch.getUserPrompt().contains("\"chapterNo\":"));
+        assertTrue(rewrite.getUserPrompt().contains("\"chapterNo\":1,\"title\":"));
+        assertTrue(rewrite.getUserPrompt().contains("需要一起调整开场与结尾的事件顺序"));
+        assertFalse(rewrite.getUserPrompt().contains("\"patches\":"));
+    }
+
+    @Test
+    void collapsedScopedRewriteDoesNotReintroducePlanBeyondFrozenContext() {
+        String secret = "巡夜人其实是纸鹤";
+        ChapterPlanItemEntity item = planItem();
+        item.setSuspenseBeat(secret);
+        String original = "残稿";
+        RewriteContext context = RewriteContext.scoped("【冻结章纲】小陈只能听见脚步。", "只输出正文",
+                new ChapterManuscript(1, "测试章", original), null, false);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("{\"completed\":false}");
+
+        patchService().revise(storyVO(), item, original, List.of(blockingIssue()),
+                null, null, null, 1, null, context);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        LlmCall call = captor.getValue();
+        assertEquals("collapse-rewrite-第1章", call.getLabel());
+        assertTrue(call.getUserPrompt().contains(context.writerUserPrompt()));
+        assertFalse(call.getUserPrompt().contains(secret));
+        assertFalse(call.getSystemPrompt().contains(context.writerSystemPrompt()));
+    }
+
+    @Test
+    void scopedRewriteWithEmptyFrozenContextDoesNotFallBackToUnfilteredPlan() {
+        String secret = "巡夜人其实是纸鹤";
+        ChapterPlanItemEntity item = planItem();
+        item.setSuspenseBeat(secret);
+        String original = PATCH_ORIGINAL + "字".repeat(810);
+        RewriteContext context = RewriteContext.scoped(null, null,
+                new ChapterManuscript(1, "测试章", original), null, false);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("{\"completed\":false}");
+
+        service.revise(storyVO(), item, original, List.of(blockingIssue()), null, null, null, 1, null, context);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains(original));
+        assertFalse(prompt.contains(secret));
+    }
+
+    @Test
+    void scopedPatchRetryDoesNotQuoteUnfilteredKeyEventsInGateFeedback() {
+        String anchor = "小陈查验旧信，两人收好账册。";
+        String original = anchor + "字".repeat(810);
+        String secret = "花押对应白鹤暗号";
+        ChapterPlanItemEntity item = planItem();
+        item.setKeyEvents(List.of("小陈查验旧信，" + secret, "两人收好账册"));
+        RewriteContext context = RewriteContext.scoped("【写手可见材料】" + anchor, null,
+                new ChapterManuscript(1, "测试章", original), null, false);
+        String patch = "{\"patches\":[{\"anchor\":\"" + anchor + "\",\"replacement\":\"他走到窗前。\"}]}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(patch, "{\"completed\":false}");
+
+        var result = patchService().revise(storyVO(), item, original, List.of(blockingIssue()),
+                null, null, null, 1, null, context);
+
+        assertTrue(result.decision().isPlanAdjustmentRequired());
+        String retryPrompt = patchCalls().get(1).getUserPrompt();
+        assertTrue(retryPrompt.contains("补丁未过采纳闸门：修订稿缺失 2 条关键事件"));
+        assertFalse(retryPrompt.contains(secret));
     }
 
     @Test
@@ -677,6 +846,52 @@ class ChapterReviseServiceTest {
         assertNull(result.revisedContent());
         assertTrue(result.decision().getReason().contains("无证据"));
         verify(llmGateway).complete(any(), any(LlmCall.class));
+    }
+
+    @Test
+    void patchStopsAfterMissingAnchorAndTruncatedExplicitRefusal() {
+        String missingAnchor = "{\"patches\":[{\"anchor\":\"他坐了下来。\",\"replacement\":\"他坐稳了。\"}]}";
+        String refusal = "```json\n{\"completed\":false,\"reason\":\"冻结事实不支持取回物品，计划需调整\","
+                + "\"patches\":[{\"anchor\":\"他坐下了。\",\"replacement\":\"未写完";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(missingAnchor, refusal, REWRITE_JSON);
+
+        var result = patchService().revise(storyVO(), planItem(), PATCH_ORIGINAL, List.of(blockingIssue()),
+                null, null, emptyStyleStat(), 1, null);
+
+        assertTrue(result.decision().isAttempted());
+        assertFalse(result.decision().isAccepted());
+        assertTrue(result.decision().isPlanAdjustmentRequired());
+        assertTrue(result.decision().getReason().contains("冻结事实不支持取回物品，计划需调整"));
+        assertNull(result.revisedContent());
+        assertTrue(patchCalls().get(1).getUserPrompt().contains("锚点在原稿中不存在"));
+    }
+
+    @Test
+    void truncatedReasonDoesNotEraseCompleteFalseStatus() {
+        when(llmGateway.complete(any(), any(LlmCall.class)))
+                .thenReturn("{\"completed\":false,\"reason\":\"未写完");
+
+        var result = patchService().revise(storyVO(), planItem(), PATCH_ORIGINAL, List.of(blockingIssue()),
+                null, null, null, 1, null);
+
+        assertTrue(result.decision().isPlanAdjustmentRequired());
+        assertTrue(result.decision().getReason().contains("未提供冲突依据"));
+        assertNull(result.revisedContent());
+        verify(llmGateway).complete(any(), any(LlmCall.class));
+    }
+
+    @Test
+    void nestedFalseAndQuotedStatusInTruncatedPatchDoNotCountAsRefusal() {
+        String truncated = "{\"metadata\":{\"completed\":false},\"patches\":[{\"replacement\":\"\\\"completed\\\":false";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(truncated, PATCH_ONLY_JSON);
+
+        var result = patchService().revise(storyVO(), planItem(), PATCH_ORIGINAL, List.of(blockingIssue()),
+                null, null, null, 1, null);
+
+        assertTrue(result.decision().isAccepted());
+        assertFalse(result.decision().isPlanAdjustmentRequired());
+        assertEquals(PATCHED_CONTENT, result.revisedContent().getContent());
+        assertTrue(patchCalls().get(1).getUserPrompt().contains("补丁 JSON 无法解析"));
     }
 
     @Test

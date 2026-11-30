@@ -11,12 +11,18 @@ public final class CreativeNotes {
     private CreativeNotes() {
     }
 
+    /** 规划与正文共用作者创作要点的空白处理与字符封顶。 */
+    public static String normalize(String notes) {
+        return StringUtils.isBlank(notes) ? "" : StringUtils.abbreviate(notes.strip(), MAX_CHARS);
+    }
+
     /** 格式化为注入块；空白返回空串（调用方直接拼接即可） */
     public static String block(String notes) {
-        if (StringUtils.isBlank(notes)) {
+        String normalized = normalize(notes);
+        if (normalized.isEmpty()) {
             return "";
         }
         return "\n【本批创作要点·作者指令】（最高优先级，与既有约束冲突时以本清单为准）\n"
-                + StringUtils.abbreviate(notes.trim(), MAX_CHARS) + "\n";
+                + normalized + "\n";
     }
 }

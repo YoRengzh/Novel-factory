@@ -14,6 +14,9 @@ public final class ChapterGoalWindowPolicy {
 
     /** 形如「1-10章」「(1-90章)」的章号区间 */
     private static final Pattern RANGE = Pattern.compile("(\\d+)\\s*-\\s*(\\d+)\\s*章");
+    /** 正式卷头：只用它识别卷一前的全局前言，不改变旧格式的回退规则。 */
+    private static final Pattern VOLUME_HEADER = Pattern.compile(
+            "【卷[^】\\r\\n]+】\\s*[(（]\\s*" + RANGE.pattern() + "\\s*[)）]\\s*：");
     /** 卷的分隔符（story-bible 章节目标的卷间分隔） */
     private static final String VOLUME_SEPARATOR = "\\|\\|";
     /** 带的分隔符 */
@@ -38,9 +41,18 @@ public final class ChapterGoalWindowPolicy {
         int lo = Math.max(1, currentChapterNo - LOOKBACK);
         int hi = currentChapterNo + LOOKAHEAD;
 
+        String preface = "";
+        String volumeText = chapterGoal;
+        int firstSeparator = chapterGoal.indexOf("||");
+        Matcher firstVolume = VOLUME_HEADER.matcher(chapterGoal)
+                .region(0, firstSeparator < 0 ? chapterGoal.length() : firstSeparator);
+        if (firstVolume.find()) {
+            preface = chapterGoal.substring(0, firstVolume.start()).strip();
+            volumeText = chapterGoal.substring(firstVolume.start());
+        }
+
         List<String> keptVolumes = new ArrayList<>();
-        boolean anyBand = false;
-        for (String volume : chapterGoal.split(VOLUME_SEPARATOR)) {
+        for (String volume : volumeText.split(VOLUME_SEPARATOR)) {
             if (volume == null || volume.isBlank()) {
                 continue;
             }
@@ -78,13 +90,12 @@ public final class ChapterGoalWindowPolicy {
             if (keptBands.isEmpty()) {
                 continue;
             }
-            anyBand = true;
             keptVolumes.add(header + String.join(BAND_SEPARATOR, keptBands));
         }
-        if (!anyBand) {
+        if (keptVolumes.isEmpty()) {
             return chapterGoal;
         }
-        return String.join("\n", keptVolumes) + "\n" + WINDOW_NOTE;
+        return (preface.isEmpty() ? "" : preface + "\n") + String.join("\n", keptVolumes) + "\n" + WINDOW_NOTE;
     }
 
     private static int parseInt(String value) {

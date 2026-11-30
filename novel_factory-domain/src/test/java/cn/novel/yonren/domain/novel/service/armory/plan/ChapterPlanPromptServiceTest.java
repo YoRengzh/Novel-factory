@@ -9,10 +9,12 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.config.PromptBudgetProperties;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
 import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService;
 import cn.novel.yonren.domain.novel.service.armory.memory.RollingOutlineService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
@@ -137,6 +139,73 @@ class ChapterPlanPromptServiceTest {
         assertFalse(smallPrompt.contains("【可引用的正式事实】"));
         assertFalse(smallPrompt.contains(reference.manuscriptHash()));
         assertTrue(smallPrompt.contains("没有完整可核验来源时 entryStates=[]、constraints=[]"));
+    }
+
+    @Test
+    void buildPlanPrompt_exposesOnlyVisibleConfirmedCharacterIdsFromBoundHistory() {
+        ReflectionTestUtils.setField(service, "chapterMemoryService",
+                new ChapterMemoryService(new ForeshadowPriorityService()));
+        var permit = knowledge("浅采牌限制", "浅采牌只许在后山外围采药", "苏尘知道浅采牌只许在后山外围采药。");
+        var westGate = knowledge("药库入口", "药库入口在西门", "苏尘知道药库入口在西门。");
+        var first = bindHistory(1, permit.evidence() + "\n" + westGate.evidence(), List.of(permit, westGate), List.of());
+        var eastGate = knowledge("药库入口", "药库入口在东门", "苏尘知道药库入口在东门。");
+        var second = bindHistory(2, "苏尘把木牌塞回衣襟。", List.of(eastGate), List.of(first));
+        var watch = knowledge("换班时辰", "看守在正午换班", "苏尘知道看守在正午换班。");
+        var future = bindHistory(3, watch.evidence(), List.of(watch), List.of(first, second));
+        assertEquals(2, first.getCharacterEffects().size(), "夹具中的历史事实必须由真实正文绑定");
+        assertEquals(1, future.getCharacterEffects().size(), "对照编号来自同一套绑定机制");
+        String permitId = first.getCharacterEffects().get(0).factId();
+        String unresolvedId = first.getCharacterEffects().get(1).factId();
+        String futureId = future.getCharacterEffects().get(0).factId();
+        assertEquals(List.of(eastGate), second.getPendingCharacterEffects(), "缺少正文引文的候选必须待核");
+        var context = DefaultArmoryFactory.DynamicContext.builder().storyContext("苏尘继续采药。")
+                .chapterOffset(2).chapterSummaries(List.of(first, second, future)).build();
+
+        String prompt = service.buildPlanPrompt(context, 3, 3, null, false, null, null);
+
+        assertTrue(prompt.contains("【人物状态】只代表该人物已确认的状态"), prompt);
+        assertTrue(prompt.contains(permitId + "｜苏尘｜KNOWLEDGE/ESTABLISHED｜浅采牌限制：浅采牌只许在后山外围采药"), prompt);
+        assertTrue(prompt.contains("仅填本次输入【人物状态】中实际列出的 character-fact- 编号"), prompt);
+        assertFalse(prompt.contains(unresolvedId), prompt);
+        assertFalse(prompt.contains(futureId), prompt);
+
+        budgetProperties.setPlanPrefixChars(80);
+        String tightPrompt = service.buildPlanPrompt(context, 3, 3, null, false, null, null);
+        assertFalse(tightPrompt.contains("【人物状态】"), tightPrompt);
+        assertFalse(tightPrompt.contains("character-fact-"), tightPrompt);
+        assertTrue(tightPrompt.contains("knowledgeRefs 与 steps.requires 如需填写，一律填 []"), tightPrompt);
+    }
+
+    @Test
+    void buildPlanPrompt_tinyBudgetDoesNotExposeAForcedTruncatedCharacterFactBlock() {
+        var permit = knowledge("浅采牌限制", "浅采牌只许在后山外围采药", "苏尘知道浅采牌只许在后山外围采药。");
+        var source = bindHistory(1, permit.evidence(), List.of(permit), List.of());
+        assertEquals(1, source.getCharacterEffects().size(), "确保窄预算确实在尝试装配一个已确认编号");
+        var context = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(1)
+                .chapterSummaries(List.of(source)).build();
+        budgetProperties.setPlanPrefixChars(95);
+
+        String prompt = service.buildPlanPrompt(context);
+
+        assertTrue(prompt.startsWith("\n\n请先规划完整章节计划"), prompt);
+        assertFalse(prompt.contains("【人物状态】"), prompt);
+        assertFalse(prompt.contains("character-fact-"), prompt);
+    }
+
+    private static CharacterEffect knowledge(String key, String value, String evidence) {
+        return new CharacterEffect("苏尘", CharacterEffect.Kind.KNOWLEDGE, key, CharacterEffect.State.ESTABLISHED,
+                value, evidence, "正文明确描写", null, new CharacterEffect.EvidenceSupport(
+                        1, CharacterEffect.Attribution.EXPLICIT_NARRATION, "苏尘", evidence,
+                        null, null, null, null, null));
+    }
+
+    private static ChapterSummaryEntity bindHistory(int no, String content, List<CharacterEffect> effects,
+                                                     List<ChapterSummaryEntity> prior) {
+        var manuscript = new ChapterManuscript(no, "采药", content);
+        var summary = ChapterSummaryEntity.builder().chapterNo(no).title(manuscript.title())
+                .summary(content).manuscriptHash(manuscript.hash()).characterEffects(effects).build();
+        CharacterStateProjector.bind(summary, manuscript, prior, true);
+        return summary;
     }
 
     @Test
@@ -649,7 +718,11 @@ class ChapterPlanPromptServiceTest {
         assertTrue(prompt.contains("允许多章同档"), prompt);
         assertTrue(prompt.contains("mainLineAdvance 已与蓝图逐字对表"), prompt);
         assertTrue(prompt.contains("去掉章号/线名/档位"), prompt);
-        assertTrue(prompt.contains("不同推进写在 mainLineAdvance"), prompt);
+        assertTrue(prompt.contains("mainLineAdvance 只作蓝图原文追溯"), prompt);
+        assertTrue(prompt.contains("不重演旧事件，不推翻既成事实"), prompt);
+        assertTrue(prompt.contains("intention/resistance/outcome 写清承接后的行动、阻力和结果"), prompt);
+        assertTrue(prompt.contains("function 或 causality.steps[].because 交代调整依据"), prompt);
+        assertTrue(prompt.contains("第1章：林舟拿到带封印的账册"), prompt);
         assertTrue(prompt.contains("不要给 suspenseBeat 追加文字"), prompt);
         assertTrue(prompt.contains("无蓝图或缺少可核验细推进时保留原门禁"), prompt);
         assertFalse(prompt.contains("宁可让悬念早一点挑明"), prompt);
@@ -1133,8 +1206,14 @@ class ChapterPlanPromptServiceTest {
         String singlePrompt = service.buildPlanPrompt(ctx, 16, 16, blueprint, false, null, null);
         assertTrue(singlePrompt.contains("【逐章人物驱动推演】"));
         for (String planPrompt : List.of(prompt, singlePrompt)) {
+            assertTrue(planPrompt.contains("knowledgeRefs 与 steps.requires 如需填写，一律填 []"));
+            assertFalse(planPrompt.contains("【人物状态】"));
+            assertTrue(planPrompt.contains("禁止填裸人名、物品名或正式事实的对象/键"));
+            assertTrue(planPrompt.contains("正式事实引用放在 entryStates 或 constraints"));
+            assertFalse(planPrompt.contains("或下方正式事实来源中的引用对象/键"));
             assertTrue(planPrompt.contains("voiceAndTics 与 tactic 均可省略"));
             assertTrue(planPrompt.contains("不写成需要每次出场都重复的固定动作"));
+            assertTrue(planPrompt.contains("禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令"));
             assertTrue(planPrompt.contains("坦白、认错、直接请求和迂回试探都可以"));
             assertFalse(planPrompt.contains("绝不把真实目的直白当台词念出来"));
         }

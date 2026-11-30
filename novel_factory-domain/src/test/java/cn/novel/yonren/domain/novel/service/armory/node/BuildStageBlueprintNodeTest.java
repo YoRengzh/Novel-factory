@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.service.armory.node;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
@@ -66,21 +67,21 @@ class BuildStageBlueprintNodeTest {
      * （半张表比没有更危险：校验会因"缺章"不断驳回，而模型每次补采都只给前几条）。
      */
     private static final String MAINLINE_FIELD = "\"mainLineByChapter\":["
-            + "{\"chapterNo\":11,\"advance\":\"【悬疑】首次察觉体内异样\"},"
-            + "{\"chapterNo\":12,\"advance\":\"【学习】向师姐试探口风\"},"
-            + "{\"chapterNo\":13,\"advance\":\"【悬疑】确认识海被侵\"},"
-            + "{\"chapterNo\":14,\"advance\":\"【学习】暗中翻阅宗门典籍\"},"
-            + "{\"chapterNo\":15,\"advance\":\"【悬疑】找到前任受害者的记录\"},"
-            + "{\"chapterNo\":16,\"advance\":\"【学习】锁定嫌疑人范围\"},"
-            + "{\"chapterNo\":17,\"advance\":\"【悬疑】设局试探长老\"},"
-            + "{\"chapterNo\":18,\"advance\":\"【学习】取得长老的把柄\"},"
-            + "{\"chapterNo\":19,\"advance\":\"【悬疑】把柄被对方察觉\"},"
-            + "{\"chapterNo\":20,\"advance\":\"【学习】遭到伏击身受重伤\"},"
-            + "{\"chapterNo\":21,\"advance\":\"【悬疑】疗伤期间想通夺舍手法\"},"
-            + "{\"chapterNo\":22,\"advance\":\"【学习】找到破解夺舍的阵法\"},"
-            + "{\"chapterNo\":23,\"advance\":\"【悬疑】布阵失败被反制\"},"
-            + "{\"chapterNo\":24,\"advance\":\"【学习】以自身神魂为饵诱敌\"},"
-            + "{\"chapterNo\":25,\"advance\":\"【学习】当众揭穿长老身份\"}]";
+            + "{\"chapterNo\":11,\"advance\":\"【暗线】首次察觉体内异样\"},"
+            + "{\"chapterNo\":12,\"advance\":\"【主线】向师姐试探口风\"},"
+            + "{\"chapterNo\":13,\"advance\":\"【暗线】确认识海被侵\"},"
+            + "{\"chapterNo\":14,\"advance\":\"【成长】暗中翻阅宗门典籍\"},"
+            + "{\"chapterNo\":15,\"advance\":\"【暗线】找到前任受害者的记录\"},"
+            + "{\"chapterNo\":16,\"advance\":\"【主线】锁定嫌疑人范围\"},"
+            + "{\"chapterNo\":17,\"advance\":\"【暗线】设局试探长老\"},"
+            + "{\"chapterNo\":18,\"advance\":\"【主线】取得长老的把柄\"},"
+            + "{\"chapterNo\":19,\"advance\":\"【暗线】把柄被对方察觉\"},"
+            + "{\"chapterNo\":20,\"advance\":\"【主线】遭到伏击身受重伤\"},"
+            + "{\"chapterNo\":21,\"advance\":\"【暗线】疗伤期间想通夺舍手法\"},"
+            + "{\"chapterNo\":22,\"advance\":\"【成长】找到破解夺舍的阵法\"},"
+            + "{\"chapterNo\":23,\"advance\":\"【暗线】布阵失败被反制\"},"
+            + "{\"chapterNo\":24,\"advance\":\"【主线】以自身神魂为饵诱敌\"},"
+            + "{\"chapterNo\":25,\"advance\":\"【主线】当众揭穿长老身份\"}]";
 
     /**
      * 正常蓝图夹具：**带悬念档位表 + 章级主线推进**。
@@ -129,8 +130,8 @@ class BuildStageBlueprintNodeTest {
 
     private String repetitiveBlueprint() {
         return VALID_BLUEPRINT_JSON
-                .replace("【悬疑】首次察觉体内异样", "【悬疑】发现电脑故障，主角修复电脑，同事震惊")
-                .replace("【学习】向师姐试探口风", "【学习】遇到水管难题，主角修好水管，邻居惊叹");
+                .replace("【暗线】首次察觉体内异样", "【暗线】发现电脑故障，主角修复电脑，同事震惊")
+                .replace("【主线】向师姐试探口风", "【主线】遇到水管难题，主角修好水管，邻居惊叹");
     }
 
     @Test
@@ -148,7 +149,7 @@ class BuildStageBlueprintNodeTest {
         assertTrue(prompts.getAllValues().get(1).contains("套路风险"));
         assertTrue(prompts.getAllValues().get(1).contains("【待修改的上一版章级推进】"));
         assertTrue(prompts.getAllValues().get(1).contains("发现电脑故障"));
-        assertEquals("【悬疑】首次察觉体内异样", ctx.getStageBlueprint().getMainLineByChapter().get(0).getAdvance());
+        assertEquals("【暗线】首次察觉体内异样", ctx.getStageBlueprint().getMainLineByChapter().get(0).getAdvance());
     }
 
     @Test
@@ -206,6 +207,69 @@ class BuildStageBlueprintNodeTest {
         // 蓝图 prompt 以 blueprint: 前缀并入 usedPromptMap 供复盘
         assertNotNull(ctx.getUsedPromptMap());
         assertTrue(ctx.getUsedPromptMap().containsKey("blueprint:user"));
+    }
+
+    @Test
+    void prepare_collectsForeshadowScheduleWithCarriedItemsWhenBookCapIsMissing() {
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON, "{" + SCHEDULE_FIELD + "}");
+        DefaultArmoryFactory.DynamicContext ctx = contextWithCarriedSchedule(null);
+
+        node.prepareBlueprint(command(45), ctx);
+
+        ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
+        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
+        assertTrue(prompts.getAllValues().get(1).contains("【上一版已排期、仍在养的长线】"));
+        assertEquals(2, ctx.getForeshadowSchedules().size());
+        ForeshadowScheduleEntity schedule = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
+        assertEquals(2, schedule.getStageNo());
+        assertTrue(schedule.getItems().stream().anyMatch(item -> "失踪账册的来源".equals(item.getIntent())));
+        assertTrue(schedule.getItems().stream().anyMatch(item -> "角色戊是否收角色丙为徒".equals(item.getIntent())));
+    }
+
+    @Test
+    void prepare_skipsRedundantForeshadowScheduleAtExplicitBookCap() {
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON);
+        DefaultArmoryFactory.DynamicContext ctx = contextWithCarriedSchedule(55);
+        ForeshadowScheduleEntity previous = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
+
+        node.prepareBlueprint(command(45), ctx);
+
+        verify(llmInvokeService).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        assertEquals(55, ctx.getStageBlueprint().getEndChapter());
+        assertEquals(List.of(previous), ctx.getForeshadowSchedules());
+    }
+
+    @Test
+    void prepare_collectsFinalStageScheduleWhenTheOnlyCarryIsParked() {
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON, "{" + SCHEDULE_FIELD + "}");
+        DefaultArmoryFactory.DynamicContext ctx = contextWithCarriedSchedule(55);
+        var previous = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
+        previous.getItems().get(0).setParkedAtChapter(10);
+
+        node.prepareBlueprint(command(45), ctx);
+
+        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        var schedule = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
+        assertEquals(2, schedule.getStageNo());
+        assertTrue(schedule.getItems().stream().anyMatch(item -> item.parked() && "失踪账册的来源".equals(item.getIntent())));
+        assertTrue(schedule.getItems().stream().anyMatch(item -> "角色戊是否收角色丙为徒".equals(item.getIntent())));
+    }
+
+    private DefaultArmoryFactory.DynamicContext contextWithCarriedSchedule(Integer bookCap) {
+        ForeshadowScheduleEntity previous = ForeshadowScheduleEntity.builder()
+                .stageNo(1).startChapter(1).endChapter(10)
+                .items(List.of(ForeshadowScheduleEntity.ScheduleItem.builder()
+                        .intent("失踪账册的来源").plantChapter(5).payoffChapter(35)
+                        .status(ForeshadowScheduleEntity.STATUS_PLANTED).build()))
+                .build();
+        return DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10).maxChapterCount(bookCap)
+                .stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10))))
+                .foreshadowSchedules(new ArrayList<>(List.of(previous)))
+                .build();
     }
 
     @Test
@@ -529,8 +593,8 @@ class BuildStageBlueprintNodeTest {
                 .thenReturn("{\"stageGoal\":\"目标\",\"endChapter\":55,\"arcNo\":3,\"arcGoal\":\"外门立身\","
                         + "\"coreSuspense\":\"外门何时露出破绽\","
                         + "\"suspenseLadder\":[\"无人察觉\",\"个别弟子起疑\",\"当众揭穿\"],"
-                        + "\"mainLineByChapter\":[{\"chapterNo\":11,\"advance\":\"【悬疑】弟子首次察觉异常\"},"
-                        + "{\"chapterNo\":12,\"advance\":\"【学习】向执事试探口风\"}],"
+                        + "\"mainLineByChapter\":[{\"chapterNo\":11,\"advance\":\"【暗线】弟子首次察觉异常\"},"
+                        + "{\"chapterNo\":12,\"advance\":\"【主线】向执事试探口风\"}],"
                         + SCHEDULE_FIELD + "}");
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .chapterOffset(10)

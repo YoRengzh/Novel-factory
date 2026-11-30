@@ -5,6 +5,7 @@ import cn.novel.yonren.api.dto.SettingDraftResponseDTO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
+import cn.novel.yonren.domain.novel.service.armory.prompt.ChapterGoalWindowPolicy;
 import cn.novel.yonren.types.enums.PromptScene;
 import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
@@ -86,6 +87,30 @@ class SettingDraftServiceTest {
         assertEquals(10, result.regenerated().size());
         assertTrue(result.regenerated().contains("outline"));
         verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.SETTING_DRAFT), any(), anyString(), any());
+    }
+
+    @Test
+    void draft_chapterGoalExampleCanBeWindowedAcrossVolumes() {
+        stubLlm(FULL_DRAFT);
+        settingDraftService.draft(STORY_VO, request(null, null));
+
+        String prompt = capturedPrompt(1).get(0);
+        assertTrue(prompt.contains("卷与卷之间用两个半角竖线 || 分隔"));
+        String examplePrefix = "格式示例：";
+        String example = prompt.lines().filter(line -> line.startsWith(examplePrefix))
+                .findFirst().orElseThrow().substring(examplePrefix.length());
+
+        String crossing = ChapterGoalWindowPolicy.window(example, 29);
+        assertTrue(crossing.contains("【卷一·旧账】"));
+        assertTrue(crossing.contains("21-30章找出假账源头"));
+        assertFalse(crossing.contains("11-20章追查经手人"));
+        assertTrue(crossing.contains("【卷二·归证】"));
+        assertFalse(crossing.contains("||"));
+
+        String later = ChapterGoalWindowPolicy.window(example, 46);
+        assertFalse(later.contains("【卷一·旧账】"));
+        assertFalse(later.contains("31-40章寻回底簿"));
+        assertTrue(later.contains("41-50章查明证人失踪经过"));
     }
 
     @Test

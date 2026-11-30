@@ -28,7 +28,7 @@ public final class WritingContractPolicy {
         }
         if (genre == GenreType.FANTASY) {
             rule.append("玄幻/仙侠题材优先使用设定内已有词汇（如灵气、阵纹、符箓、灵脉、宗门、长老、法宝）；")
-                    .append("握手信号、加密信号、波形数据、服务器、协议、分布式节点、灰度、缓存、日志等程序员术语不得充当客观世界名词，")
+                    .append("保持世界观语汇纯粹，严禁混入现代计算机网络、工程调度或工业技术术语充当客观世界名词，")
                     .append("除非本书设定明确支持；角色的现代类比也须符合已知经历与作者语域。");
         }
         return rule.toString();

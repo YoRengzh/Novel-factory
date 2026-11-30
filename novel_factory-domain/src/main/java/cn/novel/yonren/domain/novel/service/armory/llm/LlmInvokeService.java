@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.service.armory.llm;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBuilder;
 import cn.novel.yonren.domain.novel.service.armory.prompt.reference.DynamicReferenceService;
 import cn.novel.yonren.domain.novel.service.job.JobRegistry;
@@ -63,45 +64,68 @@ public class LlmInvokeService {
     public String invokeWithScene(StoryVO storyVO, PromptScene scene, PromptContext ctx, String userPrompt,
                                   Map<String, String> usedPromptMap, ModelScene modelScene,
                                   String labelOverride, Integer maxTokensOverride) {
+        return invokeWithReferenceUse(storyVO, scene, ctx, userPrompt, null, usedPromptMap,
+                modelScene, labelOverride, maxTokensOverride).content();
+    }
+
+    /** 写手实发正文提示词仍按原口径留痕；修订只继承任务材料与同次调用注入的参考。 */
+    public WritingCompletion invokeWriting(StoryVO storyVO, PromptContext ctx, ChapterWritingPrompt prompt,
+                                            Map<String, String> usedPromptMap) {
+        return invokeWritingWithScene(storyVO, ctx, prompt, usedPromptMap, ModelScene.CHAPTER_CONTENT, null, null);
+    }
+
+    public WritingCompletion invokeWritingWithScene(StoryVO storyVO, PromptContext ctx, ChapterWritingPrompt prompt,
+                                                     Map<String, String> usedPromptMap, ModelScene modelScene,
+                                                     String labelOverride, Integer maxTokensOverride) {
+        return invokeWithReferenceUse(storyVO, PromptScene.CHAPTER_CONTENT, ctx, prompt.render(),
+                prompt.taskAndContext(), usedPromptMap, modelScene, labelOverride, maxTokensOverride);
+    }
+
+    public record WritingCompletion(String content, String revisionContext, String systemPrompt) { }
+
+    private WritingCompletion invokeWithReferenceUse(StoryVO storyVO, PromptScene scene, PromptContext ctx,
+                                                      String userPrompt, String revisionContext,
+                                                      Map<String, String> usedPromptMap, ModelScene modelScene,
+                                                      String labelOverride, Integer maxTokensOverride) {
         if (jobRegistry != null && !jobRegistry.tryBeginReferenceUse()) {
             throw new IllegalStateException("资料索引正在维护，请稍后再调用模型");
         }
         try {
-            return invokePrepared(storyVO, scene, ctx, userPrompt, usedPromptMap, modelScene,
+            return invokePrepared(storyVO, scene, ctx, userPrompt, revisionContext, usedPromptMap, modelScene,
                     labelOverride, maxTokensOverride);
         } finally {
             if (jobRegistry != null) jobRegistry.endReferenceUse();
         }
     }
 
-    private String invokePrepared(StoryVO storyVO, PromptScene scene, PromptContext ctx, String userPrompt,
-                                  Map<String, String> usedPromptMap, ModelScene modelScene,
-                                  String labelOverride, Integer maxTokensOverride) {
+    private WritingCompletion invokePrepared(StoryVO storyVO, PromptScene scene, PromptContext ctx,
+                                              String userPrompt, String revisionContext,
+                                              Map<String, String> usedPromptMap, ModelScene modelScene,
+                                              String labelOverride, Integer maxTokensOverride) {
         StoryVO.Module module = storyVO.getModule();
 
-        // 动态规则装配：确定性策略 + skill 式动态资料选择（轻装正文模式跳过动态写作教材）
-        boolean directContent = PromptContext.isDirectWriter(scene, ctx);
+        // 动态规则装配：确定性策略 + skill 式动态资料选择（仅显式要求如选段编辑时跳过动态教材）
+        boolean skipDynamic = ctx != null && ctx.isSkipDynamicReferences();
         List<PromptRule> rules = new ArrayList<>(promptBuilder.collectRules(scene, ctx));
-        if (!directContent) {
+        if (!skipDynamic) {
             rules.addAll(withoutAlreadyInjected(rules, dynamicReferenceService.selectAsRules(module, scene, ctx)));
         }
 
         String systemText = joinPosition(rules, PromptRule.InjectPosition.SYSTEM);
         String userTail = joinPosition(rules, PromptRule.InjectPosition.USER_TAIL);
 
-        String finalUserPrompt = userPrompt;
+        String appendedTail = "";
         if (!userTail.isBlank()) {
-            String banner = directContent
-                    ? "\n\n==== 以下为语感与文风参考，吸收节奏、情绪温度与人物口语，切勿照搬其中人名、设定与具体桥段 ====\n"
-                    : "\n\n==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
-            finalUserPrompt = userPrompt + banner + userTail;
+            String banner = "\n\n==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
+            appendedTail = banner + userTail;
         }
-
+        String finalUserPrompt = appendedTail.isEmpty() ? userPrompt : userPrompt + appendedTail;
+        String finalSystemPrompt = systemText.isBlank() ? null : systemText;
         String label = labelOverride != null ? labelOverride
                 : scene.name().toLowerCase().replace('_', '-')
                 + (ctx.getChapterNo() != null ? "-第" + ctx.getChapterNo() + "章" : "");
         String content = llmGateway.complete(module, LlmCall.builder()
-                .systemPrompt(systemText.isBlank() ? null : systemText)
+                .systemPrompt(finalSystemPrompt)
                 .userPrompt(finalUserPrompt)
                 .label(label)
                 .scene(modelScene)
@@ -122,7 +146,8 @@ public class LlmInvokeService {
             }
         }
 
-        return content;
+        return new WritingCompletion(content, revisionContext == null ? null : revisionContext + appendedTail,
+                finalSystemPrompt);
     }
 
     /** 将提示词场景映射到模型路由场景，null 表示使用全局模型。 */

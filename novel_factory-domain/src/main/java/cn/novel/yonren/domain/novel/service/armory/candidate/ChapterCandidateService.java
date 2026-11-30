@@ -12,7 +12,9 @@ import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmLocalRejectionException;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
+import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
@@ -116,6 +118,22 @@ public class ChapterCandidateService {
                                 StyleStatEntity styleStat,
                                 int globalNo,
                                 Path storyDir) {
+        return challenge(requestParameter, item, ctx, userPrompt, null, chapterContent, incumbentGate,
+                summaries, styleStat, globalNo, storyDir);
+    }
+
+    public GateResult challengeWriting(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item,
+                                       PromptContext ctx, ChapterWritingPrompt prompt, ChapterContentEntity chapterContent,
+                                       GateResult incumbentGate, List<ChapterSummaryEntity> summaries,
+                                       StyleStatEntity styleStat, int globalNo, Path storyDir) {
+        return challenge(requestParameter, item, ctx, prompt.taskAndContext(), prompt, chapterContent, incumbentGate,
+                summaries, styleStat, globalNo, storyDir);
+    }
+
+    private GateResult challenge(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item, PromptContext ctx,
+                                 String userPrompt, ChapterWritingPrompt writingPrompt, ChapterContentEntity chapterContent,
+                                 GateResult incumbentGate, List<ChapterSummaryEntity> summaries,
+                                 StyleStatEntity styleStat, int globalNo, Path storyDir) {
         StoryProperties.CandidateProperties props = storyProperties.getCandidate();
         if (props == null || !props.isEnabled() || chapterContent == null || !triggered(incumbentGate, props)) {
             return incumbentGate;
@@ -146,9 +164,12 @@ public class ChapterCandidateService {
             // 其中 7 次跌破 0.6 缩水线）——模型把"重写"理解成"精简"。原稿已达标，
             // 挑战者的目标是**在同等篇幅上写得更好**，故给重写追加长度护栏；
             // 正文生成 prompt 本身不动（那段给"从零写"用，加长度禁令会干扰首稿）
-            String rewritePrompt = appendRewriteLengthGuard(userPrompt,
-                    ChapterLengthPolicy.effectiveCharacterCount(chapterContent.getContent()));
-            List<ChapterContentEntity> challengers = generateChallengers(requestParameter, item, ctx, rewritePrompt, globalNo, n);
+            int incumbentChars = ChapterLengthPolicy.effectiveCharacterCount(chapterContent.getContent());
+            String lengthGuard = StringUtils.isBlank(userPrompt) ? "" : rewriteLengthGuard(incumbentChars);
+            String legacyPrompt = writingPrompt == null && !lengthGuard.isEmpty() ? userPrompt + lengthGuard : userPrompt;
+            ChapterWritingPrompt challengerPrompt = writingPrompt == null ? null : writingPrompt.withGenerationGuidance(lengthGuard);
+            List<Challenger> challengers = generateChallengers(requestParameter, item, ctx, legacyPrompt,
+                    challengerPrompt, globalNo, n);
             if (challengers.isEmpty()) {
                 log.warn("第 {} 章候选生成全部失败（第二模型族未配置或调用异常），保留原稿", globalNo);
                 candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
@@ -157,13 +178,14 @@ public class ChapterCandidateService {
             }
             // 机械排序：零违规者优先、有效字数次之；带违规的挑战者直接出局（原稿已过机械门禁 = 零违规）。
             // 字数下限在盲评前拦截严重缩水，避免不评长短的排序偏好损害成篇完整性。
-            ChapterContentEntity best = mechanicalBest(challengers, chapterContent.getContent());
-            if (best == null) {
+            Challenger selected = mechanicalBest(challengers, chapterContent.getContent());
+            if (selected == null) {
                 log.info("第 {} 章候选全部命中机械门禁（{} 稿），保留原稿", globalNo, challengers.size());
                 candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
-                        "challenger-mechanical-reject", chapterContent, challengers.get(0), null, null, null);
+                        "challenger-mechanical-reject", chapterContent, challengers.get(0).chapter(), null, null, null);
                 return incumbentGate;
             }
+            ChapterContentEntity best = selected.chapter();
             // 异模型盲评二选一（空响应/解析失败自动重试一次，原始输出留痕供复盘）
             // 盲评必须看到"本章开始时的既知事实"，否则结构上不可能发现事实错误（见 buildFactBaseline 说明）
             JudgeAttempt attempt = judge(requestParameter.getStoryVO(), item,
@@ -184,8 +206,9 @@ public class ChapterCandidateService {
             // 挑战者胜出：原地替换 + 质量门复审（挑战者尚未过审校，直接采纳等于旁路闸门）
             chapterContent.setTitle(best.getTitle());
             chapterContent.setContent(best.getContent());
-            var challengerContext = cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext.scoped(
-                    userPrompt, null, ChapterManuscript.of(chapterContent), null, false);
+            var challengerContext = RewriteContext.scoped(
+                    selected.revisionContext() == null ? userPrompt : selected.revisionContext(),
+                    selected.systemPrompt(), ChapterManuscript.of(chapterContent), null, false);
             GateResult challengerGate = qualityGate.auditAndReviseIfEnabled(
                     requestParameter, item, chapterContent, summaries, styleStat, globalNo, storyDir, challengerContext);
             if (!verifiedPass(challengerGate)) {
@@ -294,14 +317,16 @@ public class ChapterCandidateService {
      * ChapterWorker.generateChapterWithFallback 一致：原文解析 → JsonRepair 重解 → 抢救 content。
      * N>1 时并发生成（MDC 透传保住 usage 按 jobId 归因）；全部失败返回空表（不抛出）
      */
-    private List<ChapterContentEntity> generateChallengers(ArmoryCommandEntity requestParameter,
-                                                           ChapterPlanItemEntity item,
-                                                           PromptContext ctx, String userPrompt, int globalNo, int n) {
+    private record Challenger(ChapterContentEntity chapter, String revisionContext, String systemPrompt) { }
+
+    private List<Challenger> generateChallengers(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item,
+                                                 PromptContext ctx, String userPrompt, ChapterWritingPrompt writingPrompt,
+                                                 int globalNo, int n) {
         StoryProperties.CandidateProperties props = storyProperties.getCandidate();
         Integer rewriteMaxTokens = props == null || props.getRewriteMaxTokens() == null
                 ? null : props.getRewriteMaxTokens().intValue();
         Map<String, String> mdc = MDC.getCopyOfContextMap();
-        List<CompletableFuture<ChapterContentEntity>> futures = new ArrayList<>();
+        List<CompletableFuture<Challenger>> futures = new ArrayList<>();
         for (int i = 1; i <= n; i++) {
             String label = "chapter-rewrite-" + (n > 1 ? i + "-" : "") + "第" + globalNo + "章";
             futures.add(CompletableFuture.supplyAsync(() -> {
@@ -310,7 +335,7 @@ public class ChapterCandidateService {
                     MDC.setContextMap(mdc);
                 }
                 try {
-                    return generateOne(requestParameter, item, ctx, userPrompt, globalNo, label, rewriteMaxTokens);
+                    return generateOne(requestParameter, item, ctx, userPrompt, writingPrompt, globalNo, label, rewriteMaxTokens);
                 } finally {
                     if (previous != null) {
                         MDC.setContextMap(previous);
@@ -320,10 +345,10 @@ public class ChapterCandidateService {
                 }
             }, n > 1 ? CANDIDATE_POOL : Runnable::run));
         }
-        List<ChapterContentEntity> challengers = new ArrayList<>();
-        for (CompletableFuture<ChapterContentEntity> future : futures) {
+        List<Challenger> challengers = new ArrayList<>();
+        for (CompletableFuture<Challenger> future : futures) {
             try {
-                ChapterContentEntity candidate = future.join();
+                Challenger candidate = future.join();
                 if (candidate != null) {
                     challengers.add(candidate);
                 }
@@ -335,16 +360,23 @@ public class ChapterCandidateService {
     }
 
     /** 单稿生成 + 解析降级；失败返回 null（调用方统计存活稿数） */
-    private ChapterContentEntity generateOne(ArmoryCommandEntity requestParameter,
-                                             ChapterPlanItemEntity item,
-                                             PromptContext ctx, String userPrompt,
-                                             int globalNo, String label, Integer rewriteMaxTokens) {
+    private Challenger generateOne(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item,
+                                   PromptContext ctx, String userPrompt, ChapterWritingPrompt writingPrompt,
+                                   int globalNo, String label, Integer rewriteMaxTokens) {
         String lastRaw = null;
+        LlmInvokeService.WritingCompletion completion = null;
         for (int attempt = 1; attempt <= 2; attempt++) {
             try {
-                String raw = llmInvokeService.invokeWithScene(requestParameter.getStoryVO(),
-                        PromptScene.CHAPTER_CONTENT, ctx, userPrompt, null,
-                        ModelScene.CHAPTER_REWRITE, label, rewriteMaxTokens);
+                String raw;
+                if (writingPrompt == null) {
+                    raw = llmInvokeService.invokeWithScene(requestParameter.getStoryVO(),
+                            PromptScene.CHAPTER_CONTENT, ctx, userPrompt, null,
+                            ModelScene.CHAPTER_REWRITE, label, rewriteMaxTokens);
+                } else {
+                    completion = llmInvokeService.invokeWritingWithScene(requestParameter.getStoryVO(), ctx,
+                            writingPrompt, null, ModelScene.CHAPTER_REWRITE, label, rewriteMaxTokens);
+                    raw = completion.content();
+                }
                 lastRaw = raw;
                 ChapterContentEntity chapter = tryConvert(raw);
                 if (chapter == null) {
@@ -354,7 +386,7 @@ public class ChapterCandidateService {
                     // 正文实体以全局章节号为准（落盘文件名/续写衔接均依赖），不信任模型输出的编号
                     chapter.setChapterNo(globalNo);
                     chapter.setTitle(cn.novel.yonren.types.utils.ChapterTitleNormalizer.normalize(chapter.getTitle()));
-                    return chapter;
+                    return challenger(chapter, completion);
                 }
                 log.warn("第 {} 章候选第 {}/2 次输出无法解析", globalNo, attempt);
             } catch (Exception e) {
@@ -364,13 +396,18 @@ public class ChapterCandidateService {
         String content = JsonRepair.extractStringField(lastRaw, "content");
         if (StringUtils.isNotBlank(content)) {
             log.warn("第 {} 章候选解析失败，已抢救正文主体（标题取自章节计划）", globalNo);
-            return ChapterContentEntity.builder()
+            return challenger(ChapterContentEntity.builder()
                     .chapterNo(globalNo)
                     .title(cn.novel.yonren.types.utils.ChapterTitleNormalizer.normalize(item.getTitle()))
                     .content(content)
-                    .build();
+                    .build(), completion);
         }
         return null;
+    }
+
+    private static Challenger challenger(ChapterContentEntity chapter, LlmInvokeService.WritingCompletion completion) {
+        return new Challenger(chapter, completion == null ? null : completion.revisionContext(),
+                completion == null ? null : completion.systemPrompt());
     }
 
     /** 盲评事实基线取最近几章（2 章足够覆盖"上一章结尾状态 + 当前认知边界"） */
@@ -449,17 +486,17 @@ public class ChapterCandidateService {
      * 字数下限：挑战者有效字 < 原稿 × {@link #CHALLENGER_MIN_LENGTH_RATIO}
      * 或（原稿未达参考线时）< 原稿自身长度即出局，避免盲评采纳严重缩水的稿件。
      */
-    private ChapterContentEntity mechanicalBest(List<ChapterContentEntity> challengers, String incumbent) {
+    private Challenger mechanicalBest(List<Challenger> challengers, String incumbent) {
         // 下限以原稿为基准而非绝对 1500：原稿本就短时，拒绝更长的挑战者只会更糟——本闸防"缩水采纳"，
         // 不防"升级"；原稿自身的绝对不足由 QualityGate 密度信号回灌规划层治理。
         int incumbentChars = ChapterLengthPolicy.effectiveCharacterCount(incumbent);
         int minChars = Math.max((int) (incumbentChars * CHALLENGER_MIN_LENGTH_RATIO),
                 Math.min(ChapterLengthPolicy.MINIMUM_EFFECTIVE_CHARACTERS, incumbentChars));
         return challengers.stream()
-                .filter(c -> StyleViolationPolicy.check(c.getContent()).isEmpty())
-                .filter(c -> ChapterLengthPolicy.effectiveCharacterCount(c.getContent()) >= minChars)
-                .filter(c -> NarrativeStylePolicy.regressionReason(incumbent, c.getContent()) == null)
-                .max(Comparator.comparingInt(c -> ChapterLengthPolicy.effectiveCharacterCount(c.getContent())))
+                .filter(c -> StyleViolationPolicy.check(c.chapter().getContent()).isEmpty())
+                .filter(c -> ChapterLengthPolicy.effectiveCharacterCount(c.chapter().getContent()) >= minChars)
+                .filter(c -> NarrativeStylePolicy.regressionReason(incumbent, c.chapter().getContent()) == null)
+                .max(Comparator.comparingInt(c -> ChapterLengthPolicy.effectiveCharacterCount(c.chapter().getContent())))
                 .orElse(null);
     }
 
@@ -476,16 +513,15 @@ public class ChapterCandidateService {
      * 为什么不定死数字：给出"不少于原稿有效字"这个相对基准，模型才有可执行目标；
      * 同时要求"同等篇幅内提升质量"而非"扩写注水"，与去注水纪律一致。
      */
-    private static String appendRewriteLengthGuard(String userPrompt, int incumbentChars) {
-        if (StringUtils.isBlank(userPrompt) || incumbentChars <= 0) {
-            return userPrompt;
+    private static String rewriteLengthGuard(int incumbentChars) {
+        if (incumbentChars <= 0) {
+            return "";
         }
-        return userPrompt
-                + "\n\n【重写篇幅·硬约束】上文是本章已有稿（" + incumbentChars + " 有效字）的重写任务："
+        return "\n\n【重写篇幅·硬约束】上文是本章已有稿（" + incumbentChars + " 有效字）的重写任务："
                 + "请在此基础上改进质量，**篇幅不得少于原稿**（有效字 ≥ " + incumbentChars + "），"
                 + "目标区间 " + incumbentChars + "–" + (int) (incumbentChars * 1.3) + " 有效字。"
                 + "严禁用缩写、跳段或删减情节来压缩篇幅；信息量与情节覆盖必须**不少于原稿**。"
-                + "若某处原稿写得好，保留其写法继续精修，不要为了「换一种说法」而降质。";
+                + "若某处原稿写得好，保留其写法继续精修，不要为了换一种说法而降质。";
     }
 
     /**

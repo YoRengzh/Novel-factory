@@ -117,13 +117,16 @@ class LlmInvokeServiceSceneRoutingTest {
     }
 
     @Test
-    void directWriterModeSkipsDynamicReferenceSelectionForChapterContent() {
+    void directWriterModeInvokesDynamicReferenceSelectionForChapterContent() {
         PromptBuilder promptBuilder = mock(PromptBuilder.class);
         LlmGateway gateway = mock(LlmGateway.class);
         DynamicReferenceService references = mock(DynamicReferenceService.class);
         when(promptBuilder.collectRules(any(), any())).thenReturn(List.of(
                 new cn.novel.yonren.domain.novel.model.valobj.prompt.PromptRule(
-                        "style-anchor-fantasy", "语感切片正文", PromptRulePosition.USER_TAIL)));
+                        "style-fantasy", "题材风格正文", PromptRulePosition.USER_TAIL)));
+        when(references.selectAsRules(any(), any(), any())).thenReturn(List.of(
+                new cn.novel.yonren.domain.novel.model.valobj.prompt.PromptRule(
+                        "ref-dialogue-writing", "对话写作动态资料", PromptRulePosition.USER_TAIL)));
         when(gateway.complete(any(), any())).thenReturn("第一章 标题\n\n正文。");
 
         LlmInvokeService service = new LlmInvokeService(promptBuilder, gateway, references);
@@ -134,12 +137,31 @@ class LlmInvokeServiceSceneRoutingTest {
                 PromptContext.builder().theme("玄幻").chapterNo(1).directWriterMode(true).build(),
                 "局面提示", null);
 
-        org.mockito.Mockito.verify(references, org.mockito.Mockito.never()).selectAsRules(any(), any(), any());
+        verify(references).selectAsRules(any(), any(), any());
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(gateway).complete(any(), captor.capture());
         String sent = captor.getValue().getUserPrompt();
-        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("语感与文风参考"));
-        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("语感切片正文"));
-        org.junit.jupiter.api.Assertions.assertFalse(sent.contains("不新增剧情任务或数量配额"));
+        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("交付与事实约束优先"));
+        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("题材风格正文"));
+        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("对话写作动态资料"));
+    }
+
+    @Test
+    void skipDynamicReferencesFlagStillSkipsDynamicSelection() {
+        PromptBuilder promptBuilder = mock(PromptBuilder.class);
+        LlmGateway gateway = mock(LlmGateway.class);
+        DynamicReferenceService references = mock(DynamicReferenceService.class);
+        when(promptBuilder.collectRules(any(), any())).thenReturn(List.of());
+        when(gateway.complete(any(), any())).thenReturn("改写片段。");
+
+        LlmInvokeService service = new LlmInvokeService(promptBuilder, gateway, references);
+        StoryVO storyVO = new StoryVO();
+        storyVO.setModule(new StoryVO.Module());
+
+        service.invoke(storyVO, PromptScene.CHAPTER_REVISE,
+                PromptContext.builder().theme("玄幻").chapterNo(1).skipDynamicReferences(true).build(),
+                "片段编辑", null);
+
+        org.mockito.Mockito.verify(references, org.mockito.Mockito.never()).selectAsRules(any(), any(), any());
     }
 }

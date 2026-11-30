@@ -41,6 +41,16 @@ class ChapterGoalWindowPolicyTest {
     }
 
     @Test
+    void windowKeepsTheBookWideExperienceAfterDroppingTheFirstVolume() {
+        String experience = "与主角一起从零散线索中拼出真相。";
+        String windowed = ChapterGoalWindowPolicy.window(experience + GOAL, 95);
+
+        assertTrue(windowed.startsWith(experience + "\n"));
+        assertTrue(windowed.contains("【卷二"));
+        assertFalse(windowed.contains("【卷一"));
+    }
+
+    @Test
     void windowReturnsOriginalWhenStructureUnrecognized() {
         String plain = "这本书讲一个孩子的成长，没有章节带结构。";
         assertEquals(plain, ChapterGoalWindowPolicy.window(plain, 26));

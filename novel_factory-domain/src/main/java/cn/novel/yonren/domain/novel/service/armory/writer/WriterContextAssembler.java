@@ -13,6 +13,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 确定性正文材料组装：保留当前场景的叙事事实，不经过中间模型改写。
@@ -25,6 +26,8 @@ public final class WriterContextAssembler {
 
     private static final int SECTION_STATE_CHARS = 1600;
     public static final int DEFAULT_SECTION_CHARS = 6000;
+    private static final Pattern TERSE_VOICE_DIRECTIVE = Pattern.compile(
+            "说话短|短句|少说话|少话|惜字如金|动作短促|短促命令|短促下令|极简短句|少言寡语|咬牙不出声|尽量少说");
 
     private WriterContextAssembler() {
     }
@@ -242,12 +245,13 @@ public final class WriterContextAssembler {
                         subtextParts.add("此刻以为：" + actor.belief().trim());
                     }
                     if (!subtextParts.isEmpty()) {
-                        appendLine(text, name + "戏底暗线（供拿捏潜台词、停顿与话中带刺；限知视角下通过外在言行演出来，不写成全知内心独白或静态简历）",
+                        appendLine(text, name + "顾忌与底牌（限知视角下通过动作、神态或言行自然流露，不必刻意阴阳怪气；不写成全知内心独白或静态简历）",
                                 String.join("；", subtextParts));
                     }
                 }
-                if (StringUtils.isNotBlank(actor.voiceAndTics())) {
-                    appendLine(text, name + "本场腔调或小动作（写作参考）", actor.voiceAndTics());
+                String voice = sanitizeVoiceAndTics(actor.voiceAndTics());
+                if (StringUtils.isNotBlank(voice)) {
+                    appendLine(text, name + "本场腔调或小动作（写作参考）", voice);
                 }
                 if (StringUtils.isNotBlank(actor.tactic())) {
                     appendLine(text, name + "当场说话或应对方式（写作参考）", actor.tactic());
@@ -269,22 +273,22 @@ public final class WriterContextAssembler {
         }
         var terms = causality.terms();
         if (terms != null) {
-            appendLine(text, StringUtils.trimToEmpty(terms.offerer()) + "向"
+            appendLine(text, "【约定条件】" + StringUtils.trimToEmpty(terms.offerer()) + "向"
                     + StringUtils.trimToEmpty(terms.receiver()) + "提供", terms.consideration());
-            appendLine(text, "回报", terms.payment());
-            appendLine(text, "验收方式", terms.verificationBy());
-            appendLine(text, "期限", terms.deadline());
-            appendLine(text, "未达约定时", terms.onFailure());
+            appendLine(text, "承诺回报", terms.payment());
+            appendLine(text, "确认方式", terms.verificationBy());
+            appendLine(text, "约定节点", terms.deadline());
+            appendLine(text, "违约后果", terms.onFailure());
         }
         if (causality.verificationObligations() != null) {
             for (var obligation : causality.verificationObligations()) {
                 if (obligation == null) continue;
-                appendLine(text, "核验者", obligation.verifier());
-                appendLine(text, "被核验对象", obligation.subject());
-                appendLine(text, "须实际核验的项目", obligation.item());
-                appendLine(text, "判定标准", obligation.criterion());
-                appendLine(text, "核验结果的用途", obligation.resultUse());
-                appendLine(text, "明确允许的替代及条件", obligation.allowedAlternative());
+                appendLine(text, "【场内待证实要点】求证人", obligation.verifier());
+                appendLine(text, "求证对象", obligation.subject());
+                appendLine(text, "需查实事项", obligation.item());
+                appendLine(text, "凭据/判断依据", obligation.criterion());
+                appendLine(text, "查实后影响", obligation.resultUse());
+                appendLine(text, "允许的变通条件", obligation.allowedAlternative());
             }
         }
         appendFacts(text, "已核实的行动限制", causality.constraints(), verified);
@@ -332,6 +336,22 @@ public final class WriterContextAssembler {
         }
         return new ChapterWritingPlan(List.of(new ChapterWritingPlan.Section(text.toString(),
                 String.join("\n", events))), StringUtils.isNotBlank(state));
+    }
+
+    /** 过滤掉会诱发“电报体”或压低对白的短句指令，保留真实反映说话口吻或态度基调的条目。 */
+    static String sanitizeVoiceAndTics(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return "";
+        }
+        List<String> kept = new ArrayList<>();
+        for (String part : raw.split("[，,、；;。]")) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty() || TERSE_VOICE_DIRECTIVE.matcher(trimmed).find()) {
+                continue;
+            }
+            kept.add(trimmed);
+        }
+        return String.join("，", kept);
     }
 
     private static void appendLine(StringBuilder text, String label, String value) {
