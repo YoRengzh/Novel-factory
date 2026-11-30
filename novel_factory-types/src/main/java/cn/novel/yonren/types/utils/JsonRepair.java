@@ -14,6 +14,9 @@ public final class JsonRepair {
      * 键内容排除 : 防止贪婪吸收前一个 "field":value, 前缀。
      */
     private static final Pattern COMMA_IN_KEY = Pattern.compile("(?<=[{,])(\\s*)\"([^\":]*?),\"(?=[^,\\]}\\s:])");
+    // 键边界接受 Unicode 标识符（以及下划线开头），但不把带标点的普通引文当成字段。
+    private static final Pattern RECOVERABLE_MEMBER = Pattern.compile(
+            "\"[_\\p{javaUnicodeIdentifierStart}][\\p{javaUnicodeIdentifierPart}]*,\"(?=[^,\\]}\\s:])");
 
     private JsonRepair() {
     }
@@ -118,6 +121,7 @@ public final class JsonRepair {
             return null;
         }
         StringBuilder sb = new StringBuilder(raw.length() + 16);
+        java.util.ArrayDeque<Character> containers = new java.util.ArrayDeque<>();
         boolean inString = false;
 
         for (int i = 0; i < raw.length(); i++) {
@@ -136,7 +140,11 @@ public final class JsonRepair {
                     while (j < raw.length() && isJsonWhitespace(raw.charAt(j))) {
                         j++;
                     }
-                    if (j < raw.length() && isJsonBoundary(raw.charAt(j))) {
+                    boolean closesString = j < raw.length() && isJsonBoundary(raw.charAt(j));
+                    if (closesString && raw.charAt(j) == ',' && Character.valueOf('{').equals(containers.peek())) {
+                        closesString = isObjectMemberBoundaryAfterComma(raw, j + 1);
+                    }
+                    if (closesString) {
                         inString = false;
                         sb.append(c);
                     } else {
@@ -149,11 +157,43 @@ public final class JsonRepair {
             } else {
                 if (c == '"') {
                     inString = true;
+                } else if (c == '{' || c == '[') {
+                    containers.push(c);
+                } else if ((c == '}' || c == ']') && !containers.isEmpty()) {
+                    containers.pop();
                 }
                 sb.append(c);
             }
         }
         return sb.toString();
+    }
+
+    /** 对象逗号后可能是合法字段，也可能是应留给键名修复的 `"key,"value`。 */
+    private static boolean isObjectMemberBoundaryAfterComma(String raw, int from) {
+        int k = nextNonWhitespace(raw, from);
+        if (k < 0 || raw.charAt(k) == '}') {
+            return true;
+        }
+        if (raw.charAt(k) != '"') {
+            return false;
+        }
+        boolean escaped = false;
+        for (int m = k + 1; m < raw.length(); m++) {
+            char ch = raw.charAt(m);
+            if (ch == '\n' || ch == '\r') {
+                return false;
+            }
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                int afterKey = nextNonWhitespace(raw, m + 1);
+                return (afterKey >= 0 && raw.charAt(afterKey) == ':')
+                        || RECOVERABLE_MEMBER.matcher(raw).region(k, raw.length()).lookingAt();
+            }
+        }
+        return false;
     }
 
     private static boolean isJsonWhitespace(char c) {
