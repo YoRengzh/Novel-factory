@@ -6,6 +6,7 @@ import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
 import cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality;
 import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
+import cn.novel.yonren.domain.novel.service.armory.plan.ScenePlanPolicy;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
@@ -28,6 +29,11 @@ public final class WriterContextAssembler {
     public static final int DEFAULT_SECTION_CHARS = 6000;
     private static final Pattern TERSE_VOICE_DIRECTIVE = Pattern.compile(
             "说话短|短句|少说话|少话|惜字如金|动作短促|短促命令|短促下令|极简短句|少言寡语|咬牙不出声|尽量少说");
+    private static final Pattern NEGATED_DIRECTIVE_PREFIX = Pattern.compile(
+            "(?:从不|绝不|并不算|并不是|不算|并非|不爱|不是|别写成|不要|别|没|不)(?:用|说|爱|算|是|会|再|太)?$");
+    private static final Pattern REPORT_VOICE_DIRECTIVE = Pattern.compile(
+            "(?:尽量|务必|必须|应当|只需)?\\h*(?:只说关键处|只说重点|只挑重点|简短交代|只答要点|能省则省)"
+                    + "(?:即可|就好|就行)?[！!]?");
 
     private WriterContextAssembler() {
     }
@@ -154,7 +160,7 @@ public final class WriterContextAssembler {
                     "【本章开始前的人物状态·场内新证据可以更新它】")).append('\n');
         }
         for (ScenePlan scene : group) {
-            renderScene(text, scene, context.verifiedReferences(), context.povCharacter());
+            renderScene(text, scene, context);
         }
         // 禁泄是每一段都必须遵守的边界，不因第一段已经知道而省略。
         appendBlock(text, context.secrecyGuidance());
@@ -187,7 +193,7 @@ public final class WriterContextAssembler {
         return references;
     }
 
-    private static void renderScene(StringBuilder text, ScenePlan scene, Set<FactReference> verified, String povCharacter) {
+    private static void renderScene(StringBuilder text, ScenePlan scene, WriterChapterContext context) {
         text.append("【场景】");
         String where = StringUtils.trimToNull(scene.location());
         String when = StringUtils.trimToNull(scene.time());
@@ -198,8 +204,8 @@ public final class WriterContextAssembler {
         appendLine(text, "人物想做什么", scene.intention());
         appendLine(text, "眼前的阻碍", scene.resistance());
         appendLine(text, "这一场结束时的落点", StringUtils.defaultIfBlank(scene.outcome(), scene.function()));
-        appendFacts(text, "已核实的入场事实", scene.entryStates(), verified);
-        appendCausality(text, scene, verified, povCharacter);
+        appendFacts(text, "已核实的入场事实", scene.entryStates(), context.verifiedReferences());
+        appendCausality(text, scene, context.verifiedReferences(), context.povCharacter(), context.unrevealedKeywords());
     }
 
     /** 只投影已回查正式正文的事实；未核验引用和 hash/evidence 不进写手材料。 */
@@ -215,18 +221,23 @@ public final class WriterContextAssembler {
     }
 
     private static void appendCausality(StringBuilder text, ScenePlan scene, Set<FactReference> verified,
-                                        String povCharacter) {
+                                        String povCharacter, List<String> unrevealedKeywords) {
         SceneCausality causality = scene.causality();
         if (causality == null) {
             return;
         }
         if (causality.actors() != null) {
             boolean limitToPov = StringUtils.isNotBlank(povCharacter);
-            String trimmedPov = limitToPov ? povCharacter.strip() : null;
+            String normalizedPov = limitToPov
+                    ? cn.novel.yonren.domain.novel.service.armory.character.CharacterProfilePlanningService
+                    .stripProtagonistPrefix(povCharacter)
+                    : null;
             for (var actor : causality.actors()) {
                 if (actor == null) continue;
                 String name = StringUtils.defaultIfBlank(actor.character(), "人物");
-                boolean isPov = !limitToPov || name.strip().equals(trimmedPov);
+                String normalizedActor = cn.novel.yonren.domain.novel.service.armory.character
+                        .CharacterProfilePlanningService.stripProtagonistPrefix(name);
+                boolean isPov = !limitToPov || Objects.equals(normalizedActor, normalizedPov);
                 if (isPov) {
                     appendLine(text, name + "想达到", actor.want());
                     appendLine(text, name + "承受的压力", actor.pressure());
@@ -249,13 +260,13 @@ public final class WriterContextAssembler {
                                 String.join("；", subtextParts));
                     }
                 }
-                String voice = sanitizeVoiceAndTics(actor.voiceAndTics());
+                String voice = sanitizeVoiceAndTics(ScenePlanPolicy.permittedWriterCue(
+                        actor.voiceAndTics(), actor.withheld(), unrevealedKeywords));
                 if (StringUtils.isNotBlank(voice)) {
                     appendLine(text, name + "本场腔调或小动作（写作参考）", voice);
                 }
-                if (StringUtils.isNotBlank(actor.tactic())) {
-                    appendLine(text, name + "当场说话或应对方式（写作参考）", actor.tactic());
-                }
+                appendLine(text, name + "当场说话或应对方式（写作参考）",
+                        ScenePlanPolicy.permittedWriterCue(actor.tactic(), actor.withheld(), unrevealedKeywords));
             }
         }
         if (causality.steps() != null) {
@@ -346,12 +357,24 @@ public final class WriterContextAssembler {
         List<String> kept = new ArrayList<>();
         for (String part : raw.split("[，,、；;。]")) {
             String trimmed = part.trim();
-            if (trimmed.isEmpty() || TERSE_VOICE_DIRECTIVE.matcher(trimmed).find()) {
+            if (trimmed.isEmpty() || isTerseVoiceDirective(trimmed)
+                    || REPORT_VOICE_DIRECTIVE.matcher(trimmed).matches()) {
                 continue;
             }
             kept.add(trimmed);
         }
         return String.join("，", kept);
+    }
+
+    private static boolean isTerseVoiceDirective(String trimmed) {
+        java.util.regex.Matcher matcher = TERSE_VOICE_DIRECTIVE.matcher(trimmed);
+        while (matcher.find()) {
+            String prefix = trimmed.substring(0, matcher.start());
+            if (!NEGATED_DIRECTIVE_PREFIX.matcher(prefix).find()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void appendLine(StringBuilder text, String label, String value) {

@@ -298,9 +298,12 @@ class WriterContextAssemblerTest {
         var actorOnlyTerse = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
                 "私兵", "封路", "命令", List.of(), List.of("锁链"), "目标可疑",
                 "短句，动作短促，惜字如金", "合围");
+        var actorReportVoice = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "阿娅", "追问", "封闸", List.of(), List.of("旧滤芯"), "隐瞒伤势",
+                "压低声音，只说关键处", "盯着铜扣问");
         var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
-                List.of(actorMixed, actorOnlyTerse), List.of(), null, List.of(), List.of());
-        var scene = new ScenePlan("s-1", List.of("黎恩", "私兵"), "试探", "封路",
+                List.of(actorMixed, actorOnlyTerse, actorReportVoice), List.of(), null, List.of(), List.of());
+        var scene = new ScenePlan("s-1", List.of("黎恩", "私兵", "阿娅"), "试探", "封路",
                 List.of(), "被拦", "交锋", List.of(), "裂口", null, causality);
 
         String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
@@ -308,5 +311,68 @@ class WriterContextAssemblerTest {
         assertTrue(text.contains("黎恩本场腔调或小动作（写作参考）：先算数量，不露急"));
         assertFalse(text.contains("说话短"));
         assertFalse(text.contains("私兵本场腔调或小动作"));
+        assertTrue(text.contains("阿娅本场腔调或小动作（写作参考）：压低声音"));
+        assertFalse(text.contains("只说关键处"));
+    }
+
+    @Test
+    void keepsSpecificVoiceCuesThatMentionReportingPhrases() {
+        assertEquals("不只说重点还爱讲来龙去脉，简短交代撤防口令后反问",
+                WriterContextAssembler.sanitizeVoiceAndTics(
+                        "不只说重点还爱讲来龙去脉，务必只答要点，简短交代撤防口令后反问，能省则省就好"));
+    }
+
+    @Test
+    void keepsNegatedTerseVoiceDescriptionsWhileFilteringPositiveDirectives() {
+        assertEquals("从不惜字如金，爱讲道理，不爱用短句，并不算少言寡语，别写成说话短，不是少说话的人",
+                WriterContextAssembler.sanitizeVoiceAndTics(
+                        "从不惜字如金，爱讲道理，说话短，不爱用短句，惜字如金，并不算少言寡语，只说关键处，别写成说话短，不是少说话的人"));
+    }
+
+    @Test
+    void recognizesProtagonistAsPovEvenWhenPovNameCarriesRolePrefix() {
+        var povActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "黎恩", "换取净化药剂", "晶纹逼近心口", List.of(), List.of("源晶"), "药师可谈价");
+        var sideActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "周药师", "压价免惹麻烦", "怕内层追查", List.of(), List.of("旧滤芯"), "源晶来路可疑");
+        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                List.of(povActor, sideActor), List.of(), null, List.of(), List.of());
+        var scene = new ScenePlan("s-1", List.of("黎恩", "周药师"), "换药谈价", "怕暴露来源",
+                List.of(), "换得三支短效药", "谈判", List.of(), "临时诊所", null, causality);
+        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "", "主角黎恩");
+
+        String text = WriterContextAssembler.assemble(item(scene), List.of(), context, 6000)
+                .sections().get(0).render();
+
+        assertTrue(text.contains("黎恩想达到：换取净化药剂"));
+        assertTrue(text.contains("黎恩承受的压力：晶纹逼近心口"));
+        assertTrue(text.contains("黎恩此刻以为：药师可谈价"));
+        assertFalse(text.contains("黎恩外在意图"));
+        assertTrue(text.contains("周药师外在意图（借动作、眼神与话锋体现）：压价免惹麻烦"));
+        assertFalse(text.contains("此刻憋着没说破"));
+    }
+
+    @Test
+    void projectsOnlyObservableSubtextCuesToDirectWriter() {
+        var povActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "黎恩", "包扎后尽快出门", "伤势不好解释", List.of(), List.of("旧滤芯"),
+                null, null, "听到药签时转去问价", "暗匣里是抵押凭证", "他已抵押老宅");
+        var sideActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
+                "小满", null, null, List.of(), List.of(), null, null, "避开黎恩的视线",
+                "假装没听见她偷换药材这件事", "她偷换药材");
+        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                List.of(povActor, sideActor), List.of(), null, List.of(), List.of());
+        var scene = new ScenePlan("s-1", List.of("黎恩", "小满"), "夜回安置区", "腕骨纹路遮不住",
+                List.of(), "各自藏住焦虑", "缓冲", List.of(), "安置区小屋", null, causality);
+        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "",
+                "黎恩", List.of("抵押凭证"));
+
+        String text = WriterContextAssembler.assemble(item(scene), List.of(), context, 6000).sections().get(0).render();
+
+        assertTrue(text.contains("听到药签时转去问价"));
+        assertTrue(text.contains("避开黎恩的视线"));
+        assertFalse(text.contains("抵押凭证"));
+        assertFalse(text.contains("抵押老宅"));
+        assertFalse(text.contains("偷换药材"));
     }
 }

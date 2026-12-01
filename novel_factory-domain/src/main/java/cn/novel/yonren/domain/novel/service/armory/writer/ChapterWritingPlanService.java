@@ -29,7 +29,7 @@ public class ChapterWritingPlanService {
 
     public ChapterWritingPlan prepare(StoryVO story, ChapterPlanItemEntity item, int chapterNo,
                                       String planningContext, List<String> unrevealedKeywords) {
-        String prompt = buildPrompt(item, chapterNo, planningContext);
+        String prompt = buildPrompt(item, chapterNo, planningContext, unrevealedKeywords);
         for (int attempt = 1; attempt <= 2; attempt++) {
             try {
                 String raw = llmGateway.complete(story.getModule(), LlmCall.builder()
@@ -88,7 +88,8 @@ public class ChapterWritingPlanService {
         return Math.max(1, item.getKeyEvents() == null ? 0 : item.getKeyEvents().size());
     }
 
-    String buildPrompt(ChapterPlanItemEntity item, int chapterNo, String planningContext) {
+    private String buildPrompt(ChapterPlanItemEntity item, int chapterNo, String planningContext,
+                               List<String> unrevealedKeywords) {
         StringBuilder prompt = new StringBuilder("""
                 你负责整理小说第 %d 章交给正文写手的材料。你能看完整计划，写手每次只能看一个 section。
                 1. 保留本章真实要写的行动、对方可见的回应、首次得到的证据、实际结果和结尾落点。优先写具体来意、处境和选择。
@@ -102,7 +103,7 @@ public class ChapterWritingPlanService {
         prompt.append("\n【仅供规划的背景】\n").append(StringUtils.defaultString(planningContext))
                 .append("\n【本章计划】\n").append(StringUtils.defaultString(item.getGoal()));
         if (Integer.valueOf(2).equals(item.getSchemaVersion()) && item.getScenes() != null && !item.getScenes().isEmpty()) {
-            prompt.append(ScenePlanPolicy.render(item.getScenes()));
+            prompt.append(ScenePlanPolicy.renderForWritingPreparation(item.getScenes(), unrevealedKeywords));
         } else if (item.getKeyEvents() != null) {
             for (int i = 0; i < item.getKeyEvents().size(); i++) {
                 prompt.append("\n事件 ").append(i + 1).append("：").append(item.getKeyEvents().get(i));

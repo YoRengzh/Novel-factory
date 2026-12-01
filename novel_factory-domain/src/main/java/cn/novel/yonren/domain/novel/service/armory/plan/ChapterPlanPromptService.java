@@ -203,6 +203,9 @@ public class ChapterPlanPromptService {
                         .append("严禁连续多章死守同一地点重复同类小动作（如连章重复相同排查动作），严禁把冲突写成机械背诵条文与审批流程；每章须推进实质性局面变化（换场、矛盾升级、利益真交割或新危机爆发），不要把一场能演完的冲突硬拆成多章挤牙膏。")
                         .append("时间间隔、人物往返路程与“昨夜/今日”称呼必须与上一章末尾严格自洽；")
                         .append("物品名称使用自然称呼，不要把成色、品相或状态修饰词生拼成专有名词；")
+                        .append("关键物件与伏笔须通过人物当下的实际需要、交易分歧或顺手阻碍自然带出，不要安排脱离当下事务的停步逐项验物证或打卡留伏笔动作，也不要在纸条、铭牌或台词中直印大纲术语；")
+                        .append("单章通常 2~3 场，每场聚焦 1~2 个核心冲突或情绪变化，严禁在一场对话里塞进 4 条以上物证盘点、规则解释与战略表态；前章已演过的战斗过程或物证细节，后章至多一两句带过，绝不安排角色向他人完整复述；")
+                        .append("不该直说破的担忧、试探或底牌可写入 actors[].withheld，仅供规划和审校；要表现潜台词时，在 voiceAndTics 或 tactic 只写当前视角看得到、且本场允许呈现的反应，如听到药签时转去问价。不要在那里复述隐情、禁泄词或未到时机的线索，也不要在 outcome/steps 中写“甲向乙逐项说明 A/B/C/D 并确认 E”；")
                         .append("场景动作与人物转述必须写清具体人名，避免“让他去看”这类模糊代词导致正文错配主语。");
             }
         }
@@ -353,10 +356,11 @@ public class ChapterPlanPromptService {
                 .append("不再另写事件数组。dialogueScenes 可为空且只作 derived 兼容视图。")
                 .append("多方冲突的出场顺序、信息差与时间差按情境决定，不强制非对称。")
                 .append("先由人物已知信息、目标、当前压力与可用资源决定行动，再形成场景结果；既成事实与能力限制高于预想情节。")
-                .append("可选 causality 提供 actors（character/want/pressure/knowledgeRefs/resources/belief/voiceAndTics/tactic）、")
+                .append("可选 causality 提供 actors（character/want/pressure/knowledgeRefs/resources/belief/voiceAndTics/tactic/withheld）、")
                 .append("steps（actor/action/responder/response/because/requires）、terms、constraints 与 verificationObligations。")
-                .append("voiceAndTics 与 tactic 均可省略。voiceAndTics 是本场说话腔调或小动作的参考（≤25字），写成人物的口吻、用词习惯或态度基调，不写成需要每次出场都重复的固定动作，也禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令；")
+                .append("voiceAndTics 与 tactic 均可省略。voiceAndTics 是本场说话腔调或小动作的参考（≤25字），写成人物的口吻、用词习惯或态度基调，不写成需要每次出场都重复的固定动作，也禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令；多人同场时应区分各角色的表达脾气、话术与立场摩擦，避免写成“压低声音、只说关键处”的同质汇报腔；")
                 .append("tactic 仅在当场的说话或应对方式会影响交锋时填写，坦白、认错、直接请求和迂回试探都可以，按人物处境决定。")
+                .append("withheld 选填，仅供规划和审校。voiceAndTics 与 tactic 只提供当前视角可见且本场允许呈现的表现，不能转述 withheld 的隐情或未到揭晓时机的事实。")
                 .append(characterFactsVisible
                         ? "knowledgeRefs 与 steps.requires 只接受字符串数组：仅填本次输入【人物状态】中实际列出的 character-fact- 编号；核对编号归属，不把一人的认知交给另一人，没有适用编号就填 []；"
                         : "本次输入没有可引用的人物事实编号，knowledgeRefs 与 steps.requires 如需填写，一律填 []；")
@@ -423,7 +427,8 @@ public class ChapterPlanPromptService {
                 .append("\"causality\":{\"actors\":[{\"character\":\"角色A\",\"want\":\"本章要做的事\",")
                 .append("\"pressure\":\"推动或阻碍这件事的压力\",\"knowledgeRefs\":[],\"resources\":[],")
                 .append("\"belief\":\"角色A主观相信但未必为真的内容\",")
-                .append("\"voiceAndTics\":\"本场说话腔调或小动作（选填）\",\"tactic\":\"当场说话或应对方式（选填）\"}],")
+                .append("\"voiceAndTics\":\"本场说话腔调或小动作（选填）\",\"tactic\":\"当场说话或应对方式（选填）\",")
+                .append("\"withheld\":\"角色有意藏住的隐情（选填，仅供规划和审校）\"}],")
                 .append("\"steps\":[{\"actor\":\"角色A\",\"action\":\"决定性行动\",")
                 .append("\"because\":\"为什么这样决定\",\"requires\":[]}],")
                 .append("\"constraints\":[]}}],")

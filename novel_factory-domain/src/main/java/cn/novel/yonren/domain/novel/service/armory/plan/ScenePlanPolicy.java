@@ -231,6 +231,14 @@ public final class ScenePlanPolicy {
 
     /** 完整渲染权威场景，保留 ID 和引用边界，不把入场事实或里程碑引用写成新结果。 */
     public static String render(List<ScenePlan> scenes) {
+        return render(scenes, null);
+    }
+
+    public static String renderForWritingPreparation(List<ScenePlan> scenes, List<String> unrevealedKeywords) {
+        return render(scenes, unrevealedKeywords == null ? List.of() : unrevealedKeywords);
+    }
+
+    private static String render(List<ScenePlan> scenes, List<String> unrevealedKeywords) {
         if (scenes == null || scenes.isEmpty()) {
             return "";
         }
@@ -271,6 +279,16 @@ public final class ScenePlanPolicy {
                     .append(scene.milestoneRefs());
             sb.append("\n");
             if (scene.causality() != null) {
+                SceneCausality causality = scene.causality();
+                if (unrevealedKeywords != null && causality.actors() != null) {
+                    var writerActors = causality.actors().stream().map(actor -> actor == null ? null
+                            : new SceneCausality.ActorInput(actor.character(), actor.want(), actor.pressure(),
+                                    actor.knowledgeRefs(), actor.resources(), actor.belief(), actor.profileRef(),
+                                    permittedWriterCue(actor.voiceAndTics(), actor.withheld(), unrevealedKeywords),
+                                    permittedWriterCue(actor.tactic(), actor.withheld(), unrevealedKeywords))).toList();
+                    causality = new SceneCausality(writerActors, causality.steps(), causality.terms(),
+                            causality.constraints(), causality.verificationObligations());
+                }
                 sb.append("可选因果补充(causality；belief 是角色主观所信，可与事实不符；")
                         .append("knowledgeRefs 是人物事实 ID；requires 同样只引用人物事实 ID；")
                         .append("profileRef 是作者档案的 characterId/revision/contentHash/fields 引用，")
@@ -280,8 +298,8 @@ public final class ScenePlanPolicy {
                         .append("verificationObligations 按 verifier/subject/item/criterion/resultUse 绑定核验任务，")
                         .append("allowedAlternative 仅为已授权替代，缺省不得新增替代规则；核验结果不等于自动成功；")
                         .append("constraints 是待核验约束引用，非本场新结果)：\n")
-                        .append(JSON.toJSONString(scene.causality())).append("\n");
-                List<FactReference> constraints = scene.causality().constraints();
+                        .append(JSON.toJSONString(causality)).append("\n");
+                List<FactReference> constraints = causality.constraints();
                 if (constraints != null) {
                     for (int i = 0; i < constraints.size(); i++) {
                         sb.append("  causality.constraints[").append(i).append("]：")
@@ -291,6 +309,16 @@ public final class ScenePlanPolicy {
             }
         }
         return sb.toString();
+    }
+
+    public static String permittedWriterCue(String cue, String withheld, List<String> unrevealedKeywords) {
+        if (StringUtils.isBlank(cue)
+                || StringUtils.isNotBlank(withheld) && cue.contains(withheld.strip())
+                || unrevealedKeywords != null && unrevealedKeywords.stream()
+                        .filter(StringUtils::isNotBlank).anyMatch(cue::contains)) {
+            return null;
+        }
+        return cue;
     }
 
     /** 只检查来源形状；字段齐全不证明已与正文或账本核对。 */

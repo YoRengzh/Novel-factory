@@ -34,31 +34,38 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
     /**
      * knowledgeRefs 是 P1 提供的确定性人物事实 ID，不是按 subject 唯一的世界状态引用。
      * belief 是角色主观所信，即使错误也不自动构成世界事实矛盾。
+     * withheld 供规划和审校理解隐情。写手只在 voiceAndTics 或 tactic 接收本场可见的表现。
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ActorInput(String character, String want, String pressure,
                              List<String> knowledgeRefs, List<String> resources, String belief,
-                             ProfileRef profileRef, String voiceAndTics, String tactic) {
+                             ProfileRef profileRef, String voiceAndTics, String tactic, String withheld) {
         public ActorInput(String character, String want, String pressure,
                           List<String> knowledgeRefs, List<String> resources) {
-            this(character, want, pressure, knowledgeRefs, resources, null, null, null, null);
+            this(character, want, pressure, knowledgeRefs, resources, null, null, null, null, null);
         }
 
         public ActorInput(String character, String want, String pressure,
                           List<String> knowledgeRefs, List<String> resources, String belief) {
-            this(character, want, pressure, knowledgeRefs, resources, belief, null, null, null);
+            this(character, want, pressure, knowledgeRefs, resources, belief, null, null, null, null);
         }
 
         public ActorInput(String character, String want, String pressure,
                           List<String> knowledgeRefs, List<String> resources, String belief,
                           ProfileRef profileRef) {
-            this(character, want, pressure, knowledgeRefs, resources, belief, profileRef, null, null);
+            this(character, want, pressure, knowledgeRefs, resources, belief, profileRef, null, null, null);
         }
 
         public ActorInput(String character, String want, String pressure,
                           List<String> knowledgeRefs, List<String> resources, String belief,
                           String voiceAndTics, String tactic) {
-            this(character, want, pressure, knowledgeRefs, resources, belief, null, voiceAndTics, tactic);
+            this(character, want, pressure, knowledgeRefs, resources, belief, null, voiceAndTics, tactic, null);
+        }
+
+        public ActorInput(String character, String want, String pressure,
+                          List<String> knowledgeRefs, List<String> resources, String belief,
+                          ProfileRef profileRef, String voiceAndTics, String tactic) {
+            this(character, want, pressure, knowledgeRefs, resources, belief, profileRef, voiceAndTics, tactic, null);
         }
 
         public ActorInput {

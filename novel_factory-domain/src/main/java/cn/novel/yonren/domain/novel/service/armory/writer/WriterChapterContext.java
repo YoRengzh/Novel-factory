@@ -22,7 +22,16 @@ public record WriterChapterContext(
         String recalledMemories,
         String previousChapterTail,
         String initialStoryFacts,
-        String povCharacter) {
+        String povCharacter,
+        List<String> unrevealedKeywords) {
+
+    public WriterChapterContext(Set<FactReference> verifiedReferences, String characterGuidance, String characterFeedback,
+                                String edgeState, String continuityGuidance, String secrecyGuidance, String authorGuidance,
+                                String recalledMemories, String previousChapterTail, String initialStoryFacts,
+                                String povCharacter) {
+        this(verifiedReferences, characterGuidance, characterFeedback, edgeState, continuityGuidance, secrecyGuidance,
+                authorGuidance, recalledMemories, previousChapterTail, initialStoryFacts, povCharacter, List.of());
+    }
 
     public WriterChapterContext(
             Set<FactReference> verifiedReferences,
