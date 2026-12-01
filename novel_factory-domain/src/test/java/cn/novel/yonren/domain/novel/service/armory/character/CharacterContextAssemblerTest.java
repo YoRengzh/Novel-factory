@@ -55,4 +55,50 @@ class CharacterContextAssemblerTest {
         assertFalse(compact.contains("character-"));
         assertFalse(compact.contains("hash"));
     }
+
+    @Test
+    void compactWriterViewDeduplicatesPrefixedAndBareProtagonistProfiles() {
+        var prefixed = new CharacterDecisionProfile("主角黎恩", false, "带妹妹进内层", "家庭＞个人",
+                "怕失控伤人", "尽量克制", "不滥杀无辜", "配额快断", "保留退路");
+        var bare = new CharacterDecisionProfile("黎恩", false, "攒够资源进内层", "家人＞安全",
+                "怕异化", "先避险", "不连累妹妹", "晶纹逼近临界", "先稳住药剂");
+        var profiles = CharacterDecisionProfileService.adoptAuthor(null, List.of(prefixed, bare), 1);
+        var story = StoryContextEntity.builder()
+                .characterDepthSettings(CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(profiles).build();
+
+        String compact = new CharacterContextAssembler().assembleCompactForWriter(story, List.of("黎恩"), 1).text();
+
+        assertFalse(compact.contains("主角黎恩"));
+        assertTrue(compact.contains("\n黎恩\n"));
+        assertTrue(compact.contains("诉求：攒够资源进内层"));
+        assertFalse(compact.contains("诉求：带妹妹进内层"));
+
+        var legacyOnly = CharacterDecisionProfileService.adoptAuthor(null, List.of(prefixed), 1);
+        var legacyStory = StoryContextEntity.builder()
+                .characterDepthSettings(CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(legacyOnly).build();
+        String legacyCompact = new CharacterContextAssembler().assembleCompactForWriter(legacyStory, List.of("黎恩"), 1).text();
+        assertFalse(legacyCompact.contains("主角黎恩"));
+        assertTrue(legacyCompact.contains("\n黎恩\n"));
+        assertTrue(legacyCompact.contains("诉求：带妹妹进内层"));
+    }
+
+    @Test
+    void compactWriterViewKeepsLockedFieldsAndFillsGapsFromBareAlias() {
+        var locked = new CharacterDecisionProfile("主角黎恩", true, "寻找妹妹", null, null, null, null, null, null);
+        var generated = new CharacterDecisionProfile("黎恩", false, "攒钱离开", null, "怕被认出来", null, null, null, null);
+        var authorProfiles = CharacterDecisionProfileService.adoptAuthor(null, List.of(locked), 1);
+        var profiles = CharacterDecisionProfileService.adoptAuto(authorProfiles, List.of(generated), 2);
+        var story = StoryContextEntity.builder().characterDepthSettings(CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(profiles).build();
+        String lockedId = authorProfiles.profiles().get(0).characterId();
+        String bareId = CharacterDecisionProfileService.characterId("黎恩");
+
+        var compact = new CharacterContextAssembler().assembleCompactForWriter(story, List.of(lockedId), 2);
+
+        assertTrue(compact.text().contains("\n黎恩\n诉求：寻找妹妹\n忌惮与软肋：怕被认出来"));
+        assertFalse(compact.text().contains("攒钱离开"));
+        assertEquals(List.of(lockedId + ":want", bareId + ":fearAndDefense"), compact.visibleFieldIds());
+    }
 }

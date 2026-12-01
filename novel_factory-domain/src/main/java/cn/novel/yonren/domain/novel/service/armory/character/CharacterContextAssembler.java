@@ -6,6 +6,9 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,27 +71,65 @@ public class CharacterContextAssembler {
         }
         content.append('\n');
         List<String> visible = new ArrayList<>(), diagnostics = new ArrayList<>();
-        for (var profile : profiles.profiles()) {
-            if (characters != null && !characters.isEmpty() && characters.stream().noneMatch(name ->
+        List<List<CharacterDecisionProfile>> profileGroups = writerView
+                ? groupProfilesForWriter(profiles.profiles(), characters)
+                : profiles.profiles().stream().map(List::of).toList();
+        for (var group : profileGroups) {
+            var profile = group.get(0);
+            if (!writerView && characters != null && !characters.isEmpty() && characters.stream().noneMatch(name ->
                     Objects.equals(name, profile.displayName()) || Objects.equals(name, profile.characterId()))) continue;
-            String heading = writerView ? "\n" + profile.displayName() + "\n"
+            String displayName = writerView
+                    ? CharacterProfilePlanningService.stripProtagonistPrefix(profile.displayName())
+                    : profile.displayName();
+            String heading = writerView ? "\n" + displayName + "\n"
                     : "\n" + profile.displayName() + " [" + profile.characterId() + "]\n";
             if (content.length() + heading.length() > limit) { diagnostics.add("PROFILE_OMITTED:" + profile.characterId()); continue; }
             content.append(heading);
-            for (var field : CharacterDecisionProfileService.fieldEntries(profile)) {
-                if (compact && !COMPACT_WRITER_LABELS.containsKey(field.key())) {
-                    continue;
+            var chosenFields = new HashSet<String>();
+            for (var source : group) {
+                for (var field : CharacterDecisionProfileService.fieldEntries(source)) {
+                    if ((compact && !COMPACT_WRITER_LABELS.containsKey(field.key())) || !chosenFields.add(field.key())) {
+                        continue;
+                    }
+                    String fieldId = source.characterId() + ":" + field.key();
+                    String label = compact ? COMPACT_WRITER_LABELS.get(field.key()) : field.label();
+                    String rendered = writerView ? label + "：" + field.value() + "\n"
+                            : label + " [" + field.key() + "]：" + field.value() + "\n";
+                    if (content.length() + rendered.length() > limit) {
+                        diagnostics.add("FIELD_OMITTED:" + fieldId);
+                        continue;
+                    }
+                    content.append(rendered);
+                    visible.add(fieldId);
                 }
-                String label = compact ? COMPACT_WRITER_LABELS.get(field.key()) : field.label();
-                String rendered = writerView ? label + "：" + field.value() + "\n"
-                        : label + " [" + field.key() + "]：" + field.value() + "\n";
-                if (content.length() + rendered.length() > limit) { diagnostics.add("FIELD_OMITTED:" + profile.characterId() + ":" + field.key()); continue; }
-                content.append(rendered);
-                visible.add(profile.characterId() + ":" + field.key());
             }
         }
         if (visible.isEmpty()) return new Assembly("", List.of(), diagnostics.isEmpty() ? List.of("NO_VISIBLE_FIELDS") : List.copyOf(diagnostics));
         content.append(guidance);
         return new Assembly(content.toString(), List.copyOf(visible), List.copyOf(diagnostics));
+    }
+
+    private static List<List<CharacterDecisionProfile>> groupProfilesForWriter(List<CharacterDecisionProfile> profiles,
+                                                                                Collection<String> characters) {
+        Map<String, List<CharacterDecisionProfile>> groups = new LinkedHashMap<>();
+        for (var profile : profiles) {
+            String name = CharacterProfilePlanningService.stripProtagonistPrefix(profile.displayName());
+            groups.computeIfAbsent(name, key -> new ArrayList<>()).add(profile);
+        }
+        List<List<CharacterDecisionProfile>> selected = new ArrayList<>();
+        for (var entry : groups.entrySet()) {
+            String name = entry.getKey();
+            var group = entry.getValue();
+            if (characters != null && !characters.isEmpty() && characters.stream().noneMatch(character ->
+                    Objects.equals(CharacterProfilePlanningService.stripProtagonistPrefix(character), name)
+                            || group.stream().anyMatch(profile -> Objects.equals(character, profile.characterId())))) {
+                continue;
+            }
+            group.sort(Comparator.comparing((CharacterDecisionProfile profile) -> !Boolean.TRUE.equals(profile.locked()))
+                    .thenComparing(profile -> profile.adoption() != CharacterDecisionProfile.Adoption.AUTHOR_CONFIRMED)
+                    .thenComparing(profile -> !Objects.equals(profile.displayName(), name)));
+            selected.add(group);
+        }
+        return selected;
     }
 }

@@ -79,9 +79,40 @@ public class CharacterProfilePlanningService {
             "外门弟子", "普通弟子", "普通人", "年轻人", "一个人", "某人", "未知", "未定", "待定", "暂无", "无", "没有",
             "name", "identity", "role", "age", "personality", "ability", "background", "occupation", "protagonist", "null");
     private static final Pattern NAME_LABEL = Pattern.compile("^(?:姓名|名字|主人公|主角|男主角|女主角|男主|女主|(?i:name|protagonist|main\\s+character|hero|heroine))\\s*[：:]\\s*(.*)$");
+    private static final String PROTAGONIST_ROLE = "(?>主人公|[男女]主角|主角|[男女]主)";
+    private static final String NAME_VERB = "(?>名叫|名为|叫做|叫作|叫)";
+    private static final String OUTLINE_CLAUSE_START = "(?:^|[\\r\\n。！？!?；;])\\h*";
+    private static final Pattern CHINESE_OUTLINE_DECLARATION = Pattern.compile(OUTLINE_CLAUSE_START
+            + PROTAGONIST_ROLE + "\\h*([：:]|" + NAME_VERB + ")\\h*([^，,。！？!?；;：:（(\\r\\n]+)");
+    private static final Pattern NAME_BEFORE_SHI = Pattern.compile("^([\\p{IsHan}]{2,6}?)\\h*是\\h*(?=\\S)");
+    private static final Pattern NAME_BEFORE_WEI = Pattern.compile("^([\\p{IsHan}]{2,6}?)\\h*为\\h*(?=\\S)");
+    private static final String QUOTE_PAIRS = "“”「」『』\"\"";
+    private static final Pattern BARE_PROTAGONIST_PREFIX = Pattern.compile(
+            "^" + PROTAGONIST_ROLE + "\\h*(?:[：:]\\h*([\\p{IsHan}]{2,6})"
+                    + "|(?!叫|名叫|名为|是|为|的)([\\p{IsHan}]{2,4}))$");
+    private static final Pattern PROTAGONIST_NAME_DECLARATION = Pattern.compile(
+            "^" + PROTAGONIST_ROLE + "\\h*" + NAME_VERB + "\\h*(.+)$");
+    private static final Pattern PROTAGONIST_DESCRIPTION = Pattern.compile(
+            "^" + PROTAGONIST_ROLE + "\\h*(?:叫|名叫|名为|是|为|的)");
+
+    /** 剥离“主角黎恩”“主人公：苏尘”之类无冒号/带冒号的称谓前缀，还原纯粹人名。 */
+    public static String stripProtagonistPrefix(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.strip();
+        var matcher = BARE_PROTAGONIST_PREFIX.matcher(trimmed);
+        if (matcher.matches()) {
+            String candidate = matcher.group(1) == null ? matcher.group(2) : matcher.group(1);
+            if (isName(candidate, matcher.group(1) != null)) {
+                return candidate;
+            }
+        }
+        return trimmed;
+    }
     private static final List<Pattern> OUTLINE_NAMES = List.of(
-            Pattern.compile("(?:^|[\\r\\n。！？!?；;])\\s*(?:主角|主人公|男主角|女主角|男主|女主)\\s*[：:]\\s*([\\p{IsHan}]{2,6}?)(?=\\s*(?:是|为|[，,。；;：:（(\\r\\n]|$))"),
-            Pattern.compile("(?:^|[\\r\\n。！？!?；;])\\s*(?:主角|主人公|男主角|女主角|男主|女主)\\s*([\\p{IsHan}]{2,6}?)\\s*(?:是|为)"),
+            Pattern.compile(OUTLINE_CLAUSE_START + PROTAGONIST_ROLE
+                    + "\\h*(?!叫|名叫|名为|是|为|的)([\\p{IsHan}]{2,6}?)\\h*[是为]\\h*(?=[\\p{IsHan}])"),
             Pattern.compile("(?:^|[\\r\\n.!?;])\\s*(?i:(?:the\\s+)?(?:protagonist|main\\s+character|hero|heroine))\\s*:\\s*([\\p{L}][\\p{L}\\p{M} .·’'-]{0,79}?)(?=\\s+(?i:is)\\b|\\s*[,.;:(\\r\\n]|\\s*$)"),
             Pattern.compile("(?:^|[\\r\\n.!?;])\\s*(?i:(?:the\\s+)?(?:protagonist|main\\s+character|hero|heroine))\\s+([\\p{L}][\\p{L}\\p{M} .·’'-]{0,79}?)\\s+(?i:is)\\b"));
 
@@ -101,15 +132,55 @@ public class CharacterProfilePlanningService {
         Set<String> declared = new LinkedHashSet<>();
         addDeclaredNames(declared, protagonist, true);
         Set<String> explicit = new LinkedHashSet<>();
-        if (outline != null) for (Pattern pattern : OUTLINE_NAMES) {
-            var matcher = pattern.matcher(outline);
-            while (matcher.find()) if (isName(matcher.group(1).strip(), true)) explicit.add(matcher.group(1).strip());
+        if (outline != null) {
+            var named = CHINESE_OUTLINE_DECLARATION.matcher(outline);
+            while (named.find()) {
+                boolean explicitNameBoundary = !"：:".contains(named.group(1))
+                        || named.end() < outline.length() && "，,；;：:（(".indexOf(outline.charAt(named.end())) >= 0;
+                String name = outlineDeclaredName(named.group(2).strip(), explicitNameBoundary, declared);
+                if (name != null) explicit.add(name);
+            }
+            for (Pattern pattern : OUTLINE_NAMES) {
+                var matcher = pattern.matcher(outline);
+                while (matcher.find()) if (isName(matcher.group(1).strip(), true)) explicit.add(matcher.group(1).strip());
+            }
         }
         if (declared.size() > 1 || explicit.size() > 1 || !declared.isEmpty() && !explicit.isEmpty() && !declared.equals(explicit)) {
             throw new IllegalArgumentException("主角姓名存在歧义或与大纲冲突，请明确唯一姓名");
         }
         Set<String> selected = declared.isEmpty() ? explicit : declared;
         return selected.isEmpty() ? null : selected.iterator().next();
+    }
+
+    private static String outlineDeclaredName(String value, boolean delimited, Set<String> declared) {
+        String quoted = quotedName(value);
+        if (quoted != null) return isName(quoted, true) ? quoted : null;
+        boolean wholeName = isName(value, true);
+        var shi = NAME_BEFORE_SHI.matcher(value);
+        boolean hasShiDescription = shi.find();
+        if (wholeName && (declared.contains(value) || delimited && !hasShiDescription)) return value;
+        for (String name : declared) {
+            if (!value.startsWith(name)) continue;
+            String after = value.substring(name.length()).stripLeading();
+            if (after.length() > 1 && "是为".indexOf(after.charAt(0)) >= 0 && !after.substring(1).isBlank()) {
+                return name;
+            }
+        }
+        if (hasShiDescription && isName(shi.group(1), true)) return shi.group(1);
+        var wei = NAME_BEFORE_WEI.matcher(value);
+        if (wei.find() && isName(wei.group(1), true)) return wei.group(1);
+        return wholeName ? value : null;
+    }
+
+    private static String quotedName(String value) {
+        if (value.isEmpty()) return null;
+        for (int i = 0; i < QUOTE_PAIRS.length(); i += 2) {
+            if (value.charAt(0) == QUOTE_PAIRS.charAt(i)) {
+                int end = value.indexOf(QUOTE_PAIRS.charAt(i + 1), 1);
+                return end < 0 ? null : value.substring(1, end).strip();
+            }
+        }
+        return null;
     }
 
     private static void addDeclaredNames(Set<String> names, String text, boolean protagonist) {
@@ -124,7 +195,29 @@ public class CharacterProfilePlanningService {
             if (labeled) declaration = label.group(1);
             String prefix = declaration.split("[（(：:，,。.!！?？]", 2)[0].strip();
             boolean boundary = labeled || !prefix.equals(declaration);
-            for (String name : prefix.split("、")) if (isName(name.strip(), boundary)) names.add(name.strip());
+            for (String name : prefix.split("、")) {
+                String candidate = name.strip();
+                if (protagonist && !labeled) {
+                    var named = PROTAGONIST_NAME_DECLARATION.matcher(candidate);
+                    if (named.matches()) {
+                        String explicitName = outlineDeclaredName(named.group(1).strip(), true, Set.of());
+                        if (explicitName != null) names.add(explicitName);
+                        continue;
+                    }
+                    if (PROTAGONIST_DESCRIPTION.matcher(candidate).find()) continue;
+                    candidate = stripProtagonistPrefix(candidate);
+                }
+                if (labeled) {
+                    if (protagonist) {
+                        String explicitName = outlineDeclaredName(candidate, boundary, Set.of());
+                        if (explicitName != null) names.add(explicitName);
+                        continue;
+                    }
+                    String quoted = quotedName(candidate);
+                    if (quoted != null) candidate = quoted;
+                }
+                if (isName(candidate, boundary)) names.add(candidate);
+            }
         }
     }
 
@@ -138,9 +231,10 @@ public class CharacterProfilePlanningService {
 
     private static void requireAppliedProfile(CharacterDecisionProfileSet set, String protagonist) {
         if (protagonist == null) throw new IllegalArgumentException("新建 APPLY 需要唯一明确的主角姓名，请在主人公中写“姓名：…”");
+        String normalizedName = stripProtagonistPrefix(protagonist);
         if (set.profiles().isEmpty() || set.profiles().stream().anyMatch(profile -> profile.adoption() == CharacterDecisionProfile.Adoption.DRAFT
                 || CharacterDecisionProfileService.fieldEntries(profile).isEmpty())
-                || set.profiles().stream().noneMatch(profile -> protagonist.equals(profile.displayName()))) {
+                || set.profiles().stream().noneMatch(profile -> normalizedName.equals(stripProtagonistPrefix(profile.displayName())))) {
             throw new IllegalStateException("新建 APPLY 人物建档失败：需要已采纳且含有效字段的主角决策卡，已停止蓝图与正文生成");
         }
     }

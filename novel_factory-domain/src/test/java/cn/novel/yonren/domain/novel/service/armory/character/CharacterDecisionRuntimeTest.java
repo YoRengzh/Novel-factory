@@ -244,4 +244,71 @@ class CharacterDecisionRuntimeTest {
         assertEquals("DESIGN_FORMAT_FAILED", result.diagnostic());
         verify(gateway, times(2)).complete(any(), any());
     }
+
+    @Test
+    void coreNamesAndStripProtagonistPrefixRemoveBareRoleLabels() {
+        assertEquals(List.of("黎恩"), CharacterProfilePlanningService.coreNames(
+                "主角黎恩，底层高塔外城区的一名边缘猎雾者。", null, "黎恩在废墟狩猎。", 4));
+        assertEquals("黎恩", CharacterProfilePlanningService.stripProtagonistPrefix("主角黎恩"));
+        assertEquals("苏尘", CharacterProfilePlanningService.stripProtagonistPrefix("主人公：苏尘"));
+        assertEquals("苏尘", CharacterProfilePlanningService.stripProtagonistPrefix("苏尘"));
+    }
+
+    @Test
+    void distinguishesProtagonistNameDeclarationsFromDescriptions() {
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "主角叫林安", null, "主角：林安。", 4));
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "主角叫林安是个孤儿。", null, null, 4));
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "主角：林安是外门弟子。", null, null, 4));
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "姓名：“林安”为青云宗外门弟子。", null, null, 4));
+        assertEquals(List.of("欧阳明月"), CharacterProfilePlanningService.coreNames(
+                "女主角名叫欧阳明月，经营一家茶铺。", null, null, 4));
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "主角是外门弟子。", null, "主角：林安。", 4));
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "身份：外城猎手", null, "主角叫林安，在废墟狩猎。", 4));
+        assertEquals(List.of("林安"), CharacterProfilePlanningService.coreNames(
+                "身份：外城猎手", null, "主角叫林安是个孤儿。", 4));
+        assertThrows(IllegalArgumentException.class, () -> CharacterProfilePlanningService.coreNames(
+                "主角叫林安", null, "主角：林舟。", 4));
+    }
+
+    @Test
+    void outlineUsesDelimitedNameBeforeInterpretingCopulas() {
+        assertEquals(List.of("张若为"), CharacterProfilePlanningService.coreNames(
+                "姓名：张若为", null, "主角名叫张若为，经营客栈。", 4));
+        assertEquals(List.of("欧阳为民"), CharacterProfilePlanningService.coreNames(
+                null, null, "主角：欧阳为民，经营客栈。", 4));
+        assertEquals(List.of("欧阳为民"), CharacterProfilePlanningService.coreNames(
+                null, null, "主角名叫欧阳为民。", 4));
+        assertEquals(List.of("欧阳为民"), CharacterProfilePlanningService.coreNames(
+                null, null, "主角名叫欧阳为民是客栈掌柜。", 4));
+        assertEquals(List.of("苏尘"), CharacterProfilePlanningService.coreNames(
+                "姓名：苏尘", null, "主角：苏尘是弟子，住在北院。", 4));
+        assertEquals(List.of("张若为"), CharacterProfilePlanningService.coreNames(
+                "姓名：“张若为”", null, "主角名为「张若为」是客栈掌柜。", 4));
+        assertEquals(List.of("张若为"), CharacterProfilePlanningService.coreNames(
+                "姓名：张若为", null, "主角名叫张若为是个掌柜。", 4));
+        assertThrows(IllegalArgumentException.class, () -> CharacterProfilePlanningService.coreNames(
+                "姓名：张若", null, "主角名叫张若为，经营客栈。", 4));
+    }
+
+    @Test
+    void newApplyAcceptsFrozenCardWithLegacyRolePrefix() throws Exception {
+        var repository = mock(IStoryRepository.class);
+        var designer = mock(CharacterDecisionDesignService.class);
+        var profiles = CharacterDecisionProfileService.adoptAuthor(null, List.of(
+                new CharacterDecisionProfile("主角黎恩", true, "寻找妹妹", null, null, null, null, null, null)), 1);
+        var story = StoryContextEntity.builder().protagonist("主角黎恩，外城区猎人。")
+                .characterDepthMode("APPLY").characterDecisionProfiles(profiles).build();
+
+        planning(repository, designer).ensure(ArmoryCommandEntity.builder().storyContextEntity(story).build(),
+                DefaultArmoryFactory.DynamicContext.builder().build());
+
+        assertSame(profiles, story.getCharacterDecisionProfiles());
+        verifyNoInteractions(repository, designer);
+    }
 }
