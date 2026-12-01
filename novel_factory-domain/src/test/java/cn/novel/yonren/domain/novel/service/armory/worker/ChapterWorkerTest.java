@@ -1195,6 +1195,7 @@ class ChapterWorkerTest {
                 .invokeWriting(any(), pcCaptor.capture(), promptCaptor.capture(), anyMap());
 
         assertTrue(pcCaptor.getAllValues().stream().allMatch(cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext::isDirectWriterMode));
+        assertTrue(pcCaptor.getAllValues().stream().allMatch(cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext::isSkipDynamicReferences));
         String prompt = promptCaptor.getValue().render();
         assertTrue(prompt.contains("直接输出纯文本"));
         assertFalse(prompt.contains("严格按照以下 JSON 格式输出"));
@@ -1281,9 +1282,10 @@ class ChapterWorkerTest {
         storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
         var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "proseScalpelService", scalpel);
-        String trimmed = "苏尘小心探出头，走到执事面前交付药签。";
-        stubWritingReturn("初稿标题\n\n苏尘不是犹豫，而是小心探出头。苏尘交付药签。");
-        when(scalpel.trim(any(), any(), eq("苏尘不是犹豫，而是小心探出头。苏尘交付药签。"), eq(1), any(StoryContextEntity.class)))
+        String body = "苏尘不是犹豫，而是小心探出头。苏尘交付药签。" + "山风刮过药棚屋檐，他顺手把篮筐往后挪了半步。".repeat(45);
+        String trimmed = "苏尘小心探出头，走到执事面前交付药签。" + "山风刮过药棚屋檐，他顺手把篮筐往后挪了半步。".repeat(45);
+        stubWritingReturn("初稿标题\n\n" + body);
+        when(scalpel.trim(any(), any(), eq(body), eq(1), any(StoryContextEntity.class)))
                 .thenReturn(trimmed);
         when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
                 .thenAnswer(inv -> {
@@ -1306,6 +1308,22 @@ class ChapterWorkerTest {
             assertTrue(report.getValue().deliveryReview().passed());
             assertEquals(ChapterManuscript.of(saved.getValue()).hash(), report.getValue().deliveryReview().manuscriptHash());
         }
+    }
+
+    @Test
+    void directWriterModeSkipsProseScalpelWhenDraftIsCollapsed() throws Exception {
+        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "proseScalpelService", scalpel);
+        stubWritingReturn("初稿标题\n\n[1]");
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+                .thenReturn(GateResult.of(List.of(), 0, 0));
+        var ctx = deliveryContext(Mode.OFF, null);
+        ctx.getChapterPlanAggregate().setChapters(List.of(ctx.getChapterPlanAggregate().getChapters().get(0)));
+
+        chapterWorker.generateAll(command(), ctx);
+
+        verify(scalpel, org.mockito.Mockito.never()).trim(any(), any(), any(), anyInt(), any());
     }
 
     @Test
@@ -1358,6 +1376,24 @@ class ChapterWorkerTest {
                 .outline("苏尘与周贵")
                 .build();
         org.junit.jupiter.api.Assertions.assertNull(ChapterWorker.resolveDirectPovCharacter(omniscient, chapterItem));
+    }
+
+    @Test
+    void resolveDirectPovCharacterNormalizesLegacyRolePrefixedProfileName() {
+        var prefixed = new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile(
+                "主角黎恩", false, "带妹妹进内层", "家庭＞安全", "怕异化", "先避险",
+                "不连累妹妹", "药剂将断", "保留退路");
+        var set = cn.novel.yonren.domain.novel.service.armory.character.CharacterDecisionProfileService
+                .adoptAuthor(null, List.of(prefixed), 1);
+        var story = StoryContextEntity.builder()
+                .perspective("第三人称限知视角")
+                .protagonist("主角黎恩，底层高塔外城区的一名边缘猎雾者。")
+                .characterDecisionProfiles(set)
+                .build();
+        var chapterItem = ChapterPlanItemEntity.builder().chapterNo(1)
+                .characters(List.of("黎恩", "小满")).build();
+
+        assertEquals("黎恩", ChapterWorker.resolveDirectPovCharacter(story, chapterItem));
     }
 
     @ParameterizedTest

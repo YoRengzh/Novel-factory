@@ -452,9 +452,10 @@ public class ChapterWorker {
             ChapterDraft draft = writeDraft(requestParameter, item, storyContext, globalNo, offset + totalChapters,
                     writingPlan, proseStyleWarning, dynamicContext.getUsedPromptMap(), checkWriting);
             ChapterContentEntity chapterContent = draft.chapter();
-            // 润色必须在冻结初稿和审校前完成；候选换稿另有自己的审校结果。
+            // 润色必须在冻结初稿和审校前完成；若初稿本身已坍缩为空稿/废稿则跳过（将在 QualityGate 坍缩重写后补跑）；候选换稿另有自己的审校结果。
             if (storyProperties.getWriterContextMode() == StoryProperties.WriterContextMode.DIRECT
-                    && proseScalpelService != null && chapterContent != null) {
+                    && proseScalpelService != null && chapterContent != null
+                    && !ChapterLengthPolicy.isCollapsed(chapterContent.getContent())) {
                 String trimmed = proseScalpelService.trim(module, item, chapterContent.getContent(), globalNo, storyContext);
                 if (StringUtils.isNotBlank(trimmed)) {
                     chapterContent.setContent(trimmed);
@@ -1450,7 +1451,7 @@ public class ChapterWorker {
                     cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport.memories(recallHits, globalNo),
                     directTail,
                     cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport.initialFacts(story, summaries),
-                    resolveDirectPovCharacter(story, item));
+                    resolveDirectPovCharacter(story, item), secrecyGuard == null ? List.of() : secrecyGuard.keywords());
             // 此阶段只验证整章材料直通，不按字数切段冒充知识隔离。
             // 逐场作者权限、知识时序和工作态要由后续场景执行器统一维护。
             if (storyProperties.getWriterContextSectionChars() > 0) {
@@ -1562,7 +1563,8 @@ public class ChapterWorker {
                 if (profile == null || StringUtils.isBlank(profile.displayName())) {
                     continue;
                 }
-                String name = profile.displayName().strip();
+                String name = cn.novel.yonren.domain.novel.service.armory.character
+                        .CharacterProfilePlanningService.stripProtagonistPrefix(profile.displayName());
                 if (fallbackProfileName == null) {
                     fallbackProfileName = name;
                 }
@@ -1626,7 +1628,8 @@ public class ChapterWorker {
             var section = plan.sections().get(i);
             context = PromptContext.builder().theme(story.getTheme()).style(story.getStyle())
                     .chapterNo(chapterNo).totalChapters(totalChapters).chapterType(item.getChapterType())
-                    .chapterBrief(section.brief()).directWriterMode(directMode).build();
+                    .chapterBrief(section.brief()).directWriterMode(directMode)
+                    .skipDynamicReferences(directMode).build();
             String tail = chapterMemoryService.tailByParagraph(text.toString(), ChapterMemoryService.DEFAULT_PREV_TAIL_LENGTH);
             writingPrompt = buildWritingInput(story, language, chapterNo, section, tail, styleWarning, sections > 1,
                     i + 1 == sections, directMode);
@@ -1716,23 +1719,20 @@ public class ChapterWorker {
             sb.append("\n\n【本章已写原文结尾，紧接往下写】\n").append(tail);
         }
         sb.append("\n\n【写作提示】")
-                .append("\n1. 保持上一章结尾的人、物、伤势、位置、修为和信息边界连续；")
+                .append("\n1. 保持上章结尾人、物、伤势、位置、修为与信息边界连续；")
                 .append(StringUtils.isBlank(story.getPerspective()) ? "严守既定叙述视角。" : "严守" + story.getPerspective().strip() + "。")
-                .append("\n2. 放开写情绪张力和现场感官，重要冲突与爽点写透，日常过渡利落推进；动作或对白已经演出的意图、胜负和情绪直接推进下一拍，不要在动作后补写旁白复盘、战略演讲或心理账本总结，人物出场用言行带出脾气，不插播静态简历或世界百科。")
-                .append("\n3. 对话写出各自脾气、身份与私心。场景和道具细节按当前冲突取舍。规划给出的腔调只用来帮助把握角色，说话方式随对象和处境变动。用台词和具体反应推进，避免无意复用同一个手势、语气和比喻。按局面自然展开长短句与对白，不写成连续两三字独句成段的电报体。正文里不用星号、井号等 Markdown 标记。")
-                .append("\n4. ");
+                .append("\n2. ");
         sb.append(renderDirectRegisterNote(story, genre));
         if (!sectioned) {
-            sb.append("整章篇幅自然落在 1500~2600 字为佳，写透核心冲突即自然收笔，略超亦可。过场保留必要的因果、信息来源与状态变化。根据本章需要，以具体结果、未决变化或余韵收尾。");
+            sb.append("整章篇幅自然落在 1500~2600 字，写透核心冲突即收笔，不留 Markdown 标记；根据本章需要以具体结果、未决变化或余韵收尾。");
         } else if (!last) {
-            sb.append("写到本段事件完成即收，无需章末总结或下场预告。");
+            sb.append("写到本段事件完成即收，不留 Markdown 标记，无需章末总结或下场预告。");
         }
         if (StringUtils.isNotBlank(styleWarning)) {
             sb.append("\n").append(styleWarning.strip());
         }
         if (last) {
-            sb.append("\n【章末视角】遇到与作者视角冲突的章末安排，写到当前视角人物最后能亲历的一刻即停。")
-                    .append("离场后的私下发现留待后续揭示。无需切换镜头或替当前人物安排获知过程来交付这一部分。");
+            sb.append("\n【章末视角】写到当前视角人物最后能亲历的一刻即停，离场后的私下发现留待后文揭示。");
         }
         return sb.toString();
     }
