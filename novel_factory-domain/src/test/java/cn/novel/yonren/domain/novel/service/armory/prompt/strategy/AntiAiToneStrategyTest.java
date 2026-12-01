@@ -100,7 +100,7 @@ class AntiAiToneStrategyTest {
 
         assertEquals(1, rules.size());
         String content = rules.get(0).getContent();
-        assertTrue(content.contains("省去替读者虚设的错误猜想"));
-        assertTrue(content.contains("相邻几段都在用明喻时"));
+        assertTrue(content.contains("省去“不是A，而是/只是/是B”"));
+        assertTrue(content.contains("相邻几段避免连用明喻"));
     }
 }

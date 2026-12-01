@@ -6,13 +6,14 @@ import cn.novel.yonren.types.enums.ChapterType;
 import cn.novel.yonren.types.enums.PromptScene;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 class DirectWriterStrategiesTest {
 
     @Test
-    void proseRulesApplyToDirectChapterContentSameAsLegacy() {
+    void directChapterContentKeepsPerspectiveWhileSkippingHeavyTailStrategies() {
         PromptRuleFileLoader loader = mock(PromptRuleFileLoader.class);
         var antiPadding = new AntiPaddingStrategy(loader);
         var hook = new HookTechniqueStrategy(loader);
@@ -25,8 +26,8 @@ class DirectWriterStrategiesTest {
         assertTrue(hook.supports(PromptScene.CHAPTER_CONTENT, legacy));
         assertTrue(perspective.supports(PromptScene.CHAPTER_CONTENT, legacy));
 
-        assertTrue(antiPadding.supports(PromptScene.CHAPTER_CONTENT, direct));
-        assertTrue(hook.supports(PromptScene.CHAPTER_CONTENT, direct));
+        assertFalse(antiPadding.supports(PromptScene.CHAPTER_CONTENT, direct));
+        assertFalse(hook.supports(PromptScene.CHAPTER_CONTENT, direct));
         assertTrue(perspective.supports(PromptScene.CHAPTER_CONTENT, direct));
     }
 }

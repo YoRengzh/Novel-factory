@@ -116,7 +116,9 @@ public class LlmInvokeService {
 
         String appendedTail = "";
         if (!userTail.isBlank()) {
-            String banner = "\n\n==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
+            String banner = PromptContext.isDirectWriter(scene, ctx) && skipDynamic
+                    ? "\n\n【语感与对白节奏示范（只吸收话赶话的活人劲儿与潜台词留白，绝不照搬人名、设定或桥段）】\n"
+                    : "\n\n==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
             appendedTail = banner + userTail;
         }
         String finalUserPrompt = appendedTail.isEmpty() ? userPrompt : userPrompt + appendedTail;

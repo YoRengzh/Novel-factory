@@ -1,11 +1,15 @@
 package cn.novel.yonren.domain.novel.service.armory.prompt.reference;
 
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.ReferenceIndexEntry;
+import cn.novel.yonren.domain.novel.service.armory.prompt.PromptRuleFileLoader;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.core.io.ClassPathResource;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -18,6 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * 索引加载测试：classpath 单层扫描、头部解析、缓存与 genres/styles 排除
@@ -64,6 +71,25 @@ class ReferenceIndexLoaderTest {
                 "plot-structure-fragmented", "plot-structure-frame", "plot-structure-seven-point",
                 "plot-structure-story-circle")));
         assertTrue(fileNames.stream().noneMatch(n -> n.startsWith("design-")));
+    }
+
+    @Test
+    void bundledCatalogBuildsBlockSnapshotAgainstShippedPolicy() {
+        var files = mock(PromptRuleFileLoader.class);
+        when(files.load(anyString())).thenAnswer(invocation ->
+                new ClassPathResource("assets/" + invocation.getArgument(0, String.class))
+                        .getContentAsString(StandardCharsets.UTF_8));
+        var embedding = new ReferenceTestFixtures.Embedding();
+        var store = new ReferenceTestFixtures.Store();
+        var indexer = new ReferenceBlockIndexer(loader, files, new ReferenceAtomBuilder(), new ReferenceChunker(),
+                embedding, store);
+
+        var snapshot = indexer.loadSnapshot(embedding.session(new StoryVO.Module()));
+
+        assertEquals(loader.getAllIndex().stream().map(ReferenceIndexEntry::getFileName).collect(Collectors.toSet()),
+                snapshot.atoms().stream().map(ReferenceAtom::docId).collect(Collectors.toSet()));
+        assertEquals(0, embedding.calls);
+        assertEquals(0, store.writes);
     }
 
     @Test

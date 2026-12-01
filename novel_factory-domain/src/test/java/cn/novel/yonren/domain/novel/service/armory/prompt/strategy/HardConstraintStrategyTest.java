@@ -81,17 +81,13 @@ class HardConstraintStrategyTest {
     }
 
     @Test
-    void directWriterModeKeepsHardConstraintsForChapterContentWithoutPlanTargets() {
+    void directWriterModeSkipsHardConstraintsForChapterContentWhileKeepingPlanAndRevise() {
         HardConstraintStrategy strategy = strategyWithBothFiles();
         PromptContext direct = PromptContext.builder().directWriterMode(true).build();
 
-        assertTrue(strategy.supports(PromptScene.CHAPTER_CONTENT, direct));
+        assertFalse(strategy.supports(PromptScene.CHAPTER_CONTENT, direct));
         assertTrue(strategy.supports(PromptScene.CHAPTER_PLAN, direct));
         assertTrue(strategy.supports(PromptScene.CHAPTER_REVISE, direct));
-
-        List<PromptRule> contentRules = strategy.load(PromptScene.CHAPTER_CONTENT, direct);
-        assertEquals(1, contentRules.size());
-        assertEquals("hard-constraints", contentRules.get(0).getName());
     }
 
     private static final String TARGETS_FILE_NAME = "plan-targets";
