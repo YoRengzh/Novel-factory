@@ -45,6 +45,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -1448,5 +1449,462 @@ class QualityGateTest {
         assertTrue(result.unresolvedBlocking().stream()
                         .anyMatch(i -> i.getDescription() != null && i.getDescription().contains("篇幅坍缩")),
                 "必须带篇幅坍缩 BLOCKING：" + result.unresolvedBlocking());
+    }
+
+    @Test
+    void directModeRunsProseScalpelAfterFullRewriteButSkipsTargetedPatch() {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        revise.setEnabled(true);
+        command.setStoryVO(new StoryVO());
+
+        audit.setEnforceCollapseFloor(true);
+        String filler = distinctNarration(46);
+        String recap = "这件事早有预兆，只是旁观的人从没把那些蛛丝马迹连起来。"
+                + "巷子里谁先退让、谁曾装作没听见、谁又躲在窗后看，其实都能说明这场争执是怎么慢慢走到今天的。"
+                + "他反复想过这些道理，仍觉得没有说尽，便又翻看前后每处来龙去脉。"
+                + "纵使局面已经明朗，他还是不免回想自己为什么迟迟没有开口。";
+        String rewritten = "他不是怯战，而是看清了局势。" + filler + recap;
+        String scalpelCleaned = "他看清了局势。" + filler;
+        chapterContent.setContent(distinctNarration(65));
+        assertTrue(rewritten.length() >= chapterContent.getContent().length() * 0.8);
+        assertTrue(scalpelCleaned.length() < chapterContent.getContent().length() * 0.8);
+        assertTrue(ChapterLengthPolicy.effectiveCharacterCount(scalpelCleaned)
+                >= ChapterLengthPolicy.effectiveCharacterCount(rewritten) * 0.8);
+
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten), org.mockito.ArgumentMatchers.eq(1), any()))
+                .thenReturn(scalpelCleaned);
+        when(chapterAuditService.verifyFixes(any(), any(), org.mockito.ArgumentMatchers.eq(scalpelCleaned),
+                anyList(), any(), any(), anyInt(), any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenAnswer(invocation -> {
+                    cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext context = invocation.getArgument(7);
+                    assertEquals(rewritten, context.beforePolish().content());
+                    assertEquals(ParagraphStructurePolicy.reparagraph(distinctNarration(65)), context.original().content());
+                    return new ChapterAuditService.FixVerification(List.of(), false);
+                });
+
+        GateResult fullRewriteResult =
+                qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertTrue(fullRewriteResult.unresolvedBlocking().isEmpty());
+        assertEquals(scalpelCleaned, chapterContent.getContent());
+        verify(scalpel, times(1)).trim(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten), org.mockito.ArgumentMatchers.eq(1), any());
+        verify(chapterAuditService).verifyFixes(any(), any(), org.mockito.ArgumentMatchers.eq(scalpelCleaned),
+                anyList(), any(), any(), anyInt(), any(), anyList(), any(), any(AuditEvidence.class));
+        verify(chapterAuditService, never()).verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+
+        // 定向补丁（fullRewrite=false）不再额外跑刮油刀
+        var scalpelPatch = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpelPatch);
+        String patched = "补丁后正文内容。" + filler;
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(false).reason("定向补丁").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(patched).build()));
+        when(chapterAuditService.verifyFixes(any(), any(), org.mockito.ArgumentMatchers.eq(patched),
+                anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        verify(scalpelPatch, never()).trim(any(), any(), any(), anyInt(), any());
+    }
+
+    @Test
+    void keepsUntrimmedRewriteWhenScalpelIntroducesDuplicateSentence() {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        revise.setEnabled(true);
+        command.setStoryVO(new StoryVO());
+
+        String sentence = "巷口那面旧铁牌迎风来回敲了两声。";
+        String filler = distinctNarration(46);
+        String rewritten = sentence + "原来如此，" + sentence + filler;
+        String trimmed = sentence + sentence + filler;
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten), anyInt(), any())).thenReturn(trimmed);
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertTrue(result.unresolvedBlocking().isEmpty());
+        assertEquals(rewritten, chapterContent.getContent());
+        assertEquals("新标题", chapterContent.getTitle());
+        verify(chapterAuditService).verifyFixes(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten),
+                anyList(), any(), any(), anyInt());
+        verify(chapterAuditService, times(1)).verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
+    }
+
+    @Test
+    void acceptsScalpelWhenCountBasedBlockingImprovesWithoutClearing() {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        revise.setEnabled(true);
+        command.setStoryVO(new StoryVO());
+
+        String filler = distinctNarration(46);
+        String fiveTurns = "不是铁，是铜。不是风，是哨。不是旧账，是新规。不是逃，是避。不是巧合，是圈套。";
+        String sixthTurn = "不是胆怯，是故意拖延。";
+        String cleanSentence = "他先将门闩拉紧，才转身看清墙角灯影。";
+        String rewritten = fiveTurns + sixthTurn + filler;
+        String trimmed = fiveTurns + cleanSentence + filler;
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten), anyInt(), any())).thenReturn(trimmed);
+        when(chapterAuditService.verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(trimmed, chapterContent.getContent());
+        assertTrue(result.unresolvedBlocking().stream()
+                .anyMatch(i -> i.getDescription() != null && i.getDescription().contains("否定转折候选共 5 处")));
+        verify(chapterAuditService).verifyFixes(any(), any(), org.mockito.ArgumentMatchers.eq(trimmed),
+                anyList(), any(), any(), anyInt(), any(), anyList(), any(), any(AuditEvidence.class));
+    }
+
+    @Test
+    void keepsUntrimmedRewriteWhenScalpelWorsensCountBasedBlocking() {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        revise.setEnabled(true);
+        command.setStoryVO(new StoryVO());
+
+        String filler = distinctNarration(46);
+        String fiveTurns = "不是铁，是铜。不是风，是哨。不是旧账，是新规。不是逃，是避。不是巧合，是圈套。";
+        String sixthTurn = "不是胆怯，是故意拖延。";
+        String rewritten = fiveTurns + filler;
+        String worsened = fiveTurns + sixthTurn + filler;
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten), anyInt(), any())).thenReturn(worsened);
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(rewritten, chapterContent.getContent());
+        assertTrue(result.unresolvedBlocking().stream()
+                .anyMatch(i -> i.getDescription() != null && i.getDescription().contains("否定转折候选共 5 处")));
+        verify(chapterAuditService).verifyFixes(any(), any(), org.mockito.ArgumentMatchers.eq(rewritten),
+                anyList(), any(), any(), anyInt());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"fact", "plan", "degraded", "unfixed", "both-conflict"})
+    void retriesVerificationOnUntrimmedRewriteWhenScalpelVersionFails(String failure) {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        audit.setEnforceCollapseFloor(true);
+        revise.setMaxAttempts(1);
+        String rewritten = "老周没有开门。" + distinctNarration(46);
+        String trimmed = rewritten.replace("没有开门", "开门");
+        var original = ChapterManuscript.of(chapterContent);
+        var context = new cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext(null, null, original);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), eq(rewritten), eq(1), any())).thenReturn(trimmed);
+        List<ChapterIssueEntity> unfixed = switch (failure) {
+            case "plan" -> List.of(ChapterIssueEntity.builder().dimension(ChapterAuditService.PLAN_INTEGRITY_DIMENSION).build());
+            case "unfixed" -> blockingResult().getIssues();
+            default -> List.of();
+        };
+        when(chapterAuditService.verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(unfixed, "degraded".equals(failure), null,
+                        "fact".equals(failure) || "both-conflict".equals(failure)));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenAnswer(invocation -> {
+                    cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext verificationContext = invocation.getArgument(7);
+                    assertEquals(original, verificationContext.original());
+                    org.junit.jupiter.api.Assertions.assertNull(verificationContext.beforePolish());
+                    return new ChapterAuditService.FixVerification(List.of(), false, null, "both-conflict".equals(failure));
+                });
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null, context);
+
+        if ("both-conflict".equals(failure)) {
+            assertEquals(original, ChapterManuscript.of(chapterContent));
+            assertEquals(GateResult.PassGrade.DEBT, result.grade());
+        } else {
+            assertEquals(rewritten, chapterContent.getContent());
+            assertEquals("新标题", chapterContent.getTitle());
+            assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
+        }
+        assertEquals(1, result.reviseRounds());
+        var order = org.mockito.Mockito.inOrder(chapterAuditService);
+        order.verify(chapterAuditService).verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+        order.verify(chapterAuditService).verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "赤印藏在门后。, true",
+            "赤印藏在门后。暗匣正悬在梁下。, false",
+            "赤印藏在门后。赤印还在手中。窗台另有赤印。, false"
+    })
+    void scalpelMustNotIncreaseMatchesForAnySecrecyKeyword(String trimmedOpening, boolean accepted) {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+        chapterContent.setContent("赤印落在地上。" + distinctNarration(46));
+        when(chapterMemoryService.buildSecrecyGuard(anyList(), any())).thenReturn(
+                new ChapterMemoryService.SecrecyGuard(List.of("赤印", "暗匣"), "禁泄清单"));
+        String rewritten = "赤印藏在门后。赤印还在手中。" + distinctNarration(46);
+        String trimmed = trimmedOpening + distinctNarration(46);
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).build(),
+                        ChapterContentEntity.builder().chapterNo(1).content(rewritten).build()));
+        when(scalpel.trim(any(), any(), eq(rewritten), eq(1), any())).thenReturn(trimmed);
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(accepted ? trimmed : rewritten, chapterContent.getContent());
+        assertEquals(List.of(accepted ? "赤印×1" : "赤印×2"), result.unresolvedBlocking().stream()
+                .filter(issue -> "foreshadow".equals(issue.getDimension()))
+                .map(ChapterIssueEntity::getEvidence).toList());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"PASS, false", "ISSUE, false", "UNKNOWN, false", "ISSUE, true"})
+    void keepsBestBoundDeliveryResultAfterComparingBothManuscripts(CausalVerdict.Status rewriteStatus,
+                                                                    boolean polishedPassesDeliveryWithSemanticDebt) {
+        boolean rewriteReviewTimedOut = rewriteStatus == CausalVerdict.Status.UNKNOWN;
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        enableDelivery(Mode.ENFORCE);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        audit.setEnforceCollapseFloor(true);
+        revise.setMaxAttempts(1);
+        item.setKeyEvents(List.of("交付药签"));
+        String rewritten = "他当场把药签交到管事手里。" + distinctNarration(46);
+        String trimmed = "他把东西交到管事手里。" + distinctNarration(46);
+        var original = ChapterManuscript.of(chapterContent);
+        var context = new cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext(null, null, original);
+        var semanticIssues = polishedPassesDeliveryWithSemanticDebt ? blockingResult().getIssues() : List.<ChapterIssueEntity>of();
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenAnswer(inv -> AuditResultEntity.builder().issues(semanticIssues)
+                        .deliveryReview(deliveryReport(inv.getArgument(8), CausalVerdict.Status.ISSUE)).build());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), eq(rewritten), eq(1), any())).thenReturn(trimmed);
+        when(chapterAuditService.verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenAnswer(inv -> new ChapterAuditService.FixVerification(
+                        semanticIssues, false, deliveryReport(inv.getArgument(9),
+                                polishedPassesDeliveryWithSemanticDebt ? CausalVerdict.Status.PASS : CausalVerdict.Status.ISSUE), false));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenAnswer(inv -> {
+                    DeliveryReviewPolicy.Request request = inv.getArgument(9);
+                    return rewriteReviewTimedOut
+                            ? new ChapterAuditService.FixVerification(List.of(), true,
+                                    DeliveryReviewPolicy.unavailable(request, "TIMEOUT"))
+                            : new ChapterAuditService.FixVerification(List.of(), false,
+                                    deliveryReport(request, rewriteStatus));
+                });
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null, context);
+
+        assertEquals(rewriteReviewTimedOut || polishedPassesDeliveryWithSemanticDebt ? trimmed : rewritten, chapterContent.getContent());
+        assertEquals(ChapterManuscript.of(chapterContent).hash(), result.deliveryReview().manuscriptHash());
+        boolean passed = rewriteStatus == CausalVerdict.Status.PASS;
+        assertEquals(passed ? GateResult.PassGrade.REVISED_PASS : GateResult.PassGrade.DEBT, result.grade());
+        assertEquals(passed || polishedPassesDeliveryWithSemanticDebt ? DeliveryReview.Status.PASS : DeliveryReview.Status.ISSUE,
+                result.deliveryReview().status());
+        assertEquals(passed, result.unresolvedBlocking().isEmpty());
+        var order = org.mockito.Mockito.inOrder(chapterAuditService);
+        order.verify(chapterAuditService).verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+        order.verify(chapterAuditService).verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void mechanicalOnlyRewriteRunsScalpelOnlyWithContinuityReview(boolean auditOn) {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        audit.setEnabled(auditOn);
+        audit.setEnforceCollapseFloor(true);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        String rewritten = "老周没有开门。" + distinctNarration(46);
+        String polished = "老周仍未开门。" + distinctNarration(46);
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).build(),
+                        ChapterContentEntity.builder().chapterNo(1).content(rewritten).build()));
+        if (auditOn) {
+            when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                    .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
+            when(scalpel.trim(any(), any(), eq(rewritten), eq(1), any())).thenReturn(polished);
+            when(chapterAuditService.verifyFixes(any(), any(), eq(polished), anyList(), any(), any(), anyInt(),
+                    any(), anyList(), any(), any(AuditEvidence.class))).thenAnswer(invocation -> {
+                assertEquals(List.of(), invocation.getArgument(3));
+                cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext context = invocation.getArgument(7);
+                assertEquals(rewritten, context.beforePolish().content());
+                return new ChapterAuditService.FixVerification(List.of(), false);
+            });
+        }
+
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(auditOn ? polished : rewritten, chapterContent.getContent());
+        assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
+        if (auditOn) {
+            verify(chapterAuditService).verifyFixes(any(), any(), eq(polished), anyList(), any(), any(), anyInt(),
+                    any(), anyList(), any(), any(AuditEvidence.class));
+        } else {
+            org.mockito.Mockito.verifyNoInteractions(scalpel, chapterAuditService);
+        }
+    }
+
+    @Test
+    void prefersScalpelOverUntrimmedRewriteWhenCountBlockingOrSecrecyHitsDropWithSameSemanticDebt() {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        revise.setEnabled(true);
+        command.setStoryVO(new StoryVO());
+
+        var semanticDebt = blockingResult().getIssues();
+        String filler = distinctNarration(46);
+        String fiveTurns = "不是铁，是铜。不是风，是哨。不是旧账，是新规。不是逃，是避。不是巧合，是圈套。";
+        String sixthTurn = "不是胆怯，是故意拖延。";
+        String cleanSentence = "他先将门闩拉紧，才转身看清墙角灯影。";
+        String rewrittenTurns = fiveTurns + sixthTurn + filler;
+        String trimmedTurns = fiveTurns + cleanSentence + filler;
+
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(AuditResultEntity.builder().issues(semanticDebt).build());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewrittenTurns).build()));
+        when(scalpel.trim(any(), any(), eq(rewrittenTurns), eq(1), any())).thenReturn(trimmedTurns);
+        when(chapterAuditService.verifyFixes(any(), any(), eq(trimmedTurns), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(semanticDebt, false));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(rewrittenTurns), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(semanticDebt, false));
+
+        GateResult turnsResult = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        assertEquals(trimmedTurns, chapterContent.getContent());
+        assertTrue(turnsResult.unresolvedBlocking().stream()
+                .anyMatch(i -> i.getDescription() != null && i.getDescription().contains("否定转折候选共 5 处")));
+
+        // 同样留有相同语义 BLOCKING 时，禁泄词命中从 2 词 3 次降到 1 词 1 次，也应选择刮油稿
+        chapterContent.setContent(distinctNarration(65));
+        when(chapterMemoryService.buildSecrecyGuard(anyList(), any())).thenReturn(
+                new ChapterMemoryService.SecrecyGuard(List.of("赤印", "暗匣"), "禁泄清单"));
+        String rewrittenSecrecy = "赤印藏在门后。赤印还在手中。暗匣悬在梁下。" + filler;
+        String trimmedSecrecy = "赤印藏在门后。" + cleanSentence + filler;
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewrittenSecrecy).build()));
+        when(scalpel.trim(any(), any(), eq(rewrittenSecrecy), eq(1), any())).thenReturn(trimmedSecrecy);
+        when(chapterAuditService.verifyFixes(any(), any(), eq(trimmedSecrecy), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(semanticDebt, false));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(rewrittenSecrecy), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(semanticDebt, false));
+
+        GateResult secrecyResult = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        assertEquals(trimmedSecrecy, chapterContent.getContent());
+        assertEquals(List.of("赤印×1"), secrecyResult.unresolvedBlocking().stream()
+                .filter(issue -> "foreshadow".equals(issue.getDimension()))
+                .map(ChapterIssueEntity::getEvidence).toList());
+    }
+
+    @Test
+    void doesNotTriggerContinuityWithdrawWhenOnlyScalpelCreatedContextAndBothReviewsDegradeInModeOff() {
+        when(storyProperties.getWriterContextMode()).thenReturn(StoryProperties.WriterContextMode.DIRECT);
+        var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "proseScalpelService", scalpel);
+        revise.setMaxAttempts(1);
+        revise.setEnabled(true);
+        command.setStoryVO(new StoryVO());
+
+        String originalText = distinctNarration(65);
+        chapterContent.setContent(originalText);
+        String rewritten = "他转身合上木门。" + distinctNarration(46);
+        String trimmed = "他合上木门。" + distinctNarration(46);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("完整重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(rewritten).build()));
+        when(scalpel.trim(any(), any(), eq(rewritten), eq(1), any())).thenReturn(trimmed);
+        when(chapterAuditService.verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(blockingResult().getIssues(), true));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(blockingResult().getIssues(), true));
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertEquals(rewritten, chapterContent.getContent());
+        assertEquals("新标题", chapterContent.getTitle());
+        assertTrue(result.auditVerifyDegraded());
+        verify(chapterAuditService).verifyFixes(any(), any(), eq(trimmed), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+        verify(chapterAuditService).verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt());
+    }
+
+    private static String distinctNarration(int sentences) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 1; i <= sentences; i++) {
+            text.append("第").append(i).append("块石板被雨水打湿，巷口铁牌跟着晃了一声。");
+        }
+        return text.toString();
     }
 }

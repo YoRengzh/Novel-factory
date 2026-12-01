@@ -2,12 +2,14 @@ package cn.novel.yonren.domain.novel.service.armory.quality;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class NarrativeStylePolicyTest {
     @Test
     void findsCorrectionsWithDifferentPunctuationAndInterveningClause() {
-        var observed = NarrativeStylePolicy.inspect("不是血，痂壳没裂，是汗。不是暗下去的。是灭的。"
+        var observed = NarrativeStylePolicy.inspect("不是血，毕竟痂壳没裂，是汗。不是暗下去的。是灭的。"
                 + "不是生气，也不是好奇，只是确认。“不是打量，是比对。”要不是下雨，船早到了。");
         assertEquals(3, observed.negativeTurns().size());
         assertTrue(observed.negativeTurns().contains("不是暗下去的。是灭的"));
@@ -16,10 +18,10 @@ class NarrativeStylePolicyTest {
     @Test
     void excludesCommonLiteralUsesAndDialogue() {
         var observed = NarrativeStylePolicy.inspect("他画了幅画像。这里不像样子。柜角像一把锉刀。冷得像冰似的。"
-                + "他只剩一息尚存。十来息过去，他又等了几息。「再等三息。」三样东西，一根线。");
+                + "他只剩一息尚存。十来息过去，他又等了几息。「再等三息。」三样东西，一根线。他把这个方向记下了。他把这条线索记下了。");
         assertEquals(2, observed.similes().size());
         assertEquals(2, observed.breathTimings().size());
-        assertEquals(1, observed.summaryCues().size());
+        assertEquals(3, observed.summaryCues().size());
     }
 
     @Test
@@ -43,5 +45,101 @@ class NarrativeStylePolicyTest {
         assertNull(NarrativeStylePolicy.regressionReason(before, before + "木纹像潮水。"));
         assertNotNull(NarrativeStylePolicy.regressionReason(before, before + "不是许可，是试探。"));
         assertNull(NarrativeStylePolicy.regressionReason(before, before.replace("告别", "告辞")));
+    }
+
+    @Test
+    void detectsAllNegativeTurnVariantsIncludingMultipleNegations() {
+        var observed = NarrativeStylePolicy.inspect(
+                "并非误入，而是早已布好的局。"
+                        + "不再是朝着废墟深处，而是压向贫民棚区。"
+                        + "问的不是伤，不是遭遇，是他这个人。");
+        assertEquals(3, observed.negativeTurns().size());
+    }
+
+    @Test
+    void keepsAdjacentTurnsSeparateAndDoesNotCrossUnrelatedClauses() {
+        var observed = NarrativeStylePolicy.inspect("他要的不是钱，是船，怕的不是浪，是没路。"
+                + "问的不是伤，不是遭遇，是他这个人。"
+                + "他不是胆怯，是故意拖延。"
+                + "这条路不是很宽，两旁挤着摊子，推车在巷口排成长龙，是以他改走河岸。"
+                + "这人不是贩子，今天没出门，是家里有事。"
+                + "这里不是休息的地方，是时候走了。"
+                + "不是为了试探，是否还有后手他并不确定。"
+                + "并非私怨，是非曲直自有人评。"
+                + "门后不是库房，他绕开木箱，是墙角传来的响声又引他回头。");
+
+        assertEquals(List.of("不是钱，是船", "不是浪，是没路", "不是伤，不是遭遇，是他这个人", "不是胆怯，是故意拖延"),
+                observed.negativeTurns());
+    }
+
+    @Test
+    void conditionalHypothesesDoNotCountAsNegativeTurns() {
+        String hypotheses = "若并非账簿受潮，而是记录被抄错，查账就有了方向。"
+                + "倘若并非来客迟到，而是时钟坏了，就得校准门房。"
+                + "假如仔细核对后并非她发错地址，而是信差走反了，信还追得回来。"
+                + "如果不是药剂失效，也不是容器漏气，而是标签印错，就该查验柜台。"
+                + "万一那不是雾鼠，是高阶雾兽，就得先撤出巷口。"
+                + "除非他不是自己人，是内层派来的，否则不会问起药印。"
+                + "若不再是船工值班，而是长工守夜，就得重排分工。";
+        assertTrue(NarrativeStylePolicy.inspect(hypotheses).negativeTurns().isEmpty());
+
+        String independent = "并非借款，而是欠款。不是铜，是铁。不是风，是哨。不是旧账，是新规。不再是内院，而是东侧角门。";
+        var mixed = NarrativeStylePolicy.inspect(hypotheses + independent);
+        assertEquals(5, mixed.negativeTurns().size());
+        assertTrue(mixed.issues(2000).stream().anyMatch(issue -> "BLOCKING".equals(issue.getSeverity())));
+    }
+
+    @Test
+    void distinguishesCountingBreathsFromMeasuringElapsedTime() {
+        String practice = "师父叫他盘膝数息。他依言闭目数息，借此调匀呼吸。"
+                + "来人候在帘外，任他数息以止杂念。师父数息养神，听清了自己的呼吸。"
+                + "徒弟静坐数息后才睁眼。师兄也学过数息，只是平时不爱练。";
+        var observed = NarrativeStylePolicy.inspect(practice);
+        assertTrue(observed.breathTimings().isEmpty());
+        assertTrue(observed.issues(2000).isEmpty());
+
+        String timing = "数息后他轻推木门。等了数息，停了半息，过了三息，又撑了两息。";
+        var timed = NarrativeStylePolicy.inspect(practice + timing);
+        assertEquals(5, timed.breathTimings().size());
+        assertEquals("BLOCKING", timed.issues(2000).get(0).getSeverity());
+    }
+
+    @Test
+    void excludesRemainingBreathsWhileKeepingExplicitTimeLimits() {
+        String breathing = "他只剩最后一息。老仆仅存一息。伤者尚余一息。那人吊着一息。病人咽下最后一息后倒在床边。";
+        assertTrue(NarrativeStylePolicy.inspect(breathing).breathTimings().isEmpty());
+
+        String timing = "法阵只剩最后一息就要熄灭。最后一息内，守卫关上了门。离阵塌还剩三息时间，只剩两息工夫。";
+        var observations = NarrativeStylePolicy.inspect(breathing + timing);
+        assertEquals(List.of(
+                "法阵只剩最后一息就要熄灭。",
+                "最后一息内，守卫关上了门。",
+                "离阵塌还剩三息时间，只剩两息工夫。",
+                "离阵塌还剩三息时间，只剩两息工夫。"), observations.breathTimings());
+    }
+
+    @Test
+    void promotesSevereNegativeTurnAndBreathTimingOverloadToBlocking() {
+        String fourNeg = "不是铁，是铜。不是风，是哨。不是旧账，是新规。不是逃，是避。";
+        var fourNegIssues = NarrativeStylePolicy.inspect(fourNeg).issues(2000);
+        assertEquals(1, fourNegIssues.size());
+        assertEquals("MINOR", fourNegIssues.get(0).getSeverity());
+
+        String fiveNeg = fourNeg + "不是巧合，是圈套。";
+        var fiveNegIssues = NarrativeStylePolicy.inspect(fiveNeg).issues(2000);
+        assertEquals(1, fiveNegIssues.size());
+        assertEquals("BLOCKING", fiveNegIssues.get(0).getSeverity());
+        assertTrue(fiveNegIssues.get(0).getDescription().contains("否定转折"));
+
+        String fourBreath = "等了一息，停了两息，过了三息，又熬了半息。";
+        var fourBreathIssues = NarrativeStylePolicy.inspect(fourBreath).issues(2000);
+        assertEquals(1, fourBreathIssues.size());
+        assertEquals("MINOR", fourBreathIssues.get(0).getSeverity());
+
+        String fiveBreath = fourBreath + "再数五息。";
+        var fiveBreathIssues = NarrativeStylePolicy.inspect(fiveBreath).issues(2000);
+        assertEquals(1, fiveBreathIssues.size());
+        assertEquals("BLOCKING", fiveBreathIssues.get(0).getSeverity());
+        assertTrue(fiveBreathIssues.get(0).getDescription().contains("按息计时"));
     }
 }

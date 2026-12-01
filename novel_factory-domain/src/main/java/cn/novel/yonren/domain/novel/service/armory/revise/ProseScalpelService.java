@@ -79,7 +79,10 @@ public class ProseScalpelService {
             if (patched == null || patched.equals(content)) {
                 return null;
             }
-            patched = patched.replaceAll("\n{3,}", "\n\n").strip();
+            String normalized = patched.replaceAll("\n{3,}", "\n\n").strip();
+            if (NarrativeStylePolicy.quotedTextUnchanged(content, normalized)) {
+                patched = normalized;
+            }
             if (!passesIntegrityAndLength(content, patched, keyEvents, anchors, chapterNo)) {
                 return null;
             }
@@ -112,11 +115,11 @@ public class ProseScalpelService {
         return result;
     }
 
-    /** 锁 2：优先批量套用并过完整性校验（含关键事件与人物/数字锚点零丢失）；若整体校验不通过或锚点重叠，则逐条安全试套。 */
+    /** 锁 2：优先批量套用并核对白、关键事件与人物/数字锚点；不通过或锚点重叠时逐条安全试套。 */
     private String applySafely(String content, List<ChapterReviseService.Patch> validPatches,
                                List<String> keyEvents, List<String> anchors, int chapterNo) {
         ChapterReviseService.PatchOutcome batch = ChapterReviseService.applyPatchesKeepingParagraphs(content, validPatches);
-        if (batch.applied()
+        if (batch.applied() && NarrativeStylePolicy.quotedTextUnchanged(content, batch.content())
                 && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()) {
             return batch.content();
         }
@@ -124,7 +127,7 @@ public class ProseScalpelService {
         int applied = 0;
         for (ChapterReviseService.Patch patch : validPatches) {
             ChapterReviseService.PatchOutcome single = ChapterReviseService.applyPatchesKeepingParagraphs(current, List.of(patch));
-            if (!single.applied()) {
+            if (!single.applied() || !NarrativeStylePolicy.quotedTextUnchanged(current, single.content())) {
                 continue;
             }
             String candidate = single.content();
@@ -178,9 +181,9 @@ public class ProseScalpelService {
                 只处理以下五类问题（最多给出 %d 条补丁）：
                 1. 引号外的“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B；
                    “是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A（replacement 长度不得超过 anchor）。
-                   同理处理无“而”字变体（“不是A，是B”“不是A。是B。”“不像A，更像B”）：若前文并无人持有误解 A，删去虚设的否定前半句，直接保留肯定陈述 B。
-                2. 动作或对白已经演明白后画蛇添足的动机复盘、心理账本、自我复盘与预告清单（如“免了小过，后面一定有别的事等着”“把能看到的东西在心里过了一遍”）、围观心思点破或战略演讲句：整句直接删除（replacement 设为空串 ""），或只留极短过渡词。
-                3. 人物（尤其是配角）刚露面时的年龄、修为、资历、性格等静态档案介绍，打断节奏的突兀背景百科科普句，以及与推动剧情无关的物件/场景图鉴式冗余细描：删除静态说明，保留现场动作与对白。
+                   同理处理无“而”字或多重排比变体（“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”）：若前文并无人持有误解 A/B，删去虚设的否定前半句，直接保留肯定陈述 B/C。
+                2. 动作或对白已经演明白后画蛇添足的动机复盘、心理账本、自我复盘与预告清单（如“免了小过，后面一定有别的事等着”“把能看到的东西在心里过了一遍”）、围观心思点破或战略演讲句，以及动作/物象描写后顺手附带的用途理由补丁、重述前文规则的解说尾巴（如“那东西得留到真撑不住的时候”“成色差，但够换半支药”）和段尾/章末直白贴标签的伏笔路标句（如“他把这个方向/细节记下了”）：整句直接删除（replacement 设为空串 ""），或只留前半真实动作与极短过渡词。
+                3. 人物（尤其是配角）刚露面时的年龄、修为、资历、性格等静态档案介绍，打断节奏的突兀背景百科科普句，以及脱离当下行动的“物证图鉴式”逐项外形/编号/渠道定性细描：删除静态说明与定性尾巴，保留现场动作、交易冲突与对白。
                 4. 限知视角下，删除越界解读配角内心或给神态贴标签的冗余说明，按当前视角保留可感知的动作、停顿、神态与对白。保留作者已经授权的切换场景及其中有用的信息。
                 5. 中文叙述中偶发混入的孤立英文虚词或连词（如 somehow、until、actually）：直接删除或替换为更短的中文词。
 

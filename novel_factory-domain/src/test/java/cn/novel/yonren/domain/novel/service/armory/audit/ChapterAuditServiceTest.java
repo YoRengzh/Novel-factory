@@ -295,6 +295,26 @@ class ChapterAuditServiceTest {
     }
 
     @Test
+    void continuityVerificationChecksFactsEstablishedInUnpolishedRewrite() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"verdicts":[{"index":1,"fixed":true}],"continuityChecked":true,"introducedConflicts":[
+                 {"description":"精修反转了开门结果","evidence":"老周打开了门","factEvidence":"老周没有开门"}]}
+                """);
+        var context = new RewriteContext(null, null, new ChapterManuscript(1, "标题", "有人敲门。"))
+                .withBeforePolish(new ChapterManuscript(1, "标题", "老周没有开门。"));
+
+        var result = service.verifyFixes(storyVO(), planItem(), "老周打开了门。", List.of(blocking(null)),
+                null, null, 1, context);
+
+        assertFalse(result.degraded());
+        assertTrue(result.introducedFactConflict());
+        assertEquals(1, result.unfixed().size());
+        String prompt = capturedCalls(1).get(0).getUserPrompt();
+        assertTrue(prompt.contains("有人敲门。"));
+        assertTrue(prompt.contains("老周没有开门。"));
+    }
+
+    @Test
     void continuityVerificationRunsWithNoOldBlockers() {
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
                 {"verdicts":[],"continuityChecked":true,"introducedConflicts":[

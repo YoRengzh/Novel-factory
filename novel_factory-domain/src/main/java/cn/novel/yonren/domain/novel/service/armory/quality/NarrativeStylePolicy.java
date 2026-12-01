@@ -14,11 +14,18 @@ import java.util.regex.Pattern;
 
 /** 叙述中可直接定位的重复表达。词面候选供编辑复核，不能证明一处比喻或判断多余。 */
 public final class NarrativeStylePolicy {
+    private static final String NEGATION = "(?:(?<![是要])不是|并非|不再是)";
+    private static final String TURN_CLAUSE = "[^，,。！？!?；;\r\n]";
+    private static final String TURN_MARKER = "(?:而是|只是|是(?!以|时候|否|非))";
     private static final Pattern NEGATIVE_TURN = Pattern.compile(
-            "(?<![是要若倘])不是[^，,。！？!?；;\r\n]{1,50}?"
-                    + "(?:[，,][^，,。！？!?；;\r\n]{1,18})?"
-                    + "(?:[，,：:。]\\h*(?:而是|只是|是)|—+\\h*(?:而是|只是|是)|而是)"
-                    + "[^，,。！？!?；;\r\n]{1,50}");
+            NEGATION + TURN_CLAUSE + "{1,50}?"
+                    + "(?:[，,]\\h*(?:也|更|既)?" + NEGATION + TURN_CLAUSE + "{1,18}?){0,2}"
+                    + "(?:[，,]\\h*(?:因为|毕竟)" + TURN_CLAUSE + "{1,18}?)?"
+                    + "(?:(?:[，,：:。]|—+)\\h*" + TURN_MARKER + "|而是)"
+                    + TURN_CLAUSE + "{1,50}");
+    private static final String CLAUSE_BOUNDARIES = "，,。！？!?；;：:\r\n";
+    private static final Pattern CONDITIONAL_PREFIX = Pattern.compile(
+            "\\h*(?:倘若|如果|假如|假若|要是|只要|万一|除非|若(?!干)|倘)[^，,。！？!?；;：:\r\n]{0,24}");
     private static final String NUMBER_AND_CLASSIFIER = "[一二两三几数半]?[大小]?[个条把块团片层粒柄口根道只张场股缕枚座面滩截束]";
     private static final Pattern LIKE = Pattern.compile(
             "(?<![不画雕塑铜佛偶肖头图录摄映成造镜显想影人好])像(?![素貌差]|样[子儿]?|是(?!"
@@ -33,8 +40,19 @@ public final class NarrativeStylePolicy {
             "(?<!奄奄)(?<![一二两三四五六七八九十百千万零〇\\d])"
                     + "(?:[一二两三四五六七八九十百千万零〇\\d]+(?:来|余|多|几)?|半|几|数)息"
                     + "(?![尚犹仍]存|未[绝尽断]|尚在|尚未断|一吐|入定|法|观)");
+    private static final Pattern BREATH_PRACTICE_PREFIX = Pattern.compile(
+            "(?:盘膝|闭目|静坐|调息|入定|凝神|学过|学会|练过|练习|修习)$");
+    private static final Pattern BREATH_DURATION_PREFIX = Pattern.compile(
+            "(?:(?:等|待|停|愣|僵持|沉默|撑|熬|拖|隔|耗|持续)了?|过了|再过|整整|足足|短短|不到|不消|至少)$");
+    private static final Pattern BREATH_DURATION_SUFFIX = Pattern.compile(
+            "(?:(?:之|以)?后|过去|过后|之间|之内|以内|间|内(?!观))");
+    private static final Pattern BREATH_ACTION_PREFIX = Pattern.compile(
+            "(?:吊着|咽下|吐出|呼出|吸入)了?(?:最后)?$");
+    private static final Pattern BREATH_REMAINING_PREFIX = Pattern.compile(
+            "(?:只剩|只余|仅剩|尚余|尚存|仅存|还剩|留着)了?(?:最后)?$");
+    private static final Pattern BREATH_COUNTDOWN_SUFFIX = Pattern.compile("(?:(?:就|便|即)(?:要|会|将)|时间|工夫|功夫|冷却|倒计时)");
     private static final Pattern SUMMARY = Pattern.compile(
-            "把这件事记下了|记在了?心里|这笔账[，,]?[他她]算得清楚"
+            "把这[\\p{IsHan}]{1,8}记下了|记在了?心里|这笔账[，,]?[他她]算得清楚"
                     + "|前者[^。！？；;]{1,50}?后者|归根结底|总而言之"
                     + "|[两二三四五几][样件条](?:东西|线索|证物)[，,]一[根条]线");
 
@@ -72,10 +90,16 @@ public final class NarrativeStylePolicy {
         public List<ChapterIssueEntity> issues(int effectiveCharacters) {
             List<ChapterIssueEntity> result = new ArrayList<>();
             for (Family family : families(effectiveCharacters)) {
-                if (family.samples().size() <= family.allowance()) continue;
-                result.add(ChapterIssueEntity.builder().dimension("aesthetic").severity("MINOR")
-                        .description(family.name() + "候选共 " + family.samples().size() + " 处，需结合原文复核")
-                        .evidence(family.samples().get(family.allowance())).suggestion(family.suggestion()).build());
+                int count = family.samples().size();
+                if (count <= family.allowance()) continue;
+                boolean blocking = family.blockingThreshold() != null && count >= family.blockingThreshold();
+                result.add(ChapterIssueEntity.builder().dimension("aesthetic")
+                        .severity(blocking ? "BLOCKING" : "MINOR")
+                        .description(family.name() + "候选共 " + count + " 处"
+                                + (blocking ? "，已达重度失控阈值" : "，需结合原文复核"))
+                        .evidence(family.samples().get(family.allowance()))
+                        .suggestion(blocking ? family.blockingSuggestion() : family.suggestion())
+                        .build());
             }
             if (closestSimiles.size() >= 3 && similes.size() <= simileAllowance(effectiveCharacters)) {
                 result.add(ChapterIssueEntity.builder().dimension("aesthetic").severity("MINOR")
@@ -87,11 +111,18 @@ public final class NarrativeStylePolicy {
 
         private List<Family> families(int effectiveCharacters) {
             // 短样稿至少出现四处才按明喻密度提示，防止单一修辞被放大为每千字超标。
+            // 否定转折与按息计时在正常超标时保持 MINOR，达到 >= 5 处严重失控阈值才升级 BLOCKING 触发修订。
             return List.of(
-                    new Family("否定转折", 2, negativeTurns, true, "优先压缩重复纠正同一判断的句子，保留有依据的辨析。"),
-                    new Family("明喻", simileAllowance(effectiveCharacters), similes, true, "逐句核对喻体带来的新信息，保留有作用的比喻。"),
-                    new Family("按息计时", 2, breathTimings, true, "优先省去多余的等待刻度，保留设定和事件依赖的时限。"),
-                    new Family("旁白小结", 0, summaryCues, false, "核对这句是否重复读者已知的结论，保留有新信息的记忆、比较或判断。"));
+                    new Family("否定转折", 2, 5, negativeTurns, true,
+                            "优先压缩重复纠正同一判断的句子，保留有依据的辨析。",
+                            "本章否定转折句式严重扎堆，请删去虚设的否定前半句并直接陈述事实。"),
+                    new Family("明喻", simileAllowance(effectiveCharacters), null, similes, true,
+                            "逐句核对喻体带来的新信息，保留有作用的比喻。", null),
+                    new Family("按息计时", 2, 5, breathTimings, true,
+                            "优先省去多余的等待刻度，保留设定和事件依赖的时限。",
+                            "本章用‘息’计时严重扎堆，请删去普通停顿中的多余计时词，仅保留影响行动的明确时限。"),
+                    new Family("旁白小结", 0, null, summaryCues, false,
+                            "核对这句是否重复读者已知的结论，保留有新信息的记忆、比较或判断。", null));
         }
 
         private static int simileAllowance(int effectiveCharacters) {
@@ -99,8 +130,8 @@ public final class NarrativeStylePolicy {
         }
     }
 
-    private record Family(String name, int allowance, List<String> samples, boolean checkCountOnRevision,
-                          String suggestion) { }
+    private record Family(String name, int allowance, Integer blockingThreshold, List<String> samples,
+                          boolean checkCountOnRevision, String suggestion, String blockingSuggestion) { }
 
     /** 每个匹配保留一处连续原文；同句有多处时保留其次数。对白中的句式不参与密度判断。 */
     public static Observations inspect(String content) {
@@ -111,11 +142,13 @@ public final class NarrativeStylePolicy {
         List<String> summaryCues = new ArrayList<>();
         for (Span narration : narrationSpans(content)) {
             Matcher turns = NEGATIVE_TURN.matcher(narration.text());
-            while (turns.find()) negativeTurns.add(turns.group());
+            while (turns.find()) {
+                if (!insideConditionalClause(narration.text(), turns.start())) negativeTurns.add(turns.group());
+            }
             Matcher sentences = SENTENCE.matcher(narration.text());
             while (sentences.find()) {
                 String sentence = sentences.group();
-                collect(BREATH_TIME, sentence, breathTimings);
+                collectBreathTimings(sentence, breathTimings);
                 collect(SUMMARY, sentence, summaryCues);
                 Matcher clauses = CLAUSE.matcher(sentence);
                 while (clauses.find()) {
@@ -151,32 +184,90 @@ public final class NarrativeStylePolicy {
 
     private record Span(int start, String text) { }
 
+    private static boolean insideConditionalClause(String text, int offset) {
+        if (offset > 0 && "若倘".indexOf(text.charAt(offset - 1)) >= 0) return true;
+        int start = offset;
+        while (start > 0 && CLAUSE_BOUNDARIES.indexOf(text.charAt(start - 1)) < 0) {
+            if (offset - start >= 32) return false;
+            start--;
+        }
+        return CONDITIONAL_PREFIX.matcher(text).region(start, offset).matches();
+    }
+
+    /** 正文删改保留引号原样；顺序、重复出现的对白与引号本身都不能变。 */
+    public static boolean quotedTextUnchanged(String before, String after) {
+        return quotationSpans(before).stream().map(Span::text).toList()
+                .equals(quotationSpans(after).stream().map(Span::text).toList());
+    }
+
     private static List<Span> narrationSpans(String content) {
+        if (content == null || content.isBlank()) return List.of();
+        List<Span> spans = new ArrayList<>();
+        int start = 0;
+        for (Span quote : quotationSpans(content)) {
+            if (start < quote.start()) spans.add(new Span(start, content.substring(start, quote.start())));
+            start = quote.start() + quote.text().length();
+        }
+        if (start < content.length()) spans.add(new Span(start, content.substring(start)));
+        return spans;
+    }
+
+    private static List<Span> quotationSpans(String content) {
         if (content == null || content.isBlank()) return List.of();
         List<Span> spans = new ArrayList<>();
         Deque<Character> quotes = new ArrayDeque<>();
         int start = 0;
-        for (int i = 0; i <= content.length(); i++) {
-            char c = i < content.length() ? content.charAt(i) : '\0';
+        int lineStart = 0;
+        for (int i = 0; i < content.length(); i++) {
+            char c = content.charAt(i);
+            if (c == '\n' || c == '\r') {
+                lineStart = i + 1;
+            }
             if (!quotes.isEmpty() && c == quotes.peek()) {
                 quotes.pop();
-                if (quotes.isEmpty()) start = i + 1;
+                if (quotes.isEmpty()) spans.add(new Span(start, content.substring(start, i + 1)));
                 continue;
             }
             char closing = switch (c) {
                 case '“' -> '”';
+                case '‘' -> '’';
                 case '「' -> '」';
                 case '『' -> '』';
                 case '"' -> '"';
                 default -> '\0';
             };
-            if (quotes.isEmpty() && (closing != '\0' || c == '\0')) {
-                if (i > start) spans.add(new Span(start, content.substring(start, i)));
-                start = i + 1;
+            if (closing != '\0') {
+                // 同一段长对白可在每个新段落重复左引号，只在末段合上。
+                if (quotes.size() == 1 && closing == quotes.peek() && lineStart > start
+                        && content.substring(lineStart, i).isBlank()) {
+                    continue;
+                }
+                if (quotes.isEmpty()) start = i;
+                quotes.push(closing);
             }
-            if (closing != '\0') quotes.push(closing);
         }
+        // 与叙述检测口径一致：未闭合的引号保护到文末。
+        if (!quotes.isEmpty()) spans.add(new Span(start, content.substring(start)));
         return spans;
+    }
+
+    private static void collectBreathTimings(String sentence, List<String> matches) {
+        Matcher matcher = BREATH_TIME.matcher(sentence);
+        while (matcher.find()) {
+            String before = sentence.substring(0, matcher.start()).stripTrailing();
+            String after = sentence.substring(matcher.end()).stripLeading();
+            boolean durationSuffix = BREATH_DURATION_SUFFIX.matcher(after).lookingAt();
+            if ("数息".equals(matcher.group()) && (BREATH_PRACTICE_PREFIX.matcher(before).find()
+                    || !(durationSuffix || BREATH_DURATION_PREFIX.matcher(before).find()))) {
+                continue;
+            }
+            if (BREATH_ACTION_PREFIX.matcher(before).find()
+                    || BREATH_REMAINING_PREFIX.matcher(before).find()
+                    && !(durationSuffix || BREATH_COUNTDOWN_SUFFIX.matcher(after).lookingAt())) {
+                continue;
+            }
+            matches.add(sentence);
+        }
     }
 
     private static void collect(Pattern pattern, String sentence, List<String> matches) {

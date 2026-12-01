@@ -31,4 +31,8 @@ public class RevisionDecisionEntity {
     @Builder.Default
     private java.util.List<String> reviewCandidates = java.util.List.of();
 
+    /** 本轮是否通过整章重写/坍缩重写产出（定向局部补丁为 false），供质量门在复审前决定是否补跑刮油刀。 */
+    @Builder.Default
+    private boolean fullRewrite = false;
+
 }

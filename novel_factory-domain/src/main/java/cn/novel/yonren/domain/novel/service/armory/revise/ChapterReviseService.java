@@ -246,6 +246,7 @@ public class ChapterReviseService {
                     RevisionDecisionEntity.builder()
                             .attempted(true)
                             .accepted(true)
+                            .fullRewrite(true)
                             .reason("修订稿通过采纳闸门，计划完整性待复核")
                             .reviewCandidates(missingEvents(originalContent, revised.getContent(), item))
                             .build(),
@@ -309,7 +310,7 @@ public class ChapterReviseService {
             if (!styleBlocking.isEmpty()) {
                 return new ReviseResult(buildRejected("坍缩重写触发硬性文风/元信息门禁：" + String.join("；", styleBlocking)), null);
             }
-            return new ReviseResult(RevisionDecisionEntity.builder().attempted(true).accepted(true)
+            return new ReviseResult(RevisionDecisionEntity.builder().attempted(true).accepted(true).fullRewrite(true)
                     .reviewCandidates(missingEvents(originalContent, revised.getContent(), item))
                     .reason("完整重写通过篇幅与计划预检，仍需修订复核").build(), revised);
         } catch (IncompleteRevision refusal) {

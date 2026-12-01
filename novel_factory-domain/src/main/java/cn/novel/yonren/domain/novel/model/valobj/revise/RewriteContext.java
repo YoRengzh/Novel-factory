@@ -4,8 +4,14 @@ import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 
 /** 同一次写作的提示词与原始稿件基线，修订期间不从残稿反推事实。 */
 public record RewriteContext(String writerUserPrompt, String writerSystemPrompt,
-                             ChapterManuscript original, Runnable cancellationCheck, String authorFacts, Scope scope) {
+                             ChapterManuscript original, Runnable cancellationCheck, String authorFacts, Scope scope,
+                             ChapterManuscript beforePolish) {
     public enum Scope { LEGACY, CHAPTER, SECTIONS }
+
+    public RewriteContext(String writerUserPrompt, String writerSystemPrompt,
+                          ChapterManuscript original, Runnable cancellationCheck, String authorFacts, Scope scope) {
+        this(writerUserPrompt, writerSystemPrompt, original, cancellationCheck, authorFacts, scope, null);
+    }
 
     public RewriteContext(String writerUserPrompt, String writerSystemPrompt, ChapterManuscript original,
                           Runnable cancellationCheck, String authorFacts) {
@@ -23,6 +29,10 @@ public record RewriteContext(String writerUserPrompt, String writerSystemPrompt,
 
     public RewriteContext forVerification(ChapterManuscript beforeRevision, String facts) {
         return new RewriteContext(writerUserPrompt, writerSystemPrompt, beforeRevision, cancellationCheck, facts, scope);
+    }
+
+    public RewriteContext withBeforePolish(ChapterManuscript manuscript) {
+        return new RewriteContext(writerUserPrompt, writerSystemPrompt, original, cancellationCheck, authorFacts, scope, manuscript);
     }
 
     public static RewriteContext scoped(String userPrompt, String systemPrompt, ChapterManuscript original,

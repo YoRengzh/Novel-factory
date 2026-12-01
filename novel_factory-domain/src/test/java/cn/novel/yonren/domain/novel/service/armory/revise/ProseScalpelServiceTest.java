@@ -115,7 +115,7 @@ class ProseScalpelServiceTest {
         String prompt = captor.getValue().getUserPrompt();
         assertTrue(prompt.contains("“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B"));
         assertTrue(prompt.contains("“是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A"));
-        assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不像A，更像B”"));
+        assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”"));
         assertFalse(prompt.contains("【本章机械定位的高频重复句式"));
     }
 
@@ -247,6 +247,29 @@ class ProseScalpelServiceTest {
         assertNotNull(trimmed);
         assertTrue(trimmed.contains("1280"), "破坏数字锚点的坏补丁应被单独跳过");
         assertFalse(trimmed.contains("平日最爱在管事面前刷脸踩人"), "同批安全去简历补丁应正常保留生效");
+    }
+
+    @Test
+    void rejectsChangesInsideQuotesWhileKeepingSafeNarrationPatch() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        String dialogue = "守卫道：\u201c不是内鬼，不是逃兵，是巡夜人。\n\n\n"
+                + "　　\u201c他昨天也来过。\u201d\n\n她回道：『请先核对封条。』\n\n"
+                + "访客低声说：‘还没找到钥匙。’\n\n";
+        when(gateway.complete(any(), any())).thenReturn("""
+                {"patches":[
+                  {"anchor":"不是内鬼，不是逃兵，","replacement":""},
+                  {"anchor":"请先核对","replacement":"核对"},
+                  {"anchor":"还没找到钥匙","replacement":"找到钥匙"},
+                  {"anchor":"刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。","replacement":""}
+                ]}
+                """);
+
+        String trimmed = new ProseScalpelService(gateway, enabledProps(8))
+                .trim(new StoryVO.Module(), item(), dialogue + longManuscript(), 1);
+
+        assertNotNull(trimmed);
+        assertTrue(trimmed.startsWith(dialogue));
+        assertFalse(trimmed.contains("平日最爱在管事面前刷脸踩人"));
     }
 
     @Test

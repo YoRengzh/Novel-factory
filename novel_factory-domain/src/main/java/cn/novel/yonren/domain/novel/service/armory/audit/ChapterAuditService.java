@@ -1186,8 +1186,9 @@ public class ChapterAuditService {
                                            String revisedContent, RewriteContext writerContext, ChapterPlanItemEntity item,
                                            AuditEvidence evidence, int globalNo) {
         String content = EvidenceMatch.normalize(revisedContent);
-        List<String> facts = Stream.concat(evidence.factSources(), writerContext.original() == null
-                        ? Stream.empty() : Stream.of(writerContext.original().content()))
+        List<String> facts = Stream.concat(evidence.factSources(),
+                        Stream.of(writerContext.original(), writerContext.beforePolish())
+                                .filter(java.util.Objects::nonNull).map(ChapterManuscript::content))
                 .map(EvidenceMatch::normalize).toList();
         int before = unfixed.size();
         for (ChapterIssueEntity conflict : conflicts) {
@@ -1324,6 +1325,13 @@ public class ChapterAuditService {
             }
             if (writerContext.original() != null) {
                 sb.append("\n【修订前版本】\n").append(writerContext.original().content());
+            }
+            if (writerContext.beforePolish() != null) {
+                sb.append("\n【同轮整章重写·精修前版本】\n").append(writerContext.beforePolish().content())
+                        .append("\n用修订前版本和冻结事实核对旧问题。另将精修稿与本轮精修前版本对照，")
+                        .append("核对精修有没有改变本轮已写清的行动、因果、关键状态或交付。")
+                        .append("精修前稿中的说法仍受作者设定和既定事实约束。")
+                        .append("精修改变或删掉应保留的事实时，放入 introducedConflicts，factEvidence 引用精修前稿的连续原句。");
             }
             sb.append("\n输出 continuityChecked=true，并提供 introducedConflicts 数组；没有新增冲突显式输出[]，不能省略。");
             sb.append("\n【修订稿意图复述 A5】只用当前修订稿核对这一项，")

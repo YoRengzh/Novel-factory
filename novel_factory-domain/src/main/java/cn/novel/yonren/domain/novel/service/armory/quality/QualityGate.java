@@ -1,7 +1,9 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
+import cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict;
 import cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot;
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
@@ -65,6 +67,10 @@ public class QualityGate {
     /** 跨章对白逐字重复检测（机械）：对白句索引与查重口径都在那里，此处只消费 */
     @Resource
     private cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService styleStatService;
+
+    /** DIRECT 模式下若触发坍缩重写或整章重写，在复审重扫前补跑去解释刮油刀（可选注入，兼容未装配该 Bean 的精简单测）。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService proseScalpelService;
 
     public boolean auditEnabled() {
         return storyProperties != null && storyProperties.getAudit().isEnabled();
@@ -462,158 +468,103 @@ public class QualityGate {
 
             if (reviseResult.revisedContent() != null && reviseResult.decision().isAccepted()) {
                 ChapterContentEntity revised = reviseResult.revisedContent();
-                String contentBeforeRevision = chapterContent.getContent();
-                String titleBeforeRevision = chapterContent.getTitle();
-                List<ChapterIssueEntity> minorBeforeRevision = mechanicalMinor;
-                List<ChapterIssueEntity> mechanicalBeforeRound = new java.util.ArrayList<>(currentMechanicalBlocking);
-                List<ChapterIssueEntity> semanticBeforeRound = new java.util.ArrayList<>(currentSemanticBlocking);
-                DeliveryReview deliveryBeforeRevision = deliveryReview;
-                boolean degradedBeforeRevision = auditVerifyDegraded;
-                // 标题非空才覆盖：定向补丁刻意不带标题（它只动正文局部），
-                // 无条件赋值会把原本完好的标题清成 null
-                if (StringUtils.isNotBlank(revised.getTitle())) {
-                    chapterContent.setTitle(revised.getTitle());
+                var beforeRevision = new ChapterManuscript(globalNo, chapterContent.getTitle(), chapterContent.getContent());
+                var rewrite = new ChapterContentEntity(chapterContent.getChapterNo(),
+                        StringUtils.defaultIfBlank(revised.getTitle(), chapterContent.getTitle()), revised.getContent());
+                StoryVO story = requestParameter.getStoryVO();
+                List<ChapterIssueEntity> rewriteScan = rescanRevisionMechanics(story, item, rewrite, summaries, styleStat, globalNo);
+                ChapterContentEntity trimmed = null;
+                List<ChapterIssueEntity> trimmedScan = List.of();
+                if (auditEnabled() && directMode && proseScalpelService != null
+                        && reviseResult.decision().isFullRewrite()
+                        && !ChapterLengthPolicy.isCollapsed(rewrite.getContent())) {
+                    String polished = proseScalpelService.trim(story == null ? null : story.getModule(), item,
+                            rewrite.getContent(), globalNo, storyContext);
+                    if (writerContext != null) writerContext.checkCancellation();
+                    if (StringUtils.isNotBlank(polished) && !polished.equals(rewrite.getContent())
+                            && !ChapterLengthPolicy.isCollapsed(polished)) {
+                        var candidate = new ChapterContentEntity(rewrite.getChapterNo(), rewrite.getTitle(), polished);
+                        trimmedScan = rescanRevisionMechanics(story, item, candidate, summaries, styleStat, globalNo);
+                        if (hasNewMechanicalBlocking(rewriteScan, trimmedScan)
+                                || SecrecyViolationPolicy.addsHits(rewrite.getContent(), polished, secrecyGuard.keywords())) {
+                            log.info("第 {} 章刮油引入新的机械硬伤，保留未刮油的重写稿", globalNo);
+                        } else {
+                            trimmed = candidate;
+                            trimmedScan.addAll(SecrecyViolationPolicy.check(polished, secrecyGuard.keywords()));
+                        }
+                    }
                 }
-                chapterContent.setContent(revised.getContent());
-                log.info("第 {} 章第 {}/{} 轮修订已采纳，原因：{}", globalNo, attempt, maxAttempts,
-                        reviseResult.decision().getReason());
+                rewriteScan.addAll(SecrecyViolationPolicy.check(rewrite.getContent(), secrecyGuard.keywords()));
+                rewriteScan.addAll(revisionCollapseIssues(rewrite.getContent(), globalNo, attempt, maxAttempts));
 
-                // 修订稿复审：本方法不吞异常，但 verifyFixes 自身对"验证没跑成"做降级标记而非抛出，
-                // 故此处只需接住结果（原注释"硬失败照旧 AppException 终止本批"与实现不符，已修正）
-                // 机械门禁重扫：修订稿带套话/引入泄底都不算闭环（字数不再进 BLOCKING，见首审处说明）
-                List<ChapterIssueEntity> rescan = new java.util.ArrayList<>(
-                        StyleViolationPolicy.check(chapterContent.getContent()));
-                rescan.addAll(NarrativeStylePolicy.inspect(chapterContent.getContent()).issues(
-                        ChapterLengthPolicy.effectiveCharacterCount(chapterContent.getContent())));
-                if (!secrecyGuard.isEmpty()) {
-                    rescan.addAll(SecrecyViolationPolicy.check(chapterContent.getContent(), secrecyGuard.keywords()));
-                }
-                // 机制门禁重算：修订稿若真的用上了金手指 / 删掉了原理段，本次即闭环
-                rescan.addAll(consistencyIndexService.mechanismIssues(
-                        requestParameter.getStoryVO(), summaries, globalNo, chapterContent.getContent()));
-                // 标题唯一性重算：修订可能改了标题，留旧结论会误导（改了名即闭环）
-                if (StringUtils.isNotBlank(chapterContent.getTitle())) {
-                    rescan.addAll(ChapterTitlePolicy.check(chapterContent.getTitle(), summaries));
-                }
-                // 最终稿重算对白观测，不因低密度或词面差异制造新的 BLOCKING。
-                rescan.addAll(dialogueDensityCollapse(item, chapterContent, summaries));
-                // 重复类硬伤重算：整章重写是“以现有 BLOCKING 为靶点”的，可能**新引入**重复台词/
-                // 重复整句；verifyFixes 只验证旧问题是否修好，不重算这两项的话，
-                // 带重复硬伤的终稿会以“newBlocking 为空”闭环放行
-                rescan.addAll(dialogueRepeatIssues(chapterContent, styleStat));
-                rescan.addAll(intraChapterRepeatIssues(chapterContent));
-                // 篇幅坍缩重算：修复旧 BLOCKING 不代表终稿成篇，重写后仍须通过硬底线。
-                // 开关必须与首审（见上方 800 字硬底线处）同源：1500 参考线告警与 800 硬底线
-                // 是两个独立开关，共用会让“关掉告警”静默连返工一起关掉
-                if (storyProperties.getAudit().isEnforceCollapseFloor()
-                        && ChapterLengthPolicy.isCollapsed(chapterContent.getContent())) {
-                    int effective = ChapterLengthPolicy.effectiveCharacterCount(chapterContent.getContent());
-                    ChapterIssueEntity stillCollapsed = new ChapterIssueEntity();
-                    stillCollapsed.setDimension("aesthetic");
-                    stillCollapsed.setSeverity("BLOCKING");
-                    stillCollapsed.setEvidence("修订稿全章有效字 " + effective + "，仍低于硬底线 "
-                            + ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS);
-                    stillCollapsed.setDescription("篇幅坍缩（修订稿仍未达标）：有效字 " + effective
-                            + " 低于硬底线 " + ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS
-                            + "，仍是提纲形态。修订必须把被概述掉的过程铺展开，而不是在短稿上做局部替换。");
-                    stillCollapsed.setSuggestion("依据完整计划与冻结事实重写关键过程，不规定对白句数或轮次；"
-                            + "保留有效心理与环境，避免用重复确认充篇幅。");
-                    rescan.add(stillCollapsed);
-                    log.warn("第 {} 章第 {}/{} 轮修订稿篇幅仍坍缩：有效字 {} 低于硬底线 {}，继续修订",
-                            globalNo, attempt, maxAttempts, effective,
-                            ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS);
-                }
-                // 降档项以最终稿重扫结果为准：修订可能清掉或改变文风问题，留旧版记录会误导观测层
-                mechanicalMinor = nonBlockingOf(rescan);
-                List<ChapterIssueEntity> nextMechanicalBlocking = new java.util.ArrayList<>(blockingOf(rescan));
-                List<ChapterIssueEntity> nextSemanticBlocking = new java.util.ArrayList<>();
-                boolean planCandidateUnfixed = false;
-                boolean introducedFactConflict = false;
-                boolean continuityUnchecked = false;
-                List<ChapterIssueEntity> revisedExplanationIssues = List.of();
-                List<String> candidates = reviseResult.decision() == null
-                        ? List.of() : reviseResult.decision().getReviewCandidates();
-                boolean hasCandidates = candidates != null && !candidates.isEmpty();
-                boolean needsContinuity = writerContext != null || auditEvidence.hasContinuityEvidence();
-                boolean needsLlmVerify = auditEnabled()
-                        && (!currentSemanticBlocking.isEmpty() || hasCandidates || deliveryContract != null || needsContinuity);
-                if (needsLlmVerify) {
-                    // 机械项已经重扫；只把语义问题和独立的既成事实证据交给复审。
-                    RewriteContext verificationContext = null;
-                    if (needsContinuity || hasCandidates) {
-                        var beforeRevision = new ChapterManuscript(globalNo, titleBeforeRevision, contentBeforeRevision);
-                        verificationContext = writerContext == null
+                List<String> candidates = reviseResult.decision().getReviewCandidates();
+                if (candidates == null) candidates = List.of();
+                boolean hasContinuityCheck = writerContext != null || auditEvidence.hasContinuityEvidence() || !candidates.isEmpty();
+                RewriteContext verificationContext = hasContinuityCheck
+                        ? (writerContext == null
                                 ? new RewriteContext(null, null, beforeRevision)
-                                : writerContext.forVerification(beforeRevision, null);
+                                : writerContext.forVerification(beforeRevision, null))
+                        : null;
+                boolean needsLlmVerify = auditEnabled() && (hasContinuityCheck
+                        || !currentSemanticBlocking.isEmpty() || deliveryContract != null);
+                ChapterContentEntity selected = rewrite;
+                List<ChapterIssueEntity> rescan = rewriteScan;
+                RevisionReview review = new RevisionReview(deliveryReview, List.of(), List.of(),
+                        auditVerifyDegraded, false, false, false);
+                if (trimmed != null) {
+                    var beforePolish = new ChapterManuscript(globalNo, rewrite.getTitle(), rewrite.getContent());
+                    RewriteContext polishedContext = verificationContext == null
+                            ? new RewriteContext(null, null, beforeRevision).withBeforePolish(beforePolish)
+                            : verificationContext.withBeforePolish(beforePolish);
+                    var polishedReview = reviewRevision(story, item, trimmed, currentSemanticBlocking, ledgerPrompt,
+                            styleStat, globalNo, polishedContext, hasContinuityCheck,
+                            candidates, deliveryContract, deliveryMode, auditEvidence);
+                    boolean usePolished = polishedReview.verified() && polishedReview.blocking().isEmpty();
+                    if (!usePolished) {
+                        log.info("第 {} 章刮油稿留有问题或未完成复核，复核未精修稿", globalNo);
+                        review = reviewRevision(story, item, rewrite, currentSemanticBlocking, ledgerPrompt, styleStat,
+                                globalNo, verificationContext, hasContinuityCheck,
+                                candidates, deliveryContract, deliveryMode, auditEvidence);
+                        usePolished = polishedReview.verified() && (!review.verified()
+                                || preferPolished(polishedReview, trimmedScan, trimmed.getContent(),
+                                        review, rewriteScan, rewrite.getContent(), secrecyGuard.keywords()));
                     }
-                    ChapterAuditService.FixVerification verification;
-                    if (verificationContext != null) {
-                        verification = chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
-                                chapterContent.getContent(), currentSemanticBlocking, ledgerPrompt, styleStat, globalNo,
-                                verificationContext, hasCandidates ? candidates : List.of(),
-                                deliveryContract == null ? null : deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext),
-                                auditEvidence);
-                    } else if (deliveryContract != null) {
-                        verification = chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
-                                chapterContent.getContent(), currentSemanticBlocking, ledgerPrompt, styleStat, globalNo,
-                                null, List.of(), deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext));
-                    } else {
-                        verification = chapterAuditService.verifyFixes(requestParameter.getStoryVO(), item,
-                                chapterContent.getContent(), currentSemanticBlocking, ledgerPrompt, styleStat, globalNo);
+                    if (usePolished) {
+                        selected = trimmed;
+                        rescan = trimmedScan;
+                        review = polishedReview;
                     }
-                    // 验证没跑成 ≠ 没修好：逐项交付结论不能由旧 fixed=true 或词面命中替代。
-                    auditVerifyDegraded = verification == null || verification.degraded();
-                    continuityUnchecked = deliveryMode == Mode.OFF && verificationContext != null && auditVerifyDegraded;
-                    introducedFactConflict = verification != null && verification.introducedFactConflict();
-                    if (!auditVerifyDegraded) {
-                        revisedExplanationIssues = verification.explanationIssues();
-                    }
-                    if (deliveryContract != null) {
-                        deliveryReview = DeliveryReviewPolicy.ensureBound(
-                                verification == null ? null : verification.deliveryReview(), item,
-                                ChapterManuscript.of(chapterContent), deliveryMode == Mode.ENFORCE);
-                        if (auditVerifyDegraded) {
-                            deliveryReview = DeliveryReviewPolicy.unavailable(deliveryRequest(deliveryContract,
-                                    chapterContent, deliveryMode, writerContext),
-                                    "DELIVERY_VERIFY_UNAVAILABLE: 修订复验未完成，不能确认当前稿交付");
-                        }
-                    }
-                    // 完整性候选独立维度；新的交付问题只从同稿报告重算，不能沿用旧稿的问题证据。
-                    List<ChapterIssueEntity> unfixed = verification == null ? currentSemanticBlocking : verification.unfixed();
-                    for (ChapterIssueEntity issue : unfixed) {
-                        if (ChapterAuditService.PLAN_INTEGRITY_DIMENSION.equals(issue.getDimension())) {
-                            planCandidateUnfixed = true;
-                        } else if (deliveryContract == null || !DeliveryReviewPolicy.isDeliveryIssue(issue)) {
-                            nextSemanticBlocking.add(issue);
-                        }
-                    }
-                    nextSemanticBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
+                } else if (needsLlmVerify) {
+                    review = reviewRevision(story, item, rewrite, currentSemanticBlocking, ledgerPrompt, styleStat,
+                            globalNo, verificationContext, hasContinuityCheck,
+                            candidates, deliveryContract, deliveryMode, auditEvidence);
                 }
-                List<ChapterIssueEntity> newBlocking = mergeBlocking(nextMechanicalBlocking, nextSemanticBlocking);
-                // 修订引入明确冲突或未完成必要复核时，恢复与原稿同版的审校结果。
-                if (planCandidateUnfixed || introducedFactConflict || continuityUnchecked) {
-                    chapterContent.setContent(contentBeforeRevision);
-                    chapterContent.setTitle(titleBeforeRevision);
-                    currentMechanicalBlocking = mechanicalBeforeRound;
-                    currentSemanticBlocking = semanticBeforeRound;
-                    currentBlocking = mergeBlocking(currentMechanicalBlocking, currentSemanticBlocking);
-                    mechanicalMinor = minorBeforeRevision;
-                    deliveryReview = deliveryBeforeRevision;
-                    auditVerifyDegraded = degradedBeforeRevision;
-                    if (continuityUnchecked) {
-                        log.warn("AUDIT_VERIFY_DEGRADED 第 {} 章第 {}/{} 轮的连续性复核未完成，已撤回该次修订；保留原稿及其审校结论",
+
+                if (review.planIntegrityFailed() || review.factConflict() || review.continuityUnchecked()) {
+                    if (review.continuityUnchecked()) {
+                        log.warn("AUDIT_VERIFY_DEGRADED 第 {} 章第 {}/{} 轮连续性复核未完成，保留原稿及其审校结论",
                                 globalNo, attempt, maxAttempts);
                         break;
                     }
-                    previousRejectionReason = introducedFactConflict
+                    previousRejectionReason = review.factConflict()
                             ? "上一轮修订因直接引入新的事实矛盾被撤回，本轮须回到原问题做最小修正，严禁改动无关既成事实"
                             : "上一轮修订因删除或破坏关键计划事件被撤回，本轮必须在保留所有关键事件的前提下修复问题";
                     log.warn("第 {} 章第 {}/{} 轮撤回修订，原因：{}", globalNo, attempt, maxAttempts,
-                            introducedFactConflict ? "引入新的事实矛盾" : "计划完整性复核未通过");
+                            review.factConflict() ? "引入新的事实矛盾" : "计划完整性复核未通过");
                     continue;
                 }
-                if (!revisedExplanationIssues.isEmpty()) {
-                    semanticMinors = revisedExplanationIssues;
+                chapterContent.setContent(selected.getContent());
+                chapterContent.setTitle(selected.getTitle());
+                deliveryReview = review.delivery();
+                auditVerifyDegraded = review.degraded();
+                log.info("第 {} 章第 {}/{} 轮修订已采纳，原因：{}", globalNo, attempt, maxAttempts,
+                        reviseResult.decision().getReason());
+                mechanicalMinor = nonBlockingOf(rescan);
+                List<ChapterIssueEntity> nextMechanicalBlocking = blockingOf(rescan);
+                List<ChapterIssueEntity> nextSemanticBlocking = review.blocking();
+                List<ChapterIssueEntity> newBlocking = mergeBlocking(nextMechanicalBlocking, nextSemanticBlocking);
+                if (!review.explanationIssues().isEmpty()) {
+                    semanticMinors = review.explanationIssues();
                     semanticFeedbackHash = ChapterManuscript.of(chapterContent).hash();
                 }
                 if (deliveryReview.unknown()) {
@@ -668,6 +619,117 @@ public class QualityGate {
                                                                  RewriteContext writerContext) {
         return new DeliveryReviewPolicy.Request(contract, ChapterManuscript.of(chapter), mode == Mode.ENFORCE,
                 writerContext == null ? null : writerContext::checkCancellation);
+    }
+
+    private record RevisionReview(DeliveryReview delivery, List<ChapterIssueEntity> blocking,
+                                  List<ChapterIssueEntity> explanationIssues, boolean degraded,
+                                  boolean planIntegrityFailed, boolean factConflict, boolean continuityUnchecked) {
+        boolean verified() {
+            return !degraded && !delivery.unknown() && !planIntegrityFailed && !factConflict;
+        }
+    }
+
+    private RevisionReview reviewRevision(StoryVO story, ChapterPlanItemEntity item, ChapterContentEntity chapter,
+                                          List<ChapterIssueEntity> issues, String ledger, StyleStatEntity style,
+                                          int chapterNo, RewriteContext context, boolean requireContinuity,
+                                          List<String> candidates, DeliveryReviewPolicy.Contract contract,
+                                          Mode mode, AuditEvidence evidence) {
+        var request = contract == null ? null : deliveryRequest(contract, chapter, mode, context);
+        var verification = verifyRevision(story, item, chapter, issues, ledger, style, chapterNo,
+                context, candidates, request, evidence);
+        boolean degraded = verification == null || verification.degraded();
+        DeliveryReview delivery = DeliveryReview.notChecked();
+        if (request != null) {
+            delivery = degraded
+                    ? DeliveryReviewPolicy.unavailable(request, "DELIVERY_VERIFY_UNAVAILABLE: 修订复验未完成，不能确认当前稿交付")
+                    : DeliveryReviewPolicy.ensureBound(verification.deliveryReview(), item, request.manuscript(), request.enforced());
+        }
+        List<ChapterIssueEntity> remaining = verification == null ? issues : verification.unfixed();
+        List<ChapterIssueEntity> blocking = new java.util.ArrayList<>();
+        boolean planIntegrityFailed = false;
+        for (ChapterIssueEntity issue : remaining) {
+            if (isPlanIntegrityIssue(issue)) {
+                planIntegrityFailed = true;
+            } else if (request == null || !DeliveryReviewPolicy.isDeliveryIssue(issue)) {
+                blocking.add(issue);
+            }
+        }
+        blocking.addAll(DeliveryReviewPolicy.blockingIssues(delivery));
+        return new RevisionReview(delivery, blocking, degraded ? List.of() : verification.explanationIssues(),
+                degraded, planIntegrityFailed, verification != null && verification.introducedFactConflict(),
+                mode == Mode.OFF && requireContinuity && degraded);
+    }
+
+    private static boolean preferPolished(RevisionReview polished, List<ChapterIssueEntity> polishedScan, String polishedContent,
+                                          RevisionReview rewrite, List<ChapterIssueEntity> rewriteScan, String rewriteContent,
+                                          List<String> secrecyKeywords) {
+        // 两份复核均可用时，先比较强制交付，再分别校验语义阻断与机械/禁泄阻断（不回退的前提下要求至少一项严格改善）。
+        if (polished.delivery().enforced() && polished.delivery().passed() != rewrite.delivery().passed()) {
+            return polished.delivery().passed();
+        }
+        List<RevisionIssueKey> remainingSemantic = semanticRevisionIssueKeys(rewrite);
+        for (RevisionIssueKey key : semanticRevisionIssueKeys(polished)) {
+            if (!remainingSemantic.remove(key)) {
+                return false;
+            }
+        }
+        List<ChapterIssueEntity> polishedMechanics = nonForeshadowBlocking(polishedScan);
+        List<ChapterIssueEntity> rewriteMechanics = nonForeshadowBlocking(rewriteScan);
+        if (hasNewMechanicalBlocking(rewriteMechanics, polishedMechanics)
+                || SecrecyViolationPolicy.addsHits(rewriteContent, polishedContent, secrecyKeywords)) {
+            return false;
+        }
+        boolean semanticImproved = !remainingSemantic.isEmpty();
+        boolean mechanicalImproved = hasImprovedMechanicalBlocking(rewriteMechanics, polishedMechanics)
+                || SecrecyViolationPolicy.totalHits(polishedContent, secrecyKeywords)
+                < SecrecyViolationPolicy.totalHits(rewriteContent, secrecyKeywords);
+        return semanticImproved || mechanicalImproved;
+    }
+
+    private record RevisionIssueKey(String dimension, String target, String problem) { }
+
+    private static List<RevisionIssueKey> semanticRevisionIssueKeys(RevisionReview review) {
+        var keys = new java.util.ArrayList<RevisionIssueKey>();
+        for (ChapterIssueEntity issue : review.blocking()) {
+            if (!DeliveryReviewPolicy.isDeliveryIssue(issue)) {
+                keys.add(new RevisionIssueKey(issue.getDimension(), null,
+                        StringUtils.defaultIfBlank(issue.getDescription(), StringUtils.defaultString(issue.getEvidence()))));
+            }
+        }
+        if (review.delivery().enforced()) {
+            for (var check : review.delivery().checks()) {
+                if (check.verdict() == CausalVerdict.Status.ISSUE) {
+                    keys.add(new RevisionIssueKey(DeliveryReviewPolicy.DELIVERY_DIMENSION, check.targetId(), check.failureType().name()));
+                }
+            }
+        }
+        return keys;
+    }
+
+    private static List<ChapterIssueEntity> nonForeshadowBlocking(List<ChapterIssueEntity> scan) {
+        return blockingOf(scan).stream()
+                .filter(issue -> !"foreshadow".equals(issue.getDimension()))
+                .toList();
+    }
+
+    private ChapterAuditService.FixVerification verifyRevision(StoryVO story, ChapterPlanItemEntity item,
+                                                                ChapterContentEntity chapter, List<ChapterIssueEntity> issues,
+                                                                String ledger, StyleStatEntity style, int chapterNo,
+                                                                RewriteContext context, List<String> candidates,
+                                                                DeliveryReviewPolicy.Request delivery, AuditEvidence evidence) {
+        if (context != null) {
+            return chapterAuditService.verifyFixes(story, item, chapter.getContent(), issues, ledger, style, chapterNo,
+                    context, candidates, delivery, evidence);
+        }
+        if (delivery != null) {
+            return chapterAuditService.verifyFixes(story, item, chapter.getContent(), issues, ledger, style, chapterNo,
+                    null, List.of(), delivery);
+        }
+        return chapterAuditService.verifyFixes(story, item, chapter.getContent(), issues, ledger, style, chapterNo);
+    }
+
+    private static boolean isPlanIntegrityIssue(ChapterIssueEntity issue) {
+        return ChapterAuditService.PLAN_INTEGRITY_DIMENSION.equals(issue.getDimension());
     }
 
     /**
@@ -1057,6 +1119,109 @@ public class QualityGate {
                 + "只有确认未兑现的场景内容才按原作者范围修复，已兑现的简短交流不扩写。"
                 + (missing.isEmpty() ? "" : "词面待核验声明：" + String.join("；", missing)));
         return List.of(issue);
+    }
+
+    private List<ChapterIssueEntity> rescanRevisionMechanics(StoryVO story, ChapterPlanItemEntity item,
+                                                            ChapterContentEntity chapterContent,
+                                                            List<ChapterSummaryEntity> summaries, StyleStatEntity styleStat,
+                                                            int globalNo) {
+        String content = chapterContent.getContent();
+        List<ChapterIssueEntity> issues = new java.util.ArrayList<>(StyleViolationPolicy.check(content));
+        issues.addAll(NarrativeStylePolicy.inspect(content).issues(ChapterLengthPolicy.effectiveCharacterCount(content)));
+        issues.addAll(consistencyIndexService.mechanismIssues(story, summaries, globalNo, content));
+        if (StringUtils.isNotBlank(chapterContent.getTitle())) {
+            issues.addAll(ChapterTitlePolicy.check(chapterContent.getTitle(), summaries));
+        }
+        issues.addAll(dialogueDensityCollapse(item, chapterContent, summaries));
+        issues.addAll(dialogueRepeatIssues(chapterContent, styleStat));
+        issues.addAll(intraChapterRepeatIssues(chapterContent));
+        return issues;
+    }
+
+    private List<ChapterIssueEntity> revisionCollapseIssues(String content, int globalNo, int attempt, int maxAttempts) {
+        if (!storyProperties.getAudit().isEnforceCollapseFloor() || !ChapterLengthPolicy.isCollapsed(content)) {
+            return List.of();
+        }
+        int effective = ChapterLengthPolicy.effectiveCharacterCount(content);
+        int floor = ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS;
+        log.warn("第 {} 章第 {}/{} 轮修订稿篇幅仍坍缩：有效字 {} 低于硬底线 {}，继续修订",
+                globalNo, attempt, maxAttempts, effective, floor);
+        return List.of(ChapterIssueEntity.builder().dimension("aesthetic").severity("BLOCKING")
+                .evidence("修订稿全章有效字 " + effective + "，仍低于硬底线 " + floor)
+                .description("篇幅坍缩（修订稿仍未达标）：有效字 " + effective + " 低于硬底线 " + floor
+                        + "，仍是提纲形态。修订必须把被概述掉的过程铺展开，而不是在短稿上做局部替换。")
+                .suggestion("依据完整计划与冻结事实重写关键过程，不规定对白句数或轮次；"
+                        + "保留有效心理与环境，避免用重复确认充篇幅。")
+                .build());
+    }
+
+    private static final java.util.regex.Pattern COUNT_BASED_MECHANICAL_BLOCKING =
+            java.util.regex.Pattern.compile("^(否定转折|按息计时)候选共 (\\d+) 处");
+
+    private record CountMechanicalBlocking(String category, int count) {
+    }
+
+    private static CountMechanicalBlocking extractCountMechanicalBlocking(ChapterIssueEntity issue) {
+        if (issue == null || !"aesthetic".equals(issue.getDimension()) || issue.getDescription() == null) {
+            return null;
+        }
+        java.util.regex.Matcher matcher = COUNT_BASED_MECHANICAL_BLOCKING.matcher(issue.getDescription());
+        if (!matcher.find()) {
+            return null;
+        }
+        return new CountMechanicalBlocking(matcher.group(1), Integer.parseInt(matcher.group(2)));
+    }
+
+    private static boolean hasNewMechanicalBlocking(List<ChapterIssueEntity> before, List<ChapterIssueEntity> after) {
+        List<ChapterIssueEntity> remaining = new java.util.ArrayList<>(blockingOf(before));
+        for (ChapterIssueEntity issue : blockingOf(after)) {
+            CountMechanicalBlocking afterCount = extractCountMechanicalBlocking(issue);
+            if (afterCount != null) {
+                int matchedIndex = -1;
+                CountMechanicalBlocking beforeCount = null;
+                for (int i = 0; i < remaining.size(); i++) {
+                    CountMechanicalBlocking candidate = extractCountMechanicalBlocking(remaining.get(i));
+                    if (candidate != null && candidate.category().equals(afterCount.category())) {
+                        matchedIndex = i;
+                        beforeCount = candidate;
+                        break;
+                    }
+                }
+                if (matchedIndex < 0 || afterCount.count() > beforeCount.count()) {
+                    return true;
+                }
+                remaining.remove(matchedIndex);
+                continue;
+            }
+            if (!remaining.remove(issue)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 检查 after 相对 before 是否在非禁泄类机械 BLOCKING 上取得严格改善（条目减少或同类计数下降）。 */
+    private static boolean hasImprovedMechanicalBlocking(List<ChapterIssueEntity> before, List<ChapterIssueEntity> after) {
+        List<ChapterIssueEntity> remaining = new java.util.ArrayList<>(blockingOf(before));
+        boolean countImproved = false;
+        for (ChapterIssueEntity issue : blockingOf(after)) {
+            CountMechanicalBlocking afterCount = extractCountMechanicalBlocking(issue);
+            if (afterCount != null) {
+                for (int i = 0; i < remaining.size(); i++) {
+                    CountMechanicalBlocking candidate = extractCountMechanicalBlocking(remaining.get(i));
+                    if (candidate != null && candidate.category().equals(afterCount.category())) {
+                        if (afterCount.count() < candidate.count()) {
+                            countImproved = true;
+                        }
+                        remaining.remove(i);
+                        break;
+                    }
+                }
+                continue;
+            }
+            remaining.remove(issue);
+        }
+        return countImproved || !remaining.isEmpty();
     }
 
     /**
