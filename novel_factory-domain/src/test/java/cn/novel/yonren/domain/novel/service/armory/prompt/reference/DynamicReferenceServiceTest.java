@@ -479,6 +479,60 @@ class DynamicReferenceServiceTest {
         verify(selector, times(2)).select(any(), any(), any(), anyList());
     }
 
+    @Test
+    void blockModeSelectsEligibleHeadingBlocksForAllPlanningScenesWithinBudget() {
+        var realFileLoader = new PromptRuleFileLoader();
+        var realIndexLoader = new ReferenceIndexLoader();
+        realIndexLoader.overrideUserReferencesDirForTest(temp.resolve("user-refs"));
+        realIndexLoader.setSourcePolicy(new ReferenceSourcePolicy(temp.resolve("disabled.json")));
+        var realUsagePolicy = new ReferenceUsagePolicy();
+        var realIndexer = new ReferenceBlockIndexer(
+                realIndexLoader,
+                realFileLoader,
+                new ReferenceAtomBuilder(),
+                new ReferenceChunker(),
+                mock(cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway.class),
+                mock(cn.novel.yonren.domain.novel.adapter.repository.VectorStore.class));
+        var session = mock(cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway.EmbeddingSession.class);
+        when(session.signature()).thenReturn("sig-test");
+        when(session.dimensions()).thenReturn(1024);
+        ReferenceBlockSnapshot snapshot = realIndexer.loadSnapshot(session);
+
+        var blockRetriever = mock(ReferenceBlockRetriever.class);
+        var prepared = mock(ReferenceBlockRetriever.Prepared.class);
+        when(prepared.snapshot()).thenReturn(snapshot);
+        when(prepared.versionKey()).thenReturn(snapshot.version());
+        when(blockRetriever.prepare(any())).thenReturn(prepared);
+        when(blockRetriever.retrieve(eq(prepared), anyString(), any(), any(), eq(12), eq(0.0)))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    Set<String> eligibleIds = (Set<String>) inv.getArgument(3);
+                    List<ReferenceHit> hits = snapshot.atoms().stream()
+                            .filter(atom -> atom.standalone() && eligibleIds.contains(atom.atomId()))
+                            .limit(4)
+                            .map(atom -> new ReferenceHit(atom, 0.85))
+                            .toList();
+                    return new ReferenceBlockRetriever.Retrieval(snapshot, hits);
+                });
+
+        properties.setMode("vector");
+        properties.getContentBlocks().setEnabled(true);
+        properties.getContentBlocks().setMaxChars(2000);
+        var realService = new DynamicReferenceService(realIndexLoader, selector, retriever, realFileLoader,
+                properties, llmRuntimeConfig, null, realUsagePolicy, blockRetriever);
+
+        for (PromptScene scene : List.of(PromptScene.VOLUME_BLUEPRINT, PromptScene.STAGE_BLUEPRINT, PromptScene.CHAPTER_PLAN)) {
+            PromptContext ctx = PromptContext.builder().theme("玄幻修真").style("传统升级爽文").totalChapters(3).build();
+            List<PromptRule> rules = realService.selectAsRules(null, scene, ctx);
+            assertFalse(rules.isEmpty(), "规划场景 " + scene + " 应命中块级参考资料");
+            int totalChars = rules.stream().mapToInt(r -> r.getContent().length()).sum();
+            assertTrue(totalChars <= 2000, "规划场景 " + scene + " 块级注入总字符不应超 2000，实际=" + totalChars);
+            assertTrue(rules.stream().allMatch(r -> r.getName().startsWith("ref-")));
+        }
+        verify(retriever, never()).prepare(any());
+        verify(retriever, never()).retrieve(any(), any(), any(), any());
+    }
+
     private PromptContext planCtx() {
         return PromptContext.builder().theme("悬疑推理").style("刑侦").totalChapters(10).build();
     }

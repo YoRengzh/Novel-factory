@@ -81,6 +81,9 @@ class StoryPropertiesBindingTest {
                 .orElseThrow(() -> new AssertionError("story.prompt.reference-selector 绑定失败"));
 
         assertEquals("llm", selector.getMode(), "只配置聊天模型时应默认使用 LLM 索引选择");
+        assertTrue(selector.getContentBlocks().isEnabled(),
+                "novel-generation.yml 应默认开启块级资料注入，避免 vector 模式下整篇塞文件");
+        assertEquals(2000, selector.getContentBlocks().getMaxChars());
     }
 
     @Test

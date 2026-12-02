@@ -266,9 +266,9 @@ story:
       min-score: 0.35        # 向量检索最低相似分（Cosine 越大越相近）；过滤无关命中
       max-recall-chars: 12000 # 动态资料全文注入字符预算，超出按段落截
       content-scene-recall-chars: 6000
-      # 块级注入（默认关闭）：命中完整资料块而不是整份文件；依赖项随带，装不下的整块放弃。
+      # 块级注入（默认开启；vector 模式下生效）：命中完整资料小标题块而不是整份文件；依赖项随带，装不下的整块放弃。
       content-blocks:
-        enabled: false
+        enabled: true
         candidate-top-k: 12
         max-blocks: 6
         max-chars: 2000
