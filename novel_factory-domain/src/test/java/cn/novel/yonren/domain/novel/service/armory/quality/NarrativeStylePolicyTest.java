@@ -73,6 +73,20 @@ class NarrativeStylePolicyTest {
     }
 
     @Test
+    void distinguishesResearchQuestionsFromNegativeCorrections() {
+        String question = "他问的不是疼不疼，是为何不说。";
+        String namedQuestion = "苏尘问的不是疼不疼，是为何不说。此刻林安关心的不是丢没丢，是谁拿的。";
+        String alternatives = "她说的不是肯不肯，是愿不愿。他看的不是有没有，是多不多。";
+        String research = "他们调查的不是货物丢没丢，是谁换过封条。";
+        assertTrue(NarrativeStylePolicy.inspect(question + namedQuestion + research).negativeTurns().isEmpty());
+        assertEquals(1, NarrativeStylePolicy.inspect(alternatives).negativeTurns().size(),
+                "『肯不肯』属于研究对象问句；『有没有 / 多不多』仍是并列选项的否定转折");
+        assertNull(NarrativeStylePolicy.regressionReason("", question + namedQuestion));
+
+        assertEquals(1, NarrativeStylePolicy.inspect("他问的不是伤情，而是她为何隐瞒。").negativeTurns().size());
+    }
+
+    @Test
     void conditionalHypothesesDoNotCountAsNegativeTurns() {
         String hypotheses = "若并非账簿受潮，而是记录被抄错，查账就有了方向。"
                 + "倘若并非来客迟到，而是时钟坏了，就得校准门房。"

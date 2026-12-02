@@ -24,6 +24,10 @@ public final class NarrativeStylePolicy {
                     + "(?:(?:[，,：:。]|—+)\\h*" + TURN_MARKER + "|而是)"
                     + TURN_CLAUSE + "{1,50}");
     private static final String CLAUSE_BOUNDARIES = "，,。！？!?；;：:\r\n";
+    /** 「问的不是疼不疼，是为何不说」是在选择调查对象，不是对读者误解的纠正。 */
+    private static final Pattern RESEARCH_QUESTION_PREFIX = Pattern.compile(
+            "(?:问|询问|追问|说|表示|研究|讨论|探讨|调查|查|查问|核查|关心|关注|考虑|琢磨|探究|思考|弄清楚|搞清|弄清|查明|想了解|想知道)"
+                    + "(?:的|的是|过|一下|一番|个问题)?$");
     private static final Pattern CONDITIONAL_PREFIX = Pattern.compile(
             "\\h*(?:倘若|如果|假如|假若|要是|只要|万一|除非|若(?!干)|倘)[^，,。！？!?；;：:\r\n]{0,24}");
     private static final String NUMBER_AND_CLASSIFIER = "[一二两三几数半]?[大小]?[个条把块团片层粒柄口根道只张场股缕枚座面滩截束]";
@@ -143,7 +147,8 @@ public final class NarrativeStylePolicy {
         for (Span narration : narrationSpans(content)) {
             Matcher turns = NEGATIVE_TURN.matcher(narration.text());
             while (turns.find()) {
-                if (!insideConditionalClause(narration.text(), turns.start())) negativeTurns.add(turns.group());
+                if (!insideConditionalClause(narration.text(), turns.start())
+                        && !isResearchQuestion(narration.text(), turns.start())) negativeTurns.add(turns.group());
             }
             Matcher sentences = SENTENCE.matcher(narration.text());
             while (sentences.find()) {
@@ -192,6 +197,21 @@ public final class NarrativeStylePolicy {
             start--;
         }
         return CONDITIONAL_PREFIX.matcher(text).region(start, offset).matches();
+    }
+
+    /** 「问的不是疼不疼，是为何不说」是在选择调查对象，不是对读者误解的纠正。 */
+    private static boolean isResearchQuestion(String text, int offset) {
+        int start = offset;
+        while (start > 0 && CLAUSE_BOUNDARIES.indexOf(text.charAt(start - 1)) < 0) {
+            if (offset - start >= 24) return false;
+            start--;
+        }
+        String prefix = text.substring(start, offset).strip();
+        int end = offset;
+        while (end < text.length() && CLAUSE_BOUNDARIES.indexOf(text.charAt(end)) < 0) end++;
+        String negated = text.substring(offset, end).replaceFirst("^(?:不是|并非|不再是)", "");
+        if (!negated.matches(".{1,18}[不没未].{1,18}")) return false;
+        return RESEARCH_QUESTION_PREFIX.matcher(prefix).find();
     }
 
     /** 正文删改保留引号原样；顺序、重复出现的对白与引号本身都不能变。 */

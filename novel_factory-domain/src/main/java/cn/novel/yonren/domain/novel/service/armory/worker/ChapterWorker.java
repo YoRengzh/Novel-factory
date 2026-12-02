@@ -1724,9 +1724,13 @@ public class ChapterWorker {
                 .append("\n2. ");
         sb.append(renderDirectRegisterNote(story, genre));
         if (!sectioned) {
-            sb.append("整章篇幅自然落在 1500~2600 字，写透核心冲突即收笔，不留 Markdown 标记；根据本章需要以具体结果、未决变化或余韵收尾。");
+            sb.append("整章篇幅自然落在 1500~2600 字，写透核心冲突并在本章结尾落点处收笔，")
+                    .append("不要抢跑提前演完下一章的整夜或次日交割；按局面自然展开长短句与多轮交锋，")
+                    .append("不写成连续两三字独句成段的电报体，避免全章反复使用同一个小动作或语气词，")
+                    .append("不留 Markdown 标记；根据本章需要以具体结果、未决变化或余韵收尾。");
         } else if (!last) {
-            sb.append("写到本段事件完成即收，不留 Markdown 标记，无需章末总结或下场预告。");
+            sb.append("按局面自然展开长短句与多轮交锋，不写成电报体，避免反复使用同一个小动作或语气词，")
+                    .append("写到本段事件完成即收，不留 Markdown 标记，无需章末总结或下场预告。");
         }
         if (StringUtils.isNotBlank(styleWarning)) {
             sb.append("\n").append(styleWarning.strip());

@@ -273,6 +273,66 @@ class ProseScalpelServiceTest {
     }
 
     @Test
+    void acceptsShortDraftShrinkByItsOwnRatioButStillRejectsExcessiveTrim() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        String anchor = "巷口的积水映出灯影，年轻人收起药篮，沿着石阶慢慢往北屋走去。";
+        String original = anchor + "院外风穿过棚柱，湿苔贴在石缝里，他回头看了一眼才推门。";
+        assertTrue(original.length() < 100);
+        when(gateway.complete(any(), any())).thenReturn(
+                "{\"patches\":[{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(anchor)
+                        + ",\"replacement\":\"年轻人收起药篮，沿着石阶慢慢往北屋走去。\"}]}");
+
+        String trimmed = new ProseScalpelService(gateway, enabledProps(1))
+                .trim(new StoryVO.Module(), item(), original, 1);
+        assertNotNull(trimmed);
+        assertTrue(trimmed.contains("年轻人收起药篮"));
+        assertFalse(trimmed.contains("巷口的积水映出灯影"));
+        assertTrue(trimmed.length() >= original.length() * 0.8);
+        assertTrue(trimmed.length() < cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS);
+
+        when(gateway.complete(any(), any())).thenReturn(
+                "{\"patches\":[{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(anchor)
+                        + ",\"replacement\":\"年轻人离开。\"}]}");
+        assertNull(new ProseScalpelService(gateway, enabledProps(1))
+                .trim(new StoryVO.Module(), item(), original, 1));
+    }
+
+    @Test
+    void rejectsTrimThatDragsNonCollapsedDraftBelowCollapseFloor() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        String fluff = "这段事后解释其实完全多余，当时他只是把门板合严实了而已，并不需要再从头分析一遍来龙去脉。";
+        String filler = "院外山风穿过廊下石灯，苏尘拎起药篮走进西厢屋里。".repeat(33);
+        String original = fluff + fluff + fluff + filler;
+        assertTrue(cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy
+                .effectiveCharacterCount(original) >= 800);
+        when(gateway.complete(any(), any())).thenReturn(
+                "{\"patches\":[{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(fluff + fluff)
+                        + ",\"replacement\":\"\"}]}");
+
+        // 删后约占原稿 90%（高于 80% 比例），但已跌破 800 字坍缩线，必须拒收
+        assertNull(new ProseScalpelService(gateway, enabledProps(1))
+                .trim(new StoryVO.Module(), item(), original, 1));
+    }
+
+    @Test
+    void normalizationMayTrimOutsideQuotesButNeverChangesQuotedText() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        String dialogue = " \n“原对白。”\n\n";
+        when(gateway.complete(any(), any())).thenReturn("""
+                {"patches":[{"anchor":"刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。","replacement":""}]}
+                """);
+
+        String trimmed = new ProseScalpelService(gateway, enabledProps(1))
+                .trim(new StoryVO.Module(), item(), dialogue + longManuscript(), 1);
+
+        assertNotNull(trimmed);
+        assertTrue(trimmed.contains("“原对白。”"));
+        assertTrue(cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy
+                .quotedTextUnchanged(dialogue + longManuscript(), trimmed));
+        assertFalse(trimmed.contains("平日最爱在管事面前刷脸踩人"));
+    }
+
+    @Test
     void skipsPatchThatLeavesDanglingCommaWhileKeepingCleanPatch() {
         LlmGateway gateway = mock(LlmGateway.class);
         String original = longManuscript();
@@ -318,5 +378,37 @@ class ProseScalpelServiceTest {
         assertTrue(edited.contains("夜雾里看不太清他的表情。"));
         assertTrue(edited.contains("他拿起油灯，走进院子。"));
         assertTrue(edited.contains("他望着灯火。\n\n"));
+    }
+
+    @Test
+    void skipsPatchThatLeavesBrokenDurationClauseAndKeepsPromptGuard() {
+        LlmGateway gateway = mock(LlmGateway.class);
+        String original = "缓了两息，苏尘才撑着手臂坐起来。\n\n" + longManuscript();
+        when(gateway.complete(any(), any())).thenReturn("""
+                {
+                  "patches": [
+                    {
+                      "anchor": "缓了两息，苏尘才撑着手臂坐起来。",
+                      "replacement": "缓了，苏尘才撑着手臂坐起来。"
+                    },
+                    {
+                      "anchor": "刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。",
+                      "replacement": ""
+                    }
+                  ]
+                }
+                """);
+
+        ProseScalpelService service = new ProseScalpelService(gateway, enabledProps(8));
+        String trimmed = service.trim(new StoryVO.Module(), item(), original, 1);
+
+        assertNotNull(trimmed);
+        assertTrue(trimmed.contains("缓了两息，苏尘才撑着手臂坐起来。"), "删计时词留下的残缺动补短语必须被拒收");
+        assertFalse(trimmed.contains("缓了，苏尘才撑着手臂坐起来。"));
+        assertFalse(trimmed.contains("平日最爱在管事面前刷脸踩人"), "同批合格补丁应保留生效");
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), captor.capture());
+        assertTrue(captor.getValue().getUserPrompt().contains("严禁删成“缓了，”“等了，”“停了，”这类缺少补语的残句"));
     }
 }

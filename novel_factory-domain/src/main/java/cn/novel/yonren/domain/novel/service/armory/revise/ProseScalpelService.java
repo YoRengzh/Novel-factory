@@ -38,6 +38,8 @@ public class ProseScalpelService {
 
     private static final double MIN_KEEP_RATIO = 0.80;
     private static final double SCALPEL_TEMPERATURE = 0.2;
+    private static final java.util.regex.Pattern BROKEN_DURATION_CLAUSE = java.util.regex.Pattern.compile(
+            "(?:^|[。！？!?；;\\r\\n])\\h*(?:缓|等|停|过|顿|静|默|僵|撑|熬)了[，,、。！？!?]");
 
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
@@ -80,10 +82,13 @@ public class ProseScalpelService {
                 return null;
             }
             String normalized = patched.replaceAll("\n{3,}", "\n\n").strip();
-            if (NarrativeStylePolicy.quotedTextUnchanged(content, normalized)) {
+            // 保留对白开端的原始空白，避免 strip() 改变既有引文识别器的边界。
+            if (!normalized.equals(patched) && NarrativeStylePolicy.quotedTextUnchanged(content, patched)
+                    && NarrativeStylePolicy.quotedTextUnchanged(content, normalized)) {
                 patched = normalized;
             }
-            if (!passesIntegrityAndLength(content, patched, keyEvents, anchors, chapterNo)) {
+            if (!NarrativeStylePolicy.quotedTextUnchanged(content, patched)
+                    || !passesIntegrityAndLength(content, patched, keyEvents, anchors, chapterNo)) {
                 return null;
             }
             log.info("第 {} 章去解释刮油刀完成：原 {} 字 → 精修后 {} 字",
@@ -115,11 +120,12 @@ public class ProseScalpelService {
         return result;
     }
 
-    /** 锁 2：优先批量套用并核对白、关键事件与人物/数字锚点；不通过或锚点重叠时逐条安全试套。 */
+    /** 锁 2：优先批量套用并核对白、关键事件、语法残句与人物/数字锚点；不通过或锚点重叠时逐条安全试套。 */
     private String applySafely(String content, List<ChapterReviseService.Patch> validPatches,
                                List<String> keyEvents, List<String> anchors, int chapterNo) {
         ChapterReviseService.PatchOutcome batch = ChapterReviseService.applyPatchesKeepingParagraphs(content, validPatches);
         if (batch.applied() && NarrativeStylePolicy.quotedTextUnchanged(content, batch.content())
+                && !introducesBrokenDurationClause(content, batch.content())
                 && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()) {
             return batch.content();
         }
@@ -131,6 +137,10 @@ public class ProseScalpelService {
                 continue;
             }
             String candidate = single.content();
+            if (introducesBrokenDurationClause(current, candidate)) {
+                log.info("第 {} 章跳过导致残缺动补短语的单条刮油补丁", chapterNo);
+                continue;
+            }
             PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(current, candidate, keyEvents, anchors, 0, 0);
             if (!verdict.acceptable()) {
                 log.info("第 {} 章跳过破坏关键事件/实体/数字锚点的单条刮油补丁：{}", chapterNo, verdict.reason());
@@ -152,9 +162,13 @@ public class ProseScalpelService {
         return anchors;
     }
 
-    /** 锁 3 & 锁 4：事实与关键事件完整性（零丢失）与长度底线（≥原稿80%且≥坍缩硬底线）。 */
+    /** 锁 3 & 锁 4：事实与关键事件完整性、语法完整与本次删减的长度底线。 */
     private boolean passesIntegrityAndLength(String original, String patched, List<String> keyEvents,
                                              List<String> anchors, int chapterNo) {
+        if (introducesBrokenDurationClause(original, patched)) {
+            log.info("第 {} 章刮油补丁留下残缺动补短语，保留原稿", chapterNo);
+            return false;
+        }
         PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(original, patched, keyEvents, anchors, 0, 0);
         if (!verdict.acceptable()) {
             log.info("第 {} 章刮油补丁被完整性锁拦截，保留原稿：{}", chapterNo, verdict.reason());
@@ -162,14 +176,34 @@ public class ProseScalpelService {
         }
         int originalEffective = ChapterLengthPolicy.effectiveCharacterCount(original);
         int patchedEffective = ChapterLengthPolicy.effectiveCharacterCount(patched);
-        int floor = Math.max(ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS,
-                (int) (originalEffective * MIN_KEEP_RATIO));
+        int ratioFloor = (int) (originalEffective * MIN_KEEP_RATIO);
+        // 原稿本身未坍缩（≥800字）时，绝不允许刮油把正常稿刮破 800 字坍缩线；
+        // 原稿本身已短于 800 字（短样稿/分段稿）时，仅按自身 80% 比例约束。
+        int floor = originalEffective >= ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS
+                ? Math.max(ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS, ratioFloor)
+                : ratioFloor;
         if (patchedEffective < floor) {
             log.info("第 {} 章刮油后有效字 {} 低于下限 {}（原 {}），回退保留原稿",
                     chapterNo, patchedEffective, floor, originalEffective);
             return false;
         }
         return true;
+    }
+
+    static boolean introducesBrokenDurationClause(String before, String after) {
+        return countMatches(BROKEN_DURATION_CLAUSE, after) > countMatches(BROKEN_DURATION_CLAUSE, before);
+    }
+
+    private static int countMatches(java.util.regex.Pattern pattern, String text) {
+        if (StringUtils.isBlank(text)) {
+            return 0;
+        }
+        int count = 0;
+        var matcher = pattern.matcher(text);
+        while (matcher.find()) {
+            count++;
+        }
+        return count;
     }
 
     private static String buildPrompt(String content, int maxPatches, StoryContextEntity story, int chapterNo) {
@@ -191,6 +225,7 @@ public class ProseScalpelService {
                 - 绝对不要扩写，绝对不要重写正常叙事段落，不要润色已经生动的动作、感官与对白。
                 - 保留所有出场人名、关键数字、物件位置与因果事件，只删多余“解说词”。
                 - anchor 必须逐字复制原稿中唯一出现的连续原文（含标点），replacement 只能是更短文本或空字符串 ""。
+                - 删去计时词（如“两息”“半晌”）或修饰词时须保持前后语法完整，严禁删成“缓了，”“等了，”“停了，”这类缺少补语的残句。
                 - 删除整句时必须连同其句末标点一起删除，并保证删除后相邻句子仍以完整标点收尾，不得留下以逗号、顿号收尾或缺句号的残句。
                 - 没有明显问题时输出 {"patches":[]}。
 

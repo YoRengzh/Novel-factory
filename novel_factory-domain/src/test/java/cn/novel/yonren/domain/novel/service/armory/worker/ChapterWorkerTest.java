@@ -1456,5 +1456,7 @@ class ChapterWorkerTest {
         assertTrue(sent.contains("腕骨里的源晶又隐隐发胀起来"));
         assertTrue(sent.contains("【疲劳词超频】"));
         assertTrue(sent.contains("不由得(5次)"));
+        assertTrue(sent.contains("不要抢跑提前演完下一章的整夜或次日交割"));
+        assertTrue(sent.contains("避免全章反复使用同一个小动作或语气词"));
     }
 }

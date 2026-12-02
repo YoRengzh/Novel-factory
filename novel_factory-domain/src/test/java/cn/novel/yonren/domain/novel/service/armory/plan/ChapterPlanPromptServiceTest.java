@@ -1205,6 +1205,8 @@ class ChapterPlanPromptServiceTest {
 
         String singlePrompt = service.buildPlanPrompt(ctx, 16, 16, blueprint, false, null, null);
         assertTrue(singlePrompt.contains("【逐章人物驱动推演】"));
+        assertTrue(singlePrompt.contains("严禁把上章刚做完的操作换个物品名再演一遍"));
+        assertTrue(singlePrompt.contains("若本书格调明确强调爽文"));
         for (String planPrompt : List.of(prompt, singlePrompt)) {
             assertTrue(planPrompt.contains("knowledgeRefs 与 steps.requires 如需填写，一律填 []"));
             assertFalse(planPrompt.contains("【人物状态】"));
@@ -1213,6 +1215,8 @@ class ChapterPlanPromptServiceTest {
             assertFalse(planPrompt.contains("或下方正式事实来源中的引用对象/键"));
             assertTrue(planPrompt.contains("voiceAndTics 与 tactic 均可省略"));
             assertTrue(planPrompt.contains("不写成需要每次出场都重复的固定动作"));
+            assertTrue(planPrompt.contains("禁止给同一人物跨场/跨章反复贴同一个机械小动作标签"));
+            assertTrue(planPrompt.contains("本场说话腔调与态度变化（选填，不填重复动作癖）"));
             assertTrue(planPrompt.contains("禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令"));
             assertTrue(planPrompt.contains("坦白、认错、直接请求和迂回试探都可以"));
             assertFalse(planPrompt.contains("绝不把真实目的直白当台词念出来"));
