@@ -31,7 +31,8 @@ Thumbs.db
 
 # AI 会话本地产物
 .zcode/
-/tools/
+/tools/*
+!/tools/service.ps1
 /docs/migration-inventory.json
 /docs/migration-plan.md
 /novel_factory-domain/src/main/resources/assets/reference-archive/

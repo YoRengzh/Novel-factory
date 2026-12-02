@@ -32,7 +32,7 @@ mkdir -p "$DIST/config"
 
 # ---- 3. 按清单组装 ----
 cp novel_factory-app/target/novel_factory-app.jar "$DIST/"
-cp tools/start.bat tools/stop.bat "$DIST/"
+cp tools/start.bat tools/stop.bat tools/service.ps1 "$DIST/"
 cp config/application-local.example.yml "$DIST/config/"
 cp docs/RELEASE-CHECKLIST.md README.md LICENSE "$DIST/"
 

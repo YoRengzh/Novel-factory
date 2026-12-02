@@ -38,6 +38,23 @@ function sidecarCwd() {
 let javaProc = null      // sidecar 子进程句柄
 let quitting = false     // 区分"用户关窗退出"与"崩溃弹窗"的标志位
 
+let sidecarStartFailed = false
+let sidecarShutdown = null
+let shutdownConfirmed = false
+
+function isAppUrl(url) {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'http:' && parsed.origin === APP_ORIGIN
+  } catch {
+    return false
+  }
+}
+
+function sidecarExited() {
+  return !javaProc || sidecarStartFailed || javaProc.exitCode !== null || javaProc.signalCode !== null
+}
+
 // ---------- 端口就绪探测（TCP 连一下就断，比 HTTP 快且无副作用） ----------
 function isPortReady(port) {
   return new Promise((resolve) => {
@@ -53,8 +70,8 @@ function isPortReady(port) {
 async function waitBackendReady(timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (await isPortReady(PORT)) return true
-    if (javaProc && javaProc.exitCode !== null) return false   // sidecar 已死，别傻等
+    if (!DEV && sidecarExited()) return false
+    if (await isPortReady(PORT)) return DEV || !sidecarExited()
     await new Promise(r => setTimeout(r, 500))
   }
   return false
@@ -73,6 +90,10 @@ function startSidecar() {
   javaProc.stdout.on('data', d => process.stdout.write('[java] ' + d))
   javaProc.stderr.on('data', d => process.stderr.write('[java] ' + d))
   // 崩溃检测：窗口还开着但 Java 死了 → 弹窗告知（不自动重启，让用户决策）
+  javaProc.once('error', (error) => {
+    sidecarStartFailed = true
+    console.error('[shell] 无法启动后端:', error.message)
+  })
   javaProc.on('exit', (code) => {
     if (!quitting) {
       dialog.showErrorBox('后端进程退出', 'StartDrafts 后端已退出（code=' + code + '）。\n'
@@ -87,26 +108,34 @@ function startSidecar() {
  * 或装完自启时端口 8080 还被残留进程占着（弹“端口被占用”）。
  */
 function killSidecarTree() {
-  return new Promise((resolve) => {
-    if (!javaProc || javaProc.exitCode !== null) {
-      resolve()
-      return
-    }
-    // 杀整棵进程树而非单个 PID：Java 之下可能还有子进程；
-    // taskkill /T /F 是 Windows 上唯一可靠的树杀——与 stop.bat 同款
-    const killer = spawn('taskkill', ['/PID', String(javaProc.pid), '/T', '/F'], { windowsHide: true })
+  if (sidecarShutdown) return sidecarShutdown
+  if (sidecarExited()) return Promise.resolve(true)
+
+  const child = javaProc
+  sidecarShutdown = new Promise((resolve) => {
+    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true })
+    let treeStopped = false
     let settled = false
-    const finish = () => {
-      if (!settled) {
-        settled = true
-        resolve()
-      }
+    const finish = (success) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      child.removeListener('exit', checkExit)
+      resolve(success)
     }
-    killer.once('close', finish)
-    killer.once('error', finish)
-    // 兜底超时：不能因为 taskkill 卡住就让“安装并重启”永远转圈
-    setTimeout(finish, 5000)
+    const checkExit = () => {
+      if (treeStopped && sidecarExited()) finish(true)
+    }
+    const timeout = setTimeout(() => finish(false), 5000)
+    child.once('exit', checkExit)
+    killer.once('error', () => finish(false))
+    killer.once('close', (code) => {
+      if (code !== 0) return finish(false)
+      treeStopped = true
+      checkExit()
+    })
   })
+  return sidecarShutdown
 }
 
 // ---------- 单实例锁：二次双击聚焦已有窗口，不开新进程 ----------
@@ -170,10 +199,13 @@ if (!gotLock) {
     // 主窗口只允许停留在本机 UI：XSS 一旦把窗口导航到外部站点，那个页面同样持有 preload；
     // 外部链接改交系统浏览器打开
     win.webContents.on('will-navigate', (event, url) => {
-      if (!String(url).startsWith(APP_ORIGIN)) {
+      if (!isAppUrl(url)) {
         event.preventDefault()
         if (/^https?:\/\//i.test(url)) shell.openExternal(url)
       }
+    })
+    win.webContents.on('will-redirect', (event, url) => {
+      if (!isAppUrl(url)) event.preventDefault()
     })
     // window.open / target="_blank" 不经过 will-navigate：不拦会开出一个继承 preload、
     // 无地址栏的裸 Electron 子窗口去加载外部站点（通知面板的「打开下载页」就是这条路径）。
@@ -182,15 +214,44 @@ if (!gotLock) {
       if (/^https?:\/\//i.test(url)) shell.openExternal(url)
       return { action: 'deny' }
     })
-    // 关窗即退出（before-quit 会杀 sidecar）
-    win.on('closed', () => { if (!quitting) app.quit() })
+    // 先走退出流程，后端关闭失败时保留窗口让用户能重试。
+    win.on('close', (event) => {
+      if (sidecarShutdown) {
+        event.preventDefault()
+        if (!quitting) app.quit()
+        return
+      }
+      if (shutdownConfirmed || sidecarExited()) return
+      event.preventDefault()
+      if (!quitting) app.quit()
+    })
 
     setupUpdater(win)
   })
 
-  app.on('before-quit', () => {
+  function completeShutdown(stopped) {
+    if (stopped) {
+      shutdownConfirmed = true
+    } else if (!sidecarExited()) {
+      quitting = false
+      dialog.showErrorBox('后端尚未关闭', '后端进程未能退出。请稍后重试关闭应用。')
+    }
+    sidecarShutdown = null
+    // 已退出的主进程不能掩盖仍在清理的子进程；只有确认停止或子进程确已退出后才放行最终 quit。
+    if (shutdownConfirmed || sidecarExited()) app.quit()
+  }
+
+  app.on('before-quit', (event) => {
+    if (shutdownConfirmed) return
+    if (quitting || sidecarShutdown) {
+      // 若主进程已先退出，子树清理失败也不能让壳进程永久卡住。
+      if (!sidecarExited() || quitting) event.preventDefault()
+      return
+    }
+    if (sidecarExited()) return
+    event.preventDefault()
     quitting = true
-    killSidecarTree()
+    killSidecarTree().then(completeShutdown)
   })
 
   app.on('window-all-closed', () => app.quit())
@@ -219,7 +280,8 @@ function setupUpdater(win) {
   const isTrustedSender = (event) => {
     try {
       const frame = event && event.senderFrame
-      return !!frame && String(frame.url || '').startsWith(APP_ORIGIN)
+      return !win.isDestroyed() && !!frame && event.sender === win.webContents
+        && frame === win.webContents.mainFrame && isAppUrl(frame.url)
     } catch (e) {
       return false
     }
@@ -291,8 +353,13 @@ function setupUpdater(win) {
     if (!downloaded) return { supported: true, ok: false, error: '更新包尚未下载完成' }
     // 安装会退出应用：先杀 sidecar 并**等它退出**（否则残留的 java.exe 会占住待覆盖的
     // resources/sidecar 文件与新实例的 8080 端口）
+    if (quitting) return { supported: true, ok: false, error: '正在关闭应用，请稍候' }
     quitting = true
-    await killSidecarTree()
+    if (!await killSidecarTree()) {
+      quitting = false
+      return { supported: true, ok: false, error: '后端尚未关闭，安装已暂停，请重试' }
+    }
+    shutdownConfirmed = true
     // isSilent=false 走安装向导，isForceRunAfter=true 装完自动拉起新版本
     setImmediate(() => updater.quitAndInstall(false, true))
     return { supported: true, ok: true }
