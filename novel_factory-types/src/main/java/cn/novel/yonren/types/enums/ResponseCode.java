@@ -20,6 +20,9 @@ public enum ResponseCode {
     CHAPTER_NOT_FOUND("0011", "章节不存在"),
     /** 目标故事有运行中作业，写操作被拒——trigger 层映射为 409 */
     ACTIVE_JOB_CONFLICT("0012", "存在运行中的作业"),
+    CHAPTER_REVISION_CONFLICT("0013", "章节版本冲突"),
+    JOB_QUEUE_FULL("0014", "作业队列已满"),
+    CHECKPOINT_RESTORE_PENDING("0015", "检查点回滚尚未完成"),
     ;
 
     private String code;

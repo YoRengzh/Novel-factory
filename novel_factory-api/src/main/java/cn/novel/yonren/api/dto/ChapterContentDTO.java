@@ -14,4 +14,6 @@ public class ChapterContentDTO {
     /** 章节正文全文（人工编辑界面直接加载展示） */
     private String content;
 
+    /** 当前落盘正文的版本；编辑时随请求回传。 */
+    private String revision;
 }

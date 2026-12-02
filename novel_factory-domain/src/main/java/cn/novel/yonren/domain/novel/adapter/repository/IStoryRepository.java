@@ -274,6 +274,13 @@ public interface IStoryRepository {
      */
     Path resolveStoryDirectory(String storyDirName) throws Exception;
 
+    default String pendingCheckpointRestore(Path storyDir) throws Exception { return null; }
+
+    /** 检查点列表与恢复入口允许访问回滚中断的故事。 */
+    default Path resolveStoryDirectoryForCheckpoint(String storyDirName) throws Exception {
+        return resolveStoryDirectory(storyDirName);
+    }
+
     /**
      * 只读解析：与 {@link #resolveStoryDirectory} 同一套格式与越界校验，但不创建 memory 目录。
      * 维护类只读入口不应因为"看一眼"而在用户目录里留下空目录。

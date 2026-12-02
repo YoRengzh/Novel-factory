@@ -37,10 +37,13 @@ public class JobController {
             dto = storyJobService.submitDto(request);
         } catch (AppException e) {
             // 同一故事已有运行中作业（入参类冲突）→ 409；队列满 → 503 提示稍后重试
-            if (ResponseCode.ILLEGAL_PARAMETER.getCode().equals(e.getCode())) {
+            if (ResponseCode.ACTIVE_JOB_CONFLICT.getCode().equals(e.getCode())) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, e.getInfo());
             }
-            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, e.getInfo());
+            if (ResponseCode.JOB_QUEUE_FULL.getCode().equals(e.getCode())) {
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, e.getInfo());
+            }
+            throw e;
         }
         log.info("作业已提交：{}，resumeStoryDir: {}", dto.getJobId(), request.getResumeStoryDir());
         return dto;

@@ -231,6 +231,8 @@ class StoryManageServiceTest {
     void saveChapter_defaultOnlyPersists_noReflow() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
         when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
+        when(storyRepository.readChapter(STORY_DIR, 1))
+                .thenReturn(new ChapterContentEntity(1, "原标题", "原正文"));
         String content = "正".repeat(1500);
 
         ChapterSaveRequestDTO request = new ChapterSaveRequestDTO();
@@ -249,6 +251,8 @@ class StoryManageServiceTest {
     void saveChapter_doesNotWritePendingReflowMarker() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
         when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
+        when(storyRepository.readChapter(STORY_DIR, 1))
+                .thenReturn(new ChapterContentEntity(1, "原标题", "原正文"));
 
         ChapterSaveRequestDTO request = new ChapterSaveRequestDTO();
         request.setContent("正".repeat(1500));
@@ -265,6 +269,8 @@ class StoryManageServiceTest {
     void saveChapter_explicitReflow_callsReflow() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
         when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
+        when(storyRepository.readChapter(STORY_DIR, 1))
+                .thenReturn(new ChapterContentEntity(1, "原标题", "原正文"));
         String content = "正".repeat(1500);
         when(chapterEditService.reflow(STORY_DIR, 1, content))
                 .thenReturn(new ChapterEditService.ReflowResult(true, false, null));
@@ -290,6 +296,8 @@ class StoryManageServiceTest {
     void saveChapter_explicitReflowFailure_keepsSavedResponse() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
         when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
+        when(storyRepository.readChapter(STORY_DIR, 1))
+                .thenReturn(new ChapterContentEntity(1, "原标题", "原正文"));
         when(chapterEditService.reflow(eq(STORY_DIR), eq(1), any()))
                 .thenReturn(new ChapterEditService.ReflowResult(false, false, "回流失败：模型不可用"));
         ChapterSaveRequestDTO request = new ChapterSaveRequestDTO();
@@ -329,22 +337,37 @@ class StoryManageServiceTest {
     }
 
     @Test
-    void saveChapter_missingChapter_writesEmptyTitle() throws Exception {
+    void saveChapter_missingChapter_doesNotCreateIt() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
         when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
-        when(storyRepository.readChapter(STORY_DIR, 9)).thenReturn(null);
-        String content = "正".repeat(1500);
-        when(chapterEditService.reflow(STORY_DIR, 9, content))
-                .thenReturn(new ChapterEditService.ReflowResult(true, false, null));
-
         ChapterSaveRequestDTO request = new ChapterSaveRequestDTO();
-        request.setContent(content);
-        service.saveChapter(DIR, 9, request);
+        request.setContent("修改后的正文");
 
-        ArgumentCaptor<ChapterContentEntity> captor = ArgumentCaptor.forClass(ChapterContentEntity.class);
-        verify(storyRepository).saveHumanEdit(eq(STORY_DIR), captor.capture(), any());
-        assertEquals("", captor.getValue().getTitle());
-        assertEquals(content, captor.getValue().getContent());
+        AppException e = assertThrows(AppException.class, () -> service.saveChapter(DIR, 9, request));
+
+        assertEquals(cn.novel.yonren.types.enums.ResponseCode.CHAPTER_NOT_FOUND.getCode(), e.getCode());
+        verify(storyRepository, never()).saveHumanEdit(any(), any(), any());
+        verify(jobRegistry).endStoryOperation(DIR);
+    }
+
+    @Test
+    void saveChapter_rejectsStaleRevisionBeforeWriting() throws Exception {
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
+        when(storyRepository.readChapter(STORY_DIR, 1))
+                .thenReturn(new ChapterContentEntity(1, "原标题", "当前正文"));
+        var current = service.readChapter(DIR, 1);
+        ChapterSaveRequestDTO request = new ChapterSaveRequestDTO();
+        request.setContent("旧页面里的草稿");
+        request.setExpectedRevision("stale");
+
+        AppException e = assertThrows(AppException.class, () -> service.saveChapter(DIR, 1, request));
+        assertEquals(cn.novel.yonren.types.enums.ResponseCode.CHAPTER_REVISION_CONFLICT.getCode(), e.getCode());
+        verify(storyRepository, never()).saveHumanEdit(any(), any(), any());
+
+        request.setExpectedRevision(current.getRevision());
+        assertTrue(service.saveChapter(DIR, 1, request).isSaved());
+        verify(storyRepository).saveHumanEdit(eq(STORY_DIR), any(), any());
     }
 
     /**
@@ -700,20 +723,23 @@ class StoryManageServiceTest {
     @Test
     void deleteStory_removesDirectoryAndClearsMemoryCollection() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
-        when(jobRegistry.isActiveForStory(DIR)).thenReturn(false);
+        when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
 
         DeleteStoryResponseDTO result = service.deleteStory(DIR);
 
         assertTrue(result.deleted());
         assertEquals(DIR, result.storyDirName());
         // 先删目录、再清集合：两者都必须发生
-        verify(storyRepository).deleteStory(STORY_DIR);
-        verify(storyMemoryService).deleteStoryMemory(STORY_DIR);
+        InOrder operations = inOrder(jobRegistry, storyRepository, storyMemoryService);
+        operations.verify(jobRegistry).tryBeginStoryOperation(DIR);
+        operations.verify(storyRepository).deleteStory(STORY_DIR);
+        operations.verify(storyMemoryService).deleteStoryMemory(STORY_DIR);
+        operations.verify(jobRegistry).endStoryOperation(DIR);
     }
 
     @Test
     void deleteStory_rejectsActiveJob_andTouchesNothing() throws Exception {
-        when(jobRegistry.isActiveForStory(DIR)).thenReturn(true);
+        when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(false);
 
         AppException ex = assertThrows(AppException.class, () -> service.deleteStory(DIR));
 
@@ -726,7 +752,7 @@ class StoryManageServiceTest {
     @Test
     void deleteStory_survivesMemoryClearFailure() throws Exception {
         when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
-        when(jobRegistry.isActiveForStory(DIR)).thenReturn(false);
+        when(jobRegistry.tryBeginStoryOperation(DIR)).thenReturn(true);
         // 集合清理内部 fail-soft（只 WARN 不抛）；即便它抛，删除结果也不该变红——// 本用例锁定"目录删除是主体"这一语义
         org.mockito.Mockito.doThrow(new RuntimeException("集合清理失败"))
                 .when(storyMemoryService).deleteStoryMemory(STORY_DIR);

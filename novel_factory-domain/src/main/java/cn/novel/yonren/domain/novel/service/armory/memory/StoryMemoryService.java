@@ -605,15 +605,21 @@ public class StoryMemoryService {
      */
     public void rebuildIndex(StoryVO.Module module, Path storyDir,
                              List<ChapterSummaryEntity> summaries, String worldId) {
-        if (!enabled(module, storyDir) || summaries == null || summaries.isEmpty()) {
+        if (!enabled(module, storyDir)) {
             return;
         }
-        if (needsRebuild(module, storyDir, summaries)) {
-            rebuild(module, storyDir, summaries, worldId);
+        List<ChapterSummaryEntity> snapshot = summaries == null ? List.of() : summaries;
+        if (needsRebuild(module, storyDir, snapshot)) {
+            if (snapshot.isEmpty()) {
+                fullRewrite(module, storyDir, collectionOf(storyDir), storyTexts(storyDir, snapshot));
+            } else {
+                rebuild(module, storyDir, snapshot, worldId);
+            }
             return;
         }
         String storyCollection = collectionOf(storyDir);
-        List<MemText> desired = storyTexts(storyDir, summaries);
+        // 空书也可能有 story-bible；没有章节不等于没有应保留的记忆点。
+        List<MemText> desired = storyTexts(storyDir, snapshot);
         List<StoredPoint> stored;
         try {
             stored = vectorStore.listPoints(storyCollection);
@@ -647,7 +653,7 @@ public class StoryMemoryService {
             long actualManaged = managedStored - toDelete.size() + newlyInserted;
             long totalInCollection = vectorStore.count(storyCollection);
             log.info("回滚索引对账完成：{}（{} 章，应有受管点 {}，实际受管点 {}，集合总点数 {}，改写 {}，删除 {}）",
-                    storyCollection, summaries.size(), desiredIds.size(), actualManaged,
+                    storyCollection, snapshot.size(), desiredIds.size(), actualManaged,
                     totalInCollection, toWrite.size(), toDelete.size());
             if (actualManaged != desiredIds.size()) {
                 log.warn("回滚索引对账后受管点数不符（应 {} 实际 {}）：{} 可能有漏写/漏删，建议核对",

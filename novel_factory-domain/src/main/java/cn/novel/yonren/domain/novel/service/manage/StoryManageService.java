@@ -25,6 +25,7 @@ import cn.novel.yonren.domain.novel.model.valobj.BookFormat;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.CheckpointService;
 import cn.novel.yonren.domain.novel.service.armory.edit.ChapterEditService;
 import cn.novel.yonren.domain.novel.service.armory.edit.SegmentEditService;
@@ -236,6 +237,7 @@ public class StoryManageService {
         dto.setChapterNo(entity.getChapterNo());
         dto.setTitle(entity.getTitle());
         dto.setContent(entity.getContent());
+        dto.setRevision(ChapterManuscript.of(entity).hash());
         return dto;
     }
 
@@ -248,7 +250,7 @@ public class StoryManageService {
      * 用户可选「保存并重建记忆」（{@code reflow=true}）处理增删情节，或稍后再显式重建。
      */
     public ChapterSaveResponseDTO saveChapter(String storyDirName, int chapterNo, ChapterSaveRequestDTO request) {
-        if (request.getContent() == null || request.getContent().isBlank()) {
+        if (request == null || request.getContent() == null || request.getContent().isBlank()) {
             throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "正文不能为空");
         }
         if (!ChapterLengthPolicy.meetsEditMinimum(request.getContent())) {
@@ -267,10 +269,19 @@ public class StoryManageService {
     private ChapterSaveResponseDTO saveChapterWhileLocked(String storyDirName, int chapterNo,
                                                         ChapterSaveRequestDTO request) {
         Path storyDir = resolveStoryDir(storyDirName);
+        repo(() -> storyRepository.recoverChapterCommit(storyDir));
         ChapterContentEntity existing = repo(() -> storyRepository.readChapter(storyDir, chapterNo));
+        if (existing == null || chapterNo < 1) {
+            throw new AppException(ResponseCode.CHAPTER_NOT_FOUND.getCode(), "章节不存在：" + storyDirName + " 第 " + chapterNo + " 章");
+        }
+        if (request.getExpectedRevision() != null
+                && !request.getExpectedRevision().equals(ChapterManuscript.of(existing).hash())) {
+            throw new AppException(ResponseCode.CHAPTER_REVISION_CONFLICT.getCode(),
+                    "此章已经在别处修改。请复制当前草稿，再重新打开章节核对。");
+        }
         ChapterContentEntity entity = new ChapterContentEntity();
         entity.setChapterNo(chapterNo);
-        entity.setTitle(existing == null || existing.getTitle() == null ? "" : existing.getTitle());
+        entity.setTitle(existing.getTitle() == null ? "" : existing.getTitle());
         entity.setContent(request.getContent());
         // 显式重建必须把待办与正文放进同一事务：模型失败或进程中断后，续写仍能补算。
         // 先写正文再补摘要时，待办不能事后才补，否则中途失败会留下无凭据的旧摘要。
@@ -281,6 +292,8 @@ public class StoryManageService {
 
         ChapterSaveResponseDTO dto = new ChapterSaveResponseDTO();
         dto.setSaved(true);
+        ChapterContentEntity persisted = repo(() -> storyRepository.readChapter(storyDir, chapterNo));
+        dto.setRevision(ChapterManuscript.of(persisted).hash());
         if (!Boolean.TRUE.equals(request.getReflow())) {
             dto.setSummaryUpdated(false);
             dto.setPartial(false);
@@ -528,11 +541,14 @@ public class StoryManageService {
 
     /** 列出故事全部检查点（按版本升序） */
     public List<CheckpointDTO> listCheckpoints(String storyDirName) {
-        Path storyDir = resolveStoryDir(storyDirName);
+        Path storyDir = resolveStoryDir(storyDirName, true);
         List<CheckpointEntity> checkpoints = repo(() -> checkpointService.list(storyDir));
+        String pending = repo(() -> storyRepository.pendingCheckpointRestore(storyDir));
         List<CheckpointDTO> result = new ArrayList<>(checkpoints.size());
         for (CheckpointEntity cp : checkpoints) {
-            result.add(toCheckpointDTO(cp));
+            CheckpointDTO dto = toCheckpointDTO(cp);
+            dto.setRestorePending(pending != null && pending.equals(cp.getCheckpointId()));
+            result.add(dto);
         }
         return result;
     }
@@ -542,35 +558,43 @@ public class StoryManageService {
         if (name == null || name.isBlank()) {
             throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "手动快照必须提供命名词（name）");
         }
-        if (jobRegistry.isActiveForStory(storyDirName)) {
-            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有运行中的作业，请等待完成后再打检查点");
+        if (!jobRegistry.tryBeginStoryOperation(storyDirName)) {
+            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有运行中的作业或维护操作，请等待完成后再打检查点");
         }
-        Path storyDir = resolveStoryDir(storyDirName);
-        String id = repo(() -> checkpointService.manualSnapshot(storyDir, name.trim()));
-        CheckpointEntity cp = repo(() -> storyRepository.readCheckpoint(storyDir, id));
-        CheckpointDTO dto = toCheckpointDTO(cp);
-        dto.setCurrent(false);
-        return dto;
+        try {
+            Path storyDir = resolveStoryDir(storyDirName);
+            String id = repo(() -> checkpointService.manualSnapshot(storyDir, name.trim()));
+            CheckpointEntity cp = repo(() -> storyRepository.readCheckpoint(storyDir, id));
+            CheckpointDTO dto = toCheckpointDTO(cp);
+            dto.setCurrent(false);
+            return dto;
+        } finally {
+            jobRegistry.endStoryOperation(storyDirName);
+        }
     }
 
     /**
-     * 回滚到指定检查点：章节/摘要/蓝图/账本原子还原 + 向量索引重建。
+     * 回滚到指定检查点：恢复章节、摘要、蓝图和账本，再对账向量索引。
      * 返回还原后的检查点（current）——**必须带 JSON 体**：前端 fetchJson 统一按 Content-Type 判别响应，
      * void + 空体会被误报为「服务暂不可用（200）」。
      */
     public CheckpointDTO restoreCheckpoint(String storyDirName, String checkpointId) {
-        if (jobRegistry.isActiveForStory(storyDirName)) {
-            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有运行中的作业，请等待完成后再回滚");
+        if (!jobRegistry.tryBeginStoryOperation(storyDirName)) {
+            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有运行中的作业或维护操作，请等待完成后再回滚");
         }
-        Path storyDir = resolveStoryDir(storyDirName);
-        repo(() -> checkpointService.restore(storyDir, checkpointId));
-        CheckpointDTO dto = toCheckpointDTO(repo(() -> storyRepository.readCheckpoint(storyDir, checkpointId)));
-        if (dto == null) {
-            dto = new CheckpointDTO();
-            dto.setCheckpointId(checkpointId);
+        try {
+            Path storyDir = resolveStoryDir(storyDirName, true);
+            repo(() -> checkpointService.restore(storyDir, checkpointId));
+            CheckpointDTO dto = toCheckpointDTO(repo(() -> storyRepository.readCheckpoint(storyDir, checkpointId)));
+            if (dto == null) {
+                dto = new CheckpointDTO();
+                dto.setCheckpointId(checkpointId);
+            }
+            dto.setCurrent(true);
+            return dto;
+        } finally {
+            jobRegistry.endStoryOperation(storyDirName);
         }
-        dto.setCurrent(true);
-        return dto;
     }
 
     // ------------------------------------------------导出
@@ -647,19 +671,23 @@ public class StoryManageService {
      * 共享的世界观集合 novel-world-<worldId> 不动——同世界观下可能有其它故事在引用。
      */
     public DeleteStoryResponseDTO deleteStory(String storyDirName) {
-        if (jobRegistry.isActiveForStory(storyDirName)) {
-            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有运行中的作业，请等待完成或取消后再删除");
+        if (!jobRegistry.tryBeginStoryOperation(storyDirName)) {
+            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有运行中的作业或维护操作，请等待完成或取消后再删除");
         }
-        Path storyDir = resolveStoryDir(storyDirName);
-        repo(() -> storyRepository.deleteStory(storyDir));
         try {
-            storyMemoryService.deleteStoryMemory(storyDir);
-        } catch (Exception me) {
-            // 集合清理是 fail-soft（deleteStoryMemory 内部只 WARN），这里兜底不让它影响删除结果
-            log.warn("故事记忆向量集合清理失败（不影响删除结果）：{}", me.getMessage());
+            Path storyDir = resolveStoryDir(storyDirName);
+            repo(() -> storyRepository.deleteStory(storyDir));
+            try {
+                storyMemoryService.deleteStoryMemory(storyDir);
+            } catch (Exception me) {
+                // 集合清理是 fail-soft（deleteStoryMemory 内部只 WARN），这里兜底不让它影响删除结果
+                log.warn("故事记忆向量集合清理失败（不影响删除结果）：{}", me.getMessage());
+            }
+            log.info("故事已删除：{}", storyDirName);
+            return new DeleteStoryResponseDTO(true, storyDirName);
+        } finally {
+            jobRegistry.endStoryOperation(storyDirName);
         }
-        log.info("故事已删除：{}", storyDirName);
-        return new DeleteStoryResponseDTO(true, storyDirName);
     }
 
     // ------------------------------------------------内部工具
@@ -786,12 +814,20 @@ public class StoryManageService {
      * 解析故事目录：目录名空 → 参数非法；仓储解析失败 → 目录不存在。
      */
     private Path resolveStoryDir(String storyDirName) {
+        return resolveStoryDir(storyDirName, false);
+    }
+
+    private Path resolveStoryDir(String storyDirName, boolean forCheckpoint) {
         if (storyDirName == null || storyDirName.isBlank()) {
             throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "故事目录名不能为空");
         }
         try {
-            return storyRepository.resolveStoryDirectory(storyDirName);
+            return forCheckpoint ? storyRepository.resolveStoryDirectoryForCheckpoint(storyDirName)
+                    : storyRepository.resolveStoryDirectory(storyDirName);
         } catch (Exception e) {
+            if (e instanceof AppException app && ResponseCode.CHECKPOINT_RESTORE_PENDING.getCode().equals(app.getCode())) {
+                throw app;
+            }
             throw new AppException(ResponseCode.NO_STORY_DATA.getCode(), "故事目录不存在或格式非法：" + storyDirName + "（" + e.getMessage() + "）");
         }
     }

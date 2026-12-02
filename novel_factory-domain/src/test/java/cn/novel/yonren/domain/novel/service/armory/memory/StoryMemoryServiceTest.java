@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -156,6 +157,50 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         verify(vectorStore).delete(anyString(), deleted.capture());
         assertEquals(List.of("11111111-2222-3333-4444-555555555555"), deleted.getValue(),
                 "集合里多出来的点要删掉，否则会召回已回滚内容");
+    }
+
+    @Test
+    void rebuildIndex_emptySnapshotDeletesRolledBackChapterButKeepsBibleAndVolume(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "小说名称：测试\n世界设定：雾港终年潮湿。");
+        var chapter = StoredPoint.builder().id("chapter").kind("chapter").text("已回滚的正文").build();
+        var bible = StoredPoint.builder().id(UUID.nameUUIDFromBytes(
+                        (storyDir.getFileName() + "#bible").getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString())
+                .kind("bible").text("小说名称：测试\n世界设定：雾港终年潮湿。").build();
+        var volume = StoredPoint.builder().id("volume").kind("volume").text("卷方向").build();
+        when(vectorStore.listPoints(anyString())).thenReturn(List.of(chapter, bible, volume));
+
+        service.rebuildIndex(module(), storyDir, List.of(), null);
+
+        var deleted = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore).delete(anyString(), deleted.capture());
+        assertEquals(List.of("chapter"), deleted.getValue());
+        verify(vectorStore, never()).upsert(anyString(), anyList());
+    }
+
+    @Test
+    void rebuildIndex_emptySnapshotClearsStaleCollectionWhenListPointsFailsOrSignatureChanges(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "小说名称：测试\n世界设定：雾港终年潮湿。");
+        when(vectorStore.listPoints(anyString())).thenThrow(new IllegalStateException("Qdrant 抖动"));
+
+        service.rebuildIndex(module(), storyDir, List.of(), null);
+
+        verify(vectorStore).clear(anyString());
+        ArgumentCaptor<List<VectorPoint>> pointsCaptor = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore).upsert(anyString(), pointsCaptor.capture());
+        assertEquals(1, pointsCaptor.getValue().size());
+        assertEquals("bible", pointsCaptor.getValue().get(0).getPayload().get("kind"));
+
+        Files.createDirectories(storyDir.resolve("memory"));
+        Files.writeString(storyDir.resolve("memory/embedding-index-meta.json"), "{\"signature\":\"old-model\"}");
+        org.mockito.Mockito.reset(vectorStore);
+        service.rebuildIndex(module(), storyDir, List.of(), null);
+
+        verify(vectorStore).clear(anyString());
+        ArgumentCaptor<List<VectorPoint>> rebuildPoints = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore).upsert(anyString(), rebuildPoints.capture());
+        assertEquals(1, rebuildPoints.getValue().size());
+        assertEquals("bible", rebuildPoints.getValue().get(0).getPayload().get("kind"));
+        verify(vectorStore, never()).listPoints(anyString());
     }
 
     @Test

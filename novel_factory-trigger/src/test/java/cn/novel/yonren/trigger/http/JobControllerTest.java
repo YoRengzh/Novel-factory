@@ -58,7 +58,7 @@ class JobControllerTest {
     @Test
     void submit_queueFull_throws503() {
         when(storyJobService.submitDto(any()))
-                .thenThrow(new AppException(ResponseCode.UN_ERROR.getCode(), "作业队列已满，请稍后重试"));
+                .thenThrow(new AppException(ResponseCode.JOB_QUEUE_FULL.getCode(), "作业队列已满，请稍后重试"));
 
         ResponseStatusException e = assertThrows(ResponseStatusException.class,
                 () -> jobController.submit(new StoryGenerateRequestDTO()));
@@ -69,13 +69,24 @@ class JobControllerTest {
     @Test
     void submit_activeJobConflict_throws409() {
         when(storyJobService.submitDto(any()))
-                .thenThrow(new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(),
+                .thenThrow(new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(),
                         "该故事已有运行中的作业，请等待完成或取消后再提交"));
 
         ResponseStatusException e = assertThrows(ResponseStatusException.class,
                 () -> jobController.submit(new StoryGenerateRequestDTO()));
 
         assertEquals(HttpStatus.CONFLICT, e.getStatusCode());
+    }
+
+    @Test
+    void submit_validationErrorReachesBadRequestAdvice() {
+        AppException invalid = new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "worldId 格式非法");
+        when(storyJobService.submitDto(any())).thenThrow(invalid);
+
+        AppException e = assertThrows(AppException.class, () -> jobController.submit(new StoryGenerateRequestDTO()));
+
+        assertEquals(HttpStatus.BAD_REQUEST,
+                new cn.novel.yonren.trigger.advice.ApiExceptionHandler().handleAppException(e).getStatusCode());
     }
 
     @Test

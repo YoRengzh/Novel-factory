@@ -38,6 +38,10 @@ public class ApiExceptionHandler {
         boolean inputError = INPUT_ERROR_CODES.contains(e.getCode());
         HttpStatus status = inputError ? HttpStatus.BAD_REQUEST : HttpStatus.INTERNAL_SERVER_ERROR;
 
+        if (ResponseCode.CHAPTER_REVISION_CONFLICT.getCode().equals(e.getCode())
+                || ResponseCode.CHECKPOINT_RESTORE_PENDING.getCode().equals(e.getCode())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(new ApiError(e.getCode(), e.getInfo()));
+        }
         if (inputError) {
             // 入参被拒是预期内的用户错误，记 WARN 且不打堆栈，避免刷屏
             log.warn("入参被拒绝：code={}, info={}", e.getCode(), e.getInfo());

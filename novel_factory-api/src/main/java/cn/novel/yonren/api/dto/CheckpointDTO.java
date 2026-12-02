@@ -34,4 +34,5 @@ public class CheckpointDTO {
 
     /** 是否为最近一次回滚落点（restore 成功后的检查点为 true） */
     private boolean current;
+    private boolean restorePending;
 }

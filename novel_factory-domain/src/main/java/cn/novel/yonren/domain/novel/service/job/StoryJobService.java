@@ -82,7 +82,7 @@ public class StoryJobService {
             job.setStoryDirName(command.getResumeStoryDir());
         }
         if (!jobRegistry.tryRegister(job)) {
-            throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(),
+            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(),
                     "该故事或资料索引有运行中的作业／维护操作，请稍后再提交");
         }
         try {
@@ -90,7 +90,7 @@ public class StoryJobService {
         } catch (RejectedExecutionException e) {
             job.markFailed("作业队列已满，请稍后重试");
             log.warn("作业 {} 投递被拒：队列已满", job.getJobId());
-            throw new AppException(ResponseCode.UN_ERROR.getCode(), "作业队列已满，请稍后重试");
+            throw new AppException(ResponseCode.JOB_QUEUE_FULL.getCode(), "作业队列已满，请稍后重试");
         }
         return job;
     }

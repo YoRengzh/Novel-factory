@@ -16,7 +16,7 @@ import java.util.List;
 
 /**
  * 检查点 + 回滚编排服务：手动命名快照、列表、回滚。
- * 回滚 = 磁盘原子还原（IStoryRepository.restore，锁内完成，恢复后可续写）→ 向量索引对账
+ * 回滚 = 校验并恢复磁盘快照（中断后可继续）→ 向量索引对账
  * （StoryMemoryService.rebuildIndex，只改回滚窗口内涉及的点，fail-soft，不阻塞）。
  * module/worldId 取法对齐 ChapterEditService.reflow。
  */
@@ -40,7 +40,7 @@ public class CheckpointService {
     }
 
     /**
-     * 回滚到指定检查点：先磁盘原子还原（使章节/摘要/蓝图/账本回到该点，续写锁步校验天然通过），
+     * 回滚到指定检查点：先将章节、摘要、蓝图和账本恢复到同一快照，
      * 再把该故事向量索引对账回该点（只改回滚窗口内涉及的点，不整集合重嵌）。
      * 索引对账失败仅告警（增强通道），不阻塞回滚。
      */

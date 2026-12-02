@@ -53,6 +53,7 @@ class StorageKeys {
     static final String ROLLING_OUTLINE_FILE = "rolling-outline.json";
     static final String VOLUME_FILE = "volume-blueprint.json";
     static final String JOB_STATUS_FILE = "job-status.json";
+    static final String CHECKPOINT_RESTORE_FILE = ".checkpoint-restore";
     static final String CHECKPOINT_DIR = "checkpoints";
     static final String CHECKPOINT_META_FILE = "meta.json";
     static final String CHECKPOINT_SNAPSHOT_DIR = "snapshot";

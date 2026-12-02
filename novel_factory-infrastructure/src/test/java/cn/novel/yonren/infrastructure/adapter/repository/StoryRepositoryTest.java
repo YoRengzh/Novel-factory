@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -587,6 +588,46 @@ class StoryRepositoryTest {
         assertTrue(Files.notExists(storyDir.resolve(StorageKeys.CHAPTER_DIR).resolve("chapter-0004.txt")));
         // sticky cap 之外的 memory 大文件不因回滚丢失第二检查点元数据
         assertTrue(repository.readCheckpoint(storyDir, second) != null);
+    }
+
+    @Test
+    void restore_checksEverySnapshotFileBeforeDeletingChapters() throws Exception {
+        Path storyDir = workspace.resolve("20260902-story-0036");
+        writeChapters(storyDir, 1, "开头", "旧版本");
+        String id = repository.snapshotCheckpoint(storyDir, CheckpointType.AUTO, null);
+        Path snapshot = storyDir.resolve("memory/checkpoints").resolve(id).resolve("snapshot/chapters/chapter-0001.txt");
+        Files.delete(snapshot);
+        writeChapters(storyDir, 1, "开头", "新版本");
+        writeChapters(storyDir, 2, "续章", "第二章");
+
+        assertThrows(IOException.class, () -> repository.restoreCheckpoint(storyDir, id));
+
+        assertEquals(List.of(1, 2), repository.readChapterNumbers(storyDir));
+        assertEquals("新版本", repository.readChapter(storyDir, 1).getContent());
+        assertFalse(repository.readCheckpoint(storyDir, id).isCurrent());
+        assertNull(repository.pendingCheckpointRestore(storyDir));
+    }
+
+    @Test
+    void restore_resumesInterruptedEmptyCheckpointAndClearsLaterState() throws Exception {
+        Path storyDir = workspace.resolve("20260902-story-0037");
+        Files.createDirectories(storyDir);
+        String id = repository.snapshotCheckpoint(storyDir, CheckpointType.MANUAL, "空书");
+        writeChapters(storyDir, 1, "开头", "第一章");
+        writeSummaries(storyDir, 1);
+        repository.writePendingChapterEdit(storyDir,
+                new cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.PendingChapterEdit(1, false));
+        Files.writeString(storyDir.resolve(StorageKeys.CHECKPOINT_RESTORE_FILE), id);
+
+        assertEquals(id, repository.pendingCheckpointRestore(storyDir));
+        assertThrows(AppException.class, () -> repository.recoverChapterCommit(storyDir));
+        repository.restoreCheckpoint(storyDir, id);
+
+        assertEquals(List.of(), repository.readChapterNumbers(storyDir));
+        assertEquals(List.of(), repository.readChapterSummaries(storyDir));
+        assertNull(repository.readPendingChapterEdit(storyDir));
+        assertNull(repository.pendingCheckpointRestore(storyDir));
+        assertTrue(repository.readCheckpoint(storyDir, id).isCurrent());
     }
 
     @Test

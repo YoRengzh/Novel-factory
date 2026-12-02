@@ -16,4 +16,6 @@ public class ChapterSaveResponseDTO {
 
     /** 回流过程的警告（章节号越界/正文过短/回流失败原因）；null=无异常 */
     private String warning;
+    /** 当前落盘正文的版本；编辑时随请求回传。 */
+    private String revision;
 }

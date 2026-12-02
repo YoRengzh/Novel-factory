@@ -65,7 +65,8 @@ public class StoryManageController {
                 || ResponseCode.NO_STORY_DATA.getCode().equals(e.getCode())) {
             return HttpStatus.NOT_FOUND;
         }
-        if (ResponseCode.ACTIVE_JOB_CONFLICT.getCode().equals(e.getCode())) {
+        if (ResponseCode.ACTIVE_JOB_CONFLICT.getCode().equals(e.getCode())
+                || ResponseCode.CHECKPOINT_RESTORE_PENDING.getCode().equals(e.getCode())) {
             return HttpStatus.CONFLICT;
         }
         if (ResponseCode.ILLEGAL_PARAMETER.getCode().equals(e.getCode())
@@ -112,6 +113,7 @@ public class StoryManageController {
         try {
             return storyManageService.listChapters(storyDirName);
         } catch (AppException e) {
+            if (ResponseCode.CHECKPOINT_RESTORE_PENDING.getCode().equals(e.getCode())) throw e;
             throw new ResponseStatusException(statusOf(e), e.getInfo());
         } catch (Exception e) {
             log.error("章节列表查询失败：{}", storyDirName, e);
@@ -198,6 +200,10 @@ public class StoryManageController {
         try {
             return storyManageService.saveChapter(storyDirName, chapterNo, request);
         } catch (AppException e) {
+            if (ResponseCode.CHAPTER_REVISION_CONFLICT.getCode().equals(e.getCode())
+                    || ResponseCode.CHECKPOINT_RESTORE_PENDING.getCode().equals(e.getCode())) {
+                throw e;
+            }
             throw new ResponseStatusException(statusOf(e), e.getInfo());
         } catch (Exception e) {
             log.error("正文保存失败：{} 第{}章", storyDirName, chapterNo, e);

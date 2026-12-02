@@ -50,6 +50,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -548,6 +549,7 @@ public class StoryRepository implements IStoryRepository {
      * 会用错误的字段组合覆盖正文与账本，比停下来更贵。
      */
     private void recoverChapterCommitLocked(Path storyDir) throws IOException {
+        assertNoPendingCheckpointRestore(storyDir);
         Path journal = storyDir.resolve(StorageKeys.CHAPTER_COMMIT_FILE);
         if (Files.notExists(journal)) {
             return;
@@ -1627,7 +1629,20 @@ public class StoryRepository implements IStoryRepository {
 
     @Override
     public Path resolveStoryDirectory(String storyDirName) throws IOException {
-        return resolveValidatedStoryDirectory(Paths.get(StorageKeys.WORKSPACE_DIR), storyDirName);
+        return resolveStoryDirectory(storyDirName, false);
+    }
+
+    @Override
+    public Path resolveStoryDirectoryForCheckpoint(String storyDirName) throws IOException {
+        return resolveStoryDirectory(storyDirName, true);
+    }
+
+    private Path resolveStoryDirectory(String storyDirName, boolean allowPendingRestore) throws IOException {
+        Path storyDir = resolveValidatedStoryDirectory(Paths.get(StorageKeys.WORKSPACE_DIR), storyDirName);
+        if (!allowPendingRestore) {
+            assertNoPendingCheckpointRestore(storyDir);
+        }
+        return storyDir;
     }
 
     /**
@@ -1685,6 +1700,7 @@ public class StoryRepository implements IStoryRepository {
             throw new AppException(ResponseCode.UN_ERROR.getCode(),
                     "故事目录真实路径越出 workspace 边界（疑似符号链接）：" + storyDirName);
         }
+        assertNoPendingCheckpointRestore(storyDir);
         return storyDir;
     }
 
@@ -1943,12 +1959,15 @@ public class StoryRepository implements IStoryRepository {
      * 目标文件永远不会处于半截状态；文件系统不支持原子移动时降级为普通替换移动
      */
     private void writeStringAtomic(Path file, String content) throws IOException {
+        writeBytesAtomic(file, content.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void writeBytesAtomic(Path file, byte[] bytes) throws IOException {
         Files.createDirectories(file.getParent());
         Path tmp = file.getParent().resolve("." + file.getFileName().toString() + ".tmp");
         try {
             // 写完先 force 再 rename：否则掉电时可能“rename 已持久、数据页未落盘”，
             // 目标文件变成 0 字节——比半截 JSON 更难人工修复（读侧会硬失败阻断续写）
-            byte[] bytes = content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             try (java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(
                     tmp,
                     java.nio.file.StandardOpenOption.CREATE,
@@ -2058,6 +2077,7 @@ public class StoryRepository implements IStoryRepository {
         final String[] idHolder = new String[1];
         final int[] countHolder = new int[1];
         withStoryLock(storyDir, () -> {
+            assertNoPendingCheckpointRestore(storyDir);
             assertNoPendingAuthoringCommit(storyDir);
             List<Integer> chapterNumbers = readChapterNumbers(storyDir);
             int chapterCount = chapterNumbers.isEmpty() ? 0 : chapterNumbers.get(chapterNumbers.size() - 1);
@@ -2101,60 +2121,126 @@ public class StoryRepository implements IStoryRepository {
 
     @Override
     public void restoreCheckpoint(Path storyDir, String checkpointId) throws IOException {
-        final int[] restoredCount = new int[1];
         withStoryLock(storyDir, () -> {
-            // 先补完未完成的提交，否则回滚会与残留日志竞争：日志在回滚后被重放，会把回滚点之后的正文写回来。
-            recoverChapterCommitLocked(storyDir);
-            recoverStoryAuthoringCommitLocked(storyDir);
-            Path metaPath = checkpointDirOf(storyDir, checkpointId).resolve(StorageKeys.CHECKPOINT_META_FILE);
-            if (!Files.exists(metaPath)) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(), "检查点不存在：" + checkpointId);
+            Path journal = storyDir.resolve(StorageKeys.CHECKPOINT_RESTORE_FILE);
+            String pending = readPendingCheckpointRestore(storyDir);
+            boolean retry = pending != null;
+            if (retry && !pending.equals(checkpointId)) {
+                throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(),
+                        "上一次回滚尚未完成，请重试同一个检查点");
             }
-            CheckpointEntity meta = readCheckpointObject(metaPath);
+            Path story = storyDir.toRealPath();
+            Path checkpoint = checkpointDirOf(story, checkpointId);
+            Path metaPath = checkpoint.resolve(StorageKeys.CHECKPOINT_META_FILE);
+            CheckpointEntity meta = Files.isRegularFile(metaPath) ? readCheckpointObject(metaPath) : null;
             if (meta == null) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(), "检查点元数据损坏：" + checkpointId);
+                throw new AppException(ResponseCode.UN_ERROR.getCode(), "检查点不存在或元数据损坏：" + checkpointId);
             }
-            Path snapshotRoot = checkpointDirOf(storyDir, checkpointId).resolve(StorageKeys.CHECKPOINT_SNAPSHOT_DIR);
-            Path snapshotBase = snapshotRoot.toAbsolutePath().normalize();
-            Path storyBase = storyDir.toAbsolutePath().normalize();
-
-            // 1) 还原 manifest 内全部文件（章节正文 + 摘要/蓝图/质量债/伏笔结算/风格/bible）
-            List<String> manifest = meta.getFilesManifest();
-            if (manifest == null) {
-                // 旧版/损坏的检查点元数据：空清单会让“回滚成功”变成什么都没还原，必须显式失败
-                throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                        "检查点元数据缺少文件清单，无法回滚：" + checkpointId);
+            Path snapshot = checkpoint.resolve(StorageKeys.CHECKPOINT_SNAPSHOT_DIR);
+            Set<Path> manifest = validateRestoreManifest(story, snapshot, meta);
+            if (!retry) {
+                recoverChapterCommitLocked(storyDir);
+                recoverStoryAuthoringCommitLocked(storyDir);
             }
-            for (String rel : manifest) {
-                if (rel == null || rel.isBlank()) {
-                    continue;
-                }
-                Path src = snapshotRoot.resolve(rel).normalize();
-                Path dst = storyBase.resolve(rel).normalize();
-                // 清单是磁盘文件，可能被手工改过：源/目标都必须落在各自根目录内
-                if (!src.startsWith(snapshotBase) || !dst.startsWith(storyBase)) {
-                    throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                            "检查点文件清单包含越界路径，拒绝回滚：" + rel);
-                }
-                if (!Files.isRegularFile(src)) {
-                    continue; // 快照后被裁剪的源文件，跳过
-                }
-                Files.createDirectories(dst.getParent());
-                Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
-            }
-            // 旧检查点缺少执行引用意味着当时未启用，不能残留未来激活版本。
-            for (String executionFile : List.of(StorageKeys.AUTHORING_CONTEXT_FILE, StorageKeys.CHARACTER_EXECUTION_FILE)) {
-                if (!manifest.contains(StorageKeys.MEMORY_DIR + "/" + executionFile)) {
-                    Files.deleteIfExists(workFile(storyDir, executionFile));
+            // 旧提交的恢复可能增加正文，以恢复后的目录为准执行清理。
+            List<Path> toRemove = new ArrayList<>(checkpointMemoryFiles(story));
+            toRemove.addAll(checkpointChapters(story));
+            for (Path file : toRemove) {
+                assertCheckpointPath(story, file);
+                if (Files.exists(file, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(file)) {
+                    throw new IOException("回滚目标不是普通文件：" + file);
                 }
             }
-            // 2) 裁剪超出检查点章号的正文（summaries.json 已随上步整份还原为 1..chapterCount）
-            truncateChaptersBeyond(storyDir, meta.getChapterCount());
-            // 3) 观测标记落点
+            if (!retry) {
+                // 失败时可用同一检查点重放，期间暂停故事正文的读写。
+                writeStringAtomic(journal, checkpointId);
+            }
+            for (Path relative : manifest) {
+                writeBytesAtomic(story.resolve(relative), Files.readAllBytes(snapshot.resolve(relative)));
+            }
+            for (Path existing : toRemove) {
+                if (!manifest.contains(story.relativize(existing))) {
+                    Files.deleteIfExists(existing);
+                }
+            }
             markCurrentCheckpoint(storyDir, checkpointId);
-            restoredCount[0] = meta.getChapterCount();
+            Files.delete(journal);
+            log.info("已回滚到检查点：{}（至第 {} 章）", checkpointId, meta.getChapterCount());
         });
-        log.info("已回滚到检查点：{}（至第 {} 章）", checkpointId, restoredCount[0]);
+    }
+
+    @Override
+    public String pendingCheckpointRestore(Path storyDir) throws IOException {
+        return readPendingCheckpointRestore(storyDir);
+    }
+
+    private static String readPendingCheckpointRestore(Path storyDir) throws IOException {
+        Path journal = storyDir.resolve(StorageKeys.CHECKPOINT_RESTORE_FILE);
+        try {
+            return Files.readString(journal);
+        } catch (java.nio.file.NoSuchFileException e) {
+            return null;
+        }
+    }
+
+    private static void assertNoPendingCheckpointRestore(Path storyDir) throws IOException {
+        String pending = readPendingCheckpointRestore(storyDir);
+        if (pending != null) {
+            throw new AppException(ResponseCode.CHECKPOINT_RESTORE_PENDING.getCode(),
+                    "上一次回滚尚未完成，请在运行记录中重试检查点 " + pending);
+        }
+    }
+
+    private Set<Path> validateRestoreManifest(Path story, Path snapshot, CheckpointEntity meta) throws IOException {
+        if (meta.getFilesManifest() == null || !Files.isDirectory(snapshot)) {
+            throw new IOException("检查点缺少清单或快照目录：" + meta.getCheckpointId());
+        }
+        Set<Path> managed = new java.util.HashSet<>(checkpointMemoryFiles(story));
+        Set<Path> manifest = new java.util.LinkedHashSet<>();
+        Path chapterDir = Path.of(StorageKeys.CHAPTER_DIR);
+        assertCheckpointPath(story, story.resolve(chapterDir));
+        assertCheckpointPath(story, story.resolve(StorageKeys.MEMORY_DIR));
+        assertCheckpointPath(story, snapshot);
+        int lastChapter = 0;
+        for (String entry : meta.getFilesManifest()) {
+            if (entry == null || entry.isBlank()) {
+                throw new IOException("检查点清单包含空文件名");
+            }
+            Path relative = Path.of(entry);
+            Path dst = story.resolve(relative);
+            boolean chapter = chapterDir.equals(relative.getParent()) && checkpointChapterNumber(relative) > 0;
+            if (relative.isAbsolute() || !relative.equals(relative.normalize())
+                    || (!chapter && !managed.contains(dst)) || !manifest.add(relative)) {
+                throw new IOException("检查点清单包含不支持或重复的文件：" + entry);
+            }
+            if (chapter) {
+                lastChapter = Math.max(lastChapter, checkpointChapterNumber(relative));
+            }
+            Path src = snapshot.resolve(relative);
+            assertCheckpointPath(story, src);
+            assertCheckpointPath(story, dst);
+            if (!Files.isRegularFile(src, LinkOption.NOFOLLOW_LINKS) || !Files.isReadable(src)
+                    || Files.exists(dst, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(dst)) {
+                throw new IOException("检查点文件缺失、无法读取或目标无效：" + entry);
+            }
+        }
+        if (lastChapter != meta.getChapterCount()) {
+            throw new IOException("检查点的最后章号与文件清单不一致：" + meta.getCheckpointId());
+        }
+        return manifest;
+    }
+
+    private static void assertCheckpointPath(Path story, Path path) throws IOException {
+        Path absolute = path.toAbsolutePath().normalize();
+        Path root = story.toAbsolutePath().normalize();
+        if (!absolute.startsWith(root)) {
+            throw new IOException("检查点文件越出故事目录：" + path);
+        }
+        for (Path candidate = absolute; !candidate.equals(root); candidate = candidate.getParent()) {
+            if (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS) && !candidate.toRealPath().equals(candidate)) {
+                throw new IOException("检查点文件路径包含重定向：" + path);
+            }
+        }
     }
 
     @Override
@@ -2223,77 +2309,59 @@ public class StoryRepository implements IStoryRepository {
         }
     }
 
-    /** 采集检查点镜像源：现有正文 ≤chapterCount + memory 记忆文件 + bible（文件存在才收录） */
-    private List<Path> collectSnapshotSources(Path storyDir, int chapterCount) throws IOException {
-        List<Path> sources = new ArrayList<>();
-        Path chapterDir = storyDir.resolve(StorageKeys.CHAPTER_DIR);
-        if (Files.isDirectory(chapterDir)) {
-            try (Stream<Path> stream = Files.list(chapterDir)) {
-                for (Path f : stream.filter(Files::isRegularFile).toList()) {
-                    String name = f.getFileName().toString();
-                    if (!name.startsWith(StorageKeys.CHAPTER_FILE_PREFIX) || !name.endsWith(StorageKeys.CHAPTER_FILE_SUFFIX)) {
-                        continue;
-                    }
-                    try {
-                        int no = Integer.parseInt(name.substring(StorageKeys.CHAPTER_FILE_PREFIX.length(),
-                                name.length() - StorageKeys.CHAPTER_FILE_SUFFIX.length()));
-                        if (no <= chapterCount) {
-                            sources.add(f);
-                        }
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-            }
-        }
+    /** 快照与回滚共用文件清单。快照中缺席的受管理文件在回滚时移除。 */
+    private List<Path> checkpointMemoryFiles(Path storyDir) {
         Path memory = storyDir.resolve(StorageKeys.MEMORY_DIR);
-        addIfExists(sources, memory.resolve(StorageKeys.SUMMARIES_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.AUTHORING_CONTEXT_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.CHARACTER_EXECUTION_FILE));
-        // 提交底座资产必须随快照还原：待回流标记丢失会让回滚后的正文没有"摘要待重建"凭据，
-        // 验收记录丢失会让已提交章节重新失去准入依据。
-        addIfExists(sources, pendingChapterEditFile(storyDir));
-        addIfExists(sources, workFile(storyDir, StorageKeys.CHAPTER_WORK_EPOCH_FILE));
-        addIfExists(sources, workFile(storyDir, StorageKeys.CHAPTER_ACCEPTANCES_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.CONSISTENCY_INDEX_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.ROLLING_OUTLINE_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.VOLUME_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.QUALITY_DEBT_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.FORESHADOW_SETTLEMENT_FILE));
-        // 排期表必须进快照：它是种子上 scheduledPayoffChapter 打标的依据，
-        // 丢失会让"打标"变成悬空引用（审批挂起/崩溃恢复是最常见触发场景）
-        addIfExists(sources, memory.resolve(StorageKeys.FORESHADOW_SCHEDULE_FILE));
-        addIfExists(sources, memory.resolve(StorageKeys.STYLE_STAT_FILE));
-        addIfExists(sources, storyDir.resolve(StorageKeys.STORY_BIBLE_FILE));
-        return sources;
+        return List.of(memory.resolve(StorageKeys.SUMMARIES_FILE),
+                memory.resolve(StorageKeys.AUTHORING_CONTEXT_FILE),
+                memory.resolve(StorageKeys.CHARACTER_EXECUTION_FILE),
+                pendingChapterEditFile(storyDir),
+                workFile(storyDir, StorageKeys.CHAPTER_WORK_EPOCH_FILE),
+                workFile(storyDir, StorageKeys.CHAPTER_ACCEPTANCES_FILE),
+                memory.resolve(StorageKeys.CONSISTENCY_INDEX_FILE),
+                memory.resolve(StorageKeys.ROLLING_OUTLINE_FILE),
+                memory.resolve(StorageKeys.VOLUME_FILE),
+                memory.resolve(StorageKeys.QUALITY_DEBT_FILE),
+                memory.resolve(StorageKeys.FORESHADOW_SETTLEMENT_FILE),
+                memory.resolve(StorageKeys.FORESHADOW_SCHEDULE_FILE),
+                memory.resolve(StorageKeys.STYLE_STAT_FILE),
+                memory.resolve(StorageKeys.STYLE_FINGERPRINT_FILE),
+                storyDir.resolve(StorageKeys.STORY_BIBLE_FILE));
     }
 
-    private static void addIfExists(List<Path> sources, Path candidate) {
-        if (Files.isRegularFile(candidate)) {
-            sources.add(candidate);
-        }
-    }
-
-    private void truncateChaptersBeyond(Path storyDir, int chapterCount) throws IOException {
+    private List<Path> checkpointChapters(Path storyDir) throws IOException {
         Path chapterDir = storyDir.resolve(StorageKeys.CHAPTER_DIR);
         if (!Files.isDirectory(chapterDir)) {
-            return;
+            return List.of();
         }
         try (Stream<Path> stream = Files.list(chapterDir)) {
-            for (Path f : stream.filter(Files::isRegularFile).toList()) {
-                String name = f.getFileName().toString();
-                if (!name.startsWith(StorageKeys.CHAPTER_FILE_PREFIX) || !name.endsWith(StorageKeys.CHAPTER_FILE_SUFFIX)) {
-                    continue;
-                }
-                try {
-                    int no = Integer.parseInt(name.substring(StorageKeys.CHAPTER_FILE_PREFIX.length(),
-                            name.length() - StorageKeys.CHAPTER_FILE_SUFFIX.length()));
-                    if (no > chapterCount) {
-                        Files.deleteIfExists(f);
-                    }
-                } catch (NumberFormatException ignored) {
-                }
+            return stream.filter(path -> checkpointChapterNumber(path) > 0).toList();
+        }
+    }
+
+    private static int checkpointChapterNumber(Path path) {
+        String name = path.getFileName().toString();
+        if (!name.startsWith(StorageKeys.CHAPTER_FILE_PREFIX) || !name.endsWith(StorageKeys.CHAPTER_FILE_SUFFIX)) {
+            return -1;
+        }
+        String number = name.substring(StorageKeys.CHAPTER_FILE_PREFIX.length(),
+                name.length() - StorageKeys.CHAPTER_FILE_SUFFIX.length());
+        try {
+            return Integer.parseInt(number);
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private List<Path> collectSnapshotSources(Path storyDir, int chapterCount) throws IOException {
+        List<Path> sources = new ArrayList<>();
+        for (Path chapter : checkpointChapters(storyDir)) {
+            if (checkpointChapterNumber(chapter) <= chapterCount && Files.isRegularFile(chapter)) {
+                sources.add(chapter);
             }
         }
+        checkpointMemoryFiles(storyDir).stream().filter(Files::isRegularFile).forEach(sources::add);
+        return sources;
     }
 
     private void markCurrentCheckpoint(Path storyDir, String currentId) throws IOException {

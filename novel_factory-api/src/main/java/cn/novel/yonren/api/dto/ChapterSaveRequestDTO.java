@@ -19,4 +19,6 @@ public class ChapterSaveRequestDTO {
      */
     private Boolean reflow;
 
+    /** 当前落盘正文的版本；编辑时随请求回传。 */
+    private String expectedRevision;
 }
