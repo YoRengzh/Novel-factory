@@ -114,6 +114,7 @@ html.book-library-active { scrollbar-gutter: stable; }
 .book-workspace .form-actions { flex-wrap: wrap; }
 .book-workspace .form-actions > button { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .book-workspace .chapter-text { width: 100%; max-width: none; overflow-wrap: anywhere; }
+.book-workspace .chapter-text.conflict-latest { border: 1px solid var(--warn); border-radius: 7px; padding: 12px 14px; margin-bottom: 14px; }
 .book-workspace .chapter-actions { flex-wrap: wrap; }
 .book-workspace .character-card-fields { grid-template-columns: 1fr; }
 .book-workspace .character-decision-card { padding: 14px; }
@@ -134,6 +135,19 @@ html.book-library-active { scrollbar-gutter: stable; }
 .book-diff > div { min-width: 0; padding: 12px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; }
 .book-diff pre { font: inherit; font-size: 12px; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; max-height: 320px; overflow-y: auto; }
 .book-issue-context { margin: 16px 0; padding: 14px; border: 1px solid var(--accent); border-radius: 7px; overflow-wrap: anywhere; }
+.chapter-issue-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.chapter-issue-head strong { font-size: 14px; }
+/* 定位档位：颜色跟着"精确 / 归一化 / 分段 / 未找到"走，用户一眼判断该不该信 */
+.chapter-issue-state { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid currentColor; white-space: nowrap; }
+.chapter-issue-state.is-ok { color: var(--ok); }
+.chapter-issue-state.is-warn { color: var(--warn); }
+.chapter-issue-state.is-error { color: var(--error); }
+.chapter-issue-evidence { margin: 10px 0; }
+.chapter-issue-evidence:empty { display: none; }
+.chapter-issue-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.chapter-issue-actions button { font-size: 12px; letter-spacing: 0; padding: 6px 10px; }
+/* 命中高亮：与 .book-workspace mark 同色系，但正文区在书内，需单独再声明一次 */
+#chapter-content-readonly mark { color: var(--text); background: var(--accent-dim); border-bottom: 2px solid var(--accent); border-radius: 2px; }
 .book-issue-status { white-space: pre-wrap; border-left: 3px solid var(--warn); padding-left: 10px; }
 .book-quality-issue .form-actions { gap: 8px; margin-top: 12px; }
 .book-quality-issue button { padding: 7px 10px; letter-spacing: 0; font-size: 12px; }
@@ -151,13 +165,6 @@ html.book-library-active { scrollbar-gutter: stable; }
     .book-character-list { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 12px; }
     .book-tabs { gap: 0; }
     .book-tabs button { padding: 12px 10px; }
-}
-@media (max-width: 760px) {
-    #book-panel-chapters { padding-bottom: 64px; }
-    /* 放在基础规则之后，窄窗导航才不会被后面的桌面 fixed 规则覆盖。 */
-    #chapter-navigation { top: auto; bottom: 12px; right: 12px; transform: none; flex-direction: row; gap: 8px; padding: 8px; max-width: calc(100vw - 24px); }
-    #chapter-navigation button { min-width: 0; min-height: 36px; padding: 8px 12px; }
-    #chapter-navigation .nav-prev, #chapter-navigation .nav-next { writing-mode: horizontal-tb; text-orientation: mixed; letter-spacing: 0; }
 }
 @media (max-width: 560px) {
     .book-workspace { --book-content-padding: 12px; }

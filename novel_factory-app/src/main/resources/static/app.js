@@ -46,6 +46,7 @@
     let currentJobId = null;
     let pollTimer = null;
     let pollFailures = 0;
+    let pendingJobPoll = null;
     let currentStoryDir = null;
     // 故事视图的请求序号：连点两个故事时，先发后到的旧响应必须丢弃，
     // 否则列表属于 A 而 currentStoryDir 已是 B，保存会把 A 的正文写进 B
@@ -278,6 +279,7 @@
         })
         .then(function (job) {
             currentJobId = job.jobId;
+            pollFailures = 0;
             saveJobId(job.jobId);
             pollStatus();
             startPolling();
@@ -299,11 +301,13 @@
         showToast('取消已受理，正在停止当前步骤…');
         fetchJson('/api/jobs/' + jobId + '/cancel', { method: 'POST' })
         .then(function (job) {
+            if (jobId !== currentJobId) return;
             if (job) renderJobStatus(job);
             // 立即拉一次状态：状态已是 CANCELLED（排队期/审批挂起中取消）时马上收尾
             pollStatus();
         })
         .catch(function (err) {
+            if (jobId !== currentJobId) return;
             // 受理失败必须把按钮放开，否则用户既停不了作业也没法再点
             btnCancel.disabled = false;
             showToast('取消失败：' + err.message);
@@ -316,6 +320,7 @@
     }
 
     function stopPolling() {
+        pendingJobPoll = null;
         if (pollTimer) {
             clearInterval(pollTimer);
             pollTimer = null;
@@ -335,12 +340,16 @@
     }
 
     function pollStatus() {
-        if (!currentJobId) return;
-        fetchJson('/api/jobs/' + currentJobId)
+        if (!currentJobId || pendingJobPoll === currentJobId) return;
+        const jobId = currentJobId;
+        pendingJobPoll = jobId;
+        fetchJson('/api/jobs/' + jobId)
         .then(function (job) {
+            if (jobId !== currentJobId || pendingJobPoll !== jobId) return;
             pollFailures = 0;
             renderJobStatus(job);
             if (isTerminal(job.status)) {
+                currentJobId = null;
                 stopPolling();
                 clearSavedJobId();
                 btnSubmit.disabled = false;
@@ -350,6 +359,7 @@
             }
         })
         .catch(function (err) {
+            if (jobId !== currentJobId || pendingJobPoll !== jobId) return;
             // 作业已不在内存注册表（后端重启）：清掉本地记录并复位，避免永远空转
             if (err && err.status === 404) {
                 stopPolling();
@@ -373,6 +383,9 @@
                     + '</span></div>';
                 showToast('作业状态查询失败，已停止轮询；可刷新页面或点「继续生成」接着写');
             }
+        })
+        .finally(function () {
+            if (pendingJobPoll === jobId) pendingJobPoll = null;
         });
     }
 
@@ -960,16 +973,23 @@
         ++storyViewToken;
         ++chapterOperationToken;
         clearBookTransientUi();
+        currentChapterNo = null;
+        currentChapterRevision = null;
+        chapterRevisionConflict = false;
+        btnReloadChapter.classList.add('hidden');
         chapterHasUnsavedEdits = false;
         chapterSnapshotOnEnter = null;
         chapterViewDiv.classList.remove('editing');
         contentEdit.classList.add('hidden');
         contentReadonly.classList.remove('hidden');
+        contentReadonly.classList.remove('conflict-latest');
         btnEdit.classList.remove('hidden');
         btnSave.classList.add('hidden');
         btnSaveRebuild.classList.add('hidden');
         btnCancelEdit.classList.add('hidden');
         saveResult.classList.add('hidden');
+        // 回目录即离开这一章：定位卡片与高亮一起收掉
+        clearChapterLocate();
         chapterViewDiv.classList.add('hidden');
         chapterListDiv.classList.remove('hidden');
         syncBookNavigation();
@@ -982,12 +1002,15 @@
     const btnEdit = document.getElementById('btn-edit');
     const btnSave = document.getElementById('btn-save');
     const btnSaveRebuild = document.getElementById('btn-save-rebuild');
+    const btnReloadChapter = document.getElementById('btn-reload-chapter');
     const btnCancelEdit = document.getElementById('btn-cancel-edit');
     const btnRebuildMemory = document.getElementById('btn-rebuild-memory');
     const contentReadonly = document.getElementById('chapter-content-readonly');
     const contentEdit = document.getElementById('chapter-content-edit');
     const saveResult = document.getElementById('save-result');
     let currentChapterNo = null;
+    let currentChapterRevision = null;
+    let chapterRevisionConflict = false;
     let chapterSaving = false;
     /** 保存/重建操作标识：旧章节的慢响应不得改写新章节的状态或提示。 */
     let chapterOperationToken = 0;
@@ -995,6 +1018,22 @@
     const btnPrevChapter = document.getElementById('btn-prev-chapter');
     const btnNextChapter = document.getElementById('btn-next-chapter');
     const chapterNav = document.getElementById('chapter-navigation');
+    const chapterJumpInput = document.getElementById('chapter-jump-input');
+    const btnJumpChapter = document.getElementById('btn-jump-chapter');
+    const chapterJumpHint = document.getElementById('chapter-jump-hint');
+    /** 跳转提示的自动消失计时器：连续输错时只保留最后一次提示 */
+    let chapterJumpHintTimer = 0;
+    // 来源定位卡片（从创作管理跳转过来时填写）
+    const chapterIssueContext = document.getElementById('chapter-issue-context');
+    const chapterIssueTitle = document.getElementById('chapter-issue-title');
+    const chapterIssueState = document.getElementById('chapter-issue-state');
+    const chapterIssueDescription = document.getElementById('chapter-issue-description');
+    const chapterIssueEvidence = document.getElementById('chapter-issue-evidence');
+    const btnLocatePrev = document.getElementById('btn-locate-prev');
+    const btnLocateNext = document.getElementById('btn-locate-next');
+    const btnLocateRetry = document.getElementById('btn-locate-retry');
+    const btnLocateEdit = document.getElementById('btn-locate-edit');
+    const btnLocateClose = document.getElementById('btn-locate-close');
 
     function isBookLibraryVisible() {
         return !!currentStoryDir && document.getElementById('tab-library').classList.contains('active')
@@ -1006,33 +1045,69 @@
             && !chapterViewDiv.classList.contains('hidden');
     }
 
+    /** 跳转提示：浮在底栏上方，不改变底栏高度（否则翻页时整条栏会上下跳） */
+    function showChapterJumpHint(message) {
+        if (!chapterJumpHint) return;
+        chapterJumpHint.textContent = message;
+        chapterJumpHint.classList.remove('hidden');
+        if (chapterJumpHintTimer) clearTimeout(chapterJumpHintTimer);
+        chapterJumpHintTimer = setTimeout(function () {
+            chapterJumpHintTimer = 0;
+            chapterJumpHint.classList.add('hidden');
+        }, 4000);
+    }
+
+    function clearChapterJumpHint() {
+        if (chapterJumpHintTimer) { clearTimeout(chapterJumpHintTimer); chapterJumpHintTimer = 0; }
+        if (!chapterJumpHint) return;
+        chapterJumpHint.classList.add('hidden');
+        chapterJumpHint.textContent = '';
+        chapterJumpInput.classList.remove('invalid');
+    }
+
     function hideChapterNav() {
         chapterNav.classList.add('hidden');
         btnPrevChapter.classList.add('hidden');
         btnNextChapter.classList.add('hidden');
+        clearChapterJumpHint();
     }
 
+    /**
+     * 章节导航唯一驱动点：显隐与置灰都在这里算，别处不要再单独写 disabled。
+     *
+     * 首尾章是「置灰」而不是「隐藏」：按钮一旦消失，底栏宽度就变，翻页时整条栏会左右抖。
+     */
     function updateChapterNavigation() {
         var index = chapterSequence.indexOf(currentChapterNo);
-        var visible = isBookChapterVisible();
-        var prevVisible = visible && index > 0;
-        var nextVisible = visible && index >= 0 && index < chapterSequence.length - 1;
-        btnPrevChapter.classList.toggle('hidden', !prevVisible);
-        btnNextChapter.classList.toggle('hidden', !nextVisible);
-        // 正文页之外不能留下 fixed 章节导航（全局 tab 的祖先隐藏不影响 body 浮层）。
-        chapterNav.classList.toggle('hidden', !(prevVisible || nextVisible));
+        var visible = isBookChapterVisible() && chapterSequence.length > 1;
+        var hasPrev = index > 0;
+        var hasNext = index >= 0 && index < chapterSequence.length - 1;
+        btnPrevChapter.classList.toggle('hidden', !visible);
+        btnNextChapter.classList.toggle('hidden', !visible);
+        btnPrevChapter.disabled = chapterSaving || !hasPrev;
+        btnNextChapter.disabled = chapterSaving || !hasNext;
+        // 输入框始终显示当前章号，读者一眼知道自己在哪；保存/重建期间一并禁用
+        if (chapterJumpInput) {
+            var focused = document.activeElement === chapterJumpInput;
+            // 正在输入时不要覆盖用户键入的值，只在失焦态回填当前章号
+            if (!focused) chapterJumpInput.value = currentChapterNo == null ? '' : String(currentChapterNo);
+            chapterJumpInput.disabled = chapterSaving || !visible;
+        }
+        if (btnJumpChapter) btnJumpChapter.disabled = chapterSaving || !visible;
+        if (!visible) clearChapterJumpHint();
+        chapterNav.classList.toggle('hidden', !visible);
     }
 
     function syncChapterOperationControls() {
         if (bookWorkspace) bookWorkspace.sync();
+        // 章节导航的 disabled 由 updateChapterNavigation 统一算（保存中 + 首尾章），这里不重复写，
+        // 否则两处互相覆盖会出现「保存完了按钮还是灰的」。
         syncBookNavigation();
         btnEdit.disabled = chapterSaving;
         btnSave.disabled = chapterSaving;
         btnSaveRebuild.disabled = chapterSaving;
         btnCancelEdit.disabled = chapterSaving;
         btnRebuildMemory.disabled = chapterSaving;
-        btnPrevChapter.disabled = chapterSaving;
-        btnNextChapter.disabled = chapterSaving;
     }
 
     function setChapterSaving(saving) {
@@ -1076,23 +1151,120 @@
         hideChapterNav();
     }
 
-    function navigateChapter(direction) {
+    function isOpenChapter(storyDir, chapterNo) {
+        return currentStoryDir === storyDir && currentChapterNo === chapterNo
+            && !chapterViewDiv.classList.contains('hidden');
+    }
+
+    /** 切章前置闸门：正文编辑和未保存的段落改写都必须先处理。 */
+    function chapterSwitchBlocked(staysOnChapter = false) {
         if (chapterSaving) {
             showToast('章节保存或记忆重建中，请等待完成后再切换');
-            return;
+            return true;
         }
         if (chapterViewDiv.classList.contains('editing')) {
             showToast('请先保存或取消当前编辑');
-            return;
+            return true;
         }
+        if (!staysOnChapter && chapterHasUnsavedEdits) {
+            showToast('本章有未保存的段落改动，请先保存，或返回目录时确认丢弃');
+            return true;
+        }
+        return false;
+    }
+
+    function navigateChapter(direction) {
         var index = chapterSequence.indexOf(currentChapterNo);
         var targetIndex = index + direction;
         if (index < 0 || targetIndex < 0 || targetIndex >= chapterSequence.length) return;
         loadChapter(currentStoryDir, chapterSequence[targetIndex]);
     }
 
+    function markChapterJumpInvalid(message) {
+        if (chapterJumpInput) chapterJumpInput.classList.add('invalid');
+        showChapterJumpHint(message);
+    }
+
+    /** 焦点必须离开输入框：否则读者接着按方向键会在输入框里改数字、反复触发跳转 */
+    function blurChapterJump() {
+        if (chapterJumpInput && typeof chapterJumpInput.blur === 'function') chapterJumpInput.blur();
+    }
+
+    /**
+     * 按章号跳转：判断标准是「这个章号在目录里存在吗」，不是「小于总章数」——
+     * 章节被删过时目录可能是 1、2、5、7，用总章数判断会跳到一个不存在的章。
+     */
+    function jumpToChapter(raw) {
+        const value = String(raw == null ? '' : raw).trim();
+        const chapterNo = /^\d+$/.test(value) ? Number(value) : NaN;
+        const sameChapter = isOpenChapter(currentStoryDir, chapterNo);
+        if (chapterSwitchBlocked(sameChapter)) return false;
+        if (!chapterSequence.length) {
+            markChapterJumpInvalid('章节目录尚未读取，请先刷新目录');
+            return false;
+        }
+        if (!Number.isSafeInteger(chapterNo) || chapterNo <= 0) {
+            markChapterJumpInvalid('请输入有效的章节号（纯数字）');
+            return false;
+        }
+        if (sameChapter) {
+            ++storyViewToken;
+            clearChapterJumpHint();
+            blurChapterJump();
+            updateChapterNavigation();
+            return true;
+        }
+        if (chapterSequence.indexOf(chapterNo) < 0) {
+            markChapterJumpInvalid('本书共 ' + chapterSequence.length + ' 章（第 '
+                    + Math.min.apply(null, chapterSequence) + ' 至 ' + Math.max.apply(null, chapterSequence)
+                    + ' 章），没有第 ' + chapterNo + ' 章');
+            return false;
+        }
+        clearChapterJumpHint();
+        loadChapter(currentStoryDir, chapterNo);
+        blurChapterJump();
+        return true;
+    }
+
     btnPrevChapter.addEventListener('click', function () { navigateChapter(-1); });
     btnNextChapter.addEventListener('click', function () { navigateChapter(1); });
+    if (btnJumpChapter) btnJumpChapter.addEventListener('click', function () { jumpToChapter(chapterJumpInput.value); });
+    if (chapterJumpInput) {
+        // 回车即跳转；输入时清掉上一次的描红，不让错误态一直挂着
+        chapterJumpInput.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                jumpToChapter(chapterJumpInput.value);
+            } else if (event.key === 'Escape') {
+                chapterJumpInput.value = currentChapterNo == null ? '' : String(currentChapterNo);
+                clearChapterJumpHint();
+                blurChapterJump();
+            }
+        });
+        chapterJumpInput.addEventListener('input', function () {
+            chapterJumpInput.classList.remove('invalid');
+            clearChapterJumpHint();
+        });
+        chapterJumpInput.addEventListener('focus', function () {
+            // 点进来直接全选，打字即覆盖当前章号
+            if (typeof chapterJumpInput.select === 'function') chapterJumpInput.select();
+        });
+    }
+
+    // 定位卡片按钮：上一处/下一处只在多处命中时可用，重新定位按当前正文重跑一次匹配
+    if (btnLocatePrev) btnLocatePrev.addEventListener('click', function () { stepChapterLocate(-1); });
+    if (btnLocateNext) btnLocateNext.addEventListener('click', function () { stepChapterLocate(1); });
+    if (btnLocateRetry) btnLocateRetry.addEventListener('click', function () {
+        if (paintChapterLocate() && chapterLocate.tier === 'MISSING') showToast('当前正文里仍未找到该证据，可能已被修改');
+    });
+    if (btnLocateEdit) btnLocateEdit.addEventListener('click', function () {
+        if (chapterSaving || chapterViewDiv.classList.contains('editing')) return;
+        enterChapterEditMode(false);
+    });
+    if (btnLocateClose) btnLocateClose.addEventListener('click', function () {
+        clearChapterLocate();
+        renderChapterWithRanges(contentReadonly, contentReadonly.textContent, []);
+    });
 
     // 就地编辑：与阅读态共用同一段正文的样式（class=chapter-text），仅变成 contenteditable
     // 进入编辑时把光标放到末尾，避免首字位置突兀
@@ -1131,6 +1303,7 @@
      */
     function enterChapterEditMode(preserveText) {
         contentReadonly.classList.add('hidden');
+        contentReadonly.classList.remove('conflict-latest');
         contentEdit.classList.remove('hidden');
         if (!preserveText) {
             contentEdit.textContent = contentReadonly.textContent;
@@ -1156,6 +1329,7 @@
         chapterViewDiv.classList.remove('editing');
         contentEdit.classList.add('hidden');
         contentReadonly.classList.remove('hidden');
+        contentReadonly.classList.remove('conflict-latest');
         btnEdit.classList.remove('hidden');
         btnSave.classList.add('hidden');
         btnSaveRebuild.classList.add('hidden');
@@ -1163,6 +1337,9 @@
         if (btnRebuildMemory) btnRebuildMemory.classList.remove('hidden');
         saveResult.classList.add('hidden');
         chapterSnapshotOnEnter = null;
+        // 取消编辑即放弃本次草稿：冲突提示与恢复入口一并收掉，避免带到下一次编辑。
+        chapterRevisionConflict = false;
+        btnReloadChapter.classList.add('hidden');
     });
 
     // 保存结果提示：必须保留基类 save-result，否则 .save-result.warning/success/error
@@ -1171,6 +1348,41 @@
         saveResult.className = 'save-result ' + kind;
         saveResult.textContent = text;
         saveResult.classList.remove('hidden');
+    }
+
+    function reloadChapterAfterConflict() {
+        if (!chapterRevisionConflict || chapterSaving || currentChapterNo == null) return;
+        var storyDir = currentStoryDir;
+        var chapterNo = currentChapterNo;
+        var token = ++chapterOperationToken;
+        setChapterSaving(true);
+        showSaveResult('warning', '正在读取最新正文，草稿会保留在编辑框中…');
+        return fetchJson('/api/stories/' + encodeURIComponent(storyDir) + '/chapters/' + chapterNo)
+        .then(function (ch) {
+            if (token !== chapterOperationToken || storyDir !== currentStoryDir || chapterNo !== currentChapterNo) return;
+            if (!ch || ch.chapterNo !== chapterNo || typeof ch.content !== 'string') throw new Error('返回的章节与请求不匹配');
+            var draft = contentEdit.classList.contains('hidden') ? contentReadonly.innerText : contentEdit.innerText;
+            contentEdit.textContent = draft;
+            enterChapterEditMode(true);
+            contentReadonly.textContent = ch.content;
+            contentReadonly.classList.remove('hidden');
+            contentReadonly.classList.add('conflict-latest');
+            chapterViewTitle.textContent = '第 ' + ch.chapterNo + ' 章 ' + ch.title;
+            currentChapterRevision = ch.revision || null;
+            chapterRevisionConflict = false;
+            btnReloadChapter.classList.add('hidden');
+            clearChapterLocate();
+            chapterHasUnsavedEdits = true;
+            syncChapterSaveButton();
+            showSaveResult('warning', '已读取最新正文展示在上方供对照；本地草稿保留在下方编辑框，请人工合并后再保存。');
+        })
+        .catch(function (err) {
+            if (token !== chapterOperationToken || storyDir !== currentStoryDir || chapterNo !== currentChapterNo) return;
+            showSaveResult('error', '读取最新版本失败：' + (err.message || err) + '；本地草稿仍保留，可稍后重试。');
+        })
+        .finally(function () {
+            if (token === chapterOperationToken) setChapterSaving(false);
+        });
     }
 
     // 后端异常 message 为 null 时 warning 会拼出 "回流失败：null" 之类的尾巴，展示前清理
@@ -1212,8 +1424,14 @@
             toast: later > 0 ? '本章记忆已重建，后续章节待补算' : '本章记忆已重建' };
     }
 
+    btnReloadChapter.addEventListener('click', reloadChapterAfterConflict);
+
     function saveChapter(rebuild) {
         if (!currentStoryDir || currentChapterNo == null || chapterSaving) return;
+        if (chapterRevisionConflict) {
+            showSaveResult('warning', '本章已在别处更新。请先点「读取最新版本」，保留草稿核对后再保存。');
+            return;
+        }
         if (rebuild && !memoryRebuildConfirmation()) return;
         var storyDir = currentStoryDir;
         var chapterNo = currentChapterNo;
@@ -1226,6 +1444,7 @@
         var currentText = inEditMode ? contentEdit.innerText : contentReadonly.innerText;
         var body = { content: currentText };
         if (rebuild) body.reflow = true;
+        if (currentChapterRevision) body.expectedRevision = currentChapterRevision;
         showSaveResult('warning', rebuild ? '正在保存并重建本章记忆（调用模型，可能需要几分钟）…' : '正在保存…');
         fetch(API_BASE + '/api/stories/' + encodeURIComponent(storyDir) + '/chapters/' + chapterNo, {
             method: 'PUT',
@@ -1233,18 +1452,27 @@
             body: JSON.stringify(body)
         })
         .then(function (r) {
-            if (r.status === 409) throw new Error('该故事有运行中的作业，请等待完成后再编辑');
             var ct = (r.headers.get('content-type') || '').toLowerCase();
             if (ct.indexOf('application/json') === -1) {
+                if (r.status === 409) throw new Error('章节暂时无法保存，请稍后重试');
                 throw new Error('服务暂不可用（' + r.status + '），请稍后重试');
             }
             return r.json().then(function (responseBody) {
-                if (!r.ok) throw new Error((responseBody && responseBody.message) ? responseBody.message : '请求失败（' + r.status + '）');
+                if (!r.ok) {
+                    var fallback = r.status === 409 ? '该故事正在运行作业或执行维护，请稍后重试' : '请求失败（' + r.status + '）';
+                    var httpError = new Error(responseBody && responseBody.message ? responseBody.message : fallback);
+                    httpError.status = r.status;
+                    httpError.code = responseBody && responseBody.code;
+                    throw httpError;
+                }
                 return responseBody;
             });
         })
         .then(function (resp) {
             if (token !== chapterOperationToken || storyDir !== currentStoryDir || chapterNo !== currentChapterNo) return;
+            chapterRevisionConflict = false;
+            btnReloadChapter.classList.add('hidden');
+            currentChapterRevision = resp.revision || null;
             setChapterSaving(false);
             var result = rebuild ? memoryRebuildResult(resp, chapterNo, '正文已保存。') : {
                 kind: 'success', text: '正文已保存。记忆未同步——如改动涉及情节，请点「重建本章记忆」。',
@@ -1253,8 +1481,11 @@
             chapterViewDiv.classList.remove('editing');
             contentEdit.classList.add('hidden');
             contentReadonly.classList.remove('hidden');
+            contentReadonly.classList.remove('conflict-latest');
             contentReadonly.textContent = currentText;
             contentEdit.textContent = currentText;
+            // 正文已变：旧高亮区间失效。卡片留着（用户往往还想回头确认改对了没有），状态改成“请重新定位”。
+            invalidateChapterLocate();
             btnEdit.classList.remove('hidden');
             btnCancelEdit.classList.add('hidden');
             btnRebuildMemory.classList.remove('hidden');
@@ -1267,6 +1498,14 @@
         .catch(function (err) {
             if (token !== chapterOperationToken || storyDir !== currentStoryDir || chapterNo !== currentChapterNo) return;
             setChapterSaving(false);
+            if (err && err.status === 409 && err.code === '0013') {
+                chapterRevisionConflict = true;
+                btnReloadChapter.classList.remove('hidden');
+                var conflictMessage = '此章已在别处修改。请点「读取最新版本」核对；本地草稿会保留，不会覆盖对方修改。';
+                showSaveResult('warning', conflictMessage);
+                showToast(conflictMessage);
+                return;
+            }
             var msg = err && err.message ? err.message : String(err);
             if (/failed to fetch|networkerror|load failed|net::err/i.test(msg)) {
                 msg = '无法连接后端服务，请确认应用已启动；正文本次可能未保存，请刷新确认后重试';
@@ -1436,15 +1675,20 @@
     }
 
     function loadChapters(storyDir, resetWorkspace = false) {
+        if (chapterSwitchBlocked()) return;
         const token = ++storyViewToken;
         clearBookTransientUi();
-        fetchJson('/api/stories/' + encodeURIComponent(storyDir) + '/chapters')
-        .then(function (chapters) {
+        updateChapterNavigation();
+        function showChapterList(chapters, restoreError) {
             if (token !== storyViewToken) return;   // 过期响应：用户已切到别的故事
+            if (chapterSwitchBlocked()) return;
             // 与“当前显示”绑定：保存/相邻章导航都读 currentStoryDir，不能只在 click 时赋值
             const changedBook = currentStoryDir !== storyDir;
             currentStoryDir = storyDir;
+            currentChapterNo = null;
+            currentChapterRevision = null;
             chapterSequence = chapters.map(function (chapter) { return chapter.chapterNo; });
+            clearChapterLocate();
             libraryList.classList.add('hidden');
             chapterViewDiv.classList.add('hidden');
             chapterListDiv.classList.remove('hidden');
@@ -1452,6 +1696,13 @@
             if (bookWorkspace && (changedBook || resetWorkspace)) bookWorkspace.open(storyDir);
             syncBookNavigation();
             chapterListTitle.textContent = '章节目录';
+            if (restoreError) {
+                chaptersDiv.innerHTML = '<p class="empty-hint">' + esc(restoreError.message) + '</p>';
+                if (bookWorkspace) bookWorkspace.selectTab('runs');
+                cpStatus('回滚尚未完成，请在原检查点点击「继续回滚」。', 'error');
+                loadCheckpoints(storyDir);
+                return;
+            }
             if (chapters.length === 0) {
                 chaptersDiv.innerHTML = '<p class="empty-hint">暂无章节</p>';
                 // 不能直接 return：否则上一个故事的概览/账本/检查点留在页面上，
@@ -1472,9 +1723,13 @@
             });
             loadWorkbench(storyDir);
             loadCheckpoints(storyDir);
-        })
+        }
+        fetchJson('/api/stories/' + encodeURIComponent(storyDir) + '/chapters')
+        .then(function (chapters) { showChapterList(chapters); })
         .catch(function (err) {
-            showToast('加载章节失败：' + err.message);
+            if (token !== storyViewToken) return;
+            if (err.code === '0015') showChapterList([], err);
+            else showToast('加载章节失败：' + err.message);
         });
     }
 
@@ -1546,7 +1801,8 @@
                 var typeTag = cp.type === 'MANUAL' ? '<span class="cp-version" style="color:var(--gold);border-color:var(--gold)">MANUAL</span>'
                     : '<span class="cp-version">AUTO</span>';
                 var currentTag = cp.current ? '<span class="cp-current">● 当前</span>' : '';
-                var btn = cp.current ? '' : '<button class="btn-secondary" data-restore="' + esc(cp.checkpointId) + '">回 滚</button>';
+                var btn = cp.current && !cp.restorePending ? '' : '<button class="btn-secondary" data-restore="'
+                    + esc(cp.checkpointId) + '">' + (cp.restorePending ? '继续回滚' : '回 滚') + '</button>';
                 return '<div class="cp-item">'
                     + '<div class="cp-item-head">'
                     + '<span class="cp-version">v' + cp.versionNo + '</span>'
@@ -1567,6 +1823,7 @@
     }
 
     function restoreCheckpoint(storyDir, checkpointId) {
+        if (chapterSwitchBlocked()) return;
         var item = document.querySelector('[data-restore="' + checkpointId + '"]');
         if (!confirm('确认回滚到该检查点？\n\n此操作将把章节、蓝图、账本恢复到该点，并裁剪之后的全部章节（破坏性操作，无法撤销）。建议先打一个当前快照。')) return;
         if (item) item.disabled = true;
@@ -1642,18 +1899,245 @@
         return '<div class="metric-card"><strong>' + esc(String(value)) + '</strong><span>' + esc(label)
             + (hint ? ' · ' + esc(String(hint)) : '') + '</span></div>';
     }
-    function loadChapter(storyDir, chapterNo) {
-        if (chapterSaving) {
-            showToast('章节保存或记忆重建中，请等待完成后再切换');
-            return;
+    // ===== 来源定位：从创作管理追到正文的那一句证据 =====
+    // 纯前端字符串比对，不调模型、不落盘。匹配分三档从严到松，每一档都必须如实报给用户：
+    // 找不到就明说找不到，绝不随便标一段冒充定位成功。
+    const LOCATE_TIERS = {
+        EXACT: {label: '已精确定位', level: 'ok'},
+        NORMALIZED: {label: '按格式归一化定位', level: 'warn'},
+        SEGMENTED: {label: '按省略号分段定位，范围可能略宽', level: 'warn'},
+        STALE: {label: '正文已修改，请重新定位', level: 'warn'},
+        MISSING: {label: '未能在本章定位，正文可能已被修改', level: 'error'}
+    };
+    /** 归一化后的索引和原文索引都使用 indexOf / slice 的 UTF-16 偏移。 */
+    function normalizeWithMap(source) {
+        let text = '', map = [];
+        for (let i = 0; i < source.length; i++) {
+            const ch = source[i];
+            if (/\s/.test(ch)) continue;                 // 空白不参与比对
+            let out = ch;
+            if (ch === '\u201c' || ch === '\u201d' || ch === '\u2018' || ch === '\u2019' || ch === '"' || ch === '\'') out = '"';
+            else if (ch === '\u3002') out = '.';
+            else if (ch === '\u3001') out = ',';
+            else if (ch === '\uff1a') out = ':';
+            else if (ch === '\uff1b') out = ';';
+            else if (ch === '\uff01') out = '!';
+            else if (ch === '\uff1f') out = '?';
+            else if (ch === '\uff0c') out = ',';
+            text += out; map.push(i);
         }
-        ++chapterOperationToken;
+        return {text, map};
+    }
+    /** 省略号与破折号统一成单个分隔符，供分段定位切段 */
+    function splitEvidenceSegments(evidence) {
+        return String(evidence || '')
+            .split(/(?:\.{2,}|\u2026+|\u2014{2,}|-{3,}|\u00b7{2,})/)
+            .map(segment => segment.trim())
+            .filter(Boolean);
+    }
+
+    function locateSegmentedEvidence(haystack, segments) {
+        // 从末段向前找。固定某段的起点时，最靠前的合法后续命中也会最早结束。
+        let suffixes = null;
+        for (let i = segments.length - 1; i >= 0; i--) {
+            const needle = normalizeWithMap(segments[i]).text;
+            if (!needle) return null;
+            const matches = [];
+            let next = 0;
+            for (let start = haystack.text.indexOf(needle); start >= 0; start = haystack.text.indexOf(needle, start + 1)) {
+                const end = start + needle.length;
+                if (suffixes) {
+                    while (next < suffixes.length && suffixes[next].start < end) next++;
+                    if (next === suffixes.length) break;
+                }
+                matches.push({start, end: suffixes ? suffixes[next].end : end});
+            }
+            if (!matches.length) return null;
+            suffixes = matches;
+        }
+        let best = null;
+        for (const match of suffixes) {
+            const start = haystack.map[match.start], end = haystack.map[match.end - 1] + 1;
+            if (!best || end - start < best.end - best.start) best = {start, end};
+        }
+        return best;
+    }
+    /**
+     * 分层定位：返回 {tier, ranges:[{start,end}]}，ranges 是原文区间（左闭右开）。
+     * 只在原文上算区间，保证任何一档的结果都能直接用于渲染。
+     */
+    function locateEvidence(content, evidence) {
+        const source = String(content || ''), quote = String(evidence || '').trim();
+        if (!source || !quote) return {tier: 'MISSING', ranges: []};
+        // 第一档：一字不差
+        const exact = [];
+        for (let at = source.indexOf(quote); at >= 0; at = source.indexOf(quote, at + quote.length)) {
+            exact.push({start: at, end: at + quote.length});
+        }
+        if (exact.length) return {tier: 'EXACT', ranges: exact};
+        // 第二档：去空白 + 统一引号/标点后再找，用映射回原文区间
+        const haystack = normalizeWithMap(source), needle = normalizeWithMap(quote).text;
+        if (needle.length >= 2 && haystack.text.includes(needle)) {
+            const normalized = [];
+            for (let at = haystack.text.indexOf(needle); at >= 0; at = haystack.text.indexOf(needle, at + needle.length)) {
+                normalized.push({start: haystack.map[at], end: haystack.map[at + needle.length - 1] + 1});
+            }
+            if (normalized.length) return {tier: 'NORMALIZED', ranges: normalized};
+        }
+        // 第三档：所有片段都须按证据顺序命中，且各自占一段正文。
+        const segments = splitEvidenceSegments(quote);
+        if (segments.length >= 2) {
+            const match = locateSegmentedEvidence(haystack, segments);
+            if (match) return {tier: 'SEGMENTED', ranges: [match]};
+        }
+        return {tier: 'MISSING', ranges: []};
+    }
+    /**
+     * 把正文渲染成「纯文本 + 若干 mark」。
+     *
+     * 硬性不变量：渲染后 el.textContent 必须与原文逐字相同——保存读的就是它，
+     * 差一个换行都会把用户只是"看了一眼"的正文悄悄改坏。
+     * 所以全程用 Text 节点拼接，绝不用 innerHTML 拼正文（正文是模型生成的，也有注入风险）。
+     */
+    function renderChapterWithRanges(el, content, ranges) {
+        el.replaceChildren();
+        const source = String(content || '');
+        const sorted = (ranges || []).filter(range => Number.isInteger(range.start) && Number.isInteger(range.end)
+                && range.start >= 0 && range.end <= source.length
+                && range.end > range.start).sort((a, b) => a.start - b.start);
+        let cursor = 0;
+        sorted.forEach(range => {
+            if (range.start < cursor) return;   // 重叠区间只保留先到的，避免切出重复文字
+            if (range.start > cursor) el.appendChild(document.createTextNode(source.slice(cursor, range.start)));
+            const mark = document.createElement('mark');
+            mark.textContent = source.slice(range.start, range.end);
+            el.appendChild(mark);
+            cursor = range.end;
+        });
+        if (cursor < source.length) el.appendChild(document.createTextNode(source.slice(cursor)));
+    }
+    /** 当前这次定位：null 表示没有定位上下文 */
+    let chapterLocate = null;
+
+    function clearChapterLocate() {
+        chapterLocate = null;
+        if (chapterIssueContext) chapterIssueContext.classList.add('hidden');
+        if (chapterIssueEvidence) chapterIssueEvidence.textContent = '';
+        if (chapterIssueDescription) chapterIssueDescription.textContent = '';
+        [btnLocatePrev, btnLocateNext, btnLocateRetry].forEach(btn => { if (btn) btn.disabled = true; });
+    }
+    /** 正文变更后使旧高亮区间失效，保留卡片供用户重新定位核对。 */
+    function invalidateChapterLocate() {
+        if (!chapterLocate || !isOpenChapter(chapterLocate.storyDir, chapterLocate.chapterNo)) return;
+        chapterLocate.tier = 'STALE';
+        chapterLocate.ranges = [];
+        chapterLocate.active = -1;
+        renderChapterLocateCard();
+    }
+    function paintChapterLocate() {
+        if (!chapterLocate || !isOpenChapter(chapterLocate.storyDir, chapterLocate.chapterNo)) return false;
+        const content = contentReadonly.textContent;
+        const {tier, ranges} = locateEvidence(content, chapterLocate.evidence);
+        chapterLocate.tier = tier;
+        chapterLocate.ranges = ranges;
+        chapterLocate.active = ranges.length ? 0 : -1;
+        renderChapterWithRanges(contentReadonly, content, ranges);
+        renderChapterLocateCard();
+        focusChapterLocate();
+        return true;
+    }
+    function focusChapterLocate() {
+        if (!chapterLocate || chapterLocate.active < 0
+                || !isBookChapterVisible() || contentReadonly.classList.contains('hidden')) return;
+        const marks = contentReadonly.querySelectorAll('mark');
+        const mark = marks[chapterLocate.active];
+        if (mark && typeof mark.scrollIntoView === 'function') mark.scrollIntoView({behavior: 'auto', block: 'center'});
+    }
+    function renderChapterLocateCard() {
+        if (!chapterLocate) { clearChapterLocate(); return; }
+        const tier = LOCATE_TIERS[chapterLocate.tier] || LOCATE_TIERS.MISSING;
+        const total = chapterLocate.ranges.length;
+        const position = total ? '第 ' + (chapterLocate.active + 1) + '/' + total + ' 处' : '';
+        chapterIssueTitle.textContent = chapterLocate.title || '来源定位';
+        chapterIssueDescription.textContent = chapterLocate.description || '';
+        chapterIssueEvidence.textContent = chapterLocate.evidence || '未提供证据原文';
+        chapterIssueState.textContent = tier.label + (position ? ' · ' + position : '');
+        chapterIssueState.className = 'chapter-issue-state is-' + tier.level;
+        btnLocatePrev.disabled = total < 2 || chapterLocate.active <= 0;
+        btnLocateNext.disabled = total < 2 || chapterLocate.active >= total - 1;
+        btnLocateRetry.disabled = false;
+        chapterIssueContext.classList.remove('hidden');
+    }
+    function stepChapterLocate(direction) {
+        if (!chapterLocate || chapterLocate.ranges.length < 2) return;
+        const next = chapterLocate.active + direction;
+        if (next < 0 || next >= chapterLocate.ranges.length) return;
+        chapterLocate.active = next;
+        renderChapterLocateCard();
+        focusChapterLocate();
+    }
+    /**
+     * 从创作管理跳过来的入口（book-workspace 的 openChapter 回调）。
+     * 闸门与切章一致：保存中或编辑态都不切走，避免把用户未保存的改动冲掉。
+     */
+    function openChapterAtEvidence(chapterNo, context) {
+        const info = context && typeof context === 'object' ? context : {};
+        const storyDir = currentStoryDir;
+        if (!storyDir || !Number.isSafeInteger(chapterNo) || chapterNo <= 0) return false;
+        const sameChapter = isOpenChapter(storyDir, chapterNo);
+        if (chapterSwitchBlocked(sameChapter)) return false;
+        if (!chapterSequence.includes(chapterNo)) {
+            showToast('第 ' + chapterNo + ' 章不在当前目录里，请先刷新章节目录');
+            return false;
+        }
+        const locate = {
+            storyDir,
+            chapterNo,
+            evidence: typeof info.evidence === 'string' ? info.evidence : '',
+            description: typeof info.description === 'string' ? info.description : '',
+            title: info.issueId ? '质量问题定位' : '来源定位',
+            tier: 'MISSING',
+            ranges: [],
+            active: -1
+        };
+        // 书内工作区正忙（保存/预览/处置请求中）时 selectTab 会被拒绝，此时不能继续切章
+        if (bookWorkspace && bookWorkspace.selectTab('chapters') === false) {
+            showToast('创作管理正在保存或核对，请等待完成后再定位正文');
+            return false;
+        }
+        // 已经在同一章：不必再请求，直接重画高亮
+        if (sameChapter) {
+            // 同章定位也是一次新的导航意图，早先的跨章请求不得覆盖它。
+            ++storyViewToken;
+            chapterLocate = locate;
+            paintChapterLocate();
+            return true;
+        }
+        loadChapter(storyDir, chapterNo, {locate});
+        return true;
+    }
+
+    /**
+     * 打开章节。options.locate 非空时按来源证据高亮（从创作管理跳过来的路径）。
+     * 返回 Promise，只有当前请求的新正文成功渲染后才为 true。
+     */
+    function loadChapter(storyDir, chapterNo, options) {
+        if (chapterSwitchBlocked()) return Promise.resolve(false);
+        const locate = options && options.locate ? options.locate : null;
         const token = ++storyViewToken;
         // 换章即作废旧选区与异步段落响应，不把上章弹层带入新章。
         clearBookTransientUi();
-        fetchJson('/api/stories/' + encodeURIComponent(storyDir) + '/chapters/' + chapterNo)
+        updateChapterNavigation();
+        return fetchJson('/api/stories/' + encodeURIComponent(storyDir) + '/chapters/' + chapterNo)
         .then(function (ch) {
-            if (token !== storyViewToken) return;   // 过期响应：已切到别的故事/章节
+            if (token !== storyViewToken) return false;   // 过期响应：已切到别的故事/章节
+            if (chapterSwitchBlocked()) return false;   // 等待期间也可能开始修改旧章
+            if (!ch || ch.chapterNo !== chapterNo || typeof ch.content !== 'string') {
+                throw new Error('返回的章节与请求不匹配');
+            }
+            ++chapterOperationToken;
+            clearBookTransientUi();
+            clearChapterLocate();
             // 打开的章属于哪个故事，currentStoryDir 就必须是哪个——保存读写都以它为准
             currentStoryDir = storyDir;
             chapterViewDiv.classList.remove('editing');
@@ -1662,6 +2146,9 @@
             chapterViewTitle.textContent = '第 ' + ch.chapterNo + ' 章 ' + ch.title;
             contentReadonly.textContent = ch.content;
             currentChapterNo = ch.chapterNo;
+            currentChapterRevision = ch.revision || null;
+            chapterRevisionConflict = false;
+            btnReloadChapter.classList.add('hidden');
             btnEdit.classList.remove('hidden');
             btnSave.classList.add('hidden');
             btnSaveRebuild.classList.add('hidden');
@@ -1669,16 +2156,23 @@
             if (btnRebuildMemory) btnRebuildMemory.classList.remove('hidden');
             contentEdit.classList.add('hidden');
             contentReadonly.classList.remove('hidden');
+            contentReadonly.classList.remove('conflict-latest');
             saveResult.classList.add('hidden');
             // 换章：清掉上一章的段落级改动状态（未保存的改动只对原章有效）
             chapterHasUnsavedEdits = false;
             chapterSnapshotOnEnter = null;
             syncBookNavigation();
+            if (locate && locate.storyDir === storyDir && locate.chapterNo === chapterNo) {
+                chapterLocate = locate;
+                paintChapterLocate();
+            }
             // 全局页已切走时不滚动隐藏正文；重新进入小说库再由导航显示。
-            if (isBookChapterVisible()) chapterViewTitle.scrollIntoView({ behavior: 'auto', block: 'start' });
+            if (isBookChapterVisible() && !locate) chapterViewTitle.scrollIntoView({ behavior: 'auto', block: 'start' });
+            return true;
         })
         .catch(function (err) {
-            showToast('加载章节失败：' + err.message);
+            if (token === storyViewToken) showToast('加载章节失败：' + err.message);
+            return false;
         });
     }
 
@@ -1839,6 +2333,8 @@
         contentReadonly.textContent = replaced;
         // 编辑框同步：用户接下来点「编辑」时看到的就是替换后的正文
         if (contentEdit) contentEdit.textContent = replaced;
+        // 段落改写同样改变了正文：旧高亮区间失效，卡片改为提示重新定位
+        invalidateChapterLocate();
         closeSegmentDialog();
 
         // 关键：采用后**留在阅读态**，不进入 contenteditable 编辑态。
@@ -3298,6 +3794,7 @@
     const inputImportPath = document.getElementById('reference_import_path');
     const inputImportName = document.getElementById('reference_import_name');
     const btnImportReference = document.getElementById('btn-import-reference');
+    let referenceEditorVersion = 0;
 
     function referenceStatus(msg, type) {
         userReferenceStatusDiv.textContent = msg;
@@ -3346,23 +3843,37 @@
         });
     }
 
+    function closeReferenceEditor() {
+        referenceEditorVersion++;
+        referenceEditorDiv.classList.add('hidden');
+    }
+
     function openReferenceEditor(fileName) {
+        const version = ++referenceEditorVersion;
         referenceEditorDiv.classList.remove('hidden');
+        inputReferenceName.value = fileName || '';
+        inputReferenceName.disabled = Boolean(fileName);
+        referenceContentEl.value = '';
+        referenceContentEl.disabled = Boolean(fileName);
+        btnSaveReference.disabled = Boolean(fileName);
         if (fileName) {
-            inputReferenceName.value = fileName;
-            inputReferenceName.disabled = true;   // 文件名是对外标识，保存后不改名
             fetchJson('/api/assets/references/' + encodeURIComponent(fileName))
-            .then(function (body) { referenceContentEl.value = body.content || ''; })
-            .catch(function (err) { referenceStatus('读取失败：' + err.message, 'error'); });
-        } else {
-            inputReferenceName.value = '';
-            inputReferenceName.disabled = false;
-            referenceContentEl.value = '';
+            .then(function (body) {
+                if (version !== referenceEditorVersion) return;
+                referenceContentEl.value = body.content || '';
+                referenceContentEl.disabled = false;
+                btnSaveReference.disabled = false;
+            })
+            .catch(function (err) {
+                if (version === referenceEditorVersion) referenceStatus('读取失败：' + err.message, 'error');
+            });
         }
         referenceEditorDiv.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
     function saveReference() {
+        if (btnSaveReference.disabled) return;
+        const version = referenceEditorVersion;
         const name = inputReferenceName.value.trim();
         if (!name) { referenceStatus('资料名不能为空（小写字母/数字/连字符）', 'error'); return; }
         const content = referenceContentEl.value;
@@ -3374,13 +3885,17 @@
             body: JSON.stringify({ content: content })
         })
         .then(function () {
+            loadUserReferences();
+            if (version !== referenceEditorVersion) return;
             referenceStatus('资料「' + name + '」已保存，下一批作业生效（检索/向量索引自动纳入）', 'ok');
             showToast('参考资料已保存');
-            referenceEditorDiv.classList.add('hidden');
-            loadUserReferences();
+            closeReferenceEditor();
         })
-        .catch(function (err) { referenceStatus('保存失败：' + err.message, 'error'); })
-        .finally(function () { btnSaveReference.disabled = false; });
+        .catch(function (err) {
+            if (version !== referenceEditorVersion) return;
+            referenceStatus('保存失败：' + err.message, 'error');
+            btnSaveReference.disabled = false;
+        });
     }
 
     function deleteReference(name) {
@@ -3396,9 +3911,7 @@
 
     if (btnNewReference) btnNewReference.addEventListener('click', function () { openReferenceEditor(null); });
     if (btnSaveReference) btnSaveReference.addEventListener('click', saveReference);
-    if (btnCancelReference) btnCancelReference.addEventListener('click', function () {
-        referenceEditorDiv.classList.add('hidden');
-    });
+    if (btnCancelReference) btnCancelReference.addEventListener('click', closeReferenceEditor);
 
     /** 从文件路径推资料名：去扩展名 → 小写 → 非法字符压成连字符 → 去首尾连字符 */
     function referenceNameFromPath(path) {
@@ -3455,7 +3968,7 @@
     const btnCancelStyle = document.getElementById('btn-cancel-style');
     const styleStatusDiv = document.getElementById('style-status');
     /** 编辑态覆盖标记：恢复内置按钮只在已有覆盖时可用 */
-    let editingStyleHasOverride = false;
+    let styleEditorVersion = 0;
 
     const GENRE_LABELS = {
         fantasy: '玄幻 / 修仙', magic: '架空奇幻 / 魔法', ability: '都市异能', suspense: '悬疑 / 推理 / 刑侦',
@@ -3500,63 +4013,83 @@
         });
     }
 
+    function closeStyleEditor() {
+        styleEditorVersion++;
+        styleEditorDiv.classList.add('hidden');
+    }
+
     function openStyleEditor(code) {
+        const version = ++styleEditorVersion;
         styleEditorDiv.classList.remove('hidden');
-        styleEditorDiv.setAttribute('data-editing-code', code);   // 保存/恢复内置按它寻址
+        styleEditorDiv.setAttribute('data-editing-code', code);
         styleEditorTitle.value = (GENRE_LABELS[code] || code) + '（' + code + '）';
+        styleContentEl.value = '';
+        styleContentEl.placeholder = '';
+        styleContentEl.disabled = true;
+        btnSaveStyle.disabled = true;
+        btnResetStyle.disabled = true;
+        btnResetStyle.classList.add('hidden');
         fetchJson('/api/assets/styles/' + encodeURIComponent(code))
         .then(function (body) {
+            if (version !== styleEditorVersion) return;
             styleContentEl.value = body.content || '';
-            editingStyleHasOverride = !!body.overridden;
-            btnResetStyle.classList.toggle('hidden', !editingStyleHasOverride && !body.builtin);
-            btnResetStyle.disabled = !editingStyleHasOverride;
+            styleContentEl.disabled = false;
+            btnSaveStyle.disabled = false;
+            btnResetStyle.classList.toggle('hidden', !body.overridden && !body.builtin);
+            btnResetStyle.disabled = !body.overridden;
             if (!body.builtin && !body.overridden) {
                 styleContentEl.placeholder = '该题材还没有专属文风。写一篇，保存后即拥有专属文风（不再回落通用版）。';
             }
         })
-        .catch(function (err) { styleStatus('读取失败：' + err.message, 'error'); });
+        .catch(function (err) {
+            if (version === styleEditorVersion) styleStatus('读取失败：' + err.message, 'error');
+        });
         styleEditorDiv.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
+    function writeStyle(target, options, successMessage, successToast) {
+        const version = styleEditorVersion;
+        const resetDisabled = btnResetStyle.disabled;
+        btnSaveStyle.disabled = true;
+        btnResetStyle.disabled = true;
+        fetchJson('/api/assets/styles/' + encodeURIComponent(target), options)
+        .then(function () {
+            loadStyles();
+            if (version !== styleEditorVersion) return;
+            styleStatus(successMessage, 'ok');
+            showToast(successToast);
+            closeStyleEditor();
+        })
+        .catch(function (err) {
+            if (version !== styleEditorVersion) return;
+            styleStatus((options.method === 'PUT' ? '保存失败：' : '恢复失败：') + err.message, 'error');
+            btnSaveStyle.disabled = false;
+            btnResetStyle.disabled = resetDisabled;
+        });
+    }
+
     if (btnSaveStyle) btnSaveStyle.addEventListener('click', function () {
-        // 题材码从编辑器容器取：标题输入框里是「中文名（code）」混排不可靠
+        if (btnSaveStyle.disabled) return;
         const target = styleEditorDiv.getAttribute('data-editing-code');
         if (!target) { styleStatus('请先从列表选择要编辑的题材', 'error'); return; }
         const content = styleContentEl.value;
         if (!content.trim()) { styleStatus('文风内容不能为空', 'error'); return; }
-        btnSaveStyle.disabled = true;
-        fetchJson('/api/assets/styles/' + encodeURIComponent(target), {
+        writeStyle(target, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content: content })
-        })
-        .then(function () {
-            styleStatus('「' + target + '」文风已保存，下次生成即用新版', 'ok');
-            showToast('文风已保存');
-            styleEditorDiv.classList.add('hidden');
-            loadStyles();
-        })
-        .catch(function (err) { styleStatus('保存失败：' + err.message, 'error'); })
-        .finally(function () { btnSaveStyle.disabled = false; });
+        }, '「' + target + '」文风已保存，下次生成即用新版', '文风已保存');
     });
 
     if (btnResetStyle) btnResetStyle.addEventListener('click', function () {
+        if (btnResetStyle.disabled) return;
         const target = styleEditorDiv.getAttribute('data-editing-code');
         if (!target) return;
         if (!window.confirm('恢复「' + target + '」的内置文风？你的自定义版本将被删除。')) return;
-        fetchJson('/api/assets/styles/' + encodeURIComponent(target), { method: 'DELETE' })
-        .then(function () {
-            styleStatus('已恢复内置文风（' + target + '）', 'ok');
-            showToast('已恢复内置文风');
-            styleEditorDiv.classList.add('hidden');
-            loadStyles();
-        })
-        .catch(function (err) { styleStatus('恢复失败：' + err.message, 'error'); });
+        writeStyle(target, { method: 'DELETE' }, '已恢复内置文风（' + target + '）', '已恢复内置文风');
     });
 
-    if (btnCancelStyle) btnCancelStyle.addEventListener('click', function () {
-        styleEditorDiv.classList.add('hidden');
-    });
+    if (btnCancelStyle) btnCancelStyle.addEventListener('click', closeStyleEditor);
 
     function loadUserAssets() {
         loadUserReferences();
@@ -3784,6 +4317,7 @@
                     var msg = body && body.message ? body.message : JSON.stringify(body);
                     var httpError = new Error(r.status + ' ' + msg);
                     httpError.status = r.status;
+                    httpError.code = body && body.code;
                     throw httpError;
                 }
                 return body;
@@ -3812,7 +4346,10 @@
                 && chapterSnapshotOnEnter != null && contentEdit.innerText !== chapterSnapshotOnEnter); },
         isExtraBusy: function () { return chapterSaving; },
         onStateChange: function () { syncBookNavigation(); },
-        onTabChange: function () { syncBookNavigation(); }
+        onTabChange: function () { syncBookNavigation(); },
+        // 创作管理里的「定位正文 / 查看原文 / 跳到正文修改」统一走这里：
+        // 切到正文页 → 打开那一章 → 高亮证据并显示来源卡片。
+        openChapter: function (chapterNo, context) { return openChapterAtEvidence(chapterNo, context); }
     }) : null;
     function closeBook() {
         ++storyViewToken;
@@ -3820,14 +4357,18 @@
         clearBookTransientUi();
         currentStoryDir = null;
         currentChapterNo = null;
+        currentChapterRevision = null;
+        chapterRevisionConflict = false;
+        btnReloadChapter.classList.add('hidden');
         chapterSequence = [];
         chapterHasUnsavedEdits = false;
         chapterSaving = false;
         chapterSnapshotOnEnter = null;
         chapterViewDiv.classList.remove('editing');
+        contentReadonly.classList.remove('conflict-latest');
         chapterViewDiv.classList.add('hidden');
         chapterListDiv.classList.remove('hidden');
-        document.getElementById('chapter-issue-context').classList.add('hidden');
+        clearChapterLocate();
         saveResult.classList.add('hidden');
         if (bookWorkspace) bookWorkspace.open('');
         document.getElementById('book-workspace').classList.add('hidden');

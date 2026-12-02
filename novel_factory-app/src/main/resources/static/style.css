@@ -526,25 +526,6 @@ textarea { resize: vertical; line-height: 1.7; }
 
 @media (max-width: 760px) {
     .workbench-columns { grid-template-columns: 1fr; }
-    /* 窄屏：悬浮导航移到右下角横排，不遮挡正文 */
-    #chapter-navigation {
-        top: auto;
-        bottom: 18px;
-        right: 14px;
-        left: auto;
-        transform: none;
-        flex-direction: row;
-        justify-content: center;
-        gap: 8px;
-        padding: 8px 10px;
-    }
-    #chapter-navigation button { min-width: 0; min-height: 36px; padding: 8px 14px; }
-    #chapter-navigation .nav-prev,
-    #chapter-navigation .nav-next {
-        writing-mode: horizontal-tb;
-        text-orientation: mixed;
-        letter-spacing: 1px;
-    }
 }
 
 .story-card {
@@ -651,51 +632,81 @@ textarea { resize: vertical; line-height: 1.7; }
     font-size: 13px;
 }
 
-/* 正文区：单列布局，章节导航悬浮于视口右侧边框之外 */
+/* 正文区：单列布局，章节导航固定在视口底部居中 */
 #chapter-view { display: block; }
 
 .chapter-body {
     min-width: 0;
 }
 
-/* 章节导航：fixed 悬浮在视口右侧、垂直居中（正文滚动时位置不动） */
 #chapter-navigation {
-    position: fixed;
-    top: 50%;
-    right: 22px;
-    transform: translateY(-50%);
-    z-index: 60;
+    position: relative;
     display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 12px 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    width: max-content;
+    max-width: 100%;
+    margin: 14px auto 0;
+    padding: 5px 6px;
     border: 1px solid var(--line-strong);
-    border-radius: 4px;
+    border-radius: 8px;
     background: var(--panel-2);
-    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.35);
 }
 
 #chapter-navigation.hidden { display: none; }
 
 #chapter-navigation button {
     min-width: 0;
-    min-height: 86px;
-    padding: 14px 8px;
-    border-radius: 3px;
+    min-height: 34px;
+    padding: 5px 10px;
+    border-radius: 4px;
     white-space: nowrap;
+    letter-spacing: 0;
+    font-size: 13px;
 }
 
-/* 竖排文字：自上而下 */
-#chapter-navigation .nav-prev,
-#chapter-navigation .nav-next {
-    writing-mode: vertical-rl;
-    text-orientation: upright;
-    letter-spacing: 6px;
-    font-size: 14px;
+#chapter-navigation .chapter-jump-btn { padding-inline: 7px; }
+.chapter-jump { display: inline-flex; align-items: center; gap: 2px; }
+.chapter-jump-label { color: var(--text-secondary); font-size: 13px; white-space: nowrap; }
+.chapter-jump .chapter-jump-input {
+    width: calc(4ch + 14px);
+    min-height: 34px;
+    padding: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: 4px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    text-align: center;
 }
+.chapter-jump-input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chapter-jump-input:disabled { opacity: 0.55; cursor: not-allowed; }
+/* 输入非法章号时描红，不弹窗打断阅读 */
+.chapter-jump-input.invalid { border-color: var(--error); color: var(--error); }
 
-#chapter-navigation .nav-prev { order: 1; }
-#chapter-navigation .nav-next { order: 2; }
+/* 提示浮在底栏上方，不改变底栏高度，避免翻页时整条栏上下跳 */
+.chapter-jump-hint {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: 100%;
+    margin: 0;
+    padding: 7px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    background: var(--panel);
+    color: var(--warn);
+    font-size: 12px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+.chapter-jump-hint.hidden { display: none; }
 
 .chapter-card:hover { background: rgba(125, 211, 252, 0.04); }
 

@@ -273,13 +273,30 @@
                         </div>
                         <div id="chapter-view" class="content-card hidden">
                             <div class="list-header"><h3 id="chapter-view-title" class="section-title"></h3></div>
-                            <div id="chapter-issue-context" class="book-issue-context hidden" role="status"></div>
+                            <!-- 定位来源卡片：从创作管理点「定位正文 / 查看原文 / 跳到正文修改」后填写 -->
+                            <div id="chapter-issue-context" class="book-issue-context hidden" role="status">
+                                <div class="chapter-issue-head">
+                                    <strong id="chapter-issue-title">来源定位</strong>
+                                    <span id="chapter-issue-state" class="chapter-issue-state">待定位</span>
+                                </div>
+                                <p id="chapter-issue-description" class="book-long-text"></p>
+                                <blockquote id="chapter-issue-evidence" class="chapter-issue-evidence"></blockquote>
+                                <div id="chapter-issue-actions" class="chapter-issue-actions">
+                                    <button id="btn-locate-prev" class="btn-secondary" type="button" disabled>上一处</button>
+                                    <button id="btn-locate-next" class="btn-secondary" type="button" disabled>下一处</button>
+                                    <button id="btn-locate-retry" class="btn-secondary" type="button" disabled>重新定位</button>
+                                    <button id="btn-locate-edit" class="btn-secondary" type="button">进入编辑</button>
+                                    <button id="btn-locate-close" class="btn-secondary" type="button">关闭</button>
+                                </div>
+                            </div>
                             <div class="chapter-actions">
                                 <button id="btn-edit" class="btn-secondary" type="button">编 辑</button>
                                 <button id="btn-save" class="btn-primary hidden" type="button"
                                         title="只保存正文，不调用模型；适合润色、去AI味等措辞调整">保 存</button>
                                 <button id="btn-save-rebuild" class="btn-secondary hidden" type="button"
                                         title="保存正文并调用模型重建本章记忆；适合增删情节等大幅修改">保存并重建记忆</button>
+                                <button id="btn-reload-chapter" class="btn-secondary hidden" type="button"
+                                        title="读取另一处保存的最新正文与版本；当前草稿保留在编辑框中供人工合并">读取最新版本</button>
                                 <button id="btn-cancel-edit" class="btn-secondary hidden" type="button">取 消</button>
                                 <button id="btn-rebuild-memory" class="btn-secondary" type="button"
                                         title="重跑本章摘要并重建向量索引（调用模型，可能需要几分钟）">重建本章记忆</button>
@@ -288,6 +305,18 @@
                                 <div id="chapter-content-readonly" class="chapter-text"></div>
                                 <div id="chapter-content-edit" class="chapter-text hidden" contenteditable="true" spellcheck="false"></div>
                                 <div id="save-result" class="save-result hidden"></div>
+                                <nav id="chapter-navigation" class="chapter-navigation hidden" aria-label="章节导航" data-page-node-id="dR55o8ZeidfKliqYvrgavA">
+                                    <button id="btn-prev-chapter" class="btn-secondary nav-prev" type="button" data-page-node-id="vpKZaOx2zcsd2uFfBvtKkj">上一章</button>
+                                    <span class="chapter-jump">
+                                        <label for="chapter-jump-input" class="chapter-jump-label">第</label>
+                                        <input id="chapter-jump-input" class="chapter-jump-input" type="text" inputmode="numeric"
+                                               autocomplete="off" spellcheck="false" aria-label="输入章节号跳转">
+                                        <label for="chapter-jump-input" class="chapter-jump-label">章</label>
+                                        <button id="btn-jump-chapter" class="btn-secondary chapter-jump-btn" type="button">跳转</button>
+                                    </span>
+                                    <button id="btn-next-chapter" class="btn-primary nav-next" type="button" data-page-node-id="UyDDXLUeUbZDUpHeBRMoRO">下一章</button>
+                                    <p id="chapter-jump-hint" class="chapter-jump-hint hidden" role="status" aria-live="polite"></p>
+                                </nav>
                             </div>
                         </div>
                     </section>
@@ -834,12 +863,6 @@
 
                             </section>
         </main>
-    </div>
-
-    <!-- 章节导航：悬浮固定于正文阅读页视口右侧，边框之外 -->
-    <div id="chapter-navigation" class="chapter-navigation hidden" aria-label="章节导航" data-page-node-id="dR55o8ZeidfKliqYvrgavA">
-        <button id="btn-prev-chapter" class="btn-secondary nav-prev" type="button" data-page-node-id="vpKZaOx2zcsd2uFfBvtKkj">上一章</button>
-        <button id="btn-next-chapter" class="btn-primary nav-next" type="button" data-page-node-id="UyDDXLUeUbZDUpHeBRMoRO">下一章</button>
     </div>
 
     <div id="toast" class="toast hidden" data-page-node-id="JLwZtxLpWafkz4wtVD3Pre"></div>

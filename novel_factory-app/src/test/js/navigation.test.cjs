@@ -25,6 +25,12 @@ function functionSource(name) {
 }
 
 function bookRules(width = 1920) {
+    return parseRules(bookCss, width);
+}
+function styleRules(width = 1920) {
+    return parseRules(css, width);
+}
+function parseRules(text, width = 1920) {
     const rules = [];
     function visit(text) {
         let cursor = 0;
@@ -58,12 +64,17 @@ function bookRules(width = 1920) {
             cursor = close;
         }
     }
-    visit(bookCss.replace(/\/\*[\s\S]*?\*\//g, ''));
+    visit(text.replace(/\/\*[\s\S]*?\*\//g, ''));
     return rules;
 }
 function bookRule(selectors, width = 1920) {
     selectors = Array.isArray(selectors) ? selectors : [selectors];
     return Object.assign({}, ...bookRules(width).filter(rule => rule.selectors.some(selector => selectors.includes(selector))).map(rule => rule.declarations));
+}
+/** 全局样式里的规则：底栏基础定位、按钮样式等不在书内 scoped 文件里。 */
+function styleRule(selectors, width = 1920) {
+    selectors = Array.isArray(selectors) ? selectors : [selectors];
+    return Object.assign({}, ...styleRules(width).filter(rule => rule.selectors.some(selector => selectors.includes(selector))).map(rule => rule.declarations));
 }
 function pixelLength(value, overrides = {}, width = 1920) {
     assert.equal(typeof value, 'string', '必须声明布局长度');
@@ -152,6 +163,7 @@ function memoryDom() {
         get offsetHeight() { return this.rect.height; }
         scrollIntoView() { this.scrolled = true; }
         focus() { this.focused = true; }
+        blur() { this.focused = false; this.blurred = true; }
     }
     // 解析项目 HTML 的元素与父子层级；不合成子页签，以便真 wrapper/ID/ARIA 参与行为测试。
     const root = new Element('document'), stack = [root], elements = Object.create(null);
@@ -174,6 +186,11 @@ function memoryDom() {
     }
     const body = root.querySelector('body'), documentElement = root.querySelector('html'), tabs = body.querySelectorAll('.nav-tab');
     const doc = { body, documentElement, getElementById: id => elements[id] || root.querySelector('#' + id), createElement: tag => new Element(tag),
+        createTextNode: value => {
+            const node = new Element('#text');
+            node.textContent = value;
+            return node;
+        },
         querySelectorAll: selector => root.querySelectorAll(selector), querySelector: selector => root.querySelector(selector), addEventListener() {} };
     const setRect = (selector, rect) => { const item = doc.querySelector(selector); assert.ok(item, '矩形 fixture 元素必须存在：' + selector); item.rect = { ...item.rect, ...rect }; return item; };
     return { doc, body, elements, tabs, setRect };
@@ -219,16 +236,19 @@ function harness(overrides = {}) {
         loadStories: () => loads.push('stories'), loadLlmConfig: () => loads.push('llm'),
         loadUserAssets: () => loads.push('assets'), loadStoryOptions: () => loads.push('options'), loadMetrics: () => loads.push('metrics'),
         loadWorkbench: () => loads.push('workbench'), loadCheckpoints: () => loads.push('checkpoints'),
+        cpStatus: message => notifications.push(message),
         referenceIndexManager: { refresh: () => loads.push('reference-refresh') }
     });
     const declarations = between('    // ===== 故事库 =====', '    // 就地编辑：');
     const editing = between('    // 就地编辑：', '    function loadStories()');
+    // 来源定位整段：含 chapterLocate 状态声明与 loadChapter，按整块求值才不会丢状态变量
+    const locateSection = between('    // ===== 来源定位：从创作管理追到正文的那一句证据 =====', '    // ===== 段落级编辑：');
     const segmentState = between('    // ===== 段落级编辑：', '    function hideSegmentToolbar()');
     const wire = between('    // ===== 书内工作区（作者维护与品质问题）=====', '    // ===== 版本通知');
-    vm.runInContext(declarations + '\n' + editing + '\n' + segmentState + '\n'
-        + ['focusAtEnd', 'enterChapterEditMode', 'syncChapterSaveButton', 'hideSegmentToolbar', 'resetSegmentSelection', 'maybeShowSegmentToolbar', 'openSegmentDialog', 'closeSegmentDialog', 'runSegmentEdit', 'loadChapter', 'loadChapters'].map(functionSource).join('\n')
+    vm.runInContext(declarations + '\n' + editing + '\n' + locateSection + '\n' + segmentState + '\n'
+        + ['focusAtEnd', 'enterChapterEditMode', 'syncChapterSaveButton', 'hideSegmentToolbar', 'resetSegmentSelection', 'maybeShowSegmentToolbar', 'openSegmentDialog', 'closeSegmentDialog', 'runSegmentEdit', 'loadChapters'].map(functionSource).join('\n')
         + '\n' + wire + '\n' + between('    // ===== Tab 切换 =====', '    // ===== 生成表单 =====')
-        + '\nglobalThis.navigation = { closeBook, syncBookNavigation, clearBookTransientUi, isBookLibraryVisible, isBookChapterVisible, maybeShowSegmentToolbar, runSegmentEdit, loadChapter, loadChapters, saveChapter, navigateChapter, setChapterSaving, workspace: bookWorkspace, setBook(dir, no, list) { currentStoryDir = dir; currentChapterNo = no; chapterSequence = list; }, switchChapter(dir, no) { ++chapterOperationToken; currentStoryDir = dir; currentChapterNo = no; setChapterSaving(false); }, dirty(value) { chapterHasUnsavedEdits = value; syncChapterSaveButton(); }, saving(value) { setChapterSaving(value); }, editorFixture() { chapterHasUnsavedEdits = true; chapterSnapshotOnEnter = "原正文"; syncChapterSaveButton(); }, enterEdit() { enterChapterEditMode(false); }, select(value) { segmentSelection = value; }, segmentState() { return { selection: segmentSelection, result: segmentResult, request: segmentRequestToken }; }, state() { return { story: currentStoryDir, chapter: currentChapterNo, sequence: chapterSequence, dirty: chapterHasUnsavedEdits, saving: chapterSaving, snapshot: chapterSnapshotOnEnter, token: storyViewToken }; } };', context);
+        + '\nglobalThis.navigation = { closeBook, syncBookNavigation, clearBookTransientUi, isBookLibraryVisible, isBookChapterVisible, maybeShowSegmentToolbar, runSegmentEdit, loadChapter, loadChapters, saveChapter, navigateChapter, jumpToChapter, openChapterAtEvidence, updateChapterNavigation, setChapterSaving, workspace: bookWorkspace, setBook(dir, no, list) { currentStoryDir = dir; currentChapterNo = no; chapterSequence = list; }, switchChapter(dir, no) { ++chapterOperationToken; currentStoryDir = dir; currentChapterNo = no; setChapterSaving(false); }, dirty(value) { chapterHasUnsavedEdits = value; syncChapterSaveButton(); }, saving(value) { setChapterSaving(value); }, editorFixture() { chapterHasUnsavedEdits = true; chapterSnapshotOnEnter = "原正文"; syncChapterSaveButton(); }, enterEdit() { enterChapterEditMode(false); }, select(value) { segmentSelection = value; }, segmentState() { return { selection: segmentSelection, result: segmentResult, request: segmentRequestToken }; }, state() { return { story: currentStoryDir, chapter: currentChapterNo, sequence: chapterSequence, dirty: chapterHasUnsavedEdits, saving: chapterSaving, snapshot: chapterSnapshotOnEnter, token: storyViewToken }; } };', context);
     const h = { ...dom, api: context.navigation, window: fakeWindow, windowEvents, layoutObservers, timers, requests, fetchRequests, confirmations, notifications, loads, selection };
     h.activate = name => { h.tabs.forEach(tab => tab.classList.toggle('active', tab.dataset.tab === name));
         for (const tabName of ['generate', 'library', 'reference-index', 'models', 'assets', 'settings']) h.elements['tab-' + tabName].classList.toggle('active', tabName === name); };
@@ -302,7 +322,7 @@ test('返回48×30、两行目录48×44，间距16px；通知靠近底边', () =
     assert.match(narrow, /--left-rail-bottom:\s*12px/);
 });
 
-test('书内共同外框不预留左右rail，header/card无gap；正文同宽且窄章导航最后规则仍有效', () => {
+test('书内共同外框不预留左右rail，header/card无gap，正文与外框同宽', () => {
     for (const width of [1920, 1280, 900, 760, 560, 390, 320]) {
         const workspace = bookRule('.book-workspace', width), header = bookRule('.book-workspace-header', width);
         assert.match(workspace['padding-left'] ?? workspace.padding ?? '', /^0(?:px)?$/, width + 'px 不缩窄左边');
@@ -311,14 +331,32 @@ test('书内共同外框不预留左右rail，header/card无gap；正文同宽�
         assert.match(bookRule('.book-panel > .content-card', width)['margin-top'], /^0(?:px)?$/);
         const chapter = bookRule('.book-workspace .chapter-text', width);
         assert.equal(chapter['max-width'], 'none'); assert.equal(chapter.width, '100%', width + 'px 正文不能保留旧900px上限');
-        if (width <= 760) {
-            const nav = bookRule('#chapter-navigation', width);
-            assert.equal(nav.top, 'auto'); assert.equal(nav.bottom, '12px'); assert.equal(nav['flex-direction'], 'row');
-            assert.equal(workspace['padding-bottom'], '0');
-            assert.equal(bookRule('#book-panel-chapters', width)['padding-bottom'], '64px', '窄窗仅在正文页内为底部章节导航让位');
-        }
+        assert.equal(workspace['padding-bottom'], '0');
     }
     assert.equal(bookRules().some(rule => rule.selectors.includes('.chapter-text')), false, '不能用非书内 scoped 规则改动其它正文');
+});
+
+test('章节导航紧跟正文末尾，窄屏可换行并保留紧凑的章号输入', () => {
+    const { doc, elements } = memoryDom();
+    const body = doc.querySelector('#chapter-view .chapter-body');
+    assert.deepEqual(body.children.map(child => child.id), [
+        'chapter-content-readonly', 'chapter-content-edit', 'save-result', 'chapter-navigation'
+    ]);
+    assert.equal(elements['chapter-navigation'].tagName, 'NAV');
+
+    for (const width of [1920, 760, 390, 320]) {
+        const nav = { ...styleRule('#chapter-navigation', width), ...bookRule('#chapter-navigation', width) };
+        assert.equal(nav.position, 'relative');
+        for (const property of ['top', 'right', 'bottom', 'left', 'transform']) assert.equal(nav[property], undefined);
+        assert.equal(nav['margin-left'], 'auto');
+        assert.equal(nav['margin-right'], 'auto');
+        assert.equal(nav['max-width'], '100%');
+        assert.equal(nav['flex-wrap'], 'wrap');
+        assert.equal(bookRule('#book-panel-chapters', width)['padding-bottom'], undefined);
+    }
+    assert.equal(styleRule('.chapter-jump').gap, '2px');
+    assert.equal(styleRule('.chapter-jump .chapter-jump-input').width, 'calc(4ch + 14px)');
+    assert.equal(styleRule('#chapter-navigation .chapter-jump-btn')['padding-inline'], '7px');
 });
 
 test('书签7个完整标签在links wrapper内，单列同grid-area外侧sticky，浅V背景与窄gutter自身滚动', () => {
@@ -605,6 +643,18 @@ function chapterResponse(request, body, status = 200) {
         headers: { get: () => 'application/json' }, json: () => Promise.resolve(body) });
 }
 
+test('重新打开回滚中断的故事时显示运行记录，继续回滚入口可加载', async () => {
+    const pending = Object.assign(new Error('上一次回滚尚未完成'), { code: '0015' });
+    const h = harness({ handle: url => url.endsWith('/chapters') ? Promise.reject(pending) : {} });
+    h.activate('library');
+    h.api.loadChapters('book-a');
+    await flush();
+    assert.equal(h.api.workspace.state.storyDir, 'book-a');
+    assert.equal(h.api.workspace.state.tab, 'runs');
+    assert.ok(h.loads.includes('checkpoints'));
+    assert.ok(h.notifications.some(message => message.includes('继续回滚')));
+});
+
 test('普通保存只发一次PUT且不传reflow；成功后隐藏两个保存入口并显示实际提交文本', async () => {
     const h = harness(); await h.open(); h.editFixture();
     h.elements['btn-save-rebuild'].classList.remove('hidden');
@@ -620,6 +670,71 @@ test('普通保存只发一次PUT且不传reflow；成功后隐藏两个保存�
     assert.equal(h.elements['chapter-content-readonly'].textContent, '修改后的正文');
     assert.match(h.elements['save-result'].textContent, /记忆未同步/);
     hidden(h, 'btn-save', true); hidden(h, 'btn-save-rebuild', true); hidden(h, 'btn-rebuild-memory', false);
+});
+
+test('版本冲突后先读取最新正文，保留草稿供人工合并，再携带新版本保存', async () => {
+    let latest = false;
+    const h = harness({ handle: url => url.endsWith('/chapters/2')
+        ? { chapterNo: 2, title: '第二章', content: latest ? '另一处保存的正文' : '原正文',
+            revision: latest ? 'updated' : 'original' }
+        : {} });
+    h.activate('library');
+    await h.api.loadChapter('book-a', 2);
+    h.editFixture();
+    h.elements['chapter-content-edit'].textContent = '手稿';
+    await h.elements['btn-save'].emit('click');
+    assert.deepEqual(h.fetchRequests[0].body, { content: '手稿', expectedRevision: 'original' });
+    chapterResponse(h.fetchRequests[0], { code: '0013', message: '此章已经在别处修改' }, 409);
+    await flush();
+    assert.equal(h.elements['chapter-content-edit'].textContent, '手稿');
+    assert.match(h.elements['save-result'].textContent, /读取最新版本/);
+    assert.equal(h.api.state().dirty, true);
+    hidden(h, 'btn-reload-chapter', false);
+
+    await h.elements['btn-save'].emit('click');
+    assert.equal(h.fetchRequests.length, 1, '版本冲突后禁止继续携带旧 revision 保存');
+    latest = true;
+    await h.elements['btn-reload-chapter'].emit('click');
+    assert.equal(h.elements['chapter-content-readonly'].textContent, '另一处保存的正文');
+    hidden(h, 'chapter-content-readonly', false);
+    assert.equal(h.elements['chapter-content-readonly'].classList.contains('conflict-latest'), true, '冲突重载后最新正文应可见供人工对照');
+    assert.equal(h.elements['chapter-content-edit'].textContent, '手稿', '读取最新版不得丢草稿');
+    assert.equal(h.api.state().dirty, true);
+    hidden(h, 'btn-reload-chapter', true);
+
+    await h.elements['btn-save'].emit('click');
+    assert.deepEqual(h.fetchRequests[1].body, { content: '手稿', expectedRevision: 'updated' });
+    chapterResponse(h.fetchRequests[1], { saved: true, revision: 'third' });
+    await flush();
+    assert.equal(h.elements['chapter-content-readonly'].classList.contains('conflict-latest'), false);
+    h.editFixture();
+    h.elements['chapter-content-edit'].textContent = '下一次修改';
+    await h.elements['btn-save'].emit('click');
+    assert.deepEqual(h.fetchRequests[2].body, { content: '下一次修改', expectedRevision: 'third' });
+});
+
+test('作业繁忙的409不进入版本冲突恢复，仍可稍后重试', async () => {
+    const h = harness(); await h.open(); h.editFixture();
+    await h.elements['btn-save'].emit('click');
+    chapterResponse(h.fetchRequests[0], { code: '0012', message: '该故事正在运行作业' }, 409);
+    await flush();
+    assert.match(h.elements['save-result'].textContent, /运行作业/);
+    hidden(h, 'btn-reload-chapter', true);
+    await h.elements['btn-save'].emit('click');
+    assert.equal(h.fetchRequests.length, 2);
+});
+
+test('取消编辑会清掉版本冲突标记，不再阻止下一次保存', async () => {
+    const h = harness(); await h.open(); h.editFixture();
+    await h.elements['btn-save'].emit('click');
+    chapterResponse(h.fetchRequests[0], { code: '0013', message: '此章已经在别处修改' }, 409);
+    await flush();
+    hidden(h, 'btn-reload-chapter', false);
+    await h.elements['btn-cancel-edit'].emit('click');
+    hidden(h, 'btn-reload-chapter', true);
+    h.editFixture();
+    await h.elements['btn-save'].emit('click');
+    assert.equal(h.fetchRequests.length, 2, '取消编辑后应重新允许保存');
 });
 
 test('保存并重建只发一次PUT且reflow=true；中间章成功明确后续待办', async () => {
@@ -694,4 +809,254 @@ test('非library与非正文选区事件不弹段落工具条；返回目录清�
     assert.equal(h.api.segmentState().selection, null); hidden(h, 'segment-toolbar', true);
     await h.clickTab('library'); h.api.workspace.selectTab('overview'); h.api.select({ text: '非正文的选区' }); h.api.maybeShowSegmentToolbar();
     assert.equal(h.api.segmentState().selection, null); hidden(h, 'segment-toolbar', true); hidden(h, 'btn-back-chapters', true);
+});
+
+test('底栏首尾章置灰而非隐藏，单章书整条隐藏，保存中整体禁用', async () => {
+    const h = harness(); await h.open();
+    // 三章书停在第 2 章：两个方向都可用
+    h.api.setBook('book-a', 2, [1, 2, 3]); h.api.updateChapterNavigation();
+    hidden(h, 'chapter-navigation', false); hidden(h, 'btn-prev-chapter', false); hidden(h, 'btn-next-chapter', false);
+    assert.equal(h.elements['btn-prev-chapter'].disabled, false);
+    assert.equal(h.elements['btn-next-chapter'].disabled, false);
+    assert.equal(h.elements['chapter-jump-input'].value, '2', '输入框常显当前章号');
+    assert.equal(h.elements['chapter-jump-input'].disabled, false);
+
+    // 第 1 章：上一章置灰但不消失，底栏宽度因此不抖
+    h.api.setBook('book-a', 1, [1, 2, 3]); h.api.updateChapterNavigation();
+    hidden(h, 'btn-prev-chapter', false); hidden(h, 'btn-next-chapter', false);
+    assert.equal(h.elements['btn-prev-chapter'].disabled, true, '首章上一章必须置灰而非隐藏');
+    assert.equal(h.elements['btn-next-chapter'].disabled, false);
+
+    // 最后一章：下一章置灰
+    h.api.setBook('book-a', 3, [1, 2, 3]); h.api.updateChapterNavigation();
+    assert.equal(h.elements['btn-next-chapter'].disabled, true);
+    assert.equal(h.elements['btn-prev-chapter'].disabled, false);
+
+    // 单章书：没有可跳的，整条底栏隐藏
+    h.api.setBook('book-a', 1, [1]); h.api.updateChapterNavigation();
+    hidden(h, 'chapter-navigation', true); hidden(h, 'btn-prev-chapter', true);
+    assert.equal(h.elements['chapter-jump-input'].disabled, true);
+
+    // 保存中：位置保留、整体禁用
+    h.api.setBook('book-a', 2, [1, 2, 3]); h.api.saving(true);
+    hidden(h, 'chapter-navigation', false);
+    assert.equal(h.elements['btn-prev-chapter'].disabled, true);
+    assert.equal(h.elements['btn-next-chapter'].disabled, true);
+    assert.equal(h.elements['chapter-jump-input'].disabled, true);
+    assert.equal(h.elements['btn-jump-chapter'].disabled, true);
+    h.api.saving(false); h.api.updateChapterNavigation();
+    assert.equal(h.elements['btn-prev-chapter'].disabled, false, '保存结束后必须恢复，不能停在置灰态');
+});
+
+test('章号跳转只认目录里存在的章号：合法才发请求，非法不请求且提示', async () => {
+    const h = harness(); await h.open();
+    h.api.setBook('book-a', 2, [1, 2, 5, 7]); h.api.updateChapterNavigation();
+    const chapterReads = () => h.requests.filter(item => /\/chapters\/\d+$/.test(item.url));
+
+    // 合法：跳到确实存在的第 5 章
+    assert.equal(h.api.jumpToChapter('5'), true);
+    assert.equal(chapterReads().length, 1); assert.match(chapterReads()[0].url, /\/chapters\/5$/);
+
+    // 非数字：拒绝且不请求
+    for (const bad of ['', 'abc', '1.5', '-3', '  ', '3e2']) {
+        assert.equal(h.api.jumpToChapter(bad), false, '非法输入必须拒绝：' + JSON.stringify(bad));
+    }
+    assert.equal(chapterReads().length, 1, '非法输入不得发请求');
+    assert.equal(h.elements['chapter-jump-input'].classList.contains('invalid'), true, '非法输入须描红');
+    assert.match(h.elements['chapter-jump-hint'].textContent, /章节号/);
+
+    // 目录不连续：第 3 章不存在（不是"小于总章数"就合法）
+    assert.equal(h.api.jumpToChapter('3'), false, '跳转判据是目录存在，不是小于最大章号');
+    assert.equal(chapterReads().length, 1);
+    assert.match(h.elements['chapter-jump-hint'].textContent, /没有第 3 章/);
+
+    // 已经是当前章：不重复请求
+    assert.equal(h.api.jumpToChapter('2'), true);
+    assert.equal(chapterReads().length, 1, '当前章不重复请求');
+
+    // 输入事件清掉错误态，错误提示不常驻
+    h.elements['chapter-jump-input'].emit('input');
+    assert.equal(h.elements['chapter-jump-input'].classList.contains('invalid'), false);
+});
+
+test('回车触发跳转、Esc 还原当前章号、焦点离开输入框', async () => {
+    const h = harness(); await h.open();
+    h.api.setBook('book-a', 2, [1, 2, 3]); h.api.updateChapterNavigation();
+    const input = h.elements['chapter-jump-input'];
+    input.value = '3';
+    await input.emit('keydown', { key: 'Enter' });
+    assert.equal(h.requests.filter(item => /\/chapters\/3$/.test(item.url)).length, 1, '回车即跳转');
+    assert.equal(input.blurred, true, '跳转后焦点必须离开输入框，否则方向键会继续改数字');
+
+    // Esc 用例用独立实例：上面那次跳转会让当前章号变化
+    const esc = harness(); await esc.open();
+    esc.api.setBook('book-a', 2, [1, 2, 3]); esc.api.updateChapterNavigation();
+    const escInput = esc.elements['chapter-jump-input'];
+    escInput.value = '乱输';
+    await escInput.emit('keydown', { key: 'Escape' });
+    assert.equal(escInput.value, '2', 'Esc 还原为当前章号');
+    assert.equal(escInput.classList.contains('invalid'), false);
+});
+
+test('编辑态或保存中跳转被拦下，不切章也不清草稿', async () => {
+    const h = harness(); await h.open(); h.api.setBook('book-a', 2, [1, 2, 3]); h.api.updateChapterNavigation();
+    const before = h.requests.filter(item => /\/chapters\/\d+$/.test(item.url)).length;
+    h.editFixture();
+    assert.equal(h.api.jumpToChapter('3'), false, '编辑态不得跳章');
+    assert.equal(h.requests.filter(item => /\/chapters\/\d+$/.test(item.url)).length, before);
+    assert.equal(h.elements['chapter-content-edit'].textContent, '未保存的章节草稿');
+    assert.equal(h.api.state().chapter, 2);
+
+    const saved = harness(); await saved.open(); saved.api.setBook('book-a', 2, [1, 2, 3]);
+    saved.api.saving(true);
+    assert.equal(saved.api.jumpToChapter('3'), false, '保存中不得跳章');
+});
+
+test('同章定位使更早的跨章定位响应失效，保存只提交当前章的正文', async () => {
+    const delayed = deferred();
+    const h = harness({ handle: url => url.endsWith('/chapters/3') ? delayed.promise : {} });
+    await h.open();
+    const chapterTwo = '前文。第二章证据。';
+    h.elements['chapter-content-readonly'].textContent = chapterTwo;
+    h.api.workspace.selectTab('authoring');
+    assert.equal(h.api.openChapterAtEvidence(3, {evidence: '第三章证据。'}), true);
+    h.api.workspace.selectTab('authoring');
+    assert.equal(h.api.openChapterAtEvidence(2, {evidence: '第二章证据。'}), true);
+    delayed.resolve({chapterNo: 3, title: '第三章', content: '第三章证据。'});
+    await flush();
+
+    assert.equal(h.api.state().chapter, 2);
+    assert.equal(h.elements['chapter-content-readonly'].textContent, chapterTwo);
+    assert.equal(h.elements['chapter-content-readonly'].querySelector('mark').textContent, '第二章证据。');
+    await h.elements['btn-locate-edit'].emit('click');
+    await h.elements['btn-save'].emit('click');
+    assert.match(h.fetchRequests[0].url, /\/chapters\/2$/);
+    assert.deepEqual(h.fetchRequests[0].body, {content: chapterTwo});
+    chapterResponse(h.fetchRequests[0], {saved: true});
+    await flush();
+});
+
+test('关闭定位卡和重新定位都保留正在编辑的草稿', async () => {
+    for (const action of ['btn-locate-close', 'btn-locate-retry']) {
+        const h = harness(); await h.open();
+        const original = '前文。证据原文。';
+        h.elements['chapter-content-readonly'].textContent = original;
+        h.api.openChapterAtEvidence(2, {evidence: '证据原文。'});
+        await h.elements['btn-locate-edit'].emit('click');
+        h.elements['chapter-content-edit'].textContent = '手动补写的草稿';
+
+        await h.elements[action].emit('click');
+
+        assert.equal(h.elements['chapter-content-edit'].textContent, '手动补写的草稿');
+        assert.equal(h.elements['chapter-content-readonly'].textContent, original);
+        hidden(h, 'chapter-issue-context', action === 'btn-locate-close');
+        await h.elements['btn-save'].emit('click');
+        assert.deepEqual(h.fetchRequests[0].body, {content: '手动补写的草稿'});
+        chapterResponse(h.fetchRequests[0], {saved: true});
+        await flush();
+    }
+});
+
+test('阅读态未保存的段落改写拦住前后翻页、章号跳转和跨章定位', async () => {
+    const h = harness(); await h.open();
+    h.elements['chapter-content-readonly'].textContent = '段落改写尚未保存';
+    h.api.dirty(true);
+    await h.elements['btn-next-chapter'].emit('click');
+    assert.equal(h.api.jumpToChapter('3'), false);
+    h.api.workspace.selectTab('authoring');
+    assert.equal(h.api.openChapterAtEvidence(3, {evidence: '第三章'}), false);
+    assert.equal(h.api.workspace.state.tab, 'authoring');
+    assert.equal(h.requests.filter(r => /\/chapters\/\d+$/.test(r.url)).length, 0);
+    assert.equal(h.api.state().chapter, 2);
+    assert.equal(h.api.state().dirty, true);
+    assert.match(h.notifications.at(-1), /未保存/);
+
+    assert.equal(h.api.openChapterAtEvidence(2, {evidence: '段落改写'}), true, '在当前稿中定位不丢草稿');
+    assert.equal(h.elements['chapter-content-readonly'].textContent, '段落改写尚未保存');
+    assert.equal(h.api.state().dirty, true);
+});
+
+test('返回目录后定位刚读过的一章会重新读取并打开正文', async () => {
+    const h = harness(); await h.open();
+    h.elements['chapter-content-readonly'].textContent = '用户已丢弃的段落改写';
+    h.api.dirty(true);
+    await h.elements['btn-back-chapters'].emit('click');
+    h.api.workspace.selectTab('authoring');
+
+    assert.equal(h.api.openChapterAtEvidence(2, {evidence: '新章正文'}), true);
+    await flush();
+
+    assert.equal(h.confirmations.length, 1);
+    assert.equal(h.requests.filter(r => r.url.endsWith('/chapters/2')).length, 1);
+    hidden(h, 'chapter-view', false);
+    hidden(h, 'chapter-list', true);
+    assert.equal(h.elements['chapter-content-readonly'].querySelector('mark').textContent, '新章正文');
+});
+
+test('已发出的跳章请求返回时保留等待期间开始的编辑', async () => {
+    const delayed = deferred();
+    const h = harness({handle: url => url.endsWith('/chapters/3') ? delayed.promise : {}});
+    await h.open();
+    h.elements['chapter-content-readonly'].textContent = '第二章正文';
+    assert.equal(h.api.jumpToChapter('3'), true);
+    await h.elements['btn-edit'].emit('click');
+    h.elements['chapter-content-edit'].textContent = '等待响应时写下的草稿';
+    delayed.resolve({chapterNo: 3, title: '第三章', content: '第三章正文'});
+    await flush();
+
+    assert.equal(h.api.state().chapter, 2);
+    assert.equal(h.elements['chapter-content-edit'].textContent, '等待响应时写下的草稿');
+    assert.equal(h.elements['chapter-view'].classList.contains('editing'), true);
+});
+
+test('章节接口返回了不同章号时保留已打开的正文和定位', async () => {
+    const h = harness({handle: url => url.endsWith('/chapters/3')
+        ? {chapterNo: 1, title: '第一章', content: '第一章正文'}
+        : {}});
+    await h.open();
+    h.elements['chapter-content-readonly'].textContent = '前文。第二章证据。';
+    h.api.openChapterAtEvidence(2, {evidence: '第二章证据。'});
+
+    assert.equal(await h.api.loadChapter('book-a', 3), false);
+    assert.equal(h.api.state().chapter, 2);
+    assert.equal(h.elements['chapter-content-readonly'].querySelector('mark').textContent, '第二章证据。');
+    assert.match(h.notifications.at(-1), /返回的章节与请求不匹配/);
+});
+
+test('迟到的目录刷新不隐藏正在修改的正文', async () => {
+    const delayed = deferred();
+    const h = harness({handle: url => url.endsWith('/chapters') ? delayed.promise : {}});
+    await h.open();
+    h.elements['chapter-content-readonly'].textContent = '第二章正文';
+    h.api.loadChapters('book-a');
+    await h.elements['btn-edit'].emit('click');
+    h.elements['chapter-content-edit'].textContent = '目录请求期间写下的草稿';
+    delayed.resolve([{chapterNo: 2, title: '第二章'}]);
+    await flush();
+
+    assert.equal(h.api.state().chapter, 2);
+    hidden(h, 'chapter-view', false);
+    assert.equal(h.elements['chapter-content-edit'].textContent, '目录请求期间写下的草稿');
+});
+
+test('保存正文后定位卡片进入请重新定位状态，禁用上下处按钮并保留重新定位', async () => {
+    const h = harness(); await h.open();
+    h.elements['chapter-content-readonly'].textContent = '重复片段，中间，重复片段。';
+    h.api.openChapterAtEvidence(2, {evidence: '重复片段'});
+    assert.equal(h.elements['btn-locate-next'].disabled, false);
+
+    await h.elements['btn-locate-edit'].emit('click');
+    h.elements['chapter-content-edit'].textContent = '正文已改写，不再包含原片段。';
+    await h.elements['btn-save'].emit('click');
+    chapterResponse(h.fetchRequests[0], {saved: true});
+    await flush();
+
+    hidden(h, 'chapter-issue-context', false);
+    assert.match(h.elements['chapter-issue-state'].textContent, /正文已修改，请重新定位/);
+    assert.equal(h.elements['btn-locate-prev'].disabled, true);
+    assert.equal(h.elements['btn-locate-next'].disabled, true);
+    assert.equal(h.elements['btn-locate-retry'].disabled, false);
+
+    await h.elements['btn-locate-retry'].emit('click');
+    assert.match(h.elements['chapter-issue-state'].textContent, /未能在本章定位/);
 });
