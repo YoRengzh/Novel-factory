@@ -92,6 +92,25 @@ class ChapterAuditServiceTest {
     }
 
     @Test
+    void auditPromptChecksBargainingDirectionAndKeepsBothClashingQuotes() {
+        String agreed = "周平答应每两滴付一枚灵石。";
+        String delivered = "苏尘交了四滴，一共领到三枚灵石。";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"consistency","severity":"BLOCKING",
+                  "evidence":"%s","factEvidence":"%s","description":"按已确认的价码，四滴应结两枚。"}]}
+                """.formatted(delivered, agreed));
+
+        var result = service.audit(storyVO(), planItem(), agreed + "\n" + delivered, null, null, null, 2);
+
+        String prompt = capturedCalls(1).get(0).getUserPrompt();
+        assertTrue(prompt.contains("先统一单位与基准，再核对让步方向、已确认条款与实际交割"));
+        assertTrue(prompt.contains("有关系或策略依据的让步可保留"));
+        assertEquals(1, result.getIssues().size());
+        assertEquals("BLOCKING", result.getIssues().get(0).getSeverity());
+        assertEquals(agreed, result.getIssues().get(0).getFactEvidence());
+    }
+
+    @Test
     void audit_keepsOmissionHardDefectWithLedgerAnchor_andUpdatesUnfixedEvidence() {
         String body = "上一场刚落败，下一行他便神清气爽地领了奖赏。";
         String ledger = "伤势：第2章变化：重伤卧床 → 已痊愈";
@@ -1207,6 +1226,13 @@ class ChapterAuditServiceTest {
 
     private StoryVO storyVO() {
         return new StoryVO();
+    }
+
+    @Test
+    void auditPromptIncludesActionFeasibilityAndHolderCheck() {
+        String prompt = service.buildPrompt(planItem(), "正文内容", null, null, null, 1, null);
+        assertTrue(prompt.contains("动作可行性与持有人核对"));
+        assertTrue(prompt.contains("谁使什么、以何种方式、到哪里"));
     }
 
     private ChapterPlanItemEntity planItem() {

@@ -113,9 +113,13 @@ class ProseScalpelServiceTest {
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(gateway).complete(any(), captor.capture());
         String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("每条补丁先做删除测试"));
+        assertTrue(prompt.contains("并做具体性测试"));
+        assertTrue(prompt.contains("事实、证据、人物声口、关键停顿、伏笔或必要衔接"));
+        assertTrue(prompt.contains("新增的判断、交换条件、情绪余波或人物取舍有叙事作用，应保留"));
         assertTrue(prompt.contains("“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B"));
         assertTrue(prompt.contains("“是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A"));
-        assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”"));
+        assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”“没有立刻A，而是B / 并未立刻A，而是B”"));
         assertFalse(prompt.contains("【本章机械定位的高频重复句式"));
     }
 

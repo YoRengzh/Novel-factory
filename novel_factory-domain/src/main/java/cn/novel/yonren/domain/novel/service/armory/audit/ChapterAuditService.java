@@ -71,11 +71,20 @@ public class ChapterAuditService {
                     + "报告须同时逐字引用实际发言与相冲突的事后客观陈述，明确说话者、接收者、被透露事项和先后关系；证据不足待核实。"
                     + "不按通用道德把人物改成诚实、善良或永不失误，不为保密强制新增惩罚或反应。";
     private static final String EXPLANATION_REVIEW =
-            "只报告替读者抢先说破策略、或事后翻译已能读懂的动作、对白和结尾。"
+            "A5 仅记录替读者抢先说破策略、或事后翻译已能读懂的动作、对白和结尾。"
                     + "evidence 引用多余解释，contextEvidence 引用同一稿件中交付同一信息的另一处短句。"
                     + "两处各逐字复制一段连续文字；对白中间插有叙述时，只取足以作证的一小段，不能跳过叙述拼接台词。"
                     + "若直述提供新取舍、推断、角色自欺、情绪余波或独特声口，保留。"
                     + "仅以 aesthetic/MINOR 报告，description 末尾标（A5）；删改须保住因果、视角和作者风格。";
+    private static final String DIALOGUE_REVIEW =
+            "\n【对白与交割核对】只在对白涉及具体请求、条件或交接时检查。核对谁在对谁说、接了前一句的哪项条件、谁付出什么、谁得到什么。"
+                    + "涉及报价，先统一单位与基准，再核对让步方向、已确认条款与实际交割。把试探、拒绝和承诺按各自状态理解。"
+                    + "例如收购方每付一枚，要求的件数从三件降为两件，是给供货方加价。若供货方争取更多报酬时反要求交两件半，且无合理动机，按 character/MINOR 记录让步方向异常，引用相邻两轮原话。"
+                    + "成交条款与实际交割冲突时，按事实矛盾引用两处连续原句；有关系或策略依据的让步可保留。";
+    private static final String ACTION_FEASIBILITY_REVIEW =
+            "\n【动作可行性与持有人核对】涉及打斗、物件交接、位移或精细操作时，按「谁使什么、以何种方式、到哪里」复述核对。"
+                    + "排查施事与受事错位、身体部位无因独立移动、双手已占满却凭空换手或跨越不存在距离等字面不成立的动作；"
+                    + "偶发修辞笔误或轻度顺滑问题记 continuity/MINOR，明确破坏持有人、位置或因果连续性的物理矛盾再按事实/连续性硬伤引用原文双证报告。";
 
     private static final BeanOutputConverter<AuditResultEntity> CONVERTER =
             new BeanOutputConverter<>(AuditResultEntity.class,
@@ -485,6 +494,8 @@ public class ChapterAuditService {
         if (deliveryRequest != null) {
             sb.append(DeliveryReviewPolicy.prompt(deliveryRequest));
         }
+        sb.append(DIALOGUE_REVIEW);
+        sb.append(ACTION_FEASIBILITY_REVIEW);
         sb.append("\n\n【本章正文】\n").append(content)
                 .append("\n\n请严格按照以下 JSON 格式输出：\n")
                 .append(deliveryRequest == null ? LEGACY_AUDIT_FORMAT : CONVERTER.getFormat());
@@ -525,7 +536,7 @@ public class ChapterAuditService {
         sb.append("\nconsistency（设定一致性）")
                 .append("\n- C1 与账本直接冲突：正文陈述与【当前账本】条目矛盾（位置/持有物/伤势/境界/生死/在场）")
                 .append("\n- C2 变化无过程：账本标注了\"第N章变化：旧→新\"的状态，正文缺少对应的过程描写")
-                .append("\n- C3 口径漂移：数字、称谓、组织名、地名与前文既定口径不一致")
+                .append("\n- C3 口径漂移：数字、单位、成交条款、称谓或地名与已确立的口径不一致")
                 .append("\n  样例：通过=正文\"他把断刀插回鞘中\"且账本\"断刀：随身携带\"；")
                 .append("边界=正文\"旧伤隐隐作痛\"而账本\"已痊愈\"，但同段有\"伤未真正愈合\"的铺垫 → MINOR(C1)；")
                 .append("不合格=正文\"她第一次踏入北境\"而前文已两次写她驻守北境 → BLOCKING(C1)");
@@ -1308,7 +1319,7 @@ public class ChapterAuditService {
         if (writerContext != null) {
             appendKnowledgeReview(sb, item);
             sb.append("\n【修订影响范围连续性核对】只核对修订涉及的时间、位置、物品身份与去向、承诺履行和保密状态，")
-                    .append("能力的启动、停止及冷却条件，人物当时掌握的信息，")
+                    .append("成交条款的单位、收付方向和实际交割，能力的启动、停止及冷却条件，人物当时掌握的信息，")
                     .append("以及这些改动前后的直接衔接。不以引文存在证明因果成立。")
                     .append("只有修订直接引入的明确矛盾才报告。evidence 引用修订稿连续原句；确有过程断档，可用省略号连接有序原句。")
                     .append("factEvidence 逐字引用已确认设定、时序、实际前情、当前账本、修订稿另一处事实或修订前已成立且应保留的事实。")

@@ -950,6 +950,19 @@ class ChapterReviseServiceTest {
         verify(llmGateway).complete(any(), any(LlmCall.class));
     }
 
+    @Test
+    void revisePromptIncludesFreezeAndLocalOrderGuidance() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                "{\"chapterNo\":1,\"title\":\"测试章\",\"content\":\"小陈拔剑，事件A发生，事件B也发生，结尾呼应钩子。\"}");
+        service.revise(storyVO(), planItem(), "原稿正文，小陈拔剑。",
+                List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("局部修订顺序"));
+        assertTrue(prompt.contains("冻结其余无问题段落"));
+    }
+
     private ChapterIssueEntity blockingIssue() {
         return ChapterIssueEntity.builder()
                 .dimension("consistency")
