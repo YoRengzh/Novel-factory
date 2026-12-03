@@ -155,17 +155,18 @@ public final class WriterContextSupport {
         return memories(hits, null);
     }
 
-    /** 过滤卷级/设定块防终局大纲剧透，并跳过上一章（已由物理状态与衔接尾段供给），只保留跨章旧事。 */
+    /** 旧事只注入跨章叙事。当前账本状态通过正式账本和场景引用提供。 */
     public static String memories(List<StoryMemoryService.RecallHit> hits, Integer currentChapterNo) {
         if (hits == null || hits.isEmpty()) {
             return "";
         }
-        StringBuilder text = new StringBuilder("【相关旧事·只在当前场需要时使用】\n");
+        StringBuilder text = new StringBuilder("【相关旧事·只用于回顾，以当前章末状态为准】\n");
         int chars = 0;
         for (var hit : hits) {
             if (hit == null || StringUtils.isBlank(hit.text())) continue;
             if (StoryMemoryService.KIND_VOLUME.equals(hit.kind())
-                    || StoryMemoryService.KIND_BIBLE.equals(hit.kind())) {
+                    || StoryMemoryService.KIND_BIBLE.equals(hit.kind())
+                    || StoryMemoryService.KIND_LEDGER.equals(hit.kind())) {
                 continue;
             }
             if (currentChapterNo != null && hit.chapterNo() != null
@@ -178,6 +179,16 @@ public final class WriterContextSupport {
             chars += line.length();
         }
         return chars == 0 ? "" : text.toString();
+    }
+
+    /** 近章摘要已显示的章节无需再注入一份向量摘要。 */
+    public static String memoriesOutsideSynopsis(List<StoryMemoryService.RecallHit> hits,
+                                                 List<ChapterSummaryEntity> summaries, int currentChapterNo) {
+        if (hits == null || hits.isEmpty()) return "";
+        String synopsis = recentSynopsis(summaries, currentChapterNo);
+        return memories(hits.stream().filter(Objects::nonNull)
+                .filter(hit -> hit.chapterNo() == null || !synopsis.contains("\n- 第" + hit.chapterNo() + "章："))
+                .toList(), currentChapterNo);
     }
 
     private static void appendClipped(StringBuilder text, String label, String value) {

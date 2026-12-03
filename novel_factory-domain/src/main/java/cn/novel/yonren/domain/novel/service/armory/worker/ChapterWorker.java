@@ -110,6 +110,8 @@ public class ChapterWorker {
      */
     private static final JsonFactory CHAPTER_JSON =
             JsonFactory.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS).build();
+    private static final java.util.regex.Pattern JSON_OBJECT_OR_ARRAY_PREFIX =
+            java.util.regex.Pattern.compile("(?:\\[\\s*)?\\{");
 
     /** 终局审查返工重试预算：审查不通过最多重写几轮，防递归失控（配合顶帽头寸双护栏） */
     private static final int MAX_FINALE_REWORK = 2;
@@ -555,7 +557,10 @@ public class ChapterWorker {
             // 上章审校反馈（P2）：语义 MINOR（人设/审美等）本章起产生行动通道——压缩要点，
             // 下一章 prompt 的「审校反馈」块消费。此前清单被丢弃：审校每章报 7-9 条却无人行动
             reviewFeedback = deliveryUnknown ? null : renderReviewFeedback(GateFeedbackPolicy.feedbackMinorsFor(gateResult,
-                    cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(chapterContent)));
+                    cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(chapterContent)).stream()
+                    .filter(issue -> storyProperties.getWriterContextMode() != StoryProperties.WriterContextMode.DIRECT
+                            || !("aesthetic".equalsIgnoreCase(issue.getDimension()) || "style".equalsIgnoreCase(issue.getDimension())))
+                    .toList());
             // 文风指纹库：仅首轮全票通过且已确认交付的章节提取高信息密度句入库（滚动上限 50）
             if (deliveryPassed && gateResult.grade() == GateResult.PassGrade.CLEAN_PASS) {
                 List<String> additions = styleStatService.extractFingerprints(chapterContent.getContent());
@@ -1448,7 +1453,8 @@ public class ChapterWorker {
                     directContinuity,
                     secrecyGuard == null ? "" : secrecyGuard.promptBlock(),
                     authorGuidance,
-                    cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport.memories(recallHits, globalNo),
+                    cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport
+                            .memoriesOutsideSynopsis(recallHits, summaries, globalNo),
                     directTail,
                     cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport.initialFacts(story, summaries),
                     resolveDirectPovCharacter(story, item), secrecyGuard == null ? List.of() : secrecyGuard.keywords());
@@ -1806,7 +1812,7 @@ public class ChapterWorker {
             return null;
         }
         String text = stripFence(raw.strip());
-        if (StringUtils.isBlank(text) || text.startsWith("{")) {
+        if (StringUtils.isBlank(text) || JSON_OBJECT_OR_ARRAY_PREFIX.matcher(text).lookingAt()) {
             return null;
         }
         String fallbackTitle = item == null ? null : item.getTitle();
@@ -1817,6 +1823,10 @@ public class ChapterWorker {
             String firstLine = text.substring(0, newline).strip().replaceFirst("^#+\\s*", "");
             String rest = text.substring(newline + 1).strip();
             if (looksLikePlainTitle(firstLine) && !rest.isEmpty()) {
+                // 模型可能先写标题，再把工具调用数组放进正文区。留给写手重试，勿将结构化残片交给润色和存盘。
+                if (JSON_OBJECT_OR_ARRAY_PREFIX.matcher(stripFence(rest)).lookingAt()) {
+                    return null;
+                }
                 String normalized = normalizePlainTitle(firstLine);
                 if (StringUtils.isNotBlank(normalized)) {
                     title = normalized;
@@ -2122,6 +2132,11 @@ public class ChapterWorker {
                     parts.add("【上章机械文风警示】上章出现以下高频句式：" + String.join("；", items)
                             + "。本章优先直写观察与动作，避免同类句式连续扎堆。");
                 }
+            }
+            var structureObs = NarrativeStylePolicy.inspectStructure(lastProse);
+            if (structureObs.hasEditorialSignals()) {
+                parts.add("【上章结构节奏提示】上章出现" + structureObs.renderSummary()
+                        + "。本章注意错开段首起笔、减少无功能短句复读与纯叙述碎段连发，保留有意呼应。");
             }
         }
         if (!hasLastBreathIssue && recentBreathTimings >= 4) {

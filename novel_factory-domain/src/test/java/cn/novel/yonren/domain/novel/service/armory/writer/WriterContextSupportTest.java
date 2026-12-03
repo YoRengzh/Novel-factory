@@ -113,6 +113,20 @@ class WriterContextSupportTest {
     }
 
     @Test
+    void vectorRecallDoesNotRepeatSynopsisOrPromoteAnOldLedgerState() {
+        var recent = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(5).summary("采药牌已经归还苏尘。").build();
+        var hits = List.of(
+                new StoryMemoryService.RecallHit("物品：后山采药牌。状态：周平按在桌上", 0.9, StoryMemoryService.KIND_LEDGER, 2),
+                new StoryMemoryService.RecallHit("现有近章摘要", 0.8, StoryMemoryService.KIND_CHAPTER, 5),
+                new StoryMemoryService.RecallHit("前章很久以前的约定", 0.7, StoryMemoryService.KIND_CHAPTER, 1));
+        String material = WriterContextSupport.memoriesOutsideSynopsis(hits, List.of(recent), 7);
+        assertFalse(material.contains("周平按在桌上"));
+        assertFalse(material.contains("现有近章摘要"));
+        assertTrue(material.contains("很久以前的约定"));
+    }
+
+    @Test
     void recentSynopsis_keepsLastThreeEarlierChaptersWithinBudgetAndReturnsEmptyWhenBlank() {
         assertEquals("", WriterContextSupport.recentSynopsis(List.of(), 2));
         assertEquals("", WriterContextSupport.recentSynopsis(null, 3));

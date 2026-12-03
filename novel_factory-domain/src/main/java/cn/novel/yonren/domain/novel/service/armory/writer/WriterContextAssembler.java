@@ -239,21 +239,24 @@ public final class WriterContextAssembler {
                         .CharacterProfilePlanningService.stripProtagonistPrefix(name);
                 boolean isPov = !limitToPov || Objects.equals(normalizedActor, normalizedPov);
                 if (isPov) {
-                    appendLine(text, name + "想达到", actor.want());
-                    appendLine(text, name + "承受的压力", actor.pressure());
+                    appendIfAddsDetail(text, name + "想达到", actor.want(), scene.intention());
+                    appendIfAddsDetail(text, name + "承受的压力", actor.pressure(), scene.resistance());
                     appendLine(text, name + "可用资源", actor.resources() == null || actor.resources().isEmpty()
                             ? null : String.join("、", actor.resources()));
                     appendLine(text, name + "此刻以为", actor.belief());
                 } else {
-                    appendLine(text, name + "外在意图（借动作、眼神与话锋体现）", actor.want());
+                    appendLine(text, name + "外在意图（借动作、眼神与话锋体现）",
+                            ScenePlanPolicy.permittedWriterCue(actor.want(), actor.withheld(), unrevealedKeywords));
                     appendLine(text, name + "可用资源", actor.resources() == null || actor.resources().isEmpty()
                             ? null : String.join("、", actor.resources()));
                     List<String> subtextParts = new ArrayList<>(2);
-                    if (StringUtils.isNotBlank(actor.pressure())) {
-                        subtextParts.add("压力：" + actor.pressure().trim());
+                    String pressure = ScenePlanPolicy.permittedWriterCue(actor.pressure(), actor.withheld(), unrevealedKeywords);
+                    if (StringUtils.isNotBlank(pressure)) {
+                        subtextParts.add("压力：" + pressure.trim());
                     }
-                    if (StringUtils.isNotBlank(actor.belief())) {
-                        subtextParts.add("此刻以为：" + actor.belief().trim());
+                    String belief = ScenePlanPolicy.permittedWriterCue(actor.belief(), actor.withheld(), unrevealedKeywords);
+                    if (StringUtils.isNotBlank(belief)) {
+                        subtextParts.add("此刻以为：" + belief.trim());
                     }
                     if (!subtextParts.isEmpty()) {
                         appendLine(text, name + "顾忌与底牌（限知视角下通过动作、神态或言行自然流露，不必刻意阴阳怪气；不写成全知内心独白或静态简历）",
@@ -269,6 +272,7 @@ public final class WriterContextAssembler {
                         ScenePlanPolicy.permittedWriterCue(actor.tactic(), actor.withheld(), unrevealedKeywords));
             }
         }
+        var terms = causality.terms();
         if (causality.steps() != null) {
             for (var step : causality.steps()) {
                 if (step == null) continue;
@@ -282,7 +286,6 @@ public final class WriterContextAssembler {
                 }
             }
         }
-        var terms = causality.terms();
         if (terms != null) {
             appendLine(text, "【约定条件】" + StringUtils.trimToEmpty(terms.offerer()) + "向"
                     + StringUtils.trimToEmpty(terms.receiver()) + "提供", terms.consideration());
@@ -302,7 +305,9 @@ public final class WriterContextAssembler {
                 appendLine(text, "允许的变通条件", obligation.allowedAlternative());
             }
         }
-        appendFacts(text, "已核实的行动限制", causality.constraints(), verified);
+        appendFacts(text, "已核实的行动限制",
+                causality.constraints() == null ? null : causality.constraints().stream()
+                        .filter(fact -> !scene.entryStates().contains(fact)).toList(), verified);
     }
 
     /** 资料检索只需任务语义，不包含人物秘密、审计信息和衔接原文。 */
@@ -380,6 +385,12 @@ public final class WriterContextAssembler {
     private static void appendLine(StringBuilder text, String label, String value) {
         if (StringUtils.isNotBlank(value)) {
             text.append("- ").append(label).append("：").append(value.trim()).append('\n');
+        }
+    }
+
+    private static void appendIfAddsDetail(StringBuilder text, String label, String value, String earlier) {
+        if (StringUtils.isNotBlank(value) && !value.trim().equals(StringUtils.trimToEmpty(earlier))) {
+            appendLine(text, label, value);
         }
     }
 

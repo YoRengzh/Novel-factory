@@ -1232,6 +1232,51 @@ class ChapterWorkerTest {
 
         org.junit.jupiter.api.Assertions.assertNull(
                 ChapterWorker.readPlainTextChapterResponse("```json\n{\"chapterNo\":1,\"content\":\"残缺", sceneItem(1)));
+
+        String bracketedProse = "[警报] 门外传来一声闷响。";
+        var bracketed = ChapterWorker.readPlainTextChapterResponse("夜探\n\n" + bracketedProse, sceneItem(1));
+        assertEquals(bracketedProse, bracketed.getContent());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void directWriterRetriesToolCallArrayInsteadOfSavingIt(boolean withTitleAndFence) throws Exception {
+        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        var ctx = context(null);
+        ctx.getChapterPlanAggregate().setChapters(List.of(sceneItem(1)));
+        String invalid = brokenToolCallChapterResponse();
+        if (withTitleAndFence) {
+            invalid = "后山残瞳\n\n```json\n" + invalid + "\n```";
+        }
+        String body = "他放下药篓，朝后山走去。";
+        stubWritingReturn(invalid, "后山残瞳\n\n" + body);
+
+        chapterWorker.generateAll(command(), ctx);
+
+        verify(llmInvokeService, times(2)).invokeWriting(any(), any(), any(), anyMap());
+        var saved = ArgumentCaptor.forClass(ChapterContentEntity.class);
+        verify(storyRepository).commitChapter(any(), saved.capture(), any(ChapterCommitState.class));
+        assertEquals(body, saved.getValue().getContent());
+    }
+
+    @Test
+    void directWriterStopsBeforeAuditAndCommitWhenBothResponsesAreToolCallArrays() throws Exception {
+        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        var ctx = context(null);
+        ctx.getChapterPlanAggregate().setChapters(List.of(sceneItem(1)));
+        stubWritingReturn(brokenToolCallChapterResponse());
+
+        assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
+
+        verify(llmInvokeService, times(2)).invokeWriting(any(), any(), any(), anyMap());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+        verify(storyRepository, never()).commitChapter(any(), any(), any());
+    }
+
+    private static String brokenToolCallChapterResponse() {
+        return "[\n{\"id\":\"call_1234567890\",\"function\":{\"name\":\"write_chapter\","
+                + "\"arguments\":\"{\\\"title\\\":\\\"残瞳初开\\\",\\\"content\\\":\\\""
+                + "晨雾未散，灵药园里的湿气重得能拧出水来。\\\\n\\\\n".repeat(66);
     }
 
     @Test
