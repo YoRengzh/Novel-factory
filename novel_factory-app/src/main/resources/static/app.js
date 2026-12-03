@@ -340,12 +340,13 @@
     }
 
     function pollStatus() {
-        if (!currentJobId || pendingJobPoll === currentJobId) return;
+        if (!currentJobId || pendingJobPoll?.jobId === currentJobId) return;
         const jobId = currentJobId;
-        pendingJobPoll = jobId;
-        fetchJson('/api/jobs/' + jobId)
+        const request = { jobId: jobId };
+        pendingJobPoll = request;
+        fetchJson('/api/jobs/' + jobId, { signal: AbortSignal.timeout(10000) })
         .then(function (job) {
-            if (jobId !== currentJobId || pendingJobPoll !== jobId) return;
+            if (jobId !== currentJobId || pendingJobPoll !== request) return;
             pollFailures = 0;
             renderJobStatus(job);
             if (isTerminal(job.status)) {
@@ -359,7 +360,7 @@
             }
         })
         .catch(function (err) {
-            if (jobId !== currentJobId || pendingJobPoll !== jobId) return;
+            if (jobId !== currentJobId || pendingJobPoll !== request) return;
             // 作业已不在内存注册表（后端重启）：清掉本地记录并复位，避免永远空转
             if (err && err.status === 404) {
                 stopPolling();
@@ -372,7 +373,7 @@
                 return;
             }
             // 其他失败（500 / 断网 / 网关返回 HTML）此前被静默吞掉：轮询每 2s 继续、
-            // 按钮永久 disabled、用户看不到任何错误。连续失败 5 次（≈10s）后停轮询并复位
+            // 连续失败 5 次后停轮询并复位。
             pollFailures++;
             if (pollFailures >= 5) {
                 stopPolling();
@@ -385,7 +386,7 @@
             }
         })
         .finally(function () {
-            if (pendingJobPoll === jobId) pendingJobPoll = null;
+            if (pendingJobPoll === request) pendingJobPoll = null;
         });
     }
 
@@ -2243,23 +2244,15 @@
             hideSegmentToolbar();
             return;
         }
-        const text = sel.toString();
+        const range = sel.getRangeAt(0);
+        const selection = chapterSegmentAtRange(contentReadonly, range);
+        const text = selection?.text;
         if (!text || text.trim().length < SEGMENT_MIN_CHARS) {
             hideSegmentToolbar();
             return;
         }
-        // 选中必须落在正文区里：在别处选字不该弹这个条
-        const anchorNode = sel.anchorNode;
-        if (!anchorNode || !contentReadonly.contains(anchorNode)) {
-            hideSegmentToolbar();
-            return;
-        }
         const full = contentReadonly.textContent || '';
-        const start = full.indexOf(text);
-        if (start < 0) {
-            hideSegmentToolbar();
-            return;
-        }
+        const start = selection.start;
         if (text.length > SEGMENT_MAX_CHARS) {
             hideSegmentToolbar();
             showToast('选中过长（' + text.length + ' 字），请缩短到 ' + SEGMENT_MAX_CHARS + ' 字以内，或用整章编辑');
@@ -2274,7 +2267,7 @@
             after: full.slice(start + text.length, start + text.length + SEGMENT_CONTEXT),
         };
 
-        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        const rect = range.getBoundingClientRect();
         segmentToolbar.classList.remove('hidden');
         // 先显示再量尺寸：隐藏状态下量不到宽高
         const tw = segmentToolbar.offsetWidth;
@@ -2317,14 +2310,28 @@
         hideSegmentToolbar();
     }
 
-    /** 采用改写：替换/追加到阅读区 → 同步编辑框 → 进入编辑态等保存 */
+    function chapterSegmentAtRange(root, range) {
+        if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+        const prefix = range.cloneRange();
+        prefix.selectNodeContents(root);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        return { start: prefix.toString().length, text: range.toString() };
+    }
+
+    /** 采用改写：替换/追加到阅读区，同步编辑框并等待保存。 */
     function applySegmentResult() {
         if (!segmentResult || !segmentSelection) return;
+        const continuing = segmentResult.action === 'continue';
         const full = contentReadonly.textContent || '';
+        if (full.slice(segmentSelection.start, segmentSelection.end) !== segmentSelection.text) {
+            closeSegmentDialog();
+            showToast('正文已变化，请重新选择要处理的片段');
+            return;
+        }
         // 续写是"追加"语义：保留原文，把新内容接在选中片段之后；
         // 润色/扩写是"替换"语义：模型回传的是完整段落，直接替换选中片段。
         // 两种语义必须分开——统一按替换处理会把续写的原句删掉，统一按追加处理会让改写内容重复。
-        const inserted = segmentResult.action === 'continue'
+        const inserted = continuing
             ? segmentSelection.text + segmentResult.editedText
             : segmentResult.editedText;
         const replaced = full.slice(0, segmentSelection.start)
@@ -2343,7 +2350,7 @@
         // 现在正文已就地更新，可以继续选中别的段落连续操作；需要手改时再点「编 辑」。
         markChapterDirty();
 
-        showToast(segmentResult.action === 'continue'
+        showToast(continuing
             ? '已追加续写（若新增情节，建议点「保存并重建记忆」；普通保存只写回正文）'
             : '已替换选中片段（记得点「保 存」写回）');
     }
