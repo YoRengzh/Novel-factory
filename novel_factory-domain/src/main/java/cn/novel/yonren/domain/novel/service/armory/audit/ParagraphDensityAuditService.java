@@ -253,6 +253,11 @@ public class ParagraphDensityAuditService {
                         .append("其他物件可以直写。逐项核对原物、位置与状态，勿为了少写一个比喻把物件一起删掉。");
             }
         }
+        var structureObs = NarrativeStylePolicy.inspectStructure(content);
+        if (structureObs.hasEditorialSignals()) {
+            sb.append("\n\n【本稿结构节奏线索（仅作复核定位）】").append(structureObs.renderSummary())
+                    .append("。仅在确属同义复读或节奏失衡时局部微调，不强制合并合理短段，保留有意呼应与对白换行。");
+        }
         int currentBreaths = observations.breathTimings().size();
         if (priorBreathTimings > 0 && currentBreaths > 0 && priorBreathTimings + currentBreaths >= 6) {
             sb.append("\n近两章叙述用“息”计时 ").append(priorBreathTimings).append(" 次，本稿 ")

@@ -156,4 +156,50 @@ class NarrativeStylePolicyTest {
         assertEquals("BLOCKING", fiveBreathIssues.get(0).getSeverity());
         assertTrue(fiveBreathIssues.get(0).getDescription().contains("按息计时"));
     }
+
+    @Test
+    void detectsNoImmediateTurnAndExpandedSummaryCues() {
+        String text = "他没有立刻回答，而是先看了一眼门闩。"
+                + "她并未急着收剑，而是顺手拨开灯芯。"
+                + "如果他没有立刻反驳，而是先退半步，局面反而稳住。"
+                + "“她没有立刻起身，而是继续翻书。”"
+                + "这意味着事情还有余地。真正的问题在于旧账谁来签字。";
+        var observed = NarrativeStylePolicy.inspect(text);
+        assertEquals(List.of("没有立刻回答，而是先看了一眼门闩", "并未急着收剑，而是顺手拨开灯芯"),
+                observed.negativeTurns());
+        assertEquals(List.of("这意味着事情还有余地。", "真正的问题在于旧账谁来签字。"),
+                observed.summaryCues());
+    }
+
+    @Test
+    void inspectsStructureForLeadsShortSentencesAndNarrativeFragments() {
+        String prose = """
+                ## 场景一
+
+                他推门进来。
+                他把剑放下。
+                他看了一眼灯。
+                “你先坐。”
+                他没有多说，只把药瓶推到桌角，顺便把窗口留出一道透气的细缝。
+                风停了一瞬。
+                风停了一瞬。
+                风停了一瞬。
+                夜色沉了下来。
+                门闩轻轻响了。
+                灯影晃动几下。
+                """;
+        var structure = NarrativeStylePolicy.inspectStructure(prose);
+        assertEquals(11, structure.paragraphCount());
+        assertEquals(10, structure.narrativeParagraphCount());
+        assertTrue(structure.hasFragmentedNarration());
+        assertTrue(structure.hasEditorialSignals());
+        assertTrue(structure.longestShort15NarrativeRun() >= 3);
+        assertTrue(structure.repeatedShortSentences().stream()
+                .anyMatch(item -> "风停了一瞬。".equals(item.text()) && item.count() == 3));
+        assertTrue(structure.repeatedParagraphLeads().stream()
+                .anyMatch(item -> "风停了一".equals(item.text()) && item.count() == 3));
+
+        // 确认结构节奏观测绝不污染 Observations.issues 阻断或 MINOR 计数
+        assertTrue(NarrativeStylePolicy.inspect(prose).issues(2000).isEmpty());
+    }
 }

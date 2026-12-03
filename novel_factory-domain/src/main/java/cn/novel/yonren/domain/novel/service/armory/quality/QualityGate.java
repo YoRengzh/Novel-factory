@@ -206,6 +206,10 @@ public class QualityGate {
             log.info("第 {} 章叙述用语观测：否定转折 {}、明喻候选 {}、计时用息 {}、小结线索 {}，共 {} 有效字",
                     globalNo, observations.negativeTurns().size(), observations.similes().size(),
                     observations.breathTimings().size(), observations.summaryCues().size(), effectiveChars);
+            var structureObs = NarrativeStylePolicy.inspectStructure(manuscript);
+            if (structureObs.hasEditorialSignals()) {
+                log.info("第 {} 章结构节奏观测：{}", globalNo, structureObs.renderSummary());
+            }
         }
         // 章节编号元信息泄露检测（机械预检）：正文中出现"第X章""本章/上一章"等作者层面元信息时给审校注入加审预警
         // 同时 StyleViolationPolicy.check 会将其标记为 BLOCKING issue 进入修订闭环，双重保险

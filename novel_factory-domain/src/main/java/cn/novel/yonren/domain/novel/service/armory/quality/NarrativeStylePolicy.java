@@ -23,6 +23,17 @@ public final class NarrativeStylePolicy {
                     + "(?:[，,]\\h*(?:因为|毕竟)" + TURN_CLAUSE + "{1,18}?)?"
                     + "(?:(?:[，,：:。]|—+)\\h*" + TURN_MARKER + "|而是)"
                     + TURN_CLAUSE + "{1,50}");
+    private static final Pattern NO_IMMEDIATE_TURN = Pattern.compile(
+            "(?:没有|没|并未)(?:立刻|马上|急着)[^，,。！？!?；;\r\n]{0,24}?[，,]\\h*而是[^，,。！？!?；;\r\n]{1,50}");
+    private static final Pattern LEAD_TRIM = Pattern.compile(
+            "^[\\s\\u3000‘’“”\"'《》〈〉【】\\[\\]（）()—…·，。！？!?：:；;、]+");
+    private static final Pattern MARKDOWN_DIVIDER = Pattern.compile("^[-_*=]{3,}$");
+    private static final Pattern SENTENCE_END_SPLIT = Pattern.compile("[。！？!?]");
+    private static final int STRUCTURE_LEAD_WIDTH = 4;
+    private static final int STRUCTURE_REPEATED_MIN_COUNT = 3;
+    private static final int STRUCTURE_REPEATED_TOP = 6;
+    private static final int SHORT_SENTENCE_MIN_CHARS = 4;
+    private static final int SHORT_SENTENCE_MAX_CHARS = 24;
     private static final String CLAUSE_BOUNDARIES = "，,。！？!?；;：:\r\n";
     /** 「问的不是疼不疼，是为何不说」是在选择调查对象，不是对读者误解的纠正。 */
     private static final Pattern RESEARCH_QUESTION_PREFIX = Pattern.compile(
@@ -58,7 +69,8 @@ public final class NarrativeStylePolicy {
     private static final Pattern SUMMARY = Pattern.compile(
             "把这[\\p{IsHan}]{1,8}记下了|记在了?心里|这笔账[，,]?[他她]算得清楚"
                     + "|前者[^。！？；;]{1,50}?后者|归根结底|总而言之"
-                    + "|[两二三四五几][样件条](?:东西|线索|证物)[，,]一[根条]线");
+                    + "|[两二三四五几][样件条](?:东西|线索|证物)[，,]一[根条]线"
+                    + "|这意味着|真正的问题(?:在于|是)");
 
     private NarrativeStylePolicy() { }
 
@@ -149,6 +161,12 @@ public final class NarrativeStylePolicy {
             while (turns.find()) {
                 if (!insideConditionalClause(narration.text(), turns.start())
                         && !isResearchQuestion(narration.text(), turns.start())) negativeTurns.add(turns.group());
+            }
+            Matcher noImmediateTurns = NO_IMMEDIATE_TURN.matcher(narration.text());
+            while (noImmediateTurns.find()) {
+                if (!insideConditionalClause(narration.text(), noImmediateTurns.start())) {
+                    negativeTurns.add(noImmediateTurns.group());
+                }
             }
             Matcher sentences = SENTENCE.matcher(narration.text());
             while (sentences.find()) {
@@ -317,6 +335,164 @@ public final class NarrativeStylePolicy {
             return family.name() + "候选由 " + old.size() + " 处增至 " + current.size() + " 处；请缩小此次改动。原句：" + sample;
         }
         return null;
+    }
+
+    public record RepeatedItem(String text, int count) { }
+
+    public record StructureObservations(int paragraphCount, int narrativeParagraphCount,
+                                        int short12NarrativeCount, double short12NarrativeRatio,
+                                        int longestShort15NarrativeRun,
+                                        List<RepeatedItem> repeatedParagraphLeads,
+                                        List<RepeatedItem> repeatedShortSentences) {
+        public StructureObservations {
+            repeatedParagraphLeads = List.copyOf(repeatedParagraphLeads);
+            repeatedShortSentences = List.copyOf(repeatedShortSentences);
+        }
+
+        public boolean hasFragmentedNarration() {
+            return narrativeParagraphCount >= 8 && (short12NarrativeRatio > 0.15 || longestShort15NarrativeRun >= 3);
+        }
+
+        public boolean hasEditorialSignals() {
+            return hasFragmentedNarration() || !repeatedParagraphLeads.isEmpty() || !repeatedShortSentences.isEmpty();
+        }
+
+        public String renderSummary() {
+            List<String> parts = new ArrayList<>();
+            if (!repeatedParagraphLeads.isEmpty()) {
+                parts.add("重复段首 " + formatRepeatedItems(repeatedParagraphLeads));
+            }
+            if (!repeatedShortSentences.isEmpty()) {
+                parts.add("重复短句 " + formatRepeatedItems(repeatedShortSentences));
+            }
+            if (hasFragmentedNarration()) {
+                parts.add(String.format("纯叙述单句碎段(<=12字) %.1f%%（%d/%d），最长连续(<=15字) %d 段",
+                        short12NarrativeRatio * 100.0, short12NarrativeCount, narrativeParagraphCount,
+                        longestShort15NarrativeRun));
+            }
+            return String.join("；", parts);
+        }
+    }
+
+    /**
+     * 按 anti-ai-tone.md 第九节口径做独立结构节奏观测：
+     * 对白行仅计入总段数并打断连续短段，不参与纯叙述碎段统计，且不进入 Observations.issues 阻断门禁。
+     */
+    public static StructureObservations inspectStructure(String content) {
+        if (content == null || content.isBlank()) {
+            return new StructureObservations(0, 0, 0, 0.0, 0, List.of(), List.of());
+        }
+        int paragraphCount = 0;
+        int narrativeParagraphCount = 0;
+        int short12NarrativeCount = 0;
+        int currentShort15Run = 0;
+        int longestShort15NarrativeRun = 0;
+        Map<String, Integer> leadCounts = new java.util.LinkedHashMap<>();
+
+        for (String rawLine : content.split("\\r?\\n")) {
+            String para = rawLine.strip();
+            if (para.isEmpty()) {
+                continue;
+            }
+            if (para.startsWith("#") || MARKDOWN_DIVIDER.matcher(para).matches()) {
+                currentShort15Run = 0;
+                continue;
+            }
+            paragraphCount++;
+            if (containsAnyQuote(para)) {
+                currentShort15Run = 0;
+                continue;
+            }
+            narrativeParagraphCount++;
+            String lead = paragraphLead(para);
+            if (!lead.isEmpty()) {
+                leadCounts.merge(lead, 1, Integer::sum);
+            }
+            int len = ChapterLengthPolicy.effectiveCharacterCount(para);
+            boolean singleSentence = countSentences(para) <= 1;
+            if (singleSentence && len <= 12) {
+                short12NarrativeCount++;
+            }
+            if (singleSentence && len <= 15) {
+                currentShort15Run++;
+                if (currentShort15Run > longestShort15NarrativeRun) {
+                    longestShort15NarrativeRun = currentShort15Run;
+                }
+            } else {
+                currentShort15Run = 0;
+            }
+        }
+
+        Map<String, Integer> shortSentenceCounts = new java.util.LinkedHashMap<>();
+        for (Span narration : narrationSpans(content)) {
+            for (String part : narration.text().split("(?<=[。！？!?])")) {
+                String compact = part.replaceAll("\\s+", "");
+                if (compact.isEmpty()) {
+                    continue;
+                }
+                int len = ChapterLengthPolicy.effectiveCharacterCount(compact);
+                if (len >= SHORT_SENTENCE_MIN_CHARS && len <= SHORT_SENTENCE_MAX_CHARS) {
+                    shortSentenceCounts.merge(compact, 1, Integer::sum);
+                }
+            }
+        }
+
+        double ratio = narrativeParagraphCount == 0 ? 0.0
+                : (double) short12NarrativeCount / narrativeParagraphCount;
+        return new StructureObservations(
+                paragraphCount,
+                narrativeParagraphCount,
+                short12NarrativeCount,
+                ratio,
+                longestShort15NarrativeRun,
+                topRepeated(leadCounts),
+                topRepeated(shortSentenceCounts));
+    }
+
+    private static boolean containsAnyQuote(String para) {
+        for (int i = 0; i < para.length(); i++) {
+            char c = para.charAt(i);
+            if (c == '“' || c == '”' || c == '「' || c == '」' || c == '『' || c == '』' || c == '"') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int countSentences(String para) {
+        int count = 0;
+        for (String clause : SENTENCE_END_SPLIT.split(para)) {
+            if (!clause.isBlank()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static String paragraphLead(String paragraph) {
+        String cleaned = LEAD_TRIM.matcher(paragraph).replaceFirst("").replaceAll("\\s+", "");
+        if (cleaned.length() < 2) {
+            return "";
+        }
+        return cleaned.substring(0, Math.min(STRUCTURE_LEAD_WIDTH, cleaned.length()));
+    }
+
+    private static List<RepeatedItem> topRepeated(Map<String, Integer> counts) {
+        return counts.entrySet().stream()
+                .filter(e -> e.getValue() >= STRUCTURE_REPEATED_MIN_COUNT)
+                .sorted(Map.Entry.<String, Integer>comparingByValue().reversed())
+                .limit(STRUCTURE_REPEATED_TOP)
+                .map(e -> new RepeatedItem(e.getKey(), e.getValue()))
+                .toList();
+    }
+
+    private static String formatRepeatedItems(List<RepeatedItem> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append("、");
+            sb.append("「").append(items.get(i).text()).append("」×").append(items.get(i).count());
+        }
+        return sb.toString();
     }
 
     private static String firstAddedSample(List<String> original, List<String> revised) {
