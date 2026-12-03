@@ -64,6 +64,26 @@ class ChapterPlanSegmentPlannerTest {
         when(planBranchService.enabled()).thenReturn(false);
     }
 
+    @Test
+    void projectsV2ScenesAtBothInitialAndRollingSegmentBoundaries() {
+        String raw = """
+                {"chapters":[{"chapterNo":1,"schemaVersion":2,"title":"归还",
+                  "goal":"领回信物","endingHook":"乙将信物交还","chapterType":"normal",
+                  "scenes":[{"id":"return","characters":["甲","乙"],"intention":"甲索回信物",
+                    "resistance":"乙想再借一天","outcome":"乙交还信物","function":"归还"}]}]}
+                """;
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any()))
+                .thenReturn(raw);
+        for (int start : List.of(1, 3)) {
+            var item = planner.planSegment(null, PromptContext.builder().build(), "规划", start, start,
+                    null, List.of(), usedPromptMap).plan().getChapters().get(0);
+            assertEquals(start, item.getChapterNo());
+            assertEquals(List.of("甲", "乙"), item.getCharacters());
+            assertEquals(1, item.getKeyEvents().size());
+            assertTrue(item.getKeyEvents().get(0).contains("乙交还信物"));
+        }
+    }
+
     /** 档位 compliant 的 3 章计划（逐档前进） */
     private static String compliantPlan() {
         return planJson("1", LADDER.get(0), "2", LADDER.get(1), "3", LADDER.get(2));

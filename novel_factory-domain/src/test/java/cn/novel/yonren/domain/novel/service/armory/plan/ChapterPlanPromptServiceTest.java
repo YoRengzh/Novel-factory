@@ -102,6 +102,23 @@ class ChapterPlanPromptServiceTest {
     }
 
     @Test
+    void rollingPlanStartsWithActualEndingAndQueriesByCurrentChapter() {
+        var previous = ChapterSummaryEntity.builder().chapterNo(2).summary("她已退回门钥匙。").build();
+        var blueprint = StageBlueprintEntity.builder().stageGoal("两人各自搬家").build();
+        var context = DefaultArmoryFactory.DynamicContext.builder().storyContext("旧的安排").chapterOffset(2)
+                .prevChapterTail("她把门钥匙推回桌对面。").chapterSummaries(List.of(previous)).build();
+        String prompt = service.buildPlanPrompt(context, 3, 3, blueprint, true, null, null);
+        assertTrue(prompt.indexOf("【上一章实际落点】") < prompt.indexOf("旧的安排"), prompt);
+        assertTrue(prompt.contains("她把门钥匙推回桌对面。"), prompt);
+        var query = ChapterPlanPromptService.referenceContext(
+                cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext.builder().theme("现实").build(),
+                blueprint, List.of(previous), 3, 3);
+        assertEquals(3, query.getChapterNo());
+        assertTrue(query.getChapterBrief().contains("已退回门钥匙"));
+        assertTrue(query.getChapterBrief().contains("两人各自搬家"));
+    }
+
+    @Test
     void buildPlanPrompt_suppliesCompleteReferencesFromAvailableEarlierManuscripts() throws Exception {
         ReflectionTestUtils.setField(service, "chapterMemoryService",
                 new ChapterMemoryService(new ForeshadowPriorityService()));
@@ -1205,9 +1222,13 @@ class ChapterPlanPromptServiceTest {
 
         String singlePrompt = service.buildPlanPrompt(ctx, 16, 16, blueprint, false, null, null);
         assertTrue(singlePrompt.contains("【逐章人物驱动推演】"));
+        assertTrue(singlePrompt.contains("谁眼下最急、想保护什么"));
+        assertTrue(singlePrompt.contains("哪项条件或关系因此变化"));
         assertTrue(singlePrompt.contains("严禁把上章刚做完的操作换个物品名再演一遍"));
         assertTrue(singlePrompt.contains("若本书格调明确强调爽文"));
         for (String planPrompt : List.of(prompt, singlePrompt)) {
+            assertTrue(planPrompt.contains("区分开价、成交、交付三个阶段"));
+            assertTrue(planPrompt.contains("延续旧约时按双方最后确认的条件"));
             assertTrue(planPrompt.contains("knowledgeRefs 与 steps.requires 如需填写，一律填 []"));
             assertFalse(planPrompt.contains("【人物状态】"));
             assertTrue(planPrompt.contains("禁止填裸人名、物品名或正式事实的对象/键"));

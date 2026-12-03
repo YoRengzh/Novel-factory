@@ -62,10 +62,16 @@ public final class ChapterPlanChecks {
         return JsonParseFallback.parse(raw, CHAPTER_PLAN_CONVERTER::convert);
     }
 
+    /** 根据 v2 场景刷新旧版调用方需要的章级字段。 */
+    public static void projectScenePlans(ChapterPlanAggregate aggregate) {
+        if (aggregate.getChapters() != null) {
+            aggregate.getChapters().forEach(ScenePlanPolicy::normalize);
+        }
+    }
+
     /**
      * 续写编号校正防线：offset>0 且首章编号为 1（批内编号惯性）时，
      * 全量 +offset 平移为全局编号；模型已输出全局编号则不动。
-     * 注意平移是幂等安全的——平移后首章不再为 1，重复调用不会再平移。
      */
     public static void normalizeChapterNumbers(ChapterPlanAggregate aggregate, int offset) {
         if (aggregate == null || aggregate.getChapters() == null || aggregate.getChapters().isEmpty() || offset <= 0) {

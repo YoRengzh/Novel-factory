@@ -7,6 +7,7 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
@@ -109,6 +110,8 @@ public class ChapterPlanPromptService {
     public String buildPlanPrompt(DefaultArmoryFactory.DynamicContext dynamicContext, int startNo, Integer endNo,
                            StageBlueprintEntity blueprint, boolean lastSegment, StoryVO.Module module,
                            String worldId) {
+        boolean rolling = endNo != null && endNo == startNo;
+        String tail = dynamicContext.getPrevChapterTail();
         // 二期/三期/五期：相关性检索唤醒久远记忆（窗口外章节摘要 + 账本/设定 + 世界集合 bible）。
         // 失败语义：瞬时失败在服务内已有界重试，重试耗尽/确定性失败降级为空召回并 WARN 留痕
         //（RECALL_DEGRADED），不终止作业
@@ -122,7 +125,7 @@ public class ChapterPlanPromptService {
         // 防御性拷贝：档案块要追加进列表，不依赖 buildMemoryBlocks 返回可变集合
         List<PromptBudgetGuard.Block> memoryBlocks = new ArrayList<>(chapterMemoryService.buildMemoryBlocks(
                 dynamicContext.getChapterSummaries(),
-                dynamicContext.getPrevChapterTail(),
+                rolling ? "" : tail,
                 dynamicContext.getPendingConflicts(),
                 dynamicContext.getQualityDebts(),
                 blueprint,
@@ -153,11 +156,18 @@ public class ChapterPlanPromptService {
         // 记忆子块直入：超限时牺牲顺序由 priority 决定（尾部"上章结尾/质量债"类纠错内容不再最先被截）。
         // 故事设定取 5：沿用"前情记忆整体优先于设定段保留"的既有约定（记忆子块为 1~4，均高于它）。
         // 渲染顺序仍为"设定在前、记忆在后"（渲染按入参顺序，与淘汰次序解耦）
-        List<PromptBudgetGuard.Block> planBlocks = new ArrayList<>();
-        planBlocks.add(new PromptBudgetGuard.Block("故事设定", 5, true, dynamicContext.getStoryContext()));
-        planBlocks.addAll(memoryBlocks);
         var factReferences = FactReferenceSource.select(dynamicContext.getChapterSummaries(), startNo,
                 storyRepository, dynamicContext.getStoryDir(), FACT_REFERENCE_LIMIT);
+        List<PromptBudgetGuard.Block> planBlocks = new ArrayList<>();
+        if (rolling && startNo > 1) {
+            String continuation = continuationBlock(startNo, tail, factReferences,
+                    dynamicContext.getChapterSummaries());
+            if (!continuation.isEmpty()) {
+                planBlocks.add(new PromptBudgetGuard.Block("上一章实际落点", 1, false, continuation));
+            }
+        }
+        planBlocks.add(new PromptBudgetGuard.Block("故事设定", 5, true, dynamicContext.getStoryContext()));
+        planBlocks.addAll(memoryBlocks);
         if (!factReferences.isEmpty()) {
             // 引用必须逐字段复制，预算不足时整块省略，避免截断 JSON 或原文证据。
             planBlocks.add(new PromptBudgetGuard.Block("可引用的正式事实", FACT_REFERENCE_PRIORITY, false,
@@ -197,9 +207,9 @@ public class ChapterPlanPromptService {
                     .append(" 章），严禁超出此范围；且必须输出 ").append(endNo - startNo + 1)
                     .append(" 章一个不少，未排满即输出不完整，宁可把'收束章'提前也要把批次排满。");
             if (endNo == startNo) {
-                sb.append("\n【逐章人物驱动推演】紧接上一章实际正文结尾与刚暴露的人物隐患或矛盾，先推演在场各方当下的私心、说话脾气与信息盲区，")
-                        .append("让立场的真实摩擦碰撞出本章局面；各场景的 intention/resistance/outcome 只写可拍成画面的具体行动与客观结果，")
-                        .append("避免写“消化奇遇、确立方向”这类抽象总结语。")
+                sb.append("\n【逐章人物驱动推演】从上章结果出发，先确定谁眼下最急、想保护什么、凭已知信息会先做哪一步。")
+                        .append("有人因自己的处境改变了行动顺序时，写清对方如何回应、哪项条件或关系因此变化。")
+                        .append("把它写进现有 intention/resistance/outcome，落到可写的行动与结果。")
                         .append("严禁连续多章死守同一地点重复同类小动作（如连章重复相同排查动作），严禁把冲突写成机械背诵条文与审批流程；每章须推进实质性局面变化（换场、矛盾升级、利益真交割或新危机爆发），不要把一场能演完的冲突硬拆成多章挤牙膏。")
                         .append("若上一章实际正文已提前演完原蓝图里的部分步骤，本章须紧接上章结尾实际握在手里的物件与新局面往下推进新矛盾或新突破，严禁把上章刚做完的操作换个物品名再演一遍，也不得将上章结尾手持物件中途改名换种；")
                         .append("若本书格调明确强调爽文、节奏明快或奇遇爽点密集，须按格调兑现实质性能力跃升、以弱胜强或实在收益，不要连章停在憋屈忍让或琐碎杂务；")
@@ -357,7 +367,7 @@ public class ChapterPlanPromptService {
                 .append("禁止双份独立生成；下文提到关键事件、goal/keyEvents 或 dialogueScenes 的兼容规则均落实在 scenes 内，")
                 .append("不再另写事件数组。dialogueScenes 可为空且只作 derived 兼容视图。")
                 .append("多方冲突的出场顺序、信息差与时间差按情境决定，不强制非对称。")
-                .append("先由人物已知信息、目标、当前压力与可用资源决定行动，再形成场景结果；既成事实与能力限制高于预想情节。")
+                .append("人物按眼下需求和关系安排先后，回应取决于对方刚提出的请求、条件或行动。既成事实与能力限制高于预想情节。")
                 .append("可选 causality 提供 actors（character/want/pressure/knowledgeRefs/resources/belief/voiceAndTics/tactic/withheld）、")
                 .append("steps（actor/action/responder/response/because/requires）、terms、constraints 与 verificationObligations。")
                 .append("voiceAndTics 与 tactic 均可省略。voiceAndTics 是本场说话腔调或态度基调的参考（≤25字），写成人物的口吻、用词习惯或态度转变，不写成需要每次出场都重复的固定动作，禁止给同一人物跨场/跨章反复贴同一个机械小动作标签（如场场敲桌沿、不抬眼），也禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令；多人同场时应区分各角色的表达脾气、话术与立场摩擦，避免写成“压低声音、只说关键处”的同质汇报腔；")
@@ -376,7 +386,7 @@ public class ChapterPlanPromptService {
                 .append("steps 只写决定性行动及回应，because 说明为什么改变决定；")
                 .append("无必要因果说明时可省略，不填配额。")
                 .append("仅有正式交易或赌约时才填 terms：offerer/receiver/consideration/payment（普通互动直接省略）；")
-                .append("无偿可明确写无偿，不擅自补出承诺。")
+                .append("写清谁给谁、单位与数量，区分开价、成交、交付三个阶段。延续旧约时按双方最后确认的条件，未被接受的报价只留作谈判经过。无偿可明确写无偿，不擅自补出承诺。")
                 .append("仅在确有考核/验伪/查证剧情时才声明 verificationObligations（日常或战斗场景留空），每项明确 verifier（查验者）、subject（对象）、")
                 .append("item（待证实事项）、criterion（凭据依据）、resultUse（影响后续决定）；双方须在场。")
                 .append("核验必须绑定原主体、项目与标准，查出对手的问题不能代替证明主角达标；")
@@ -443,6 +453,62 @@ public class ChapterPlanPromptService {
         }
         sb.append("}]}");
         return sb.toString();
+    }
+
+    static PromptContext referenceContext(PromptContext context, StageBlueprintEntity blueprint,
+                                          List<ChapterSummaryEntity> history, int start, int end) {
+        if (context == null) return null;
+        var previous = previousSummary(history, start);
+        StringBuilder brief = new StringBuilder();
+        if (previous != null && StringUtils.isNotBlank(previous.getSummary())) {
+            String summary = previous.getSummary().strip();
+            brief.append("上章结果：").append(StringUtils.right(summary, 180));
+        }
+        if (blueprint != null) {
+            var beats = blueprint.getMainLineByChapter();
+            String direction = beats == null ? "" : beats.stream().filter(java.util.Objects::nonNull)
+                    .filter(beat -> beat.getChapterNo() != null && beat.getChapterNo() >= start && beat.getChapterNo() <= end)
+                    .map(StageBlueprintEntity.MainLineBeat::getAdvance)
+                    .filter(StringUtils::isNotBlank).findFirst().orElse("");
+            String goal = StringUtils.defaultIfBlank(direction, blueprint.getStageGoal());
+            if (StringUtils.isNotBlank(goal)) {
+                if (!brief.isEmpty()) brief.append('\n');
+                brief.append("当前待推进：").append(StringUtils.left(goal.strip(), 230));
+            }
+        }
+        return context.toBuilder().chapterNo(start)
+                .chapterBrief(StringUtils.defaultIfBlank(brief.toString(), context.getChapterBrief())).build();
+    }
+
+    private static ChapterSummaryEntity previousSummary(List<ChapterSummaryEntity> history, int start) {
+        if (history == null) return null;
+        return history.stream().filter(java.util.Objects::nonNull)
+                .filter(summary -> Integer.valueOf(start - 1).equals(summary.getChapterNo()))
+                .findFirst().orElse(null);
+    }
+
+    private static String continuationBlock(int start, String tail,
+                                            List<cn.novel.yonren.domain.novel.model.valobj.plan.FactReference> facts,
+                                            List<ChapterSummaryEntity> history) {
+        var previous = previousSummary(history, start);
+        if (previous == null && StringUtils.isBlank(tail)) return "";
+        StringBuilder block = new StringBuilder("【上一章实际落点】以下以正式正文为准。先辨认上章已经兑现的行动、交割和决定，再从后果起笔。"
+                + "已谈妥的常规工作可以带过。若再次展开验证、谈判或尝试，写清新增的条件或人的反应如何改变下一步。"
+                + "章级目标和场景结果应写本章新增的变化。请求、猜测和承诺的内容仍按各自状态处理。\n");
+        if (StringUtils.isNotBlank(tail)) {
+            block.append("章末原文：\n").append(tail.strip()).append('\n');
+        }
+        facts.stream().filter(fact -> fact.chapterNo() == start - 1).limit(4)
+                .forEach(fact -> block.append("- 已记录的章末状态：").append(fact.subject())
+                        .append("｜").append(fact.status()).append('\n'));
+        if (previous != null) {
+            CharacterStateProjector.projection(history, start, null, 0, 0).confirmedFacts().values().stream()
+                    .filter(fact -> fact.chapterNo() == start - 1 && fact.kind() == CharacterEffect.Kind.COMMITMENT)
+                    .filter(fact -> fact.state() == CharacterEffect.State.ACCEPTED)
+                    .limit(3).forEach(fact -> block.append("- 尚待履行的承诺：").append(fact.character())
+                            .append("｜").append(fact.value()).append('\n'));
+        }
+        return block.toString();
     }
 
     /** 仅列已提交、非待核且落在本段起点之前的人物事实；保持与因果预检同一投影口径。 */

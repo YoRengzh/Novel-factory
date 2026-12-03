@@ -139,10 +139,10 @@ public class ChapterPlanSegmentPlanner {
         int expected = endChapter - startChapter + 1;
         String label = "第" + startChapter + "-" + endChapter + "章段";
 
+        ctx = ChapterPlanPromptService.referenceContext(ctx, blueprint, summariesForPressure, startChapter, endChapter);
         PlannedSegment parsed = invokeWithFallback(storyVO, ctx, prompt, label, expected, usedPromptMap, true, job);
         // 段内编号校正：模型输出段内编号（从 1 起）时平移为全局编号
-        ChapterPlanChecks.normalizeChapterNumbers(parsed.plan(), startChapter - 1);
-        ChapterPlanChecks.validateSegmentStructure(parsed.plan().getChapters(), expected, startChapter);
+        prepareSegment(parsed.plan(), expected, startChapter);
 
         // 主线推进闸门 + 一次带反馈重规划：把违规原文回注给规划模型让它自己修，
         // 而不是直接抛异常（那等于把整批交给下一次随机采样），也不静默放行（那等于没有闸门）。
@@ -261,8 +261,7 @@ public class ChapterPlanSegmentPlanner {
                 netGrowthIssue == null ? "-" : netGrowthIssue);
         PlannedSegment retry = invokeWithFallback(storyVO, ctx,
                 prompt + feedback, label, expected, usedPromptMap, false, job);
-        ChapterPlanChecks.normalizeChapterNumbers(retry.plan(), startChapter - 1);
-        ChapterPlanChecks.validateSegmentStructure(retry.plan().getChapters(), expected, startChapter);
+        prepareSegment(retry.plan(), expected, startChapter);
         String stillBadLadder = ChapterPlanChecks.validateSuspenseAdvance(
                 retry.plan().getChapters(), blueprint, summariesForPressure);
         String stillBadMainLine = ChapterPlanChecks.validateMainLineAdvance(retry.plan().getChapters(), mainLine);
@@ -485,6 +484,12 @@ public class ChapterPlanSegmentPlanner {
             return new PlanAttempt(null, actual);
         }
         return new PlanAttempt(plan, actual);
+    }
+
+    private static void prepareSegment(ChapterPlanAggregate plan, int expected, int startChapter) {
+        ChapterPlanChecks.normalizeChapterNumbers(plan, startChapter - 1);
+        ChapterPlanChecks.projectScenePlans(plan);
+        ChapterPlanChecks.validateSegmentStructure(plan.getChapters(), expected, startChapter);
     }
 
     /** 章数不符重试时的纠错指令：把上轮实际输出与目标章数明确钉给模型，责令补足重出 */

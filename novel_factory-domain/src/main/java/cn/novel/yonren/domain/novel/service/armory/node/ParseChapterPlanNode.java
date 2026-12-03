@@ -39,6 +39,9 @@ public class ParseChapterPlanNode extends AbstractArmorySupport {
         if (chapterPlanAggregate == null) {
             // 纵深兜底：上游规划器已三级降级，理论不会走到这里
             chapterPlanAggregate = ChapterPlanChecks.parseLenient(dynamicContext.getRawResult());
+            if (chapterPlanAggregate != null) {
+                ChapterPlanChecks.projectScenePlans(chapterPlanAggregate);
+            }
         }
         if (chapterPlanAggregate == null) {
             throw new AppException(ResponseCode.UN_ERROR.getCode(), "章节计划解析失败：上游降级与兜底解析均未成功");
@@ -54,22 +57,20 @@ public class ParseChapterPlanNode extends AbstractArmorySupport {
         }
         // 续写编号校正：模型惯性输出批内编号（从 1 开始）时全量平移为全局编号
         ChapterPlanChecks.normalizeChapterNumbers(chapterPlanAggregate, dynamicContext.getChapterOffset());
-        // v2 场景契约：先按场景刷新派生视图，再做结构校验。
-        // 顺序不能反——派生视图本身就是校验对象，先校验会对着模型给的旧事件清单判违规。
-        applySceneContract(chapterPlanAggregate);
+        logSceneContractViolations(chapterPlanAggregate);
         dynamicContext.setChapterPlanAggregate(chapterPlanAggregate);
 
         return router(requestParameter, dynamicContext);
     }
 
     /**
-     * v2 场景计划：刷新 characters/keyEvents/dialogueScenes 派生视图并检查场景结构。
+     * v2 场景计划：检查场景结构。派生视图由规划器或原始结果兜底刷新。
      * 旧计划（schemaVersion 为 null）完全跳过，保持原事件清单语义。
      *
      * <p>场景违规只记录不抛出：带反馈重规划在上游规划器已完成，此处再抛会让整批直接失败；
      * 结构缺失仍由后续校验按既有语义报错。
      */
-    private void applySceneContract(ChapterPlanAggregate aggregate) {
+    private void logSceneContractViolations(ChapterPlanAggregate aggregate) {
         if (aggregate == null || aggregate.getChapters() == null) {
             return;
         }
@@ -77,7 +78,6 @@ public class ParseChapterPlanNode extends AbstractArmorySupport {
             if (item == null || !Integer.valueOf(2).equals(item.getSchemaVersion())) {
                 continue;
             }
-            ScenePlanPolicy.normalize(item);
             var violations = ScenePlanPolicy.violations(item);
             if (!violations.isEmpty()) {
                 log.warn("第 {} 章场景契约存在结构问题：{}", item.getChapterNo(), violations);

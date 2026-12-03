@@ -11,7 +11,7 @@ import java.util.List;
  * 提示词装配上下文：携带判定规则命中所需的全部信息
  */
 @Data
-@Builder
+@Builder(toBuilder = true)
 public class PromptContext {
 
     /** 主题关键词（theme，如"都市异能"） */
