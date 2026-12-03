@@ -609,6 +609,27 @@ class StoryRepositoryTest {
     }
 
     @Test
+    void restore_rejectsOmittedSnapshotChapterWithoutChangingLiveFiles() throws Exception {
+        Path storyDir = workspace.resolve("20260902-story-0038");
+        writeChapters(storyDir, 1, "开头", "旧第一章");
+        writeChapters(storyDir, 3, "第三章", "旧第三章");
+        String id = repository.snapshotCheckpoint(storyDir, CheckpointType.AUTO, null);
+        Path checkpoint = storyDir.resolve("memory/checkpoints").resolve(id);
+        var meta = repository.readCheckpoint(storyDir, id);
+        meta.setFilesManifest(List.of("chapters/chapter-0003.txt"));
+        Files.writeString(checkpoint.resolve("meta.json"), com.alibaba.fastjson2.JSON.toJSONString(meta));
+        writeChapters(storyDir, 1, "开头", "新第一章");
+        writeChapters(storyDir, 3, "第三章", "新第三章");
+
+        assertThrows(IOException.class, () -> repository.restoreCheckpoint(storyDir, id));
+
+        assertEquals(List.of(1, 3), repository.readChapterNumbers(storyDir));
+        assertEquals("新第一章", repository.readChapter(storyDir, 1).getContent());
+        assertEquals("新第三章", repository.readChapter(storyDir, 3).getContent());
+        assertNull(repository.pendingCheckpointRestore(storyDir));
+    }
+
+    @Test
     void restore_resumesInterruptedEmptyCheckpointAndClearsLaterState() throws Exception {
         Path storyDir = workspace.resolve("20260902-story-0037");
         Files.createDirectories(storyDir);

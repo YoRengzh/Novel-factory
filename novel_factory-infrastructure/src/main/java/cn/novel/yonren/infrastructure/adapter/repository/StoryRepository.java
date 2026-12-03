@@ -2227,6 +2227,16 @@ public class StoryRepository implements IStoryRepository {
         if (lastChapter != meta.getChapterCount()) {
             throw new IOException("检查点的最后章号与文件清单不一致：" + meta.getCheckpointId());
         }
+        assertCheckpointPath(story, snapshot.resolve(chapterDir));
+        assertCheckpointPath(story, snapshot.resolve(StorageKeys.MEMORY_DIR));
+        Set<Path> snapshotFiles = new java.util.HashSet<>();
+        checkpointChapters(snapshot).forEach(path -> snapshotFiles.add(snapshot.relativize(path)));
+        checkpointMemoryFiles(snapshot).stream()
+                .filter(path -> Files.exists(path, LinkOption.NOFOLLOW_LINKS))
+                .forEach(path -> snapshotFiles.add(snapshot.relativize(path)));
+        if (!manifest.equals(snapshotFiles)) {
+            throw new IOException("检查点清单与快照文件不一致：" + meta.getCheckpointId());
+        }
         return manifest;
     }
 
