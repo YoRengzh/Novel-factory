@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * 只删不扩·主编去解释刮油刀：专在轻装写手（DIRECT）出稿后剥离残余解释句与 AI 味套话。
@@ -38,8 +39,9 @@ public class ProseScalpelService {
 
     private static final double MIN_KEEP_RATIO = 0.80;
     private static final double SCALPEL_TEMPERATURE = 0.2;
-    private static final java.util.regex.Pattern BROKEN_DURATION_CLAUSE = java.util.regex.Pattern.compile(
+    private static final Pattern BROKEN_DURATION_CLAUSE = Pattern.compile(
             "(?:^|[。！？!?；;\\r\\n])\\h*(?:缓|等|停|过|顿|静|默|僵|撑|熬)了[，,、。！？!?]");
+    private static final Pattern INLINE_ASIDE = Pattern.compile("[—–]+([^—–。！？!?；;\\r\\n]+)[—–]*");
 
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
@@ -123,8 +125,11 @@ public class ProseScalpelService {
     /** 锁 2：优先批量套用并核对白、关键事件、语法残句与人物/数字锚点；不通过或锚点重叠时逐条安全试套。 */
     private String applySafely(String content, List<ChapterReviseService.Patch> validPatches,
                                List<String> keyEvents, List<String> anchors, int chapterNo) {
+        List<String> asides = INLINE_ASIDE.matcher(content).results()
+                .map(match -> match.group(1).strip()).filter(StringUtils::isNotBlank).distinct().toList();
         ChapterReviseService.PatchOutcome batch = ChapterReviseService.applyPatchesKeepingParagraphs(content, validPatches);
         if (batch.applied() && NarrativeStylePolicy.quotedTextUnchanged(content, batch.content())
+                && asides.stream().allMatch(batch.content()::contains)
                 && !introducesBrokenDurationClause(content, batch.content())
                 && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()) {
             return batch.content();
@@ -137,6 +142,10 @@ public class ProseScalpelService {
                 continue;
             }
             String candidate = single.content();
+            // 与原稿比对，避免先去掉破折号、再由另一条补丁删掉唯一信息。
+            if (!asides.stream().allMatch(candidate::contains)) {
+                continue;
+            }
             if (introducesBrokenDurationClause(current, candidate)) {
                 log.info("第 {} 章跳过导致残缺动补短语的单条刮油补丁", chapterNo);
                 continue;
@@ -194,7 +203,7 @@ public class ProseScalpelService {
         return countMatches(BROKEN_DURATION_CLAUSE, after) > countMatches(BROKEN_DURATION_CLAUSE, before);
     }
 
-    private static int countMatches(java.util.regex.Pattern pattern, String text) {
+    private static int countMatches(Pattern pattern, String text) {
         if (StringUtils.isBlank(text)) {
             return 0;
         }
@@ -219,8 +228,10 @@ public class ProseScalpelService {
                 1. 引号外的“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B；
                    “是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A（replacement 长度不得超过 anchor）。
                    同理处理无“而”字或多重排比变体（“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”“没有立刻A，而是B / 并未立刻A，而是B”）：若前文并无人持有误解 A/B，删去虚设的否定前半句，直接保留肯定陈述 B/C。
-                2. 删去动作或对白已经交代过的用意、无新增信息的事后总结，以及重复同一信息的规则或伏笔路标。新增的判断、交换条件、情绪余波或人物取舍有叙事作用，应保留。
-                3. 人物（尤其是配角）刚露面时的年龄、修为、资历、性格等静态档案介绍，打断节奏的突兀背景百科科普句，以及脱离当下行动的“物证图鉴式”逐项外形/编号/渠道定性细描：删除静态说明与定性尾巴，保留现场动作、交易冲突与对白。
+                2. 删去动作或对白已经交代过的用意、无新增信息的事后总结，以及重复同一信息的规则或伏笔路标，以及旁白刚科普完招式/阵法/机制原理、紧接着对白又复述同一原理的重复旁白说明。新增的判断、交换条件、情绪余波或人物取舍有叙事作用，应保留。
+                3. 人物（尤其是配角）刚露面时的年龄、修为、资历、性格等静态档案介绍，打断节奏的突兀背景百科科普句，以及脱离当下行动的“物证图鉴式”逐项外形/编号/渠道定性细描：删冗余说明，保留现场动作、交易冲突与对白。
+                   行内用双破折号/单破折号插入的物品用途注解或设定说明，只删正文别处已有相同原文的重复片段；首次交代的用途、来源、能力、因果或伏笔须保留。
+                   例如“星盘里忽然传来一声叹息——那是师父留在星盘里的神念”，若这是唯一交代声音来源的一处，保留整句。
                 4. 限知视角下，删除越界解读配角内心或给神态贴标签的冗余说明，按当前视角保留可感知的动作、停顿、神态与对白。保留作者已经授权的切换场景及其中有用的信息。
                 5. 中文叙述中偶发混入的孤立英文虚词或连词（如 somehow、until、actually）：直接删除或替换为更短的中文词。
 

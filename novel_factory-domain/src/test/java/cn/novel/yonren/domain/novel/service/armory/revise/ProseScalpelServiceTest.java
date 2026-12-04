@@ -120,7 +120,26 @@ class ProseScalpelServiceTest {
         assertTrue(prompt.contains("“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B"));
         assertTrue(prompt.contains("“是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A"));
         assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”“没有立刻A，而是B / 并未立刻A，而是B”"));
+        assertTrue(prompt.contains("紧接着对白又复述同一原理"));
+        assertTrue(prompt.contains("行内用双破折号/单破折号插入的物品用途注解"));
+        assertTrue(prompt.contains("首次交代的用途、来源、能力、因果或伏笔须保留"));
         assertFalse(prompt.contains("【本章机械定位的高频重复句式"));
+    }
+
+    @Test
+    void skipsDeletingUniqueDashAsideAndAppliesRedundantAsideDeletion() {
+        String original = "炭条专门画图用。\n\n刘全把炭条——专门画图用——塞进衣袖。\n\n"
+                + "星盘里忽然传来一声叹息——那是师父留在星盘里的神念。\n\n" + longManuscript();
+        LlmGateway gateway = (module, call) -> """
+                {"patches":[
+                  {"anchor":"那是师父留在星盘里的神念","replacement":""},
+                  {"anchor":"——专门画图用——","replacement":""}
+                ]}
+                """;
+
+        String trimmed = new ProseScalpelService(gateway, enabledProps(8)).trim(new StoryVO.Module(), item(), original, 1);
+
+        assertEquals(original.replace("——专门画图用——", ""), trimmed);
     }
 
     @Test

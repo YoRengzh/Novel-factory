@@ -1233,6 +1233,8 @@ class ChapterAuditServiceTest {
         String prompt = service.buildPrompt(planItem(), "正文内容", null, null, null, 1, null);
         assertTrue(prompt.contains("动作可行性与持有人核对"));
         assertTrue(prompt.contains("谁使什么、以何种方式、到哪里"));
+        assertTrue(prompt.contains("跨楼层/跨房间物理隔离"));
+        assertTrue(prompt.contains("无人介绍却直呼陌生人姓名"));
     }
 
     private ChapterPlanItemEntity planItem() {

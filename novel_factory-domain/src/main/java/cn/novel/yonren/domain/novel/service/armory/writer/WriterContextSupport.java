@@ -12,6 +12,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /** DIRECT 路径的按需装配：不建立全量规划前缀，只准备正文会实际消费的语义材料。 */
 public final class WriterContextSupport {
@@ -21,6 +22,8 @@ public final class WriterContextSupport {
     private static final int DIRECT_RECENT_SYNOPSIS_CHARS = 700;
     private static final int DIRECT_RECENT_SYNOPSIS_ITEM_CHARS = 220;
     private static final int DIRECT_RECENT_SYNOPSIS_CHAPTERS = 3;
+    private static final int CONTINUITY_LIMIT = 4;
+    private static final String MATCH_DELIMITERS = "[\\s，。；：、“”‘’（）()《》]";
     private static final String RECENT_SYNOPSIS_HEADER =
             "【近章前情】续接已发生的交涉与结果。摘要供写手衔接，各人物只能使用自己已获知的信息。";
 
@@ -36,20 +39,45 @@ public final class WriterContextSupport {
 
     /** 伏笔只保留与本章计划有文本关联的条目；无关联时不用全量账本占据正文注意力。 */
     public static String relevantContinuity(ChapterMemoryService memory,
-                                            List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity> summaries,
+                                            List<ChapterSummaryEntity> summaries,
                                             ChapterPlanItemEntity item) {
         String plan = planText(item);
-        List<String> related = memory.buildPendingForeshadowDetailed(summaries).stream()
-                .filter(p -> p != null && StringUtils.isNotBlank(p.content()))
-                .filter(p -> related(plan, p.content()))
-                .limit(4)
-                .map(p -> "- " + p.content().strip())
-                .toList();
+        String normalizedPlan = plan.replaceAll(MATCH_DELIMITERS, "");
+        if (normalizedPlan.length() < 4) {
+            return "";
+        }
+        List<ChapterMemoryService.PendingForeshadow> exact = new ArrayList<>();
+        List<ChapterMemoryService.PendingForeshadow> partial = new ArrayList<>();
+        for (var pending : memory.buildPendingForeshadowDetailed(summaries)) {
+            if (exactMatch(plan, normalizedPlan, pending.content()) || exactMatch(plan, normalizedPlan, pending.excerpt())) {
+                exact.add(pending);
+                if (exact.size() == CONTINUITY_LIMIT) {
+                    break;
+                }
+            } else if (partial.size() < CONTINUITY_LIMIT
+                    && (partialMatch(normalizedPlan, pending.content()) || partialMatch(normalizedPlan, pending.excerpt()))) {
+                partial.add(pending);
+            }
+        }
+        List<String> related = Stream.concat(exact.stream(), partial.stream())
+                .limit(CONTINUITY_LIMIT).map(WriterContextSupport::renderContinuityItem).toList();
         if (related.isEmpty()) {
             return "";
         }
         return "【与本章有关的未收线索】只在场景实际触及时处理，不为回收而增加事件；本章未兑现的线索仍保持未决。\n"
                 + String.join("\n", related);
+    }
+
+    private static String renderContinuityItem(ChapterMemoryService.PendingForeshadow item) {
+        String content = item.content().strip();
+        if (StringUtils.isBlank(item.excerpt())) {
+            return "- " + content;
+        }
+        String excerpt = item.excerpt().strip();
+        if (content.contains(excerpt)) {
+            return "- " + content;
+        }
+        return "- " + content + "（原话：" + excerpt + "）";
     }
 
     /**
@@ -236,13 +264,48 @@ public final class WriterContextSupport {
         return text.toString();
     }
 
-    /** 避免只用完整包含匹配：计划常把旧线索缩写成核心名词。 */
-    private static boolean related(String plan, String pending) {
-        String normalizedPlan = plan.replaceAll("[\\s，。；：、“”‘’（）()《》]", "");
-        String normalized = pending.replaceAll("[\\s，。；：、“”‘’（）()《》]", "");
+    private static final Set<String> FOUR_GRAM_STOPWORDS = Set.of(
+            "的是", "一个", "什么", "没有", "已经", "之后", "之前", "可以", "因为", "所以",
+            "于是", "然后", "不过", "只是", "然而", "如果", "虽然", "但是", "自己", "他们",
+            "她们", "这些", "那些", "这样", "那样", "这里", "那里", "时候", "东西", "地方"
+    );
+
+    private static boolean exactMatch(String plan, String normalizedPlan, String pending) {
+        if (StringUtils.isBlank(pending)) {
+            return false;
+        }
+        String normalized = pending.replaceAll(MATCH_DELIMITERS, "");
         if (normalized.length() >= 4 && normalizedPlan.contains(normalized)) return true;
-        for (String token : pending.split("[\\s，。；：、“”‘’（）()《》]")) {
+        for (String token : pending.split(MATCH_DELIMITERS)) {
             if (token.length() >= 4 && plan.contains(token)) return true;
+        }
+        return false;
+    }
+
+    /** 计划会把旧线索缩写成核心名词，完整匹配不足时用四字片段补充。 */
+    private static boolean partialMatch(String normalizedPlan, String pending) {
+        if (StringUtils.isBlank(pending)) {
+            return false;
+        }
+        for (String segment : pending.split("[^\\p{IsHan}A-Za-z0-9]+")) {
+            if (segment.length() < 4) {
+                continue;
+            }
+            for (int i = 0; i <= segment.length() - 4; i++) {
+                String gram = segment.substring(i, i + 4);
+                if (!containsStopGram(gram) && normalizedPlan.contains(gram)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsStopGram(String gram) {
+        for (String stop : FOUR_GRAM_STOPWORDS) {
+            if (gram.contains(stop)) {
+                return true;
+            }
         }
         return false;
     }

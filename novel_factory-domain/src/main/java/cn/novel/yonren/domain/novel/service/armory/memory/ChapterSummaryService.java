@@ -257,7 +257,7 @@ public class ChapterSummaryService {
         StringBuilder sb = new StringBuilder();
         sb.append("你是小说流水线的记忆管理员。阅读以下章节正文，产出供后续章节生成使用的结构化记忆。")
                 .append("\n要求：")
-                .append("\n1. summary：150-200 字概括核心剧情推进，覆盖本章结束时各角色的去向；")
+                .append("\n1. summary：150-200 字概括核心剧情推进，保留已公开提及的具体地名、关键人物传闻与本章结束时各角色的去向；")
                 .append("只记录状态变化、决策、新信息；疼痛感受、情绪渲染、环境氛围一律不记入摘要，")
                 .append("除非它造成了可核查的状态变化（如伤势加重、位置移动、关系破裂）——")
                 .append("摘要会传给后续写手。summary、状态栏和伏笔都要保留认知归属和程度：")

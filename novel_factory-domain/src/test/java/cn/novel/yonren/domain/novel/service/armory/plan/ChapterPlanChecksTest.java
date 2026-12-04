@@ -48,6 +48,28 @@ class ChapterPlanChecksTest {
     }
 
     @Test
+    void parseLenient_acceptsEmptyArrayForOptionalObjectFieldsLikeTerms() {
+        String raw = "{\"chapters\":[{\"chapterNo\":2,\"schemaVersion\":2,\"title\":\"茶楼残图\",\"goal\":\"目标\","
+                + "\"scenes\":[{\"id\":\"ch-2-scene-1\",\"characters\":[\"谢云舟\"],\"intention\":\"意图\","
+                + "\"resistance\":\"阻力\",\"entryStates\":[],\"outcome\":\"结果\",\"function\":\"推进\","
+                + "\"milestoneRefs\":[],\"location\":\"客栈\",\"time\":\"清晨\","
+                + "\"causality\":{\"actors\":[],\"steps\":[],\"terms\":[],\"constraints\":[],\"verificationObligations\":[]}}]}]}";
+
+        ChapterPlanAggregate plan = ChapterPlanChecks.parseLenient(raw);
+
+        assertNotNull(plan, "causality.terms 为空数组时应按 null 容错，不能引发整段重跑");
+        var causality = plan.getChapters().get(0).getScenes().get(0).causality();
+        assertNull(causality.terms());
+        assertNotNull(causality.constraints());
+        assertTrue(causality.constraints().isEmpty());
+        assertNotNull(causality.verificationObligations());
+        assertTrue(causality.verificationObligations().isEmpty());
+
+        String nonEmptyArray = raw.replace("\"terms\":[]", "\"terms\":[{\"offerer\":\"谢云舟\"}]");
+        assertNull(ChapterPlanChecks.parseLenient(nonEmptyArray), "非空数组传给单对象字段不应被静默吞成 null");
+    }
+
+    @Test
     void parseLenient_coercesStringFactReferencesInsteadOfFailingWholeBatch() {
         // 实测故障形态（2026-11-16 job-61100633905700864）：模型把 constraints/entryStates 写成
         // 裸字符串数组，FactReference 按对象读抛 MismatchedInputException，四级文本降级救不了

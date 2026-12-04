@@ -46,7 +46,8 @@ public class ChapterRebaseService {
     public static final String REVIEW_VERSION = "rebase-patch-v2";
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
-            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .enable(DeserializationFeature.ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT);
 
     private final LlmGateway llmGateway;
     private final StoryProperties storyProperties;

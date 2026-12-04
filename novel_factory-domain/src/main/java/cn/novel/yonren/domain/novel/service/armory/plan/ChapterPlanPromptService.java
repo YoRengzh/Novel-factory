@@ -363,6 +363,8 @@ public class ChapterPlanPromptService {
                 .append("outcome 可以是承接或安静闭合的状态，不要求每场新增冲突或转折。")
                 .append("location/time 是选填背景，无事实引用时 entryStates=[]，无里程碑推进时 milestoneRefs=[]；")
                 .append("不为填写字段编造事实、地点或日期。")
+                .append("同一建筑内换楼层或换房间时须在 location 写明具体子空间（如“望湖楼一楼大堂”与“望湖楼顶层阁楼”），")
+                .append("characters 仅列实际跟进当前子空间的在场人物，留在原处未随行者不得列入本场 characters。")
                 .append("goal/endingHook 保留章级，不用它们替代 scenes。characters/keyEvents/dialogueScenes 由系统从 scenes 派生，")
                 .append("禁止双份独立生成；下文提到关键事件、goal/keyEvents 或 dialogueScenes 的兼容规则均落实在 scenes 内，")
                 .append("不再另写事件数组。dialogueScenes 可为空且只作 derived 兼容视图。")

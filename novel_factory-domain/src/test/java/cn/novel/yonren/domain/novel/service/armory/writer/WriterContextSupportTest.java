@@ -165,4 +165,53 @@ class WriterContextSupportTest {
         assertTrue(synopsis.contains("把灰叶凝露草丢还给苏尘"));
         assertTrue(synopsis.contains("警告他不得声张"));
     }
+
+    @Test
+    void relevantContinuityMatchesExcerptAndIncludesOriginalCue() {
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        String excerpt = "老渔夫沿着石阶缓缓走到岸边，把沾了泥的蓑衣挂在木桩上。"
+                + "他拢起袖口抖了抖，又将油灯挪到遮雨的檐下，压低声音指向湖西乱石滩。";
+        var seed = new ChapterSummaryEntity.SeedEntry(
+                "周老汉称曾见使竹剑老道士入水府取石",
+                excerpt,
+                3);
+        seed.setForeshadowId("F1-2");
+        var summary = ChapterSummaryEntity.builder()
+                .chapterNo(1)
+                .foreshadowingNew(List.of("周老汉称曾见使竹剑老道士入水府取石"))
+                .foreshadowSeeds(List.of(seed))
+                .build();
+        var item = ChapterPlanItemEntity.builder()
+                .chapterNo(2)
+                .goal("谢云舟核对湖西乱石滩方位。")
+                .build();
+
+        String text = WriterContextSupport.relevantContinuity(memory, List.of(summary), item);
+
+        assertTrue(text.contains("周老汉称曾见使竹剑老道士入水府取石"));
+        assertTrue(text.contains("原话：" + excerpt), text);
+    }
+
+    @Test
+    void relevantContinuityPrioritizesExactMatchOverOlderPartialMatches() {
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        var oldSeeds = List.of(
+                new ChapterSummaryEntity.SeedEntry("玉佩暗藏旧地图", "发现玉佩后转身离开。", 3),
+                new ChapterSummaryEntity.SeedEntry("木偶手臂藏有密函", "碰了碰木偶，便转身离开。", 3),
+                new ChapterSummaryEntity.SeedEntry("旧井里传出钟声", "他听见钟声就转身离开。", 3),
+                new ChapterSummaryEntity.SeedEntry("货栈里的铜镜落了灰", "掀开包住铜镜的布，他转身离开。", 3));
+        var oldSummary = ChapterSummaryEntity.builder().chapterNo(1)
+                .foreshadowingNew(oldSeeds.stream().map(ChapterSummaryEntity.SeedEntry::getContent).toList())
+                .foreshadowSeeds(oldSeeds).build();
+        var newSummary = ChapterSummaryEntity.builder().chapterNo(2)
+                .foreshadowingNew(List.of("湖西乱石滩")).build();
+        var item = ChapterPlanItemEntity.builder().chapterNo(3).goal("谢云舟核对湖西乱石滩后转身离开。").build();
+
+        String text = WriterContextSupport.relevantContinuity(memory, List.of(oldSummary, newSummary), item);
+
+        List<String> lines = text.lines().skip(1).toList();
+        assertEquals(4, lines.size());
+        assertEquals("- 湖西乱石滩", lines.get(0));
+        assertFalse(text.contains("货栈里的铜镜落了灰"), text);
+    }
 }

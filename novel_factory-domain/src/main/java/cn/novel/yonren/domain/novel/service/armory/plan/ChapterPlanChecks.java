@@ -37,7 +37,9 @@ public final class ChapterPlanChecks {
      * 必须关闭未知字段即失败：模型常在同一 JSON 里顺手多输出 notes/tips 之类的键，
      * 严格模式会让整份计划解析失败（四级文本修复救不了语义错误），本批直接终止；
      * 未知枚举读成 null 而不是抛异常，才能让 ParseChapterPlanNode 的
-     * “未知 chapterType 归一化为 NORMAL” 兜底真正执行。与 ChapterSummaryService /
+     * “未知 chapterType 归一化为 NORMAL” 兜底真正执行。同时模型常把可选单对象字段
+     * （如 causality.terms）顺手写成空数组 []，开启 ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT
+     * 按 null 容错，避免整段规划白白重跑。与 ChapterSummaryService /
      * ChapterReviseService 的转换器保持同一口径
      */
     private static final BeanOutputConverter<ChapterPlanAggregate> CHAPTER_PLAN_CONVERTER =
@@ -47,6 +49,7 @@ public final class ChapterPlanChecks {
                             .enable(com.fasterxml.jackson.databind.MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS)
                             .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                             .enable(com.fasterxml.jackson.databind.DeserializationFeature.READ_UNKNOWN_ENUM_VALUES_AS_NULL)
+                            .enable(com.fasterxml.jackson.databind.DeserializationFeature.ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT)
                             .addMixIn(FactReference.class, FactReferenceTextMixin.class)
                             .build());
 

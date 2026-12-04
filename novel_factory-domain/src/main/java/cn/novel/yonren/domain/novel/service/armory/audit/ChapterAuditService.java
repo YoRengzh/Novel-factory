@@ -83,8 +83,9 @@ public class ChapterAuditService {
                     + "成交条款与实际交割冲突时，按事实矛盾引用两处连续原句；有关系或策略依据的让步可保留。";
     private static final String ACTION_FEASIBILITY_REVIEW =
             "\n【动作可行性与持有人核对】涉及打斗、物件交接、位移或精细操作时，按「谁使什么、以何种方式、到哪里」复述核对。"
-                    + "排查施事与受事错位、身体部位无因独立移动、双手已占满却凭空换手或跨越不存在距离等字面不成立的动作；"
-                    + "偶发修辞笔误或轻度顺滑问题记 continuity/MINOR，明确破坏持有人、位置或因果连续性的物理矛盾再按事实/连续性硬伤引用原文双证报告。";
+                    + "排查施事与受事错位、身体部位无因独立移动、双手已占满却凭空换手、跨越不存在距离、跨楼层/跨房间物理隔离却直接视觉细节描写或伸手交互（如人已上楼顶却直接递物给楼下桌边），"
+                    + "以及限知视角下无人介绍却直呼陌生人姓名等字面或视角不成立问题；"
+                    + "偶发修辞笔误或轻度顺滑问题记 continuity/MINOR，明确破坏持有人、空间隔离或因果连续性的物理矛盾再按事实/连续性硬伤引用原文双证报告。";
 
     private static final BeanOutputConverter<AuditResultEntity> CONVERTER =
             new BeanOutputConverter<>(AuditResultEntity.class,

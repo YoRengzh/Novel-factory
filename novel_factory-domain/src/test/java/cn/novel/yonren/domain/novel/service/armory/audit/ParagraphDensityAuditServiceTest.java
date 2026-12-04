@@ -258,6 +258,71 @@ class ParagraphDensityAuditServiceTest {
         assertFalse(result.contains("他真的很愤怒。"), result);
     }
 
+    @Test
+    void suggestChecksStructuredActionAndReplacementWithoutInterpretingReason() {
+        enable();
+        String manuscript = "周老汉先提起湖西乱石滩的旧事。\n\n"
+                + "谢云舟识海里星盘微微一颤，随手替老头添了半碗酒。\n\n"
+                + "他又提起湖西乱石滩的旧事。\n\n"
+                + "他又低声问了一句，把水势图折进袖口。\n\n"
+                + "谢云舟把灯移到桌角。";
+        stub("""
+                {
+                  "suggestions": [
+                    {
+                      "action": "KEEP",
+                      "anchor": "谢云舟识海里星盘微微一颤，随手替老头添了半碗酒。",
+                      "replacement": "",
+                      "evidence": "周老汉先提起湖西乱石滩的旧事。",
+                      "reason": "这是关键知情节点，不能删除。"
+                    },
+                    {
+                      "action": "REWRITE",
+                      "anchor": "他又低声问了一句，把水势图折进袖口。",
+                      "replacement": "",
+                      "evidence": "谢云舟识海里星盘微微一颤",
+                      "reason": "前句已写试探动作，可略去重复提示。"
+                    },
+                    {
+                      "action": "DELETE",
+                      "anchor": "他又提起湖西乱石滩的旧事。",
+                      "replacement": "",
+                      "evidence": "周老汉先提起湖西乱石滩的旧事。",
+                      "reason": "保留前文的交代即可，这句可整句删除。"
+                    },
+                    {
+                      "action": "DELETE",
+                      "anchor": "谢云舟把灯移到桌角。",
+                      "replacement": "灯留在桌角。",
+                      "evidence": "周老汉先提起湖西乱石滩的旧事。",
+                      "reason": "可以缩短。"
+                    },
+                    {
+                      "anchor": "谢云舟把灯移到桌角。",
+                      "replacement": "",
+                      "evidence": "周老汉先提起湖西乱石滩的旧事。",
+                      "reason": "缺少动作字段。"
+                    },
+                    {
+                      "action": "REWRITE",
+                      "anchor": "他又低声问了一句，把水势图折进袖口。",
+                      "replacement": "他把水势图折进袖口。",
+                      "evidence": "谢云舟识海里星盘微微一颤",
+                      "reason": "前句已写试探动作，可略去重复提示。"
+                    }
+                  ]
+                }
+                """);
+
+        var suggestions = service.suggest(module(), manuscript, 2, 0);
+
+        assertEquals(2, suggestions.size());
+        assertEquals("他又提起湖西乱石滩的旧事。", suggestions.get(0).anchor());
+        assertEquals("", suggestions.get(0).replacement());
+        assertEquals("他又低声问了一句，把水势图折进袖口。", suggestions.get(1).anchor());
+        assertEquals("他把水势图折进袖口。", suggestions.get(1).replacement());
+    }
+
 
     // ---- 移植用例的辅助构造 ----
 
