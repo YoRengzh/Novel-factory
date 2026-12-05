@@ -1,6 +1,8 @@
 package cn.novel.yonren.domain.novel.service.armory.llm;
 
 import java.net.http.HttpTimeoutException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
@@ -97,6 +99,21 @@ public final class LlmErrorClassifier {
     private LlmErrorClassifier() {
     }
 
+    /** 作业控制信号经过网关包装后仍须向上传递。 */
+    public static void rethrowControlSignal(Throwable failure) {
+        LlmLocalRejectionException.rethrowIfPresent(failure);
+        var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof CancellationException cancellation) throw cancellation;
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                var cancellation = new CancellationException("生成请求已中断");
+                cancellation.initCause(cause);
+                throw cancellation;
+            }
+        }
+    }
+
     /**
      * 分类一次失败。遍历 cause 链取全部 message 片段做匹配（HTTP 错误码常埋在内层 cause）。
      * 入参为 null 返回 {@link Kind#UNKNOWN}。
@@ -105,13 +122,18 @@ public final class LlmErrorClassifier {
         if (error == null) {
             return Kind.UNKNOWN;
         }
-        String text = collectMessages(error).toLowerCase(Locale.ROOT);
-        // 异常类型优先：Spring AI 的瞬时异常是被设计用来重试的，且它的 message 可能不含关键词
-        for (Throwable t = error; t != null; t = t.getCause()) {
+        var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        var messages = new StringBuilder();
+        for (Throwable t = error; t != null && seen.add(t); t = t.getCause()) {
             if (t instanceof HttpTimeoutException || t instanceof CancellationException) {
                 return Kind.TRANSIENT;
             }
+            if (seen.size() <= 8) {
+                if (t.getMessage() != null) messages.append(t.getMessage()).append(' ');
+                messages.append(t.getClass().getSimpleName()).append(' ');
+            }
         }
+        String text = messages.toString().toLowerCase(Locale.ROOT);
         for (Rule rule : RULES) {
             for (String token : rule.tokens) {
                 if (text.contains(token)) {
@@ -120,24 +142,6 @@ public final class LlmErrorClassifier {
             }
         }
         return Kind.UNKNOWN;
-    }
-
-    /** 收集异常链上的全部 message（上限 8 层，防自引用死循环） */
-    private static String collectMessages(Throwable error) {
-        StringBuilder sb = new StringBuilder();
-        Throwable current = error;
-        for (int depth = 0; current != null && depth < 8; depth++) {
-            if (current.getMessage() != null) {
-                sb.append(current.getMessage()).append(' ');
-            }
-            sb.append(current.getClass().getSimpleName()).append(' ');
-            Throwable next = current.getCause();
-            if (next == current) {
-                break;
-            }
-            current = next;
-        }
-        return sb.toString();
     }
 
     public static boolean shouldFallbackToAnotherModel(Throwable error) {

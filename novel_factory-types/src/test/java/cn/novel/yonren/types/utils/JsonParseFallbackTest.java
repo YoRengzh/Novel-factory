@@ -126,6 +126,19 @@ class JsonParseFallbackTest {
     }
 
     @Test
+    void parseComplete_stripsUppercaseFenceAndPrefixBeforeCodeFenceWithoutBalancingTruncatedJson() {
+        JsonNode upper = JsonParseFallback.parseComplete("```JSON\n{\"issues\":[]}\n```", JsonParseFallbackTest::parseTree);
+        assertNotNull(upper);
+        assertTrue(upper.get("issues").isArray());
+
+        JsonNode prefixed = JsonParseFallback.parseComplete("审校结果如下：\n```json\n{\"issues\":[]}\n```", JsonParseFallbackTest::parseTree);
+        assertNotNull(prefixed);
+        assertTrue(prefixed.get("issues").isArray());
+
+        assertNull(JsonParseFallback.parseComplete("输出如下：\n```json\n{\"issues\":[\n```", JsonParseFallbackTest::parseTree));
+    }
+
+    @Test
     void parse_supportsTypedTarget() {
         String raw = "{\"chapterNo\":1,\"title\":\"标题\",\"content\":\"正文\"}";
 

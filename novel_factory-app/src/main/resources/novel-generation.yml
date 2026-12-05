@@ -70,8 +70,8 @@ story:
         temperature: 0.1
         enable-thinking: false
       paragraph-audit:
-        model: qwen3.7-plus
-        max-tokens: 16384
+        model: qwen3.8-flash
+        max-tokens: 8192
         temperature: 0.1
         enable-thinking: false
       revise:
@@ -122,12 +122,7 @@ story:
         max-tokens: 24000
         temperature: 1.0
         enable-thinking: true
-    # 全局兜底模型：所有场景共用这一个，主模型与场景配置都不可用时才启用。
-    # 为什么只留一个：兜底的前提是"原路走不通"——额度耗尽/模型下线常按供应商计量，
-    # 同供应商的另一个模型往往一起挂，所以兜底的价值全在换供应商。此前 17 个场景各配一条链，
-    # 实际填的几乎都是同样的值，维护成本远高于收益。
-    # 自带 base-url / api-key / max-tokens：换供应商时地址密钥与输出上限都必须能跟着变
-    # （异族模型的上限与主模型常不同，沿用会直接 400）。留空 model 即不启用兜底。
+
     fallback-model:
       model: deepseek-v4.1-flash
       # 兜底预算需覆盖原场景的输出形态，避免降级后可用预算反而不足。
@@ -135,10 +130,6 @@ story:
       max-tokens: 100000
       temperature: 0.3
       enable-thinking: false
-      # base-url / api-key 留空 = 沿用主模型（同供应商时只需写模型名）；
-      # 跨供应商时填这里，例如：
-      # base-url: https://api.deepseek.com
-      # api-key: ${FALLBACK_API_KEY:}
 
     embedding-api:
       base-url: https://dashscope.aliyuncs.com/compatible-mode
@@ -218,12 +209,12 @@ story:
   prose-scalpel:
     enabled: true
     max-patches: 8
+    gate-by-signals: true
 
   # 候选选优（六期）：审校低置信通过（MINOR 残留/修订过才闭环）时，重写候选，
   # 机械排序 + 盲评二选一；挑战者复审不过自动回退原稿与原报告，严格模式另须同稿同计划交付 PASS。
   # UNKNOWN/未验证/计划待调整不发候选调用；已确认 ISSUE 仅在显式开启 DEBT 通道时允许救场。
   # 重写与评审分别走 scene-models.chapter-rewrite / chapter-judge 两族配置：
-  # 当前 rewrite=qwen3.8-flash（与原稿同族，零消耗），judge=deepseek-v4-flash（异族中立评审两份 qwen 稿）
   candidate:
     enabled: false          # 总开关（第二模型族 API 未配置时保持 false，避免每章空转失败）
     max-candidates: 1

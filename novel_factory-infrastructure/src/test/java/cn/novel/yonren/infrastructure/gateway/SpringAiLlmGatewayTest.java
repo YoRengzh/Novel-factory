@@ -294,6 +294,71 @@ class SpringAiLlmGatewayTest {
     }
 
     @Test
+    void stripAnthropicThinking_mergesMultipleTextBlocksWithoutThinking() throws Exception {
+        String body = "{\"content\":[{\"type\":\"text\",\"text\":\"前半\"},{\"type\":\"text\",\"text\":\"后半\"}]}";
+        byte[] stripped = SpringAiLlmGateway.stripAnthropicThinking(body.getBytes(StandardCharsets.UTF_8));
+        var root = new ObjectMapper().readTree(stripped);
+        assertEquals(1, root.get("content").size(), "无 thinking 时多 text 块仍需合并");
+        assertEquals("前半后半", root.get("content").get(0).get("text").asText());
+    }
+
+    @Test
+    void callOptions_respectsJsonModeOnOpenAiAndSkipsOnFalse() {
+        StoryVO.Module module = new StoryVO.Module();
+        module.setAiApi(api());
+        StoryVO.Module.ChatModel model = chatModel("glm-5.2", 16384L, 0.8);
+
+        var jsonDefault = (org.springframework.ai.openai.OpenAiChatOptions) SpringAiLlmGateway.callOptions(
+                module, model, LlmCall.builder().userPrompt("hi").build());
+        assertNotNull(jsonDefault.getResponseFormat());
+        assertEquals(org.springframework.ai.openai.api.ResponseFormat.Type.JSON_OBJECT,
+                jsonDefault.getResponseFormat().getType());
+
+        var textOnly = (org.springframework.ai.openai.OpenAiChatOptions) SpringAiLlmGateway.callOptions(
+                module, model, LlmCall.builder().userPrompt("hi").jsonMode(Boolean.FALSE).build());
+        assertNull(textOnly.getResponseFormat(), "jsonMode=false 不应强开 JSON_OBJECT");
+    }
+
+    @Test
+    void complete_handlesEmptyGenerationsAndPartialNullUsageWithoutNpe() {
+        LlmBudgetFuse budget = mock(LlmBudgetFuse.class);
+        JobRegistry registry = new JobRegistry();
+        GenerationJob job = new GenerationJob("job-empty-gen");
+        registry.register(job);
+        org.slf4j.MDC.put("trace-id", "job-empty-gen");
+        try {
+            SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600, false,
+                    new LlmRuntimeConfig(), budget, mock(ChatGptGateway.class), registry) {
+                @Override
+                org.springframework.ai.chat.model.ChatResponse callOnce(
+                        StoryVO.Module effective, StoryVO.Module.ChatModel selected, LlmCall call) {
+                    org.springframework.ai.chat.metadata.Usage partialUsage = mock(org.springframework.ai.chat.metadata.Usage.class);
+                    when(partialUsage.getPromptTokens()).thenReturn(null);
+                    when(partialUsage.getCompletionTokens()).thenReturn(16000);
+                    when(partialUsage.getTotalTokens()).thenReturn(null);
+                    var meta = org.springframework.ai.chat.metadata.ChatResponseMetadata.builder()
+                            .usage(partialUsage)
+                            .build();
+                    return new org.springframework.ai.chat.model.ChatResponse(List.of(), meta);
+                }
+            };
+            StoryVO.Module module = new StoryVO.Module();
+            module.setAiApi(api());
+            module.setChatModel(chatModel("claude-thinking", 16384L, 1.0));
+            module.setFallbackModel(chatModel("fallback-model", 16384L, 0.3));
+            module.getFallbackModel().setModel("fallback-model");
+
+            String out = gateway.complete(module, LlmCall.builder().userPrompt("hi")
+                    .scene(cn.novel.yonren.types.enums.ModelScene.CHAPTER_PLAN).build());
+            assertEquals("", out, "空 generations 链尾返回空串而不抛 NPE");
+            assertTrue(job.isModelBurned("chapter-plan", "claude-thinking"),
+                    "completionTokens 撞 90% 且无正文应触发烧穿拉黑");
+        } finally {
+            org.slf4j.MDC.remove("trace-id");
+        }
+    }
+
+    @Test
     void disableThinkingInjectsAllThreeParametersOnChatCompletions() throws Exception {
         SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
                 new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
@@ -665,6 +730,84 @@ class SpringAiLlmGatewayTest {
                 return headers;
             }
         };
+    }
+
+    @Test
+    void injectAnthropicCacheControl_wrapsLongSystemAndSkipsShort() throws Exception {
+        byte[] shortReq = "{\"model\":\"claude\",\"system\":\"短规则\",\"messages\":[]}".getBytes(StandardCharsets.UTF_8);
+        assertSame(shortReq, SpringAiLlmGateway.injectAnthropicCacheControl(shortReq));
+
+        String longSys = "静态规则".repeat(300);
+        byte[] longReq = ("{\"model\":\"claude\",\"system\":\"" + longSys + "\",\"messages\":[]}")
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] rewritten = SpringAiLlmGateway.injectAnthropicCacheControl(longReq);
+        JsonNode root = new ObjectMapper().readTree(rewritten);
+        assertTrue(root.get("system").isArray());
+        assertEquals(longSys, root.get("system").get(0).get("text").asText());
+        assertEquals("ephemeral", root.get("system").get(0).path("cache_control").path("type").asText());
+
+        // system 已是数组且尚无 cache_control 时给末元素补充
+        byte[] arrReq = ("{\"model\":\"claude\",\"system\":[{\"type\":\"text\",\"text\":\"" + longSys + "\"}],\"messages\":[]}")
+                .getBytes(StandardCharsets.UTF_8);
+        JsonNode arrRoot = new ObjectMapper().readTree(SpringAiLlmGateway.injectAnthropicCacheControl(arrReq));
+        assertEquals("ephemeral", arrRoot.get("system").get(0).path("cache_control").path("type").asText());
+    }
+
+    @Test
+    void extractReasoning_capturesCachedPromptTokensFromOpenAiAndDeepSeek() throws Exception {
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
+                new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
+        ObjectMapper mapper = new ObjectMapper();
+        byte[] req = "{\"model\":\"deepseek-chat\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+                .getBytes(StandardCharsets.UTF_8);
+
+        ClientHttpRequestInterceptor interceptor = gateway.chatInterceptor(api(), false);
+        String openAiCached = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],"
+                + "\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":50,\"total_tokens\":2050,"
+                + "\"prompt_tokens_details\":{\"cached_tokens\":1536}}}";
+        SpringAiLlmGateway.ReasoningCapture.clearAll();
+        try (ClientHttpResponse ignored = interceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/chat/completions"),
+                req,
+                (r, b) -> jsonResponse(200, openAiCached))) {
+            var snap = SpringAiLlmGateway.ReasoningCapture.take();
+            assertNotNull(snap);
+            assertEquals(1536L, snap.cachedPromptTokens());
+        } finally {
+            SpringAiLlmGateway.ReasoningCapture.clearAll();
+        }
+
+        String deepSeekCached = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}],"
+                + "\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":50,\"total_tokens\":2050,"
+                + "\"prompt_cache_hit_tokens\":1024,\"prompt_cache_miss_tokens\":976}}";
+        try (ClientHttpResponse ignored = interceptor.intercept(
+                stubRequest("http://127.0.0.1:9527/v1/chat/completions"),
+                req,
+                (r, b) -> jsonResponse(200, deepSeekCached))) {
+            var snap = SpringAiLlmGateway.ReasoningCapture.take();
+            assertNotNull(snap);
+            assertEquals(1024L, snap.cachedPromptTokens());
+        } finally {
+            SpringAiLlmGateway.ReasoningCapture.clearAll();
+        }
+    }
+
+    @Test
+    void stripAnthropicThinking_capturesAnthropicCacheTokensWhileKeepingOriginalBody() throws Exception {
+        String body = "{\"content\":[{\"type\":\"text\",\"text\":\"正文\"}],"
+                + "\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":4096,\"cache_creation_input_tokens\":128,\"output_tokens\":20}}";
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        SpringAiLlmGateway.ReasoningCapture.clearAll();
+        try {
+            byte[] stripped = SpringAiLlmGateway.stripAnthropicThinking(bytes);
+            assertSame(bytes, stripped, "无 thinking 且单 text 块仍返回原引用");
+            var snap = SpringAiLlmGateway.ReasoningCapture.take();
+            assertNotNull(snap);
+            assertEquals(4096L, snap.cachedPromptTokens());
+            assertEquals(128L, snap.cacheCreationTokens());
+        } finally {
+            SpringAiLlmGateway.ReasoningCapture.clearAll();
+        }
     }
 
     private StoryVO.Module.AiApi api() {

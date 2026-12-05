@@ -235,6 +235,9 @@ public class LlmRuntimeConfig {
         Overlay next = new Overlay();
         if (request.isReset()) {
             overlay = next;
+            if (featureToggles != null) {
+                featureToggles.apply(null);
+            }
             persist(next);
             log.info("LLM 运行时覆盖已清空，回退静态配置");
             return view();
@@ -990,11 +993,12 @@ public class LlmRuntimeConfig {
             }
         }
         if (!sceneApiOn()) {
-            // 强制全局端点：抹掉场景层来源的地址/密钥/补全路径，交给网关回落 module.aiApi
+            // 强制全局端点：抹掉场景层来源的地址/密钥/补全路径/协议，交给网关回落 module.aiApi
             result = copyOf(result);
             result.setBaseUrl(null);
             result.setApiKey(null);
             result.setCompletionsPath(null);
+            result.setProtocol(null);
         }
         return result == merged ? merged : result;
     }

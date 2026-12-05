@@ -21,6 +21,14 @@ public interface EmbeddingGateway {
     List<float[]> embed(StoryVO.Module module, List<String> texts);
 
     /**
+     * 使用调用方已解析的配置向量化，适用于需要把同一份配置与向量一起落盘的调用。
+     * 会在 embed 中解析运行时覆盖的适配器须覆盖此方法，直接使用传入配置。
+     */
+    default List<float[]> embedResolved(StoryVO.Module module, List<String> texts) {
+        return embed(module, texts);
+    }
+
+    /**
      * 冻结本次使用的生效配置并返回会话：索引构建与查询向量必须来自同一个向量空间。
      *
      * 运行时 embedding 覆盖是每次调用时重新读取的，多批构建之间可能切换地址、模型或维度；

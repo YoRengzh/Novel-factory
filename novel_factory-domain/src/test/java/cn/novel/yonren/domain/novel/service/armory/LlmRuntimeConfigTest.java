@@ -29,6 +29,46 @@ class LlmRuntimeConfigTest {
     @TempDir
     Path tmp;
 
+    @Test
+    void disableSceneApiClearsSceneProtocolAndResetReplaysFeatureToggles() {
+        LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("override-proto.json"));
+        StoryProperties props = new StoryProperties();
+        FeatureToggles toggles = new FeatureToggles(
+                props,
+                new cn.novel.yonren.domain.novel.config.ReferenceSelectorProperties(),
+                new cn.novel.yonren.domain.novel.config.StoryMemoryProperties(),
+                new cn.novel.yonren.domain.novel.config.QualityReviewProperties());
+        toggles.snapshot();
+        config.setFeatureToggles(toggles);
+
+        LlmConfigSaveRequestDTO req = new LlmConfigSaveRequestDTO();
+        req.setSceneApiEnabled(Boolean.FALSE);
+        req.setToggles(Map.of(FeatureToggles.CANDIDATE, Boolean.TRUE));
+        LlmConfigSaveRequestDTO.ProviderSave relay = new LlmConfigSaveRequestDTO.ProviderSave();
+        relay.setName("claude-relay");
+        relay.setBaseUrl("https://claude.example.com");
+        relay.setApiKey("sk-claude");
+        relay.setProtocol("anthropic");
+        req.setProviders(Map.of("claude-relay", relay));
+        LlmConfigSaveRequestDTO.SceneOverride so = new LlmConfigSaveRequestDTO.SceneOverride();
+        so.setProviderId("claude-relay");
+        req.setScenes(Map.of("audit", so));
+        config.save(req);
+
+        assertTrue(props.getCandidate().isEnabled());
+        StoryVO.Module.ChatModel auditStatic = new StoryVO.Module.ChatModel();
+        auditStatic.setModel("qwen3.7-plus");
+        auditStatic.setProtocol("anthropic");
+        StoryVO.Module.ChatModel effective = config.applyModel(ModelScene.CHAPTER_AUDIT, auditStatic);
+        assertNull(effective.getBaseUrl());
+        assertNull(effective.getProtocol(), "关闭场景级 API 时必须一并抹除场景 protocol");
+
+        LlmConfigSaveRequestDTO reset = new LlmConfigSaveRequestDTO();
+        reset.setReset(true);
+        config.save(reset);
+        assertFalse(props.getCandidate().isEnabled(), "reset=true 必须将功能开关回退默认值");
+    }
+
     private StoryVO.Module staticModule() {
         StoryVO.Module.AiApi aiApi = new StoryVO.Module.AiApi();
         aiApi.setBaseUrl("https://static.example.com/compatible-mode");

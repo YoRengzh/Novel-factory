@@ -34,4 +34,8 @@ public class LlmCall {
     /** 模型路由场景：网关层据此选择 scene-models 中的模型/思考模式；null 时走统一 chat-model */
     private ModelScene scene;
 
+    /** 是否启用 JSON Mode（仅 OpenAI 协议生效；false 时不强开 JSON_OBJECT，适用于 DIRECT 纯文本正文） */
+    @Builder.Default
+    private Boolean jsonMode = Boolean.TRUE;
+
 }

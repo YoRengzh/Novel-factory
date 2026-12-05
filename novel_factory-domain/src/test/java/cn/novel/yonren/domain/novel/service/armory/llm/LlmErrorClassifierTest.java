@@ -139,6 +139,17 @@ class LlmErrorClassifierTest {
     }
 
     @Test
+    void handlesCyclicCausesAndRecognizesDeeplyWrappedTimeouts() {
+        var first = new IllegalStateException("first");
+        var second = new IllegalStateException("second", first);
+        first.initCause(second);
+        assertEquals(Kind.UNKNOWN, LlmErrorClassifier.classify(first));
+        Throwable timeout = new HttpTimeoutException("slow");
+        for (int i = 0; i < 12; i++) timeout = new RuntimeException("wrapped", timeout);
+        assertEquals(Kind.TRANSIENT, LlmErrorClassifier.classify(timeout));
+    }
+
+    @Test
     @DisplayName("无法归类：保守按可重试处理（交给传输层重试兜底），但不消耗降级链")
     void unknownIsConservative() {
         Kind kind = LlmErrorClassifier.classify(withMessage("something inexplicable happened"));

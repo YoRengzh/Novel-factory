@@ -36,6 +36,21 @@ import static org.mockito.Mockito.verify;
 class SpringAiEmbeddingGatewayTest {
 
     @Test
+    void embedResolvedDoesNotReapplyRuntimeOverrides() {
+        SpringAiEmbeddingGateway gateway = Mockito.spy(new SpringAiEmbeddingGateway(3, 20, 600));
+        var runtime = mock(cn.novel.yonren.domain.novel.service.armory.LlmRuntimeConfig.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(gateway, "llmRuntimeConfig", runtime);
+        StoryVO.Module resolved = module();
+        OpenAiEmbeddingModel model = mock(OpenAiEmbeddingModel.class);
+        doReturn(model).when(gateway).embeddingModel(resolved);
+        doReturn(new EmbeddingResponse(List.of(new Embedding(new float[8], 0))))
+                .when(gateway).callModel(eq(model), eq(resolved), anyList());
+
+        assertEquals(8, gateway.embedResolved(resolved, List.of("文本")).get(0).length);
+        Mockito.verifyNoInteractions(runtime);
+    }
+
+    @Test
     void transientClassification() {
         assertTrue(SpringAiEmbeddingGateway.isTransientEmbeddingFailure(
                 new TransientAiException("429 too many requests")));

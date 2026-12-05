@@ -55,41 +55,15 @@ public class SpringAiEmbeddingGateway implements EmbeddingGateway {
 
     @Override
     public List<float[]> embed(StoryVO.Module module, List<String> texts) {
+        return embedResolved(llmRuntimeConfig == null ? module : llmRuntimeConfig.applyEmbedding(module), texts);
+    }
+
+    @Override
+    public List<float[]> embedResolved(StoryVO.Module module, List<String> texts) {
         if (module == null || module.getEmbeddingApi() == null) {
             throw new IllegalStateException("未配置 embedding-api（yml story.module.embedding-api），无法向量化");
         }
-        // 运行时嵌入覆盖（前端「向量检索分区」表单）：客户端按 地址|密钥|模型 缓存，
-        // 覆盖变化即换新客户端，保存后下次向量调用即时生效。llmRuntimeConfig 允许为 null（单测直构）
-        if (llmRuntimeConfig != null) {
-            module = llmRuntimeConfig.applyEmbedding(module);
-        }
-        OpenAiEmbeddingModel model = embeddingModel(module);
-        List<String> capped = capInputLength(texts);
-        int batchSize = resolveBatchSize(module);
-        List<float[]> vectors = new ArrayList<>(capped.size());
-        for (int start = 0; start < capped.size(); start += batchSize) {
-            int end = Math.min(capped.size(), start + batchSize);
-            List<String> batch = capped.subList(start, end);
-            EmbeddingResponse response = callWithRetry(model, module, batch);
-            List<Embedding> results = response == null ? null : response.getResults();
-            // 条数必须与请求一一对应：少一条会让其后所有文本错配到别人的向量上
-            // （调用方按 index 配对，长度差看不出来，只表现为“记忆召回莫名其妙”）
-            if (results == null || results.size() != batch.size()) {
-                throw new IllegalStateException("embedding 返回条数与请求不一致：请求 " + batch.size()
-                        + " 条，返回 " + (results == null ? 0 : results.size())
-                        + " 条（批量起点 " + start + "，模型 " + module.getEmbeddingApi().getModel()
-                        + "）。为防止向量错位，已终止本次向量化");
-            }
-            for (Embedding embedding : results) {
-                float[] vector = embedding == null ? null : embedding.getOutput();
-                if (vector == null || vector.length == 0) {
-                    throw new IllegalStateException("embedding 返回空向量（批量起点 " + start
-                            + "，模型 " + module.getEmbeddingApi().getModel() + "）");
-                }
-                vectors.add(vector);
-            }
-        }
-        return vectors;
+        return embedBatch(module, embeddingModel(module), texts, resolveBatchSize(module));
     }
 
     /** 单次请求输入条数的兜底上限：主流供应商都支持 ≤10，故取 10 作默认（可被 yml 覆盖） */

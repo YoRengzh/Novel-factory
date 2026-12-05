@@ -144,6 +144,8 @@ class LlmInvokeServiceSceneRoutingTest {
         org.junit.jupiter.api.Assertions.assertTrue(sent.contains("交付与事实约束优先"));
         org.junit.jupiter.api.Assertions.assertTrue(sent.contains("题材风格正文"));
         org.junit.jupiter.api.Assertions.assertTrue(sent.contains("对话写作动态资料"));
+        org.junit.jupiter.api.Assertions.assertTrue(sent.indexOf("题材风格正文") < sent.indexOf("局面提示"),
+                "静态规则应前置到业务局面之前以命中前缀缓存");
     }
 
     @Test

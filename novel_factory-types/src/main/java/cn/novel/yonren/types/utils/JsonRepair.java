@@ -17,6 +17,8 @@ public final class JsonRepair {
     // 键边界接受 Unicode 标识符（以及下划线开头），但不把带标点的普通引文当成字段。
     private static final Pattern RECOVERABLE_MEMBER = Pattern.compile(
             "\"[_\\p{javaUnicodeIdentifierStart}][\\p{javaUnicodeIdentifierPart}]*,\"(?=[^,\\]}\\s:])");
+    private static final Pattern FENCE_START = Pattern.compile("(?i)^```(?:json)?\\s*");
+    private static final Pattern FENCE_END = Pattern.compile("```\\s*$");
 
     private JsonRepair() {
     }
@@ -28,19 +30,31 @@ public final class JsonRepair {
      * 截取首个 {/[ 到最后一个 }/] 再试。截错（杂文里恰有花括号）只会照旧解析失败走下一级降级，无副作用
      */
     public static String repair(String raw) {
+        String text = cleanEnvelope(raw, true);
+        return text == null ? null : balanceUnclosed(text.replaceAll(",\\s*}", "}").replaceAll(",\\s*]", "]"));
+    }
+
+    static String cleanEnvelope(String raw, boolean trimSuffix) {
         if (raw == null) {
             return null;
         }
         String text = raw.trim();
         if (text.startsWith("```")) {
-            text = text.replaceAll("^```(json)?\\s*", "").replaceAll("```\\s*$", "").trim();
+            text = FENCE_START.matcher(text).replaceFirst("");
+            text = FENCE_END.matcher(text).replaceFirst("").trim();
         }
-        text = text.replaceAll(",\\s*}", "}").replaceAll(",\\s*]", "]");
         if (!text.startsWith("{") && !text.startsWith("[")) {
             int obj = text.indexOf('{');
             int arr = text.indexOf('[');
             int first = obj < 0 ? arr : (arr < 0 ? obj : Math.min(obj, arr));
             if (first > 0) {
+                if (!trimSuffix) {
+                    String sliced = text.substring(first).trim();
+                    if (text.substring(0, first).contains("```") && sliced.endsWith("```")) {
+                        sliced = sliced.substring(0, sliced.length() - 3).trim();
+                    }
+                    return sliced;
+                }
                 char close = text.charAt(first) == '{' ? '}' : ']';
                 int last = text.lastIndexOf(close);
                 if (last > first) {
@@ -48,7 +62,7 @@ public final class JsonRepair {
                 }
             }
         }
-        return balanceUnclosed(text);
+        return text;
     }
 
     /**

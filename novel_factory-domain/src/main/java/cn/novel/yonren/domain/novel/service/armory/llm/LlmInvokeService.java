@@ -114,14 +114,14 @@ public class LlmInvokeService {
         String systemText = joinPosition(rules, PromptRule.InjectPosition.SYSTEM);
         String userTail = joinPosition(rules, PromptRule.InjectPosition.USER_TAIL);
 
-        String appendedTail = "";
+        String staticUserPrefix = "";
         if (!userTail.isBlank()) {
             String banner = PromptContext.isDirectWriter(scene, ctx) && skipDynamic
-                    ? "\n\n【语感与对白节奏示范（只吸收话赶话的活人劲儿与潜台词留白，绝不照搬人名、设定或桥段）】\n"
-                    : "\n\n==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
-            appendedTail = banner + userTail;
+                    ? "【语感与对白节奏示范（只吸收话赶话的活人劲儿与潜台词留白，绝不照搬人名、设定或桥段）】\n"
+                    : "==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
+            staticUserPrefix = banner + userTail + "\n\n";
         }
-        String finalUserPrompt = appendedTail.isEmpty() ? userPrompt : userPrompt + appendedTail;
+        String finalUserPrompt = staticUserPrefix.isEmpty() ? userPrompt : staticUserPrefix + userPrompt;
         String finalSystemPrompt = systemText.isBlank() ? null : systemText;
         String label = labelOverride != null ? labelOverride
                 : scene.name().toLowerCase().replace('_', '-')
@@ -132,6 +132,7 @@ public class LlmInvokeService {
                 .label(label)
                 .scene(modelScene)
                 .maxTokens(maxTokensOverride)
+                .jsonMode(!PromptContext.isDirectWriter(scene, ctx))
                 .build());
         log.info("LLM 调用完成，scene: {}, 模型场景: {}, 注入规则数: {}", scene, modelScene, rules.size());
 
@@ -148,7 +149,7 @@ public class LlmInvokeService {
             }
         }
 
-        return new WritingCompletion(content, revisionContext == null ? null : revisionContext + appendedTail,
+        return new WritingCompletion(content, revisionContext == null ? null : staticUserPrefix + revisionContext,
                 finalSystemPrompt);
     }
 
