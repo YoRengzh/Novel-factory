@@ -83,8 +83,10 @@ class StoryCollectionMaintenanceTest {
         var plan = service.prepareWorldCollection(module, "world-one", List.of(a, b), session());
         assertEquals(2, plan.preview().pointCount());
         service.rebuildCollection(plan);
-        assertEquals(List.of("novel-world-world-one"), store.dropped);
-        assertEquals(2, store.points.get("novel-world-world-one").size());
+        String activeWorld = service.worldCollectionOf(module, "world-one");
+        assertEquals(List.of(activeWorld), store.dropped);
+        assertEquals(2, store.points.get(activeWorld).size());
+        assertEquals("共享世界原数据", store.points.get("novel-world-world-one").get(0).getPayload().get("text"));
         assertEquals("B既有数据", store.points.get("novel-memory-" + b.getFileName()).get(0).getPayload().get("text"));
     }
 
@@ -129,6 +131,19 @@ class StoryCollectionMaintenanceTest {
     }
 
     @Test
+    void manualRebuildRejectsDifferentDimensionsBeforeDroppingPoints() {
+        var replacement = mock(EmbeddingGateway.EmbeddingSession.class);
+        when(replacement.signature()).thenReturn("different-dimension");
+        when(replacement.dimensions()).thenReturn(4);
+        var plan = service.prepareStoryCollection(module, b, List.of(), List.of(), replacement);
+
+        assertThrows(IllegalStateException.class, () -> service.rebuildCollection(plan));
+        assertEquals(1, store.count(plan.preview().collection()));
+        assertTrue(store.dropped.isEmpty());
+        verify(replacement, never()).embed(any());
+    }
+
+    @Test
     void emptyPlanDoesNotNeedOrCallEmbedding() throws Exception {
         Path empty = Files.createDirectory(temp.resolve("20261113-story-0003"));
         var plan = service.prepareStoryCollection(module, empty, List.of(), List.of());
@@ -150,6 +165,10 @@ class StoryCollectionMaintenanceTest {
         private final Map<String, List<VectorPoint>> points = new LinkedHashMap<>();
         private final List<String> dropped = new ArrayList<>();
         private boolean dropFailure;
+        public Integer collectionDimensions(String collection) {
+            var stored = points.get(collection);
+            return stored == null || stored.isEmpty() ? null : stored.get(0).getVector().length;
+        }
         public void dropCollection(String collection) {
             if (dropFailure) throw new IllegalStateException("drop test failed");
             points.remove(collection); dropped.add(collection);

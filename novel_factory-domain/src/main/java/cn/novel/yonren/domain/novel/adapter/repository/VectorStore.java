@@ -25,6 +25,20 @@ public interface VectorStore {
         throw new UnsupportedOperationException("该向量适配器未实现集合列举");
     }
 
+    /** 已存在集合的维度。集合不存在返回 null，读取失败必须抛异常。 */
+    default Integer collectionDimensions(String collection) {
+        for (VectorCollectionInfo info : listCollections()) {
+            if (collection.equals(info.name())) {
+                Integer dimensions = info.dimensions();
+                if (dimensions == null || dimensions <= 0) {
+                    throw new IllegalStateException("无法确认向量集合维度：" + collection);
+                }
+                return dimensions;
+            }
+        }
+        return null;
+    }
+
     /** 管理只读分页，不含向量；limit 必须为 1..100，cursor 只接受本后端生成的游标。 */
     default VectorPointPage pagePoints(String collection, String cursor, int limit) {
         throw new UnsupportedOperationException("该向量适配器未实现点分页");

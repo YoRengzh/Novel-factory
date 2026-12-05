@@ -5,11 +5,13 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import cn.novel.yonren.domain.novel.service.armory.quality.ExitConditionPolicy;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
@@ -32,7 +34,13 @@ public class StageExitReviewService {
 
     private static final BeanOutputConverter<ExitReviewOutput> CONVERTER = new BeanOutputConverter<>(
             ExitReviewOutput.class,
-            JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS).build());
+            JsonMapper.builder()
+                    .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .build());
+
+    /** 二阶段正文复核的最大字符预算，防止长阶段整批原文直接打穿上下文上限 */
+    static final int MAX_RECHECK_PROSE_CHARS = 12_000;
 
     private static final String REVIEW_SYSTEM_PROMPT = """
             你是小说流水线的质量审计员，负责对照章节记忆核验阶段退出条件是否达成。
@@ -92,6 +100,7 @@ public class StageExitReviewService {
                     stage.getStageNo(), metCount, results.size(), plan.atoms.size());
             return results;
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("阶段退出条件核验异常，回退模型自评结转（fail-soft），stage: {}", stage.getStageNo(), e);
             return null;
         }
@@ -184,18 +193,6 @@ public class StageExitReviewService {
                 .append("{\"chapterNo\":10,\"condition\":\"示例条件二\",\"evidence\":null,\"met\":false,\"note\":\"对应章节记忆中没有支撑该结论的原文\"}")
                 .append("]}");
         return sb.toString();
-    }
-
-
-    private void appendStates(StringBuilder sb, List<ChapterSummaryEntity.StateEntry> states) {
-        if (states == null) {
-            return;
-        }
-        for (ChapterSummaryEntity.StateEntry state : states) {
-            if (state != null && StringUtils.isNotBlank(state.getName())) {
-                sb.append("（").append(state.getName()).append("：").append(StringUtils.defaultString(state.getStatus())).append("）");
-            }
-        }
     }
 
     /**
@@ -435,6 +432,7 @@ public class StageExitReviewService {
             }
             return firstPass;
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("阶段{}正文复核异常，保留一阶段结论：{}", stage.getStageNo(), e.getMessage());
             return firstPass;
         }
@@ -458,11 +456,152 @@ public class StageExitReviewService {
                 .append("\n4. note 简述判定依据；")
                 .append("\n5. 只依据下方正文判定，不要依据常识或推测补足情节。")
                 .append("\n\n【正文】");
-        for (Map.Entry<Integer, String> entry : chapterTextByNo.entrySet()) {
-            sb.append("\n\n=== 第 ").append(entry.getKey()).append(" 章 ===\n").append(entry.getValue());
+        long totalChars = 0;
+        for (String text : chapterTextByNo.values()) {
+            if (text != null) {
+                totalChars += text.length();
+            }
+        }
+        if (totalChars <= MAX_RECHECK_PROSE_CHARS) {
+            chapterTextByNo.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(entry -> sb.append("\n\n=== 第 ").append(entry.getKey()).append(" 章 ===\n")
+                            .append(entry.getValue()));
+        } else {
+            sb.append(selectRelevantProse(unmet, chapterTextByNo, MAX_RECHECK_PROSE_CHARS));
         }
         sb.append("\n\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
         return sb.toString();
+    }
+
+    /**
+     * 超长阶段的正文片段召回：按未达成条件提取关键词，对段落打分并保留命中段落及其前后 1 段上下文，
+     * 按章号与段落顺序截断到预算内（至少优先保留阶段末章高分片段）。
+     */
+    static String selectRelevantProse(List<StageBlueprintEntity.ExitConditionResult> unmet,
+                                      Map<Integer, String> chapterTextByNo,
+                                      int maxChars) {
+        java.util.LinkedHashSet<String> keywords = extractKeywords(unmet);
+        List<Map.Entry<Integer, String>> sortedChapters = chapterTextByNo.entrySet().stream()
+                .filter(e -> e.getKey() != null && StringUtils.isNotBlank(e.getValue()))
+                .sorted(Map.Entry.comparingByKey())
+                .toList();
+        if (sortedChapters.isEmpty()) {
+            return "";
+        }
+        int lastChapterNo = sortedChapters.get(sortedChapters.size() - 1).getKey();
+
+        record ParaSlice(int chapterNo, int paraIdx, int score, String text) { }
+        record ChapterBlocks(int chapterNo, String[] paras, java.util.TreeSet<Integer> keptIndices) { }
+
+        List<ParaSlice> candidates = new ArrayList<>();
+        Map<Integer, ChapterBlocks> byChapter = new java.util.LinkedHashMap<>();
+        for (Map.Entry<Integer, String> entry : sortedChapters) {
+            int chNo = entry.getKey();
+            String[] paras = entry.getValue().split("\\R+");
+            byChapter.put(chNo, new ChapterBlocks(chNo, paras, new java.util.TreeSet<>()));
+            for (int i = 0; i < paras.length; i++) {
+                String p = paras[i].trim();
+                if (p.isEmpty()) {
+                    continue;
+                }
+                int score = scoreParagraph(p, keywords);
+                if (chNo == lastChapterNo) {
+                    score = score * 2 + 1;
+                }
+                candidates.add(new ParaSlice(chNo, i, score, p));
+            }
+        }
+        candidates.sort((a, b) -> {
+            int cmp = Integer.compare(b.score(), a.score());
+            if (cmp != 0) return cmp;
+            return Integer.compare(b.chapterNo(), a.chapterNo());
+        });
+
+        int remaining = Math.max(200, maxChars);
+        for (ParaSlice slice : candidates) {
+            ChapterBlocks blocks = byChapter.get(slice.chapterNo());
+            int from = Math.max(0, slice.paraIdx() - 1);
+            int to = Math.min(blocks.paras().length - 1, slice.paraIdx() + 1);
+            for (int idx = from; idx <= to; idx++) {
+                String para = blocks.paras()[idx].trim();
+                if (para.isEmpty() || blocks.keptIndices().contains(idx)) {
+                    continue;
+                }
+                int cost = para.length() + 12;
+                if (cost > remaining) {
+                    continue;
+                }
+                blocks.keptIndices().add(idx);
+                remaining -= cost;
+            }
+            if (remaining <= 80) {
+                break;
+            }
+        }
+
+        StringBuilder out = new StringBuilder();
+        for (ChapterBlocks blocks : byChapter.values()) {
+            if (blocks.keptIndices().isEmpty()) {
+                continue;
+            }
+            StringBuilder chSb = new StringBuilder();
+            chSb.append("\n\n=== 第 ").append(blocks.chapterNo()).append(" 章 ===\n");
+            int prevIdx = -1;
+            for (int idx : blocks.keptIndices()) {
+                if (prevIdx >= 0 && idx > prevIdx + 1) {
+                    chSb.append("\n……\n");
+                }
+                chSb.append(blocks.paras()[idx].trim()).append("\n");
+                prevIdx = idx;
+            }
+            if (out.length() + chSb.length() <= maxChars) {
+                out.append(chSb);
+            } else {
+                int avail = maxChars - out.length();
+                if (avail > 40) {
+                    out.append(chSb, 0, avail);
+                }
+                break;
+            }
+        }
+        return out.toString();
+    }
+
+    private static java.util.LinkedHashSet<String> extractKeywords(
+            List<StageBlueprintEntity.ExitConditionResult> unmet) {
+        java.util.LinkedHashSet<String> tokens = new java.util.LinkedHashSet<>();
+        for (StageBlueprintEntity.ExitConditionResult result : unmet) {
+            if (result == null || StringUtils.isBlank(result.getCondition())) {
+                continue;
+            }
+            String norm = EvidenceMatch.normalize(result.getCondition());
+            if (norm.length() <= 2) {
+                if (!norm.isEmpty()) tokens.add(norm);
+                continue;
+            }
+            for (int i = 0; i + 2 <= norm.length(); i++) {
+                tokens.add(norm.substring(i, i + 2));
+                if (i + 3 <= norm.length()) {
+                    tokens.add(norm.substring(i, i + 3));
+                }
+            }
+        }
+        return tokens;
+    }
+
+    private static int scoreParagraph(String para, java.util.Set<String> keywords) {
+        if (keywords.isEmpty()) {
+            return 0;
+        }
+        String norm = EvidenceMatch.normalize(para);
+        int hits = 0;
+        for (String kw : keywords) {
+            if (norm.contains(kw)) {
+                hits++;
+            }
+        }
+        return hits;
     }
 
     private ExitReviewOutput readOutput(String raw) {

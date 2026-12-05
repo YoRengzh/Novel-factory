@@ -14,6 +14,7 @@ import cn.novel.yonren.domain.novel.model.valobj.VectorPoint;
 import cn.novel.yonren.domain.novel.config.StoryMemoryProperties;
 import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
+import cn.novel.yonren.types.utils.StoryBibleParser;
 import cn.novel.yonren.domain.novel.service.armory.LlmRuntimeConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -69,7 +70,7 @@ public class StoryMemoryService {
     /** 回滚对账只管这三类点；同集合里的卷方向点（volume）由卷生成路径维护，不参与对账也不被删 */
     private static final Set<String> MANAGED_KINDS = Set.of(KIND_CHAPTER, KIND_LEDGER, KIND_BIBLE);
 
-    private static final int EMBED_BATCH = 16;
+    private static final int EMBED_BATCH = 10;
     private static final Pattern WORLD_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$");
 
     /**
@@ -81,6 +82,9 @@ public class StoryMemoryService {
      */
     @Autowired(required = false)
     private LlmRuntimeConfig llmRuntimeConfig;
+
+    @Autowired(required = false)
+    private cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository storyRepository;
 
     /**
      * 检索查询串安全上限（字符）：查询只需主题相关性，不需要全文保真。
@@ -116,6 +120,7 @@ public class StoryMemoryService {
     private final VectorStore vectorStore;
     private final ChapterMemoryService chapterMemoryService;
     private final StoryMemoryProperties properties;
+    private final java.util.concurrent.ConcurrentHashMap<String, Object> worldLocks = new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * 相关性唤醒命中条目：text 为注入原文（已过 minScore 门控与字符预算）。
@@ -196,7 +201,7 @@ public class StoryMemoryService {
         for (Path storyDir : Objects.requireNonNull(storyDirs, "world stories")) {
             texts.addAll(worldBibleTexts(storyDir, worldId, readBibleForMaintenance(storyDir)));
         }
-        return collectionPlan(module, worldCollectionOf(worldId), texts, null, null, frozenSession);
+        return collectionPlan(module, worldCollectionOf(module, worldId), texts, null, null, frozenSession);
     }
 
     private CollectionPlan collectionPlan(StoryVO.Module module, String collection, List<MemText> sourceTexts,
@@ -235,8 +240,10 @@ public class StoryMemoryService {
     /** 管理专用严格写入：向量全部校验成功才替换目标集合，失败不吞掉，也不连带清共享世界。 */
     public void rebuildCollection(CollectionPlan plan) {
         Objects.requireNonNull(plan, "collection plan");
+        String collection = plan.preview.collection();
         List<VectorPoint> points = new ArrayList<>();
         Integer dimensions = plan.session == null ? null : plan.session.dimensions();
+        checkDimensions(collection, vectorStore.collectionDimensions(collection), dimensions);
         for (int start = 0; start < plan.texts.size(); start += EMBED_BATCH) {
             List<MemText> batch = plan.texts.subList(start, Math.min(start + EMBED_BATCH, plan.texts.size()));
             List<float[]> vectors = plan.session.embed(batch.stream().map(MemText::text).toList());
@@ -251,10 +258,14 @@ public class StoryMemoryService {
                 points.add(VectorPoint.builder().id(stableId(text.stableKey())).vector(vector.clone()).payload(text.payload()).build());
             }
         }
-        String collection = plan.preview.collection();
+        Integer existingDimensions = vectorStore.collectionDimensions(collection);
+        checkDimensions(collection, existingDimensions, dimensions);
         vectorStore.dropCollection(collection);
+        Integer verifiedDimensions = points.isEmpty() ? existingDimensions : dimensions;
+        if (verifiedDimensions != null) {
+            vectorStore.ensureCollection(collection, verifiedDimensions);
+        }
         if (!points.isEmpty()) {
-            vectorStore.ensureCollection(collection, dimensions);
             vectorStore.upsert(collection, points);
         }
         List<StoredPoint> stored = vectorStore.listPoints(collection);
@@ -283,6 +294,7 @@ public class StoryMemoryService {
     private void writeMaintenanceMeta(CollectionPlan plan, boolean dirty) {
         Path memory = plan.storyDir.resolve("memory");
         Path file = memory.resolve(INDEX_META_FILE);
+        com.alibaba.fastjson2.JSONObject prev = readIndexMeta(plan.storyDir);
         Path temporary = null;
         try {
             if (Files.isSymbolicLink(memory) || Files.isSymbolicLink(file)) throw new IOException("索引元数据路径不能为符号链接");
@@ -294,8 +306,15 @@ public class StoryMemoryService {
             meta.put("bibleHash", plan.bibleHash);
             meta.put("dirty", dirty);
             meta.put("sourceVersion", plan.preview.sourceVersion());
+            if (prev != null && prev.getString("worldCollection") != null) {
+                meta.put("worldCollection", prev.getString("worldCollection"));
+            }
             Files.writeString(temporary, com.alibaba.fastjson2.JSON.toJSONString(meta), StandardCharsets.UTF_8);
-            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             throw new IllegalStateException("集合已写入但索引元数据保存失败，请重新核对", e);
         } finally {
@@ -347,12 +366,14 @@ public class StoryMemoryService {
         if (!enabled(module, storyDir) || summaries == null || summaries.isEmpty()) {
             return;
         }
+        String normalizedWorldId = normalizeWorldId(worldId);
         try {
-            // 换 embedding 模型或换切分方案后，集合里的旧向量与新向量**不可比**（维度相同也一样）。
-            // 这类污染是静默的——余弦相似度退化成噪声却不报错，从产出上几乎看不出来。
-            // 所以这里用元数据把"必须重嵌"从口头约定变成强制执行：签名不符就整集合重建。
-            if (needsRebuild(module, storyDir, summaries)) {
-                rebuild(module, storyDir, summaries, worldId);
+            StoryVO.Module resolved = effectiveEmbeddingModule(module);
+            String signature = resolvedIndexSignature(resolved);
+            if (needsRebuild(signature, storyDir, summaries)) {
+                if (!rebuildResolved(resolved, signature, storyDir, summaries, normalizedWorldId)) {
+                    markIndexDirtyKeepingSignature(storyDir);
+                }
                 return;
             }
 
@@ -370,53 +391,55 @@ public class StoryMemoryService {
             boolean fullRepair = indexDirty(storyDir);
             boolean bibleChanged = fullRepair || bibleIndexOutdated(storyDir);
             String storyCollection = collectionOf(storyDir);
+            List<StoredPoint> stored = bibleChanged || fullRepair ? vectorStore.listPoints(storyCollection) : List.of();
+            String bibleContent = (bibleChanged || fullRepair) ? readBibleForMaintenance(storyDir) : null;
+            List<MemText> currentBible = bibleChanged ? bibleTexts(storyDir, bibleContent) : List.of();
             List<MemText> storyTexts;
             if (fullRepair) {
-                storyTexts = changedTexts(storyTexts(storyDir, summaries), vectorStore.listPoints(storyCollection));
+                storyTexts = changedTexts(storyTexts(storyDir, summaries, bibleContent, true), stored);
             } else {
                 storyTexts = new ArrayList<>(chapterTexts(storyDir, target));
                 appendLedgerTexts(storyDir, storyTexts, summaries, chapterNo);
-                if (bibleChanged) {
-                    storyTexts.addAll(bibleTexts(storyDir));
-                }
+                storyTexts.addAll(bibleChanged ? changedTexts(currentBible, stored) : currentBible);
             }
-            embedAndUpsert(module, storyTexts, storyCollection);
+            embedAndUpsert(resolved, storyTexts, storyCollection);
+            if (bibleChanged) {
+                deleteObsoleteBible(storyCollection, null, stored, currentBible);
+            }
 
-            if (isValidWorldId(worldId) && bibleChanged) {
-                List<MemText> worldTexts = worldBibleTexts(storyDir, worldId);
-                if (!worldTexts.isEmpty()) {
-                    String worldCollection = worldCollectionOf(worldId);
-                    if (fullRepair) {
-                        worldTexts = changedTexts(worldTexts, vectorStore.listPoints(worldCollection));
-                    }
-                    embedAndUpsert(module, worldTexts, worldCollection);
-                }
+            String worldCollection = normalizedWorldId != null ? worldCollectionOfResolved(resolved, normalizedWorldId) : null;
+            String prevWorldCollection = recordedWorldCollection(storyDir);
+            if (prevWorldCollection != null && !isSameWorldIdCollection(prevWorldCollection, normalizedWorldId)) {
+                cleanupPreviousWorldStoryPoints(prevWorldCollection, storyDir.getFileName().toString());
+            }
+            if (worldCollection != null && (bibleChanged || !worldCollection.equals(prevWorldCollection))) {
+                reconcileWorld(resolved, storyDir, normalizedWorldId, worldCollection);
             }
             if (fullRepair) {
-                log.info("上次索引写入失败过，本章已完成全量点集差异补偿（第 {} 章）", chapterNo);
+                log.info("故事记忆差异补偿完成（第 {} 章）", chapterNo);
             }
-            writeIndexMeta(module, storyDir);
+            writeMetaRecord(storyDir, signature, false, worldCollection);
         } catch (Exception e) {
-            markIndexDirty(module, storyDir);
+            markIndexDirtyKeepingSignature(storyDir);
             log.warn("故事记忆索引失败，已跳过（不阻塞生成；已标记待补偿）：{}", e.getMessage());
         }
     }
 
-    /**
-     * 整集合重建：先清空集合（连旧键的残留点一起清掉），再用当前模型与当前切分方案重新索引全部章节。
-     *
-     * 必须清空而非就地覆盖：切块后键名变了（{@code #chapter#3} → {@code #chapter#3#0}），
-     * 只 upsert 会让新旧两套键同时存在，检索命中重复内容。
-     * 全量重建的成本是"每章一个点 + 账本 + 设定"，一次批量 embedding，相对一次章节生成可忽略。
-     */
     public void rebuild(StoryVO.Module module, Path storyDir,
                         List<ChapterSummaryEntity> summaries, String worldId) {
         if (!enabled(module, storyDir) || summaries == null || summaries.isEmpty()) {
             return;
         }
+        StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        rebuildResolved(resolved, resolvedIndexSignature(resolved), storyDir, summaries, normalizeWorldId(worldId));
+    }
+
+    private boolean rebuildResolved(StoryVO.Module resolved, String signature, Path storyDir,
+                                    List<ChapterSummaryEntity> summaries, String normalizedWorldId) {
         try {
             String collection = collectionOf(storyDir);
-            vectorStore.clear(collection);
+            Integer existingDimensions = vectorStore.collectionDimensions(collection);
+            checkDimensions(collection, existingDimensions, configuredDimensions(resolved));
             List<MemText> texts = new ArrayList<>();
             for (ChapterSummaryEntity summary : summaries) {
                 if (summary == null || summary.getChapterNo() == null) {
@@ -426,37 +449,54 @@ public class StoryMemoryService {
             }
             appendLedgerTexts(storyDir, texts, summaries, null);
             texts.addAll(bibleTexts(storyDir));
-            embedAndUpsert(module, texts, collection);
-
-            if (isValidWorldId(worldId)) {
-                String worldCollection = worldCollectionOf(worldId);
-                List<MemText> worldTexts = new ArrayList<>(worldBibleTexts(storyDir, worldId));
-                if (!worldTexts.isEmpty()) {
-                    vectorStore.clear(worldCollection);
-                    embedAndUpsert(module, worldTexts, worldCollection);
-                }
+            appendVolumeTexts(storyDir, texts);
+            List<VectorPoint> points = embedPoints(resolved, texts);
+            existingDimensions = vectorStore.collectionDimensions(collection);
+            checkDimensions(collection, existingDimensions, pointDimensions(points));
+            vectorStore.clear(collection);
+            if (points.isEmpty() && existingDimensions != null) {
+                vectorStore.ensureCollection(collection, existingDimensions);
             }
-            writeIndexMeta(module, storyDir);
+            upsertPoints(collection, points);
+
+            String worldCollection = normalizedWorldId != null ? worldCollectionOfResolved(resolved, normalizedWorldId) : null;
+            String prevWorldCollection = recordedWorldCollection(storyDir);
+            if (prevWorldCollection != null && !isSameWorldIdCollection(prevWorldCollection, normalizedWorldId)) {
+                cleanupPreviousWorldStoryPoints(prevWorldCollection, storyDir.getFileName().toString());
+            }
+            try {
+                if (worldCollection != null) {
+                    reconcileWorld(resolved, storyDir, normalizedWorldId, worldCollection);
+                }
+                writeMetaRecord(storyDir, signature, false, worldCollection);
+            } catch (Exception e) {
+                // 本书集合已成功迁移至新签名，提交新签名+dirty=true；沿用原 worldCollection 以触发下章补偿。
+                writeMetaRecord(storyDir, signature, true, prevWorldCollection);
+                log.warn("共享世界索引迁移失败，下章补偿：{}", e.getMessage());
+            }
             log.info("故事记忆整集合重建完成（embedding 模型或切分方案已变更）：{} 点 → {}",
                     texts.size(), collection);
+            return true;
         } catch (Exception e) {
-            // 与索引一致：向量通道不可用不得反噬生成。但要让运维看得见——否则会一直用着被污染的旧集合
-            log.warn("故事记忆整集合重建失败，本次继续沿用既有集合（可能为旧模型向量，检索质量不可信）：{}",
-                    e.getMessage());
+            log.warn("故事记忆整集合重建未完成：{}", e.getMessage());
+            return false;
         }
     }
 
-    /**
-     * 是否需要整集合重建：索引元数据缺失（老故事首次接入）或签名不符。
-     *
-     * 元数据缺失时分两种情况：全新建书（只有 1 章）视为正常首建，直接索引即可；
-     * 已有历史章节却无元数据，则无法确认集合里的向量出自哪个模型/哪版切分方案，保守重建。
-     */
-    private boolean needsRebuild(StoryVO.Module module, Path storyDir, List<ChapterSummaryEntity> summaries) {
-        String actual = indexSignature(module);
+    private boolean needsRebuild(String actual, Path storyDir, List<ChapterSummaryEntity> summaries) {
         String recorded = readIndexSignature(storyDir);
         if (recorded == null) {
-            return summaries.size() > 1;
+            if (summaries.isEmpty()) {
+                return false;
+            }
+            if (summaries.size() > 1) {
+                return true;
+            }
+            try {
+                return vectorStore.count(collectionOf(storyDir)) > 0;
+            } catch (Exception e) {
+                return false;
+            }
         }
         return !recorded.equals(actual);
     }
@@ -466,12 +506,39 @@ public class StoryMemoryService {
         return llmRuntimeConfig == null || module == null ? module : llmRuntimeConfig.applyEmbedding(module);
     }
 
-    /** 索引签名 = 切分方案版本 + 生效 embedding 模型 + 显式维度；任一变化都必须重嵌 */
+    private static Integer configuredDimensions(StoryVO.Module resolved) {
+        return resolved == null || resolved.getEmbeddingApi() == null ? null : resolved.getEmbeddingApi().getDimensions();
+    }
+
+    private static Integer pointDimensions(List<VectorPoint> points) {
+        return points.isEmpty() ? null : points.get(0).getVector().length;
+    }
+
+    private static void checkDimensions(String collection, Integer existing, Integer incoming) {
+        if (existing != null && incoming != null && !existing.equals(incoming)) {
+            throw new IllegalStateException("向量集合 " + collection + " 已固定为 " + existing
+                    + " 维，当前为 " + incoming + " 维。请恢复为 " + existing + " 维后重试");
+        }
+    }
+
+    private static void checkEmbeddingOutput(Integer configured, int actual) {
+        if (configured != null && actual != configured) {
+            throw new IllegalStateException("当前 embedding 配置为 " + configured + " 维，实际返回 " + actual + " 维");
+        }
+    }
+
+    /** 索引签名 = 切分方案版本 + 规范化端点/路径 + 生效模型 + 显式维度；任一变化都必须重嵌 */
     private String indexSignature(StoryVO.Module rawModule) {
-        StoryVO.Module module = effectiveEmbeddingModule(rawModule);
+        return resolvedIndexSignature(effectiveEmbeddingModule(rawModule));
+    }
+
+    private String resolvedIndexSignature(StoryVO.Module module) {
         StoryVO.Module.EmbeddingApi api = module == null ? null : module.getEmbeddingApi();
-        return MEMORY_SCHEMA_VERSION + "|" + (api == null ? "" : nullToBlank(api.getModel()))
-                + "|" + (api == null || api.getDimensions() == null ? "" : api.getDimensions());
+        return MEMORY_SCHEMA_VERSION + "|"
+                + (api == null ? "" : normalizeBaseUrl(api.getBaseUrl())) + "|"
+                + (api == null ? "" : nullToBlank(api.getEmbeddingsPath()).trim()) + "|"
+                + (api == null ? "" : nullToBlank(api.getModel()).trim()) + "|"
+                + (api == null || api.getDimensions() == null ? "" : api.getDimensions());
     }
 
     /** 索引元数据：签名 + 切分方案版本 + bible 指纹 + 脏标记；读不出按"缺失"处理（保守重建） */
@@ -511,7 +578,14 @@ public class StoryMemoryService {
 
     private boolean indexDirty(Path storyDir) {
         com.alibaba.fastjson2.JSONObject meta = readIndexMeta(storyDir);
-        return meta != null && Boolean.TRUE.equals(meta.getBoolean("dirty"));
+        // 旧版仅索引卷时曾写入 dirty=false，未写 bibleHash。首次章节检查点仍应补齐历史。
+        return meta != null && (meta.getBooleanValue("dirty")
+                || (meta.getString("signature") != null && meta.getString("bibleHash") == null));
+    }
+
+    private String recordedWorldCollection(Path storyDir) {
+        var meta = readIndexMeta(storyDir);
+        return meta == null ? null : meta.getString("worldCollection");
     }
 
     /** bible 内容指纹：只用于判断设定点是否要重嵌，非安全用途；算法缺失时退化为长度+hashCode（只会多写不会少写） */
@@ -532,30 +606,55 @@ public class StoryMemoryService {
         }
     }
 
-    private void writeIndexMeta(StoryVO.Module module, Path storyDir) {
-        writeIndexMeta(module, storyDir, false);
+    /** 索引写入失败时仅置 dirty=true 并保留原有已确认签名，避免误提交未迁移的新签名导致永久死锁。 */
+    private void markIndexDirtyKeepingSignature(Path storyDir) {
+        com.alibaba.fastjson2.JSONObject prev = readIndexMeta(storyDir);
+        String signature = prev == null ? null : prev.getString("signature");
+        String worldCollection = prev == null ? null : prev.getString("worldCollection");
+        writeMetaRecord(storyDir, signature, true, worldCollection);
     }
 
-    /** @param dirty 上次写入是否失败：置位后下一次索引写入退化为全量补偿，成功后自动清零 */
-    private void writeIndexMeta(StoryVO.Module module, Path storyDir, boolean dirty) {
-        try {
-            Path dir = storyDir.resolve("memory");
-            Files.createDirectories(dir);
-            Map<String, Object> meta = new HashMap<>();
-            meta.put("signature", indexSignature(module));
-            meta.put("schemaVersion", MEMORY_SCHEMA_VERSION);
-            meta.put("bibleHash", bibleHash(readBibleContent(storyDir)));
-            meta.put("dirty", dirty);
-            Files.writeString(dir.resolve(INDEX_META_FILE),
-                    com.alibaba.fastjson2.JSON.toJSONString(meta), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            log.warn("索引元数据写入失败（下次可能触发一次多余的重建）：{}", e.getMessage());
+    /** 管理页删除活跃世界集合后清除关联小说上的旧世界指针（不动签名），使下次写作补建。 */
+    public void markWorldCollectionDeleted(Path storyDir, String droppedWorldCollection) {
+        if (storyDir == null) return;
+        com.alibaba.fastjson2.JSONObject prev = readIndexMeta(storyDir);
+        if (prev == null) return;
+        String recorded = prev.getString("worldCollection");
+        if (recorded != null && (droppedWorldCollection == null || droppedWorldCollection.equals(recorded))) {
+            writeMetaRecord(storyDir, prev.getString("signature"), prev.getBooleanValue("dirty"), null);
         }
     }
 
-    /** 索引写入失败时的留痕（best-effort）：让下一次写入知道自己缺了块，做一次全量补偿 */
-    private void markIndexDirty(StoryVO.Module module, Path storyDir) {
-        writeIndexMeta(module, storyDir, true);
+    private void writeMetaRecord(Path storyDir, String signature, boolean dirty, String worldCollection) {
+        writeMetaRecord(storyDir, signature, dirty, worldCollection, bibleHash(readBibleContent(storyDir)));
+    }
+
+    private void writeMetaRecord(Path storyDir, String signature, boolean dirty, String worldCollection, String bibleHash) {
+        Path temporary = null;
+        try {
+            Path dir = storyDir.resolve("memory");
+            Path file = dir.resolve(INDEX_META_FILE);
+            Files.createDirectories(dir);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            if (signature != null) meta.put("signature", signature);
+            meta.put("schemaVersion", MEMORY_SCHEMA_VERSION);
+            if (bibleHash != null) meta.put("bibleHash", bibleHash);
+            meta.put("dirty", dirty);
+            meta.put("worldCollection", worldCollection);
+            temporary = Files.createTempFile(dir, "embedding-index-", ".tmp");
+            Files.writeString(temporary, com.alibaba.fastjson2.JSON.toJSONString(meta), StandardCharsets.UTF_8);
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            log.warn("索引元数据写入失败（下次可能触发一次多余的重建）：{}", e.getMessage());
+        } finally {
+            if (temporary != null) {
+                try { Files.deleteIfExists(temporary); } catch (IOException ignored) { }
+            }
+        }
     }
 
     /**
@@ -569,7 +668,29 @@ public class StoryMemoryService {
             return;
         }
         try {
-            embedAndUpsert(module, List.of(volumeText(storyDir, volume)), collectionOf(storyDir));
+            String collection = collectionOf(storyDir);
+            var meta = readIndexMeta(storyDir);
+            StoryVO.Module resolved = effectiveEmbeddingModule(module);
+            String signature = resolvedIndexSignature(resolved);
+            String previousSignature = meta == null ? null : meta.getString("signature");
+            if (previousSignature != null && !previousSignature.equals(signature)) {
+                checkDimensions(collection, vectorStore.collectionDimensions(collection), configuredDimensions(resolved));
+                // 卷蓝图随生成检查点持久化，迁移时会与章节一起重新向量化。
+                return;
+            }
+            boolean wasEmpty = false;
+            if (meta == null) {
+                try {
+                    wasEmpty = vectorStore.count(collection) == 0;
+                } catch (Exception ignored) {
+                    wasEmpty = false;
+                }
+            }
+            embedAndUpsert(resolved, List.of(volumeText(storyDir, volume)), collection);
+            if (wasEmpty && readIndexMeta(storyDir) == null) {
+                // 签名只确认向量空间。章、账本和设定由下一次章节检查点差异补齐。
+                writeMetaRecord(storyDir, signature, true, null, null);
+            }
         } catch (Exception e) {
             log.warn("卷向量索引失败，已跳过（不阻塞生成）：{}", e.getMessage());
         }
@@ -608,42 +729,61 @@ public class StoryMemoryService {
         if (!enabled(module, storyDir)) {
             return;
         }
+        String normalizedWorldId = normalizeWorldId(worldId);
         List<ChapterSummaryEntity> snapshot = summaries == null ? List.of() : summaries;
-        if (needsRebuild(module, storyDir, snapshot)) {
+        StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        String signature = resolvedIndexSignature(resolved);
+        String storyCollection = collectionOf(storyDir);
+        Integer existingDimensions;
+        try {
+            existingDimensions = vectorStore.collectionDimensions(storyCollection);
+            checkDimensions(storyCollection, existingDimensions, configuredDimensions(resolved));
+        } catch (Exception e) {
+            log.warn("回滚向量索引无法确认维度，保留原有集合：{}", e.getMessage());
+            return;
+        }
+        if (needsRebuild(signature, storyDir, snapshot)) {
             if (snapshot.isEmpty()) {
-                fullRewrite(module, storyDir, collectionOf(storyDir), storyTexts(storyDir, snapshot));
+                fullRewrite(resolved, signature, storyDir, storyCollection,
+                        storyTexts(storyDir, snapshot, readBibleContent(storyDir), false), normalizedWorldId);
             } else {
-                rebuild(module, storyDir, snapshot, worldId);
+                rebuildResolved(resolved, signature, storyDir, snapshot, normalizedWorldId);
             }
             return;
         }
-        String storyCollection = collectionOf(storyDir);
-        // 空书也可能有 story-bible；没有章节不等于没有应保留的记忆点。
-        List<MemText> desired = storyTexts(storyDir, snapshot);
+        String bibleContent = readBibleContent(storyDir);
+        List<MemText> desired = storyTexts(storyDir, snapshot, bibleContent, false);
         List<StoredPoint> stored;
         try {
             stored = vectorStore.listPoints(storyCollection);
         } catch (Exception e) {
             log.warn("回滚索引对账失败（读不回集合现状），退化为整集合重写：{}", e.getMessage());
-            fullRewrite(module, storyDir, storyCollection, desired);
+            fullRewrite(resolved, signature, storyDir, storyCollection, desired, normalizedWorldId);
             return;
         }
         Set<String> storedIds = stored.stream().map(StoredPoint::getId).collect(Collectors.toSet());
         Set<String> desiredIds = desired.stream().map(t -> stableId(t.stableKey())).collect(Collectors.toSet());
         List<MemText> toWrite = changedTexts(desired, stored);
-        // 只删"本链路管理的点"：同集合里还有卷方向点（kind=volume），那是卷生成路径维护的，回滚不该抹掉它
         List<String> toDelete = stored.stream()
                 .filter(p -> MANAGED_KINDS.contains(p.getKind()) && !desiredIds.contains(p.getId()))
                 .map(StoredPoint::getId)
                 .toList();
         try {
+            List<VectorPoint> points = embedPoints(resolved, toWrite);
+            checkDimensions(storyCollection, existingDimensions, pointDimensions(points));
             if (!toDelete.isEmpty()) {
                 vectorStore.delete(storyCollection, toDelete);
             }
-            embedAndUpsert(module, toWrite, storyCollection);
-            writeIndexMeta(module, storyDir);
-            // 对账只统计本链路管理的点；卷方向点不参与此处的应有数量比较。
-            // 已有点的改写不增加点数，只把原本不存在的写入计为新增。
+            upsertPoints(storyCollection, points);
+            String prevWorld = recordedWorldCollection(storyDir);
+            String worldCollection = normalizedWorldId != null ? worldCollectionOfResolved(resolved, normalizedWorldId) : null;
+            if (prevWorld != null && !isSameWorldIdCollection(prevWorld, normalizedWorldId)) {
+                cleanupPreviousWorldStoryPoints(prevWorld, storyDir.getFileName().toString());
+            }
+            if (worldCollection != null && (bibleIndexOutdated(storyDir) || !worldCollection.equals(prevWorld))) {
+                reconcileWorld(resolved, storyDir, normalizedWorldId, worldCollection);
+            }
+            writeMetaRecord(storyDir, signature, false, worldCollection);
             long managedStored = stored.stream()
                     .filter(p -> MANAGED_KINDS.contains(p.getKind()))
                     .count();
@@ -660,25 +800,31 @@ public class StoryMemoryService {
                         desiredIds.size(), actualManaged, storyCollection);
             }
         } catch (Exception e) {
-            // 对账是"部分写入"语义：失败时集合内容可能滞后于回滚边界，必须说清，别留下"索引可用"的错觉
             log.warn("回滚索引对账失败（集合可能仍含回滚掉的点，记忆召回暂不可信）：{}", e.getMessage());
         }
     }
 
     /** 整集合重写：清空 + 全量写入 + 落元数据（对账不可用时的退化路径，语义与旧实现一致） */
-    private void fullRewrite(StoryVO.Module module, Path storyDir, String collection, List<MemText> texts) {
+    private void fullRewrite(StoryVO.Module resolved, String signature, Path storyDir, String collection,
+                             List<MemText> texts, String normalizedWorldId) {
         try {
+            List<VectorPoint> points = embedPoints(resolved, texts);
+            Integer existingDimensions = vectorStore.collectionDimensions(collection);
+            checkDimensions(collection, existingDimensions, configuredDimensions(resolved));
+            checkDimensions(collection, existingDimensions, pointDimensions(points));
             vectorStore.clear(collection);
-        } catch (Exception e) {
-            log.warn("回滚向量清空失败，跳过重建（vestigial 索引可能召回已回滚内容）：{}", e.getMessage());
-            return;
-        }
-        try {
-            embedAndUpsert(module, texts, collection);
-            writeIndexMeta(module, storyDir);
+            if (points.isEmpty() && existingDimensions != null) {
+                vectorStore.ensureCollection(collection, existingDimensions);
+            }
+            upsertPoints(collection, points);
+            String worldCollection = normalizedWorldId != null ? worldCollectionOfResolved(resolved, normalizedWorldId) : null;
+            if (worldCollection != null) {
+                reconcileWorld(resolved, storyDir, normalizedWorldId, worldCollection);
+            }
+            writeMetaRecord(storyDir, signature, false, worldCollection);
             log.info("回滚向量整集合重写完成：{}（{} 点）", collection, texts.size());
         } catch (Exception e) {
-            log.warn("回滚向量整集合重写失败（集合已清空，记忆召回暂空，随下次章节写入逐步恢复）：{}", e.getMessage());
+            log.warn("回滚向量整集合重写未完成：{}", e.getMessage());
         }
     }
 
@@ -710,6 +856,82 @@ public class StoryMemoryService {
         }
     }
 
+    public void deleteStoryFromWorld(StoryVO.Module module, Path storyDir, String worldId) {
+        String normalizedWorldId = normalizeWorldId(worldId);
+        if (storyDir == null || normalizedWorldId == null) {
+            return;
+        }
+        String storyId = storyDir.getFileName().toString();
+        cleanupPreviousWorldStoryPoints(worldCollectionOf(module, normalizedWorldId), storyId);
+    }
+
+    private void cleanupPreviousWorldStoryPoints(String worldCollection, String storyId) {
+        if (StringUtils.isBlank(worldCollection) || StringUtils.isBlank(storyId)) return;
+        try {
+            List<StoredPoint> stored = vectorStore.listPoints(worldCollection);
+            deleteObsoleteBible(worldCollection, storyId, stored, List.of());
+        } catch (Exception e) {
+            log.warn("清理旧世界集合 {} 中故事 {} 的设定点失败（不影响主流程）：{}", worldCollection, storyId, e.getMessage());
+        }
+    }
+
+    private boolean isSameWorldIdCollection(String collectionName, String worldId) {
+        if (collectionName == null || worldId == null) return false;
+        String prefix = properties.getWorldCollectionPrefix() + "-";
+        if (!collectionName.startsWith(prefix)) return false;
+        String rest = collectionName.substring(prefix.length());
+        int spaceIdx = rest.indexOf(".e-");
+        String existingWorldId = spaceIdx > 0 ? rest.substring(0, spaceIdx) : rest;
+        return worldId.equals(existingWorldId);
+    }
+
+    /** 先补写新设定（含缺失的同世界其他成员），再删除同书过期点。新向量空间从成员的原始设定建立。 */
+    private void reconcileWorld(StoryVO.Module module, Path storyDir, String worldId,
+                                String collection) throws Exception {
+        Object lock = worldLocks.computeIfAbsent(collection, ignored -> new Object());
+        synchronized (lock) {
+            List<StoredPoint> stored = vectorStore.listPoints(collection);
+            String storyId = storyDir.getFileName().toString();
+            Set<String> presentStories = stored.stream()
+                    .map(StoredPoint::getStoryId)
+                    .filter(StringUtils::isNotBlank)
+                    .collect(Collectors.toSet());
+            List<MemText> desired = new ArrayList<>(
+                    worldBibleTexts(storyDir, worldId, readBibleForMaintenance(storyDir)));
+            if (storyRepository != null) {
+                for (var book : storyRepository.listStories()) {
+                    if (book == null || storyId.equals(book.storyDirName())) continue;
+                    if (!stored.isEmpty() && presentStories.contains(book.storyDirName())) continue;
+                    try {
+                        Path member = storyRepository.resolveStoryDirectoryReadOnly(book.storyDirName());
+                        String bible = readBibleForMaintenance(member);
+                        if (worldId.equals(normalizeWorldId(StoryBibleParser.parse(bible).worldId()))) {
+                            desired.addAll(worldBibleTexts(member, worldId, bible));
+                        }
+                    } catch (Exception e) {
+                        log.warn("读取同世界书 {} 设定失败，已隔离跳过：{}", book.storyDirName(), e.getMessage());
+                    }
+                }
+            }
+            embedAndUpsert(module, changedTexts(desired, stored), collection);
+            deleteObsoleteBible(collection, storyId, stored, desired);
+        }
+    }
+
+    private void deleteObsoleteBible(String collection, String storyId, List<StoredPoint> stored, List<MemText> desired) {
+        if (stored.isEmpty()) return;
+        Set<String> desiredIds = desired.stream().map(t -> stableId(t.stableKey())).collect(Collectors.toSet());
+        List<String> obsolete = stored.stream()
+                .filter(point -> KIND_BIBLE.equals(point.getKind())
+                        && (storyId == null || storyId.equals(point.getStoryId())))
+                .map(StoredPoint::getId)
+                .filter(id -> !desiredIds.contains(id))
+                .toList();
+        if (!obsolete.isEmpty()) {
+            vectorStore.delete(collection, obsolete);
+        }
+    }
+
     /** 回滚对账与失败补偿共用：只重嵌缺失或文本已变化的点，不删除集合中的其它点。 */
     private List<MemText> changedTexts(List<MemText> desired, List<StoredPoint> stored) {
         Map<String, String> storedText = new HashMap<>();
@@ -721,8 +943,8 @@ public class StoryMemoryService {
                 .toList();
     }
 
-    /** 当前故事状态对应的完整点集：全部章节点 + 全量账本 + 设定（对账的"应有"侧） */
-    private List<MemText> storyTexts(Path storyDir, List<ChapterSummaryEntity> summaries) {
+    private List<MemText> storyTexts(Path storyDir, List<ChapterSummaryEntity> summaries,
+                                     String bibleContent, boolean includeVolumes) {
         List<MemText> texts = new ArrayList<>();
         for (ChapterSummaryEntity s : summaries) {
             if (s != null && s.getChapterNo() != null) {
@@ -730,8 +952,27 @@ public class StoryMemoryService {
             }
         }
         appendLedgerTexts(storyDir, texts, summaries, null);
-        texts.addAll(bibleTexts(storyDir));
+        texts.addAll(bibleTexts(storyDir, bibleContent));
+        if (includeVolumes) {
+            appendVolumeTexts(storyDir, texts);
+        }
         return texts;
+    }
+
+    private void appendVolumeTexts(Path storyDir, List<MemText> texts) {
+        if (storyRepository == null) return;
+        try {
+            List<VolumeBlueprintEntity> volumes = storyRepository.readVolumes(storyDir);
+            if (volumes != null) {
+                for (VolumeBlueprintEntity vol : volumes) {
+                    if (vol != null && vol.getVolumeNo() != null) {
+                        texts.add(volumeText(storyDir, vol));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("读取卷蓝图失败，跳过：{}", e.getMessage());
+        }
     }
 
     /**
@@ -797,31 +1038,52 @@ public class StoryMemoryService {
         if (!enabled(module, storyDir) || StringUtils.isBlank(queryText)) {
             return RecallOutcome.of(List.of());
         }
-        // 只在明确指定类型时启用服务端过滤：候选池 topK 是全局的，若先取全局再按 kind 过滤，
-        // 无关类型可能占满名额，真正需要的那条排在第 K+1 位就永远进不来。
+        String normalizedWorldId = normalizeWorldId(worldId);
+        String recordedSig = readIndexSignature(storyDir);
+        StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        Integer configured = configuredDimensions(resolved);
+        String actualSig = resolvedIndexSignature(resolved);
+        if (recordedSig != null && !recordedSig.equals(actualSig)) {
+            boolean migrated = false;
+            if (storyRepository != null) {
+                try {
+                    List<ChapterSummaryEntity> existing = storyRepository.readChapterSummaries(storyDir);
+                    if (existing != null && !existing.isEmpty()) {
+                        migrated = rebuildResolved(resolved, actualSig, storyDir, existing, normalizedWorldId)
+                                && actualSig.equals(readIndexSignature(storyDir));
+                    }
+                } catch (Exception e) {
+                    log.warn("RECALL_DEGRADED 写前检测向量模型切换并重建失败：{}", e.getMessage());
+                }
+            }
+            if (!migrated) {
+                log.warn("RECALL_DEGRADED 向量签名已切换但尚未完成迁移（{} → {}），跳过跨空间检索",
+                        recordedSig, actualSig);
+                return RecallOutcome.degradedOutcome();
+            }
+        }
         java.util.Collection<String> kindFilter = onlyKind == null ? null : List.of(onlyKind);
-        // 近章窗口排除只能在后过滤做（章节号比较不是等值匹配）：此时必须多取候选，
-        // 否则"最近几章摘要直给"会把名额占满，真正需要的旧事件同样进不来。
         int searchLimit = minChapterNo == null ? properties.getTopK()
                 : Math.min(properties.getTopK() * 3, Math.max(properties.getTopK(), 30));
         int attempts = Math.max(1, properties.getRetrieveMaxAttempts());
         Exception last = null;
         for (int attempt = 1; attempt <= attempts; attempt++) {
             try {
-                // 入口统一截断兜底：超长查询会被供应商拒绝（智谱 1210），且检索不需要全文保真
                 String boundedQuery = StringUtils.abbreviate(queryText.trim(), MAX_QUERY_CHARS);
-                float[] queryVector = embeddingGateway.embed(module, List.of(boundedQuery)).get(0);
+                float[] queryVector = embeddingGateway.embedResolved(resolved, List.of(boundedQuery)).get(0);
+                checkEmbeddingOutput(configured, queryVector.length);
 
                 List<ScoredVectorPoint> storyHits = kindFilter == null
                         ? vectorStore.search(collectionOf(storyDir), queryVector, searchLimit)
                         : vectorStore.search(collectionOf(storyDir), queryVector, searchLimit, "kind", kindFilter);
 
                 List<ScoredVectorPoint> worldHits = List.of();
-                if (isValidWorldId(worldId)) {
+                if (normalizedWorldId != null) {
                     try {
+                        String worldCollection = worldCollectionOfResolved(resolved, normalizedWorldId);
                         worldHits = kindFilter == null
-                                ? vectorStore.search(worldCollectionOf(worldId), queryVector, searchLimit)
-                                : vectorStore.search(worldCollectionOf(worldId), queryVector, searchLimit,
+                                ? vectorStore.search(worldCollection, queryVector, searchLimit)
+                                : vectorStore.search(worldCollection, queryVector, searchLimit,
                                         "kind", kindFilter);
                     } catch (Exception e) {
                         log.warn("世界集合检索失败，已跳过：{}", e.getMessage());
@@ -941,8 +1203,18 @@ public class StoryMemoryService {
      */
     static boolean isRetryableRetrievalFailure(Throwable e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof IllegalArgumentException) {
+                return false;
+            }
             if (t instanceof TransientAiException || t instanceof ResourceAccessException
-                    || t instanceof ExecutionException || t instanceof IOException) {
+                    || t instanceof IOException) {
+                return true;
+            }
+            if (t instanceof ExecutionException) {
+                String msg = String.valueOf(t.getMessage());
+                if (msg.contains("INVALID_ARGUMENT") || msg.contains("NOT_FOUND")) {
+                    return false;
+                }
                 return true;
             }
         }
@@ -1025,26 +1297,58 @@ public class StoryMemoryService {
     }
 
     private void embedAndUpsert(StoryVO.Module module, List<MemText> texts, String collection) {
-        if (texts.isEmpty()) {
+        upsertPoints(collection, embedPoints(module, texts));
+    }
+
+    private void upsertPoints(String collection, List<VectorPoint> points) {
+        if (points.isEmpty()) {
             return;
         }
+        vectorStore.ensureCollection(collection, points.get(0).getVector().length);
+        vectorStore.upsert(collection, points);
+        log.info("故事记忆索引完成：{} 点 → {}（维度 {}）", points.size(), collection, points.get(0).getVector().length);
+    }
+
+    private List<VectorPoint> embedPoints(StoryVO.Module resolved, List<MemText> texts) {
+        if (texts.isEmpty()) {
+            return List.of();
+        }
+        Integer configured = configuredDimensions(resolved);
         List<float[]> vectors = new ArrayList<>(texts.size());
         for (int i = 0; i < texts.size(); i += EMBED_BATCH) {
             List<MemText> batch = texts.subList(i, Math.min(i + EMBED_BATCH, texts.size()));
-            vectors.addAll(embeddingGateway.embed(module, batch.stream().map(MemText::text).toList()));
+            List<float[]> batchVectors = embeddingGateway.embedResolved(resolved, batch.stream().map(MemText::text).toList());
+            if (batchVectors == null || batchVectors.size() != batch.size()) {
+                throw new IllegalStateException("向量数量与待索引文本不匹配");
+            }
+            vectors.addAll(batchVectors);
         }
+        int expectedDim = -1;
         List<VectorPoint> points = new ArrayList<>(texts.size());
         for (int i = 0; i < texts.size(); i++) {
+            float[] vector = vectors.get(i);
+            if (vector == null || vector.length == 0) {
+                throw new IllegalStateException("向量化返回空向量");
+            }
+            if (expectedDim < 0) {
+                expectedDim = vector.length;
+            } else if (vector.length != expectedDim) {
+                throw new IllegalStateException("同批返回向量维度不一致");
+            }
+            for (float v : vector) {
+                if (!Float.isFinite(v)) {
+                    throw new IllegalStateException("向量包含非法数值");
+                }
+            }
             MemText text = texts.get(i);
             points.add(VectorPoint.builder()
                     .id(stableId(text.stableKey()))
-                    .vector(vectors.get(i))
+                    .vector(vector)
                     .payload(text.payload())
                     .build());
         }
-        vectorStore.ensureCollection(collection, vectors.get(0).length);
-        vectorStore.upsert(collection, points);
-        log.info("故事记忆索引完成：{} 点 → {}（维度 {}）", points.size(), collection, vectors.get(0).length);
+        checkEmbeddingOutput(configured, expectedDim);
+        return points;
     }
 
     private List<MemText> chapterTexts(Path storyDir, ChapterSummaryEntity summary) {
@@ -1179,20 +1483,17 @@ public class StoryMemoryService {
         return chunk(storyId + "#bible", content, payload);
     }
 
-    private List<MemText> worldBibleTexts(Path storyDir, String worldId) {
-        return worldBibleTexts(storyDir, worldId, readBibleContent(storyDir));
-    }
-
     private List<MemText> worldBibleTexts(Path storyDir, String worldId, String content) {
-        if (StringUtils.isBlank(content)) {
+        String normalizedWorldId = normalizeWorldId(worldId);
+        if (StringUtils.isBlank(content) || normalizedWorldId == null) {
             return List.of();
         }
         String storyId = storyDir.getFileName().toString();
         Map<String, String> payload = new HashMap<>();
         payload.put("kind", KIND_BIBLE);
         payload.put("storyId", storyId);
-        payload.put("worldId", worldId);
-        return chunk(worldId + "#" + storyId + "#bible", content, payload);
+        payload.put("worldId", normalizedWorldId);
+        return chunk(normalizedWorldId + "#" + storyId + "#bible", content, payload);
     }
 
     private String readBibleContent(Path storyDir) {
@@ -1231,12 +1532,44 @@ public class StoryMemoryService {
         return properties.getCollectionPrefix() + "-" + storyDir.getFileName();
     }
 
-    private String worldCollectionOf(String worldId) {
-        return properties.getWorldCollectionPrefix() + "-" + worldId;
+    public String worldCollectionOf(StoryVO.Module module, String worldId) {
+        return worldCollectionOfResolved(effectiveEmbeddingModule(module), worldId);
+    }
+
+    private String worldCollectionOfResolved(StoryVO.Module resolved, String worldId) {
+        String normalized = normalizeWorldId(worldId);
+        if (normalized == null) {
+            throw new IllegalArgumentException("共享世界标识不合法");
+        }
+        String base = properties.getWorldCollectionPrefix() + "-" + normalized;
+        var api = resolved == null ? null : resolved.getEmbeddingApi();
+        if (api == null) return base;
+        String space = normalizeBaseUrl(api.getBaseUrl()) + "|" + nullToBlank(api.getEmbeddingsPath()).trim() + "|"
+                + nullToBlank(api.getModel()).trim() + "|" + Objects.toString(api.getDimensions(), "");
+        return "|||".equals(space) ? base : base + ".e-" + bibleHash(space);
     }
 
     static boolean isValidWorldId(String worldId) {
-        return worldId != null && !worldId.isBlank() && WORLD_ID_PATTERN.matcher(worldId.trim()).matches();
+        return normalizeWorldId(worldId) != null;
+    }
+
+    static String normalizeWorldId(String worldId) {
+        if (worldId == null || worldId.isBlank()) {
+            return null;
+        }
+        String trimmed = worldId.trim();
+        return WORLD_ID_PATTERN.matcher(trimmed).matches() ? trimmed : null;
+    }
+
+    private static String normalizeBaseUrl(String baseUrl) {
+        if (baseUrl == null || baseUrl.isBlank()) {
+            return "";
+        }
+        String trimmed = baseUrl.trim();
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
     }
 
     private boolean enabled(StoryVO.Module module, Path storyDir) {

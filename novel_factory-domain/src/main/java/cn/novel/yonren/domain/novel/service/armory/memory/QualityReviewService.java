@@ -7,16 +7,23 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.QualityReviewProperties;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
+import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.domain.novel.service.armory.quality.DialogueRatioPolicy;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
+import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.ai.converter.BeanOutputConverter;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 import lombok.extern.slf4j.Slf4j;
 
@@ -29,6 +36,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 
 
 @Slf4j
@@ -36,9 +46,13 @@ import java.util.OptionalDouble;
 @RequiredArgsConstructor
 public class QualityReviewService {
 
-    /** 逐章评分的容错解析器（与阶段出口核验同一套：先直解，失败再走 JsonRepair 逐级修复） */
+    /** 逐章评分的容错解析器（忽略未知字段并容忍未转义控制字符） */
     private static final BeanOutputConverter<ReviewOutput> CONVERTER =
-            new BeanOutputConverter<>(ReviewOutput.class);
+            new BeanOutputConverter<>(ReviewOutput.class,
+                    JsonMapper.builder()
+                            .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                            .build());
 
     /** 维度键：顺序即落盘顺序，前端/分析脚本据此画趋势线 */
     public static final List<String> DIMENSIONS = List.of(
@@ -51,8 +65,56 @@ public class QualityReviewService {
     private final IStoryRepository storyRepository;
     private final QualityReviewProperties properties;
 
+    @Autowired(required = false)
+    @Qualifier("parallelLlmExecutor")
+    private Executor parallelLlmExecutor;
+
+    void setParallelLlmExecutor(Executor parallelLlmExecutor) {
+        this.parallelLlmExecutor = parallelLlmExecutor;
+    }
+
+    /** 异步窗口评分：供主写作链路旁路触发，不阻塞章节提交与后续章生成。 */
+    public CompletableFuture<Void> reviewWindowAsync(Path storyDir, StoryVO storyVO,
+                                                     List<ChapterSummaryEntity> summaries,
+                                                     int windowEnd, Executor executor, GenerationJob job) {
+        if (executor == null || !properties.isEnabled() || storyDir == null || storyVO == null || storyVO.getModule() == null
+                || windowEnd <= 0 || properties.getIntervalChapters() <= 0
+                || windowEnd % properties.getIntervalChapters() != 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        List<ChapterSummaryEntity> snapshot = summaries == null ? List.of() : List.copyOf(summaries);
+        Map<String, String> mdc = org.slf4j.MDC.getCopyOfContextMap();
+        return CompletableFuture.runAsync(() -> {
+            Map<String, String> prevMdc = org.slf4j.MDC.getCopyOfContextMap();
+            if (mdc != null) {
+                org.slf4j.MDC.setContextMap(mdc);
+            }
+            try {
+                reviewWindow(storyDir, storyVO, snapshot, windowEnd, job);
+            } catch (Exception e) {
+                try {
+                    LlmErrorClassifier.rethrowControlSignal(e);
+                    log.warn("异步全书质量评分异常，窗口末章 {}", windowEnd, e);
+                } catch (Exception control) {
+                    log.info("异步全书质量评分因取消/熔断停止，窗口末章 {}", windowEnd);
+                }
+            } finally {
+                if (prevMdc != null) {
+                    org.slf4j.MDC.setContextMap(prevMdc);
+                } else {
+                    org.slf4j.MDC.clear();
+                }
+            }
+        }, executor);
+    }
+
 
     public void reviewWindow(Path storyDir, StoryVO storyVO, List<ChapterSummaryEntity> summaries, int windowEnd) {
+        reviewWindow(storyDir, storyVO, summaries, windowEnd, null);
+    }
+
+    public void reviewWindow(Path storyDir, StoryVO storyVO, List<ChapterSummaryEntity> summaries,
+                             int windowEnd, GenerationJob job) {
         if (!properties.isEnabled() || storyDir == null || storyVO == null || storyVO.getModule() == null) {
             return;
         }
@@ -65,6 +127,7 @@ public class QualityReviewService {
             return;
         }
         try {
+            if (job != null) job.checkActive();
             int windowStart = Math.max(1, windowEnd - properties.getIntervalChapters() + 1);
 
             List<Integer> existing = storyRepository.readChapterNumbers(storyDir).stream()
@@ -85,31 +148,79 @@ public class QualityReviewService {
             }
             List<Integer> sampled = sampleChapters(existing, properties.getSampleSize(), metricsByChapterNo);
 
-            List<ChapterReview> reviews = new ArrayList<>();
-            for (Integer chapterNo : sampled) {
-                ChapterReview review = scoreOne(storyVO, storyDir, chapterNo);
-                if (review != null) {
-                    reviews.add(review);
-                }
-            }
+            List<ChapterReview> reviews = scoreSampledChapters(storyVO, storyDir, sampled, job);
             if (reviews.isEmpty()) {
                 log.warn("质量评分窗口 {}-{} 全部抽样章节评分失败，本轮不落趋势行", windowStart, windowEnd);
                 return;
             }
 
             Map<String, Object> line = buildTrendLine(storyVO, summaries, windowStart, windowEnd, sampled, reviews);
+            if (job != null && job.isCancelRequested()) return;
             storyRepository.appendQualityTrend(storyDir, JSON.toJSONString(line));
             warnOnDivergences(line);
             log.info("质量评分完成：第 {}-{} 章，抽样 {} 章，综合 {}/10（rubric {}）",
                     windowStart, windowEnd, reviews.size(), line.get("overall"), properties.getRubricVersion());
         } catch (Exception e) {
-            // 度量失败不得反噬生成：吞掉异常只告警
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("全书质量评分异常（fail-soft，不影响生成），窗口末章 {}", windowEnd, e);
         }
     }
 
+    /** 多章抽样评分：配置并发执行池且样本数 >1 时并行打分，结果保持抽样章序。 */
+    private List<ChapterReview> scoreSampledChapters(StoryVO storyVO, Path storyDir, List<Integer> sampled, GenerationJob job) {
+        if (parallelLlmExecutor == null || sampled.size() <= 1) {
+            List<ChapterReview> reviews = new ArrayList<>();
+            for (Integer chapterNo : sampled) {
+                ChapterReview review = scoreOne(storyVO, storyDir, chapterNo, job);
+                if (review != null) {
+                    reviews.add(review);
+                }
+            }
+            return reviews;
+        }
+        List<CompletableFuture<ChapterReview>> futures = new ArrayList<>(sampled.size());
+        Map<String, String> mdc = org.slf4j.MDC.getCopyOfContextMap();
+        try {
+            for (Integer chapterNo : sampled) {
+                futures.add(CompletableFuture.supplyAsync(() -> {
+                    Map<String, String> prev = org.slf4j.MDC.getCopyOfContextMap();
+                    if (mdc != null) org.slf4j.MDC.setContextMap(mdc);
+                    try {
+                        return scoreOne(storyVO, storyDir, chapterNo, job);
+                    } finally {
+                        if (prev != null) org.slf4j.MDC.setContextMap(prev);
+                        else org.slf4j.MDC.clear();
+                    }
+                }, parallelLlmExecutor));
+            }
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).handle((unused, failure) -> null).join();
+        } finally {
+            for (CompletableFuture<ChapterReview> f : futures) {
+                if (!f.isDone()) {
+                    f.cancel(true);
+                }
+            }
+        }
+        List<ChapterReview> reviews = new ArrayList<>(sampled.size());
+        for (CompletableFuture<ChapterReview> future : futures) {
+            try {
+                ChapterReview review = future.join();
+                if (review != null) {
+                    reviews.add(review);
+                }
+            } catch (CompletionException ce) {
+                Throwable cause = ce.getCause();
+                if (cause instanceof Exception ex) {
+                    LlmErrorClassifier.rethrowControlSignal(ex);
+                }
+                log.warn("质量评分并行样本异常，已跳过该样本", cause == null ? ce : cause);
+            }
+        }
+        return reviews;
+    }
+
     /** 单章评分：读正文 → 调用强模型 → 容错解析；任一步失败返回 null（由调用方跳过该样本） */
-    private ChapterReview scoreOne(StoryVO storyVO, Path storyDir, int chapterNo) {
+    private ChapterReview scoreOne(StoryVO storyVO, Path storyDir, int chapterNo, GenerationJob job) {
         try {
             ChapterContentEntity content = storyRepository.readChapter(storyDir, chapterNo);
             if (content == null || StringUtils.isBlank(content.getContent())) {
@@ -117,6 +228,7 @@ public class QualityReviewService {
                 return null;
             }
             String text = truncate(content.getContent(), properties.getMaxChapterChars());
+            if (job != null) job.checkActive();
             String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
                     .systemPrompt(systemPrompt())
                     .userPrompt(buildUserPrompt(chapterNo, content.getTitle(), text))
@@ -129,6 +241,7 @@ public class QualityReviewService {
             }
             return review;
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("质量评分第 {} 章调用失败，丢弃该样本（fail-soft）", chapterNo, e);
             return null;
         }
@@ -212,37 +325,42 @@ public class QualityReviewService {
         if (trendLines == null || trendLines.isEmpty()) {
             return null;
         }
-        String last = trendLines.get(trendLines.size() - 1);
-        try {
-            JSONObject json = JSON.parseObject(last);
-            if (json == null) {
-                return null;
+        for (int idx = trendLines.size() - 1; idx >= 0; idx--) {
+            String line = trendLines.get(idx);
+            if (StringUtils.isBlank(line)) {
+                continue;
             }
-            Map<String, Double> avg = new LinkedHashMap<>();
-            JSONObject avgObject = json.getJSONObject("avg");
-            if (avgObject != null) {
-                for (String dimension : DIMENSIONS) {
-                    avg.put(dimension, avgObject.getDouble(dimension));
+            try {
+                JSONObject json = JSON.parseObject(line);
+                if (json == null) {
+                    continue;
                 }
-            }
-            List<String> divergences = new ArrayList<>();
-            JSONArray rows = json.getJSONArray("divergences");
-            if (rows != null) {
-                for (int i = 0; i < rows.size(); i++) {
-                    JSONObject row = rows.getJSONObject(i);
-                    if (row == null) {
-                        continue;
+                Map<String, Double> avg = new LinkedHashMap<>();
+                JSONObject avgObject = json.getJSONObject("avg");
+                if (avgObject != null) {
+                    for (String dimension : DIMENSIONS) {
+                        avg.put(dimension, avgObject.getDouble(dimension));
                     }
-                    divergences.add("第" + row.get("chapterNo") + "章" + row.get("dimension")
-                            + "（主观" + row.get("subjective") + " vs 机械 " + row.get("mechanicalDensity") + " 次/千字）");
                 }
+                List<String> divergences = new ArrayList<>();
+                JSONArray rows = json.getJSONArray("divergences");
+                if (rows != null) {
+                    for (int i = 0; i < rows.size(); i++) {
+                        JSONObject row = rows.getJSONObject(i);
+                        if (row == null) {
+                            continue;
+                        }
+                        divergences.add("第" + row.get("chapterNo") + "章" + row.get("dimension")
+                                + "（主观" + row.get("subjective") + " vs 机械 " + row.get("mechanicalDensity") + " 次/千字）");
+                    }
+                }
+                return new QualitySnapshot(json.getIntValue("windowStart"), json.getIntValue("windowEnd"),
+                        json.getDouble("overall"), avg, divergences);
+            } catch (Exception e) {
+                log.warn("质量趋势行无法解析，尝试回退前一条：{}", e.getMessage());
             }
-            return new QualitySnapshot(json.getIntValue("windowStart"), json.getIntValue("windowEnd"),
-                    json.getDouble("overall"), avg, divergences);
-        } catch (Exception e) {
-            log.warn("质量趋势行无法解析，本轮跳过该指标：{}", e.getMessage());
-            return null;
         }
+        return null;
     }
 
     /**
@@ -253,7 +371,6 @@ public class QualityReviewService {
                                   Map<String, Double> avg, List<String> divergences) {
     }
 
-    /** 单章评分：读正文 → 调用强模型 → 容错解析；任一步失败返回 null（由调用方跳过该样本） */
     private Map<String, Object> buildTrendLine(StoryVO storyVO, List<ChapterSummaryEntity> summaries,
                                                int windowStart, int windowEnd,
                                                List<Integer> sampled, List<ChapterReview> reviews) {

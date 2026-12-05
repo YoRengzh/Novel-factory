@@ -42,6 +42,7 @@ class StorageKeys {
     static final String AUTHORING_COMMIT_FILE = ".authoring-commit.json";
     static final String CONSISTENCY_INDEX_FILE = "consistency-index.json";
     static final String QUALITY_DEBT_FILE = "quality-debts.json";
+    static final String QUALITY_ISSUE_ACTIONS_FILE = "quality-issue-actions.json";
     static final String FORESHADOW_SETTLEMENT_FILE = "foreshadow-settlements.json";
 
     /**

@@ -35,6 +35,8 @@ public final class OutlineSegmentParser {
     private static final Pattern AGE_PATTERN = Pattern.compile(
             "[（(]\\s*(\\d{1,3})\\s*(?:[-–—~]\\s*(\\d{1,3}))?\\s*岁");
 
+    private static final Pattern LEADING_MARK_PUNCT = Pattern.compile("^[\\s：:、,，.．]+");
+
     private static final Map<String, Integer> CN_NUMERAL = Map.ofEntries(
             Map.entry("一", 1), Map.entry("二", 2), Map.entry("三", 3), Map.entry("四", 4),
             Map.entry("五", 5), Map.entry("六", 6), Map.entry("七", 7), Map.entry("八", 8),
@@ -91,9 +93,14 @@ public final class OutlineSegmentParser {
         // 卷头先摘出，并把卷头区间在掩码副本中置空——卷头的"(1-90章)"不能被段头正则误匹配成幻影段
         List<int[]> volumeSpans = new ArrayList<>();
         while (vm.find()) {
-            tokens.add(new Token(vm.start(), true, chineseNumeral(vm.group(1)),
-                    vm.group(2).trim(), Integer.parseInt(vm.group(3)), Integer.parseInt(vm.group(4)), 0, 0));
+            // 无论卷号是否可解析，卷头里的 "(start-end章)" 都要先掩码，防止被段头正则误当成幻影段
             volumeSpans.add(new int[]{vm.start(), vm.end()});
+            Integer volNo = chineseNumeral(vm.group(1));
+            if (volNo == null) {
+                continue;
+            }
+            tokens.add(new Token(vm.start(), true, volNo,
+                    vm.group(2).trim(), Integer.parseInt(vm.group(3)), Integer.parseInt(vm.group(4)), 0, 0));
         }
         char[] masked = chapterGoal.toCharArray();
         for (int[] span : volumeSpans) {
@@ -184,10 +191,10 @@ public final class OutlineSegmentParser {
             int idx = work.indexOf(ageLabel);
             work = work.substring(0, idx) + work.substring(idx + ageLabel.length());
         }
-        return work.replaceAll("^[\\s：:、,，.．]+", "").trim();
+        return LEADING_MARK_PUNCT.matcher(work).replaceFirst("").trim();
     }
 
-    /** 中文数字 → 序号（一~十九；无法解析返回 null） */
+    /** 中文数字 → 序号（一~九十九；无法解析返回 null） */
     public static Integer chineseNumeral(String cn) {
         if (cn == null || cn.isEmpty()) {
             return null;
@@ -196,14 +203,23 @@ public final class OutlineSegmentParser {
         if (n != null) {
             return n;
         }
-        // 简单组合（十一~十九、二十~二十九）
-        if (cn.startsWith("十") && cn.length() == 2) {
-            Integer ones = CN_NUMERAL.get(cn.substring(1));
-            return ones == null ? null : 10 + ones;
+        if (cn.length() == 2) {
+            if (cn.startsWith("十")) {
+                Integer ones = CN_NUMERAL.get(cn.substring(1));
+                return ones == null || ones >= 10 ? null : 10 + ones;
+            }
+            if (cn.endsWith("十")) {
+                Integer tens = CN_NUMERAL.get(cn.substring(0, 1));
+                return tens == null || tens < 2 || tens >= 10 ? null : tens * 10;
+            }
+            return null;
         }
-        if (cn.length() == 2 && cn.endsWith("十")) {
+        if (cn.length() == 3 && cn.charAt(1) == '十') {
             Integer tens = CN_NUMERAL.get(cn.substring(0, 1));
-            return tens == null ? null : tens * 10;
+            Integer ones = CN_NUMERAL.get(cn.substring(2));
+            if (tens != null && tens >= 2 && tens < 10 && ones != null && ones < 10) {
+                return tens * 10 + ones;
+            }
         }
         return null;
     }

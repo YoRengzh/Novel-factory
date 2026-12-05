@@ -216,20 +216,32 @@ public class ConsistencyIndexService {
         return issues;
     }
 
-    /**
-     * 显式机制名的保守别名集：保留全名，并按中文连接词拆分出长度至少 4 的语义片段。
-     * 例："前世记忆与幼儿大脑黄金期" 可由正文里的 "前世记忆" 或 "幼儿大脑黄金期" 命中；
-     * 不启用任意二字子串或通用词，避免把普通叙事误判为金手指使用。
-     */
+    /** 逗号、连接词等可分出名称与说明，但说明片段本身未必是别名。 */
+    private static final String MECHANISM_LIST_SEPARATOR = "[、/+＆&]++";
+    private static final String MECHANISM_SPLIT_REGEX =
+            "(?:以及|[及与和]|带来(?:的)?|[，,。.；;：:！？!?（）()])++";
+    private static final String EDGE_PUNCTUATION_REGEX =
+            "^[，,。.;；:：（）()【】《》“”‘’\"'\\s]+|[，,。.;；:：（）()【】《》“”‘’\"'\\s]+$";
+    private static final int MIN_PRIMARY_TERM_LENGTH = 4;
+    private static final int MIN_DESCRIPTION_TERM_LENGTH = 8;
+
     private String[] mechanismTerms(String name) {
         java.util.LinkedHashSet<String> terms = new java.util.LinkedHashSet<>();
         String normalized = name == null ? "" : name.trim();
         if (!normalized.isEmpty()) {
             terms.add(normalized);
-            for (String part : normalized.split("(?:以及|及|与|和|、|/|\\+|＆|&)+")) {
-                String term = part.trim();
-                if (term.length() >= 4) {
-                    terms.add(term);
+            String stripped = normalized.replaceAll(EDGE_PUNCTUATION_REGEX, "").trim();
+            if (!stripped.isEmpty()) {
+                terms.add(stripped);
+            }
+            for (String entry : stripped.split(MECHANISM_LIST_SEPARATOR)) {
+                String[] parts = entry.strip().split(MECHANISM_SPLIT_REGEX);
+                for (int i = 0; i < parts.length; i++) {
+                    String term = parts[i].replaceAll(EDGE_PUNCTUATION_REGEX, "").strip();
+                    int minimum = i == 0 ? MIN_PRIMARY_TERM_LENGTH : MIN_DESCRIPTION_TERM_LENGTH;
+                    if (term.codePoints().filter(Character::isLetterOrDigit).limit(minimum).count() == minimum) {
+                        terms.add(term);
+                    }
                 }
             }
         }
@@ -444,7 +456,9 @@ public class ConsistencyIndexService {
                 + "本书明确允许的认知超前、特殊能力与表达媒介必须保留，不用年龄常识抹平；"
                 + "本书未建立的新能力、新媒介不能临场发明来解题。"
                 + "他人从行动、物证或交流中得出结论需要足够证据，但不规定必须观察几次、"
-                + "也不要求固定的“留意→起疑→试探”顺序。";
+                + "也不要求固定的“留意→起疑→试探”顺序。"
+                + "角色的外在行动与表达须符合本书已经确立的年龄、能力、身份和处境。"
+                + "设定明确区分认知与身体能力时，分别核对两者的边界；判断具体行为须结合同一角色在本书中的事实。";
     }
 
     /** 设定兜底锚的命中式：年龄必须绑定幼龄阶段词或"年仅/年方"，否则不锚（防误锚成人年龄） */

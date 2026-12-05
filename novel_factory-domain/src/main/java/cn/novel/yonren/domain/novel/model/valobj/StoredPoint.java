@@ -6,7 +6,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * 集合内已存点的最小视图（索引对账用）：id + kind + 文本，不含向量。
+ * 集合内已存点的最小视图（索引对账用）：id、类型、文本和所属故事。
  *
  * 存在理由：回滚对账必须先知道"集合里到底有什么"，才能只改该改的点、只删该删的点。
  * 带上 kind 是关键——同一个集合里既有本链路管理的点（chapter/ledger/bible），
@@ -23,5 +23,11 @@ public class StoredPoint {
     private String kind;
 
     private String text;
+
+    private String storyId;
+
+    public StoredPoint(String id, String kind, String text) {
+        this(id, kind, text, null);
+    }
 
 }

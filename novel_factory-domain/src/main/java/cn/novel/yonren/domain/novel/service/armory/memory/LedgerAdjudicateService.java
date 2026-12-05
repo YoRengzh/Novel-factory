@@ -5,6 +5,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
@@ -95,6 +96,21 @@ public class LedgerAdjudicateService {
                 new HashMap<>();
         List<ChapterSummaryEntity.ConsistencyFact> rescuedFacts = new ArrayList<>();
         List<ChapterSummaryEntity.ConsistencyFact> remainFacts = new ArrayList<>();
+        // 不可裁决项（如 NO_MATCH 反编造逐出留痕）必须原样保留在挂起层，不得随 writeBack 抹除
+        if (pendingStates != null) {
+            for (ChapterSummaryEntity.StateEntry entry : pendingStates) {
+                if (entry != null && !adjudicable(entry.getEvidenceTier())) {
+                    remainStates.add(entry);
+                }
+            }
+        }
+        if (pendingFacts != null) {
+            for (ChapterSummaryEntity.ConsistencyFact fact : pendingFacts) {
+                if (fact != null && !adjudicable(fact.getEvidenceTier())) {
+                    remainFacts.add(fact);
+                }
+            }
+        }
         int smuggled = 0;
 
         for (Item item : batch) {
@@ -191,6 +207,7 @@ public class LedgerAdjudicateService {
                 }
             }
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("账本裁决调用异常，本章挂起项原样保留（fail-soft），chapterNo: {}",
                     summary.getChapterNo(), e);
             verdicts.clear();

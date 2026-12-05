@@ -692,4 +692,132 @@ class EmbeddedVectorStoreTest {
             assumeTrue(false, "平台不支持/不允许符号链接：" + e.getMessage());
         }
     }
+
+    @Test
+    void largePayloadOver64KbRoundTripsViaNvtbV2_andV1StillReadable_andCacheDetectsExternalOverwrite() throws IOException {
+        String largeText = "长文本".repeat(30_000); // > 270KB UTF-8，超过 writeUTF 64KB 上限
+        store.ensureCollection("novel-references", 2);
+        store.upsert("novel-references", List.of(point("big-1", vec(1, 0), "ref", largeText)));
+
+        EmbeddedVectorStore restarted = new EmbeddedVectorStore(tempDir.resolve("root"),
+                tempDir.resolve("workspace"), "novel-memory");
+        assertEquals(largeText, restarted.search("novel-references", vec(1, 0), 1).get(0).getPayload().get("text"));
+        assertTrue(restarted.search("novel-references", vec(1, 0), 0).isEmpty());
+        assertTrue(restarted.search("novel-references", vec(1, 0), -3).isEmpty());
+
+        // 外部写入覆写 .nvbin，缓存应通过 stamp 变化自动刷新
+        EmbeddedVectorStore writer = new EmbeddedVectorStore(tempDir.resolve("root"),
+                tempDir.resolve("workspace"), "novel-memory");
+        writer.upsert("novel-references", List.of(point("big-2", vec(0, 1), "ref", "新点")));
+        assertEquals(2, restarted.count("novel-references"));
+
+        // 向下兼容手写 NVTB v1 文件
+        Path v1File = tempDir.resolve("root/vector-store/novel-world-legacy.nvbin");
+        Files.createDirectories(v1File.getParent());
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(v1File))) {
+            out.writeInt(0x4E565442);
+            out.writeInt(1);
+            out.writeInt(2);
+            out.writeInt(1);
+            out.writeUTF("v1-id");
+            out.writeFloat(1.0f);
+            out.writeFloat(0.0f);
+            out.writeUTF("{\"kind\":\"world\",\"text\":\"旧版v1\"}");
+        }
+        assertEquals(1, restarted.count("novel-world-legacy"));
+        assertEquals("旧版v1", restarted.search("novel-world-legacy", vec(1, 0), 1).get(0).getPayload().get("text"));
+    }
+
+    @Test
+    void storyMemory_realStore_preservesNeighborBibleAndRejectsDimensionSwitch() throws Exception {
+        Path ws = tempDir.resolve("workspace");
+        Path storyA = Files.createDirectories(ws.resolve("story-a"));
+        Path storyB = Files.createDirectories(ws.resolve("story-b"));
+        Path storyV = Files.createDirectories(ws.resolve("story-v"));
+        Files.writeString(storyA.resolve("story-bible.txt"), "旧".repeat(60_000));
+        Files.writeString(storyB.resolve("story-bible.txt"), "邻书共享设定：古钟三响。");
+
+        var props = new cn.novel.yonren.domain.novel.config.StoryMemoryProperties();
+        props.setEnabled(true);
+        props.setMinScore(0.1);
+        var chapterMemory = org.mockito.Mockito.mock(
+                cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService.class);
+        org.mockito.Mockito.when(chapterMemory.buildCharacterLedger(org.mockito.ArgumentMatchers.anyList())).thenReturn(List.of());
+        org.mockito.Mockito.when(chapterMemory.buildLedger(org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(List.of());
+
+        List<String> embeddedLog = new ArrayList<>();
+        cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway gateway = (m, texts) -> {
+            int dim = m.getEmbeddingApi().getDimensions();
+            List<float[]> out = new ArrayList<>(texts.size());
+            for (String t : texts) {
+                embeddedLog.add(dim + ":" + t);
+                float[] v = new float[dim];
+                v[0] = 1.0f;
+                out.add(v);
+            }
+            return out;
+        };
+
+        var memoryService = new cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService(
+                gateway, store, chapterMemory, props);
+        var module = new cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module();
+        var api = new cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module.EmbeddingApi();
+        api.setModel("embed-test");
+        api.setDimensions(8);
+        module.setEmbeddingApi(api);
+
+        var sA = List.of(cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(1).title("一").summary("甲").build());
+        var sB = List.of(cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(1).title("一").summary("乙").build());
+
+        memoryService.indexAfterChapter(module, storyA, sA, "shared");
+        memoryService.indexAfterChapter(module, storyB, sB, "shared");
+        String worldCol = memoryService.worldCollectionOf(module, "shared");
+        assertEquals(101L, store.count(worldCol));
+
+        // 书 A 设定清空成 0 块后，书 A 旧点全清而书 B 设定仍正常召回
+        Files.writeString(storyA.resolve("story-bible.txt"), "");
+        memoryService.indexAfterChapter(module, storyA, sA, "shared");
+        assertEquals(1L, store.count(worldCol));
+        var bRecall = memoryService.retrieveWithOutcome(module, storyB, "古钟", null, "shared");
+        assertFalse(bRecall.degraded());
+        assertTrue(bRecall.hits().stream().anyMatch(h -> h.text().contains("古钟三响")));
+
+        // 已写入卷向量的故事锁定为 8 维。
+        var vol = cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity.builder()
+                .volumeNo(1).title("卷一").themeShift("开篇").build();
+        memoryService.indexVolume(module, storyV, vol);
+        assertEquals(1L, store.count("novel-memory-story-v"));
+
+        api.setDimensions(4);
+        var ch1 = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(1).title("一").summary("旧章重要线索：东门铁匣").build();
+        embeddedLog.clear();
+        memoryService.indexAfterChapter(module, storyV, List.of(ch1), null);
+        assertTrue(embeddedLog.isEmpty(), "已知维度不符时不得发起嵌入");
+        assertEquals(1L, store.count("novel-memory-story-v"));
+        assertEquals(8, store.collectionDimensions("novel-memory-story-v"));
+
+        api.setDimensions(8);
+        var ch2 = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(2).title("二").summary("第二章新推进").build();
+        memoryService.indexAfterChapter(module, storyV, List.of(ch1, ch2), null);
+        assertEquals(3L, store.count("novel-memory-story-v"), "恢复后应保留卷点并补回缺失章");
+        assertTrue(embeddedLog.stream().allMatch(text -> text.startsWith("8:")));
+
+        // 写前召回与写入采用同样的维度限制。
+        var repo = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        org.mockito.Mockito.when(repo.readChapterSummaries(storyV)).thenReturn(List.of(ch1, ch2));
+        org.springframework.test.util.ReflectionTestUtils.setField(memoryService, "storyRepository", repo);
+        api.setDimensions(2);
+        assertTrue(memoryService.retrieveWithOutcome(module, storyV, "东门铁匣", 3, null).degraded());
+        assertEquals(8, store.collectionDimensions("novel-memory-story-v"));
+        assertEquals(3L, store.count("novel-memory-story-v"));
+        api.setDimensions(8);
+        var preWriteRecall = memoryService.retrieveWithOutcome(module, storyV, "东门铁匣", 3, null);
+        assertFalse(preWriteRecall.degraded());
+        assertTrue(preWriteRecall.hits().stream().anyMatch(h -> h.text().contains("东门铁匣")));
+    }
 }

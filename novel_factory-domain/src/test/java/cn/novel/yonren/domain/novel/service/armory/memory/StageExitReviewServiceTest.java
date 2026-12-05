@@ -469,6 +469,38 @@ class StageExitReviewServiceTest {
         return new StoryVO.Module();
     }
 
+    @Test
+    void recheck_capsOverlongStageProseWithinBudgetAndKeepsRelevantEvidence() {
+        StageBlueprintEntity stage = stage();
+        stubModel("{\"results\":["
+                + "{\"condition\":\"主角突破至炼气九层\",\"met\":false,\"note\":\"未找到\"},"
+                + "{\"condition\":\"幽冥谷与外门公开敌对\",\"met\":false,\"note\":\"未找到\"}]}");
+        List<StageBlueprintEntity.ExitConditionResult> firstPass =
+                service.review(module(), stage, summaries(), null);
+
+        Map<Integer, String> hugeStage = new java.util.LinkedHashMap<>();
+        String filler = "山风吹过青石台阶，杂役弟子们照常扫地挑水，日复一日地打理药园杂务。\n";
+        for (int ch = 1; ch <= 9; ch++) {
+            hugeStage.put(ch, filler.repeat(80));
+        }
+        hugeStage.put(10, filler.repeat(40)
+                + "\n小陈盘膝坐于石台，丹田气旋骤然贯通，炼气九层的门槛被他一脚跨过。\n"
+                + filler.repeat(20));
+
+        stubModel("{\"results\":["
+                + "{\"condition\":\"主角突破至炼气九层\",\"met\":true,\"chapterNo\":10,"
+                + "\"evidence\":\"炼气九层的门槛被他一脚跨过\"},"
+                + "{\"condition\":\"幽冥谷与外门公开敌对\",\"met\":false,\"note\":\"无\"}]}");
+        Map<String, String> sink = new java.util.HashMap<>();
+        List<StageBlueprintEntity.ExitConditionResult> out = service.recheckAgainstChapterText(
+                module(), stage, firstPass, hugeStage, sink);
+
+        assertTrue(out.get(0).getMet(), "片段召回保留了末章证据段落，应成功改判");
+        assertTrue(sink.get("recheck-user").length() < 14_500,
+                "复核 prompt 必须受预算裁剪，实际长度=" + sink.get("recheck-user").length());
+        assertTrue(sink.get("recheck-user").contains("炼气九层的门槛被他一脚跨过"));
+    }
+
     private void stubModel(String content) {
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(content);
     }

@@ -249,4 +249,34 @@ class ForeshadowScheduleServiceTest {
                 "在养不是关账也不是出账：status 必须保持 PLANTED，它仍要被结转与自动兑现");
         assertTrue(parked.active(), "在养条目仍是活线（否则会被排期表结转丢掉）");
     }
+
+    @Test
+    @DisplayName("stamp：支持通过稳定 foreshadowId [F7-2] 精确核销并同步多阶段副本")
+    void stamp_paysOffByStableForeshadowIdAcrossScheduleCopies() {
+        ForeshadowScheduleEntity.ScheduleItem stage1Copy = item("黑市密信背后的真实买主是谁", 7, 25);
+        ForeshadowScheduleEntity.ScheduleItem stage2Copy = item("黑市密信背后的真实买主是谁", 7, 25);
+        List<ForeshadowScheduleEntity> schedules = List.of(
+                ForeshadowScheduleEntity.builder().stageNo(1).items(new java.util.ArrayList<>(List.of(stage1Copy))).build(),
+                ForeshadowScheduleEntity.builder().stageNo(2).items(new java.util.ArrayList<>(List.of(stage2Copy))).build());
+
+        ChapterSummaryEntity plantCh = chapter(7);
+        ChapterSummaryEntity.SeedEntry seed = new ChapterSummaryEntity.SeedEntry();
+        seed.setForeshadowId("F7-2");
+        seed.setContent("黑市密信背后的真实买主");
+        plantCh.setForeshadowSeeds(new java.util.ArrayList<>(List.of(seed)));
+
+        ForeshadowScheduleService.StampResult plantResult = service.stamp(plantCh, schedules);
+        assertEquals(1, plantResult.planted());
+        assertEquals("F7-2", stage2Copy.getForeshadowId());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, stage1Copy.getStatus());
+
+        ChapterSummaryEntity payoffCh = chapter(22);
+        payoffCh.setForeshadowingResolved(List.of("[F7-2] 买主身份已经水落石出"));
+        ForeshadowScheduleService.StampResult payoffResult = service.stamp(payoffCh, schedules);
+
+        assertEquals(1, payoffResult.paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PAID, stage2Copy.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PAID, stage1Copy.getStatus(), "历史阶段副本也应同步置为 PAID");
+        assertEquals(22, stage1Copy.getActualPayoffChapter());
+    }
 }

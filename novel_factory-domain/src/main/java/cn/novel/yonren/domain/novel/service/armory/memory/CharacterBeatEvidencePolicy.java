@@ -23,6 +23,12 @@ public final class CharacterBeatEvidencePolicy {
 
     public record FieldObservation(BeatField field, String value, String label, BeatFieldSupport support) { }
 
+    private record BeatContext(CharacterStateProjector.Snapshot snapshot,
+                               Map<String, CharacterEffect> confirmedEffects,
+                               Set<String> knownNames) {
+        private static final BeatContext EMPTY = new BeatContext(null, Map.of(), Set.of());
+    }
+
     /** 只调用于新抽取，不回写旧书；先定位 quote，effect refs 留给 State.bind 后复核。 */
     public static void sanitizeNewObservations(ChapterSummaryEntity summary, ChapterManuscript manuscript) {
         process(summary, manuscript, List.of(), true);
@@ -38,7 +44,7 @@ public final class CharacterBeatEvidencePolicy {
                                 List<ChapterSummaryEntity> history, boolean preparing) {
         if (summary == null || summary.getCharacterBeats() == null) return;
         Objects.requireNonNull(manuscript, "manuscript");
-        Map<String, CharacterEffect> effects = preparing ? Map.of() : confirmedEffects(summary, history);
+        BeatContext context = preparing ? buildNamesOnlyContext(summary, history) : buildContext(summary, history);
         for (CharacterBeat beat : summary.getCharacterBeats()) {
             if (beat == null) continue;
             // bind 不重写旧观察。新生成缺支持必须由 sanitize 显式标成 v1，而非 legacy。
@@ -56,10 +62,10 @@ public final class CharacterBeatEvidencePolicy {
                 String reason = shapeReason(input, value);
                 BeatFieldSupport located = reason == null ? locate(input, manuscript.content()) : null;
                 if (reason == null && located == null) reason = "QUOTE_OR_CONTEXT_NOT_CONTIGUOUS";
-                if (reason == null && !preparing && !validRefs(located, effects)) reason = "EFFECT_REF_NOT_CONFIRMED_OR_SOURCE_MISMATCH";
-                if (reason == null && !literalOrConditional(field, value, located, effects, preparing)) reason = "CLAIM_NOT_LITERAL_USE_CONDITIONAL_INTERPRETATION";
-                if (reason == null && explicitOtherSubject(summary, beat, field, located, history)) reason = "EXPLICIT_OTHER_SUBJECT";
-                if (reason == null && !preparing && !ownRefs(beat, field, located, effects, summary, history)) reason = "EFFECT_REF_SUBJECT_MISMATCH";
+                if (reason == null && !preparing && !validRefs(located, context.confirmedEffects())) reason = "EFFECT_REF_NOT_CONFIRMED_OR_SOURCE_MISMATCH";
+                if (reason == null && !literalOrConditional(field, value, located, context.confirmedEffects(), preparing)) reason = "CLAIM_NOT_LITERAL_USE_CONDITIONAL_INTERPRETATION";
+                if (reason == null && explicitOtherSubject(beat, field, located, context.knownNames())) reason = "EXPLICIT_OTHER_SUBJECT";
+                if (reason == null && !preparing && !ownRefs(beat, field, located, context)) reason = "EFFECT_REF_SUBJECT_MISMATCH";
                 if (reason != null) {
                     // 原值和原支持留作诊断，重复绑定不覆盖既有 pending。
                     pending.putIfAbsent(field, new PendingBeatField(value, input, reason));
@@ -71,6 +77,51 @@ public final class CharacterBeatEvidencePolicy {
             beat.setSupport(bound.isEmpty() ? null : bound);
             beat.setPendingFields(pending.isEmpty() ? null : pending);
         }
+    }
+
+    private static BeatContext buildNamesOnlyContext(ChapterSummaryEntity summary, List<ChapterSummaryEntity> history) {
+        if (summary == null || summary.getChapterNo() == null) return BeatContext.EMPTY;
+        Set<String> names = new LinkedHashSet<>();
+        collectNames(summary, names);
+        if (history != null) {
+            for (ChapterSummaryEntity item : history) {
+                if (item != null && item.getChapterNo() != null && item.getChapterNo() < summary.getChapterNo()) {
+                    collectNames(item, names);
+                }
+            }
+        }
+        return new BeatContext(null, Map.of(), names);
+    }
+
+    /** 同章多个 beat / 字段共享单次状态重放与已知人名集，避免 O(N^3) 重复投影。 */
+    private static BeatContext buildContext(ChapterSummaryEntity summary, List<ChapterSummaryEntity> history) {
+        if (summary == null || summary.getChapterNo() == null) return BeatContext.EMPTY;
+        int chapterNo = summary.getChapterNo();
+        List<ChapterSummaryEntity> sources = new ArrayList<>();
+        Set<String> names = new LinkedHashSet<>();
+        if (history != null) {
+            for (ChapterSummaryEntity item : history) {
+                if (item != null && item.getChapterNo() != null && item.getChapterNo() < chapterNo) {
+                    sources.add(item);
+                    collectNames(item, names);
+                }
+            }
+        }
+        sources.add(summary);
+        collectNames(summary, names);
+        CharacterStateProjector.Replay replay = CharacterStateProjector.replay(sources, null);
+        CharacterStateProjector.Snapshot snapshot = replay.snapshot();
+        Map<String, CharacterEffect> effects = new LinkedHashMap<>();
+        snapshot.facts().forEach((id, effect) -> {
+            if (!snapshot.unresolvedIds().contains(id)) effects.put(effect.effectId(), effect);
+        });
+        // 同一事项旧的已确认事件仍可支持观察，不因后续状态替换而丢失历史来源。
+        for (CharacterEffect effect : replay.events()) {
+            if (!snapshot.unresolvedIds().contains(effect.factId()) && effect.kind() != CharacterEffect.Kind.ALIAS) {
+                effects.put(effect.effectId(), effect);
+            }
+        }
+        return new BeatContext(snapshot, effects, names);
     }
 
     private static String shapeReason(BeatFieldSupport support, String value) {
@@ -123,74 +174,69 @@ public final class CharacterBeatEvidencePolicy {
         return field == BeatField.goal || field == BeatField.decision || field == BeatField.nextIntent;
     }
 
-    private static boolean ownRefs(CharacterBeat beat, BeatField field, BeatFieldSupport support,
-                                    Map<String, CharacterEffect> effects, ChapterSummaryEntity summary,
-                                    List<ChapterSummaryEntity> history) {
+    private static boolean ownRefs(CharacterBeat beat, BeatField field, BeatFieldSupport support, BeatContext context) {
         if (!ownField(field) || support.effectRefs() == null || support.effectRefs().isEmpty()) return true;
-        List<ChapterSummaryEntity> sources = new ArrayList<>();
-        if (history != null) history.stream().filter(Objects::nonNull)
-                .filter(item -> item.getChapterNo() != null && item.getChapterNo() < summary.getChapterNo()).forEach(sources::add);
-        sources.add(summary);
-        String identity = CharacterStateProjector.project(sources, null).identity(beat.getName());
-        return support.effectRefs().stream().map(ref -> effects.get(ref.effectId())).allMatch(effect -> effect != null
-                && identity.equals(effect.characterId()));
+        if (context.snapshot() == null) return false;
+        String identity = context.snapshot().identity(beat.getName());
+        Map<String, CharacterEffect> effects = context.confirmedEffects();
+        for (BeatEffectRef ref : support.effectRefs()) {
+            CharacterEffect effect = effects.get(ref.effectId());
+            if (effect == null || !identity.equals(effect.characterId())) return false;
+        }
+        return true;
     }
 
     /** 仅挡已知其他人物的显式句首主体错配；不以缺姓名/心理谓词排除代词、动作或上下文。 */
-    private static boolean explicitOtherSubject(ChapterSummaryEntity summary, CharacterBeat beat, BeatField field,
-                                                BeatFieldSupport support, List<ChapterSummaryEntity> history) {
+    private static boolean explicitOtherSubject(CharacterBeat beat, BeatField field,
+                                                BeatFieldSupport support, Set<String> knownNames) {
         if (!ownField(field) || blank(support.quote())) return false;
-        Set<String> names = new LinkedHashSet<>();
-        collectNames(summary, names);
-        if (history != null) history.stream().filter(Objects::nonNull)
-                .filter(item -> summary.getChapterNo() != null && item.getChapterNo() != null
-                        && item.getChapterNo() < summary.getChapterNo()).forEach(item -> collectNames(item, names));
         String quote = support.quote().stripLeading();
         if (quote.startsWith(beat.getName())) return false;
-        return names.stream().filter(name -> !Objects.equals(name, beat.getName())).anyMatch(quote::startsWith);
+        for (String name : knownNames) {
+            if (!Objects.equals(name, beat.getName()) && quote.startsWith(name)) return true;
+        }
+        return false;
     }
 
     private static void collectNames(ChapterSummaryEntity summary, Set<String> names) {
         if (summary == null) return;
-        if (summary.getCharacterBeats() != null) summary.getCharacterBeats().stream().filter(Objects::nonNull)
-                .map(CharacterBeat::getName).filter(name -> !blank(name)).forEach(names::add);
-        if (summary.getCharacterStates() != null) summary.getCharacterStates().stream().filter(Objects::nonNull)
-                .map(StateEntry::getName).filter(name -> !blank(name)).forEach(names::add);
-        if (summary.getCharacterEffects() != null) summary.getCharacterEffects().stream().filter(Objects::nonNull)
-                .map(CharacterEffect::character).filter(name -> !blank(name)).forEach(names::add);
+        if (summary.getCharacterBeats() != null) {
+            for (CharacterBeat beat : summary.getCharacterBeats()) {
+                if (beat != null && !blank(beat.getName())) names.add(beat.getName());
+            }
+        }
+        if (summary.getCharacterStates() != null) {
+            for (StateEntry state : summary.getCharacterStates()) {
+                if (state != null && !blank(state.getName())) names.add(state.getName());
+            }
+        }
+        if (summary.getCharacterEffects() != null) {
+            for (CharacterEffect effect : summary.getCharacterEffects()) {
+                if (effect != null && !blank(effect.character())) names.add(effect.character());
+            }
+        }
     }
 
     private static boolean validRefs(BeatFieldSupport support, Map<String, CharacterEffect> effects) {
         if (support.effectRefs() == null) return true;
-        return support.effectRefs().stream().allMatch(ref -> {
+        for (BeatEffectRef ref : support.effectRefs()) {
             CharacterEffect effect = effects.get(ref.effectId());
-            return effect != null && Objects.equals(ref.chapterNo(), effect.chapterNo())
-                    && Objects.equals(ref.manuscriptHash(), effect.manuscriptHash());
-        });
-    }
-
-    /** 已确认事实是唯一 refs 来源；pending/失效稿件/重复章号不进入此表。 */
-    private static Map<String, CharacterEffect> confirmedEffects(ChapterSummaryEntity summary,
-                                                                List<ChapterSummaryEntity> history) {
-        if (summary == null || summary.getChapterNo() == null) return Map.of();
-        List<ChapterSummaryEntity> sources = new ArrayList<>();
-        if (history != null) history.stream().filter(Objects::nonNull)
-                .filter(item -> item.getChapterNo() != null && item.getChapterNo() < summary.getChapterNo()).forEach(sources::add);
-        sources.add(summary);
-        var snapshot = CharacterStateProjector.project(sources, null);
-        Map<String, CharacterEffect> effects = new LinkedHashMap<>();
-        snapshot.facts().forEach((id, effect) -> {
-            if (!snapshot.unresolvedIds().contains(id)) effects.put(effect.effectId(), effect);
-        });
-        // 同一事项旧的已确认事件仍可支持观察，不因后续状态替换而丢失历史来源。
-        CharacterStateProjector.trajectory(sources, null, null, Integer.MAX_VALUE, 0).events()
-                .forEach(effect -> effects.put(effect.effectId(), effect));
-        return effects;
+            if (effect == null || !Objects.equals(ref.chapterNo(), effect.chapterNo())
+                    || !Objects.equals(ref.manuscriptHash(), effect.manuscriptHash())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** 无正文的读盘投影仅检查绑定来源/形状/refs，绝不声称已复核正文语义。 */
     public static List<FieldObservation> observations(ChapterSummaryEntity summary, CharacterBeat beat,
                                                        List<ChapterSummaryEntity> history) {
+        return observations(summary, beat, history, null);
+    }
+
+    private static List<FieldObservation> observations(ChapterSummaryEntity summary, CharacterBeat beat,
+                                                       List<ChapterSummaryEntity> history, BeatContext shared) {
         if (beat == null || blank(beat.getName())) return List.of();
         List<FieldObservation> observations = new ArrayList<>();
         if (legacy(beat)) {
@@ -203,15 +249,16 @@ public final class CharacterBeatEvidencePolicy {
         if (!Integer.valueOf(SCHEMA_VERSION).equals(beat.getSchemaVersion()) || summary == null
                 || !Objects.equals(beat.getChapterNo(), summary.getChapterNo())
                 || !hash(beat.getManuscriptHash()) || !Objects.equals(beat.getManuscriptHash(), summary.getManuscriptHash())) return List.of();
-        Map<String, CharacterEffect> effects = confirmedEffects(summary, history);
+        BeatContext context = shared != null ? shared : buildContext(summary, history);
+        Map<String, CharacterEffect> effects = context.confirmedEffects();
         for (BeatField field : BeatField.values()) {
             String value = value(beat, field);
             BeatFieldSupport support = beat.getSupport() == null ? null : beat.getSupport().get(field);
             if (blank(value) || shapeReason(support, value) != null || !LOCATED.equals(support.verification())
                     || !storedPosition(support) || !validRefs(support, effects)
                     || !literalOrConditional(field, value, support, effects, false)
-                    || explicitOtherSubject(summary, beat, field, support, history)
-                    || !ownRefs(beat, field, support, effects, summary, history)) continue;
+                    || explicitOtherSubject(beat, field, support, context.knownNames())
+                    || !ownRefs(beat, field, support, context)) continue;
             String label = switch (support.attribution()) {
                 case OBSERVABLE -> "原文定位观察·非语义证明";
                 case DIRECT_STATEMENT -> "直接发言内容·不证实兑现或真伪";
@@ -250,19 +297,30 @@ public final class CharacterBeatEvidencePolicy {
         List<cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthReview.SourceRef> sources = new ArrayList<>();
         if (!blank(support.quote())) sources.add(new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthReview.SourceRef(
                 summary.getChapterNo(), summary.getManuscriptHash(), support.quote()));
-        Map<String, CharacterEffect> effects = confirmedEffects(summary, history);
-        if (support.effectRefs() != null) for (BeatEffectRef ref : support.effectRefs()) {
-            var effect = effects.get(ref.effectId());
-            if (effect != null && Objects.equals(ref.chapterNo(), effect.chapterNo()) && Objects.equals(ref.manuscriptHash(), effect.manuscriptHash()))
-                sources.add(new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthReview.SourceRef(
-                        effect.chapterNo(), effect.manuscriptHash(), effect.evidence()));
+        if (support.effectRefs() != null && !support.effectRefs().isEmpty()) {
+            Map<String, CharacterEffect> effects = buildContext(summary, history).confirmedEffects();
+            for (BeatEffectRef ref : support.effectRefs()) {
+                var effect = effects.get(ref.effectId());
+                if (effect != null && Objects.equals(ref.chapterNo(), effect.chapterNo())
+                        && Objects.equals(ref.manuscriptHash(), effect.manuscriptHash())) {
+                    sources.add(new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthReview.SourceRef(
+                            effect.chapterNo(), effect.manuscriptHash(), effect.evidence()));
+                }
+            }
         }
         return sources.stream().distinct().toList();
     }
 
     public static String renderFields(ChapterSummaryEntity summary, CharacterBeat beat, List<ChapterSummaryEntity> history) {
+        return renderFields(summary, beat, history, null);
+    }
+
+    private static String renderFields(ChapterSummaryEntity summary, CharacterBeat beat,
+                                       List<ChapterSummaryEntity> history, BeatContext shared) {
+        List<FieldObservation> obs = observations(summary, beat, history, shared);
+        if (obs.isEmpty()) return "";
         StringBuilder text = new StringBuilder();
-        for (FieldObservation observation : observations(summary, beat, history)) {
+        for (FieldObservation observation : obs) {
             text.append("｜").append(fieldLabel(observation.field())).append("[").append(observation.label()).append("]：")
                     .append(observation.value().replace('\n', '；').replace('\r', '；'));
             // 不丢掉原句中的限定/否定/发言归属；截取词面不能把整句的可能性抹成确定结果。
@@ -272,6 +330,37 @@ public final class CharacterBeatEvidencePolicy {
             }
         }
         return text.toString();
+    }
+
+    /**
+     * 倒序渲染最近 limit 条非空人物行动轨迹（保持正序返回，避免全史重放后丢弃前段）。
+     */
+    static List<String> renderRecentBeatLines(List<ChapterSummaryEntity> summaries, int limit) {
+        if (summaries == null || summaries.isEmpty() || limit <= 0) return List.of();
+        List<String> reversed = new ArrayList<>(Math.min(limit, 16));
+        for (int i = summaries.size() - 1; i >= 0 && reversed.size() < limit; i--) {
+            ChapterSummaryEntity summary = summaries.get(i);
+            if (summary == null || summary.getCharacterBeats() == null || summary.getCharacterBeats().isEmpty()) continue;
+            BeatContext chapterCtx = null;
+            List<CharacterBeat> beats = summary.getCharacterBeats();
+            for (int j = beats.size() - 1; j >= 0 && reversed.size() < limit; j--) {
+                CharacterBeat beat = beats.get(j);
+                if (beat == null || blank(beat.getName())) continue;
+                BeatContext ctxForBeat = null;
+                if (!legacy(beat) && Integer.valueOf(SCHEMA_VERSION).equals(beat.getSchemaVersion())
+                        && Objects.equals(beat.getChapterNo(), summary.getChapterNo())
+                        && hash(beat.getManuscriptHash())
+                        && Objects.equals(beat.getManuscriptHash(), summary.getManuscriptHash())) {
+                    if (chapterCtx == null) chapterCtx = buildContext(summary, summaries);
+                    ctxForBeat = chapterCtx;
+                }
+                String fields = renderFields(summary, beat, summaries, ctxForBeat);
+                if (fields.isEmpty()) continue;
+                reversed.add("- 第" + summary.getChapterNo() + "章 " + beat.getName() + fields);
+            }
+        }
+        Collections.reverse(reversed);
+        return reversed;
     }
 
     public static String fieldLabel(BeatField field) {
@@ -319,7 +408,16 @@ public final class CharacterBeatEvidencePolicy {
     }
 
     private static boolean blank(String value) { return value == null || value.isBlank(); }
-    private static boolean hash(String value) { return value != null && value.matches("[a-fA-F0-9]{64}"); }
+
+    private static boolean hash(String value) {
+        if (value == null || value.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = value.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
 
     private static String value(CharacterBeat beat, BeatField field) {
         return switch (field) {

@@ -15,85 +15,37 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * 风格统计服务：机械层的风格账本——跨章逐字重复句查重 + 疲劳词计数，
- * 纯代码统计不经过 LLM，治"古镜发热/咽下血沫"式的跨章路径依赖。
- * 数据随正文逐章滚动合并，与三账本同思路：确定性重建、检查点落盘、前缀注入警示
+ * 风格统计服务：跨章逐字/近重复句查重、疲劳词与意象计数、文风指纹与章内重复句机械检测。
  */
 @Service
 public class StyleStatService {
 
-    /** 长句判定下限：短于此的句子不参与查重（称呼、短句复用是正常文体） */
     public static final int MIN_SENTENCE_LENGTH = 10;
-    /**
-     * 已见句集滚动上限（挤出最老句子，防无界增长）。
-     *
-     * 该列表不参与 prompt 渲染，只有 {@link #MAX_REPEATED_SENTENCES} 条重复句进入警示。
-     * 增大窗口可追踪较远章节的重复，只增加内存与比对开销，不增加 prompt 体积。
-     */
     public static final int MAX_USED_SENTENCES = 300;
-    /** 跨章重复句保留上限（警示渲染用） */
     public static final int MAX_REPEATED_SENTENCES = 20;
-    /** 警示渲染的重复句条数上限 */
     private static final int RENDER_REPEATED_COUNT = 10;
-    /** 疲劳词警示阈值：全篇出现达到该次数即进超频名单 */
     public static final int FATIGUE_THRESHOLD = 5;
-
-    /**
-     * 重复意象的点名阈值：全书累计达到该次数即进警示名单。
-     *
-     * 取 4 而非沿用疲劳词的 5：意象是**叙事元素**，比虚词更显眼——同一个具体符号出现 4 次，
-     * 读者已经能感到"作者在反复用这个提醒我"。同时比疲劳词宽松：意象的适度复现是正常的
-     * 伏笔呼应（隔几十章回指一次是好写法），要抓的是"变成口头禅"那种密度。
-     */
     public static final int IMAGERY_THRESHOLD = 4;
-
-    /** 意象警示的渲染条数上限：只列最超频的几条，避免清单本身占满 prompt */
     private static final int MAX_RENDER_IMAGERY = 6;
-
-    /**
-     * 对白句入库下限：**含引号**长度。
-     *
-     * 取 8：短套话在正常对白中会自然复现，较长的完整发言才纳入跨章重复检测。
-     */
     public static final int MIN_DIALOGUE_LINE_LENGTH = 8;
-    /**
-     * 对白句集滚动上限。远大于句集：对白每章只有二三十句、句子又短，
-     * 而"人物反复问同一句"是读者最容易察觉的重复形态，值得看住整卷。
-     */
     public static final int MAX_USED_DIALOGUE_LINES = 400;
-
-    /**
-     * 近重复判定的相似度下限：字符 3-gram 的 Jaccard 相似度。
-     *
-     * 精确 equals 会漏掉少量改字的近重复，采用 3-gram Jaccard 进行保守检测。
-     * 该判据只影响风格警示与 MINOR 记账，不进 BLOCKING 闸门；
-     * 阈值兼顾同义改写识别与正常相似结构的误报风险。
-     */
     private static final double NEAR_DUPLICATE_JACCARD = 0.70;
-
-    /** 近重复判定的 n-gram 阶数（中文按字取 3 元，兼顾敏感度与噪声） */
     private static final int NEAR_DUPLICATE_NGRAM = 3;
 
-    /** 疲劳词表：与单章机械门禁共用 assets/rules/fatigue-patterns.txt（FatiguePatternCatalog），
-     * 覆盖 anti-ai-tone.md 第二节"AI 万能副词"与第三节"空洞神态/情绪词"判据；改词只改 txt 文件 */
+    private static final Pattern SENTENCE_SPLIT = Pattern.compile("[。！？…\\n]+");
+
     private static final List<String> FATIGUE_WORDS =
             cn.novel.yonren.domain.novel.service.armory.quality.FatiguePatternCatalog.get().all();
 
-    /** 指纹句长度下限（高信息密度长句，与重复句查重下限区分开） */
     public static final int FINGERPRINT_MIN_LENGTH = 18;
-    /** 指纹句长度上限（过长的段落句不适合做风格示例） */
     public static final int FINGERPRINT_MAX_LENGTH = 60;
-    /** 单章提取条数上限 */
     public static final int FINGERPRINT_PER_CHAPTER = 2;
-    /** 指纹库滚动上限（FIFO 挤出最老） */
     public static final int MAX_FINGERPRINTS = 50;
 
-    /**
-     * 空统计（新故事起点）
-     */
     public StyleStatEntity empty() {
         return StyleStatEntity.builder()
                 .usedSentences(new ArrayList<>())
@@ -104,64 +56,93 @@ public class StyleStatService {
                 .build();
     }
 
-    /**
-     * 滚动合并一章正文：长句查重（与已见句集相交即记为跨章重复）→ 新句并入 → 对白句入库 → 疲劳词累加
-     */
     public void merge(StyleStatEntity stat, String content) {
         merge(stat, content, null);
     }
 
-    /**
-     * 同上，并统计**重复意象**（{@code genreCode} 决定取用清单的哪一组）。
-     *
-     * 意象统计与疲劳词同款：跨章逐字累计、随正文滚动合并、零 LLM 成本。
-     * 词条来自外置清单（见 {@code RepetitionWatchlistCatalog}）——题材为 null 或该题材无专属词条时，
-     * 只统计通用组；清单为空则整体不启用（行为与引入前完全一致）。
-     *
-     * @param genreCode 题材 code（{@code GenreType.code}），可空
-     */
     public void merge(StyleStatEntity stat, String content, String genreCode) {
         if (stat == null || StringUtils.isBlank(content)) {
             return;
         }
         String normalized = content.replace("\\n", "\n");
+
+        List<String> usedSentences = stat.getUsedSentences();
+        List<String> repeatedSentences = stat.getRepeatedSentences();
+        Set<String> usedExact = new HashSet<>(Math.max(16, usedSentences.size() * 2));
+        Set<String> repeatedSet = new HashSet<>(Math.max(16, repeatedSentences.size() * 2));
+        List<long[]> usedGrams = new ArrayList<>(usedSentences.size());
+        List<Integer> usedLengths = new ArrayList<>(usedSentences.size());
+        for (String used : usedSentences) {
+            if (used == null) continue;
+            usedExact.add(used);
+            usedGrams.add(sortedUniqueTrigrams(used));
+            usedLengths.add(used.length());
+        }
+        repeatedSet.addAll(repeatedSentences);
+
         for (String raw : splitSentences(normalized)) {
             String sentence = raw.trim();
-            // 短句不参与查重（称呼、短句复用是正常文体）
             if (sentence.length() < MIN_SENTENCE_LENGTH) {
                 continue;
             }
-            if (isRepeat(stat.getUsedSentences(), sentence)) {
-                if (!stat.getRepeatedSentences().contains(sentence)) {
-                    stat.getRepeatedSentences().add(sentence);
-                    if (stat.getRepeatedSentences().size() > MAX_REPEATED_SENTENCES) {
-                        stat.getRepeatedSentences().remove(0);
+            long[] candGrams = null;
+            boolean repeat = usedExact.contains(sentence);
+            if (!repeat) {
+                candGrams = sortedUniqueTrigrams(sentence);
+                int candLen = sentence.length();
+                for (int i = 0; i < usedGrams.size(); i++) {
+                    int usedLen = usedLengths.get(i);
+                    int maxLen = Math.max(candLen, usedLen);
+                    int minLen = Math.min(candLen, usedLen);
+                    if (minLen >= MIN_SENTENCE_LENGTH && maxLen <= minLen * 2
+                            && isNearDuplicate(usedGrams.get(i), candGrams)) {
+                        repeat = true;
+                        break;
+                    }
+                }
+            }
+            if (repeat) {
+                if (repeatedSet.add(sentence)) {
+                    repeatedSentences.add(sentence);
+                    if (repeatedSentences.size() > MAX_REPEATED_SENTENCES) {
+                        String evicted = repeatedSentences.remove(0);
+                        repeatedSet.remove(evicted);
                     }
                 }
             } else {
-                stat.getUsedSentences().add(sentence);
-                if (stat.getUsedSentences().size() > MAX_USED_SENTENCES) {
-                    stat.getUsedSentences().remove(0);
+                usedSentences.add(sentence);
+                usedExact.add(sentence);
+                usedGrams.add(candGrams);
+                usedLengths.add(sentence.length());
+                if (usedSentences.size() > MAX_USED_SENTENCES) {
+                    String evicted = usedSentences.remove(0);
+                    usedExact.remove(evicted);
+                    usedGrams.remove(0);
+                    usedLengths.remove(0);
                 }
             }
         }
-        // 对白句单独入长窗口索引：它们短、少，但"人物反复问同一句"是最刺眼的重复形态，
-        // 而通用句集的窗口（一章量）看不住它。入库时去掉空白，比对时同一口径（见 crossChapterDialogueRepeats）
+
         if (stat.getUsedDialogueLines() == null) {
             stat.setUsedDialogueLines(new ArrayList<>());
         }
+        List<String> usedDialogues = stat.getUsedDialogueLines();
+        Set<String> dialogueSet = new HashSet<>(Math.max(16, usedDialogues.size() * 2));
+        dialogueSet.addAll(usedDialogues);
         for (String utterance : DialogueRatioPolicy.utterances(normalized)) {
-            String line = utterance.replaceAll("\\s", "").trim();
+            String line = stripAsciiWhitespace(utterance);
             if (line.length() < MIN_DIALOGUE_LINE_LENGTH) {
                 continue;
             }
-            if (!stat.getUsedDialogueLines().contains(line)) {
-                stat.getUsedDialogueLines().add(line);
-                if (stat.getUsedDialogueLines().size() > MAX_USED_DIALOGUE_LINES) {
-                    stat.getUsedDialogueLines().remove(0);
+            if (dialogueSet.add(line)) {
+                usedDialogues.add(line);
+                if (usedDialogues.size() > MAX_USED_DIALOGUE_LINES) {
+                    String evicted = usedDialogues.remove(0);
+                    dialogueSet.remove(evicted);
                 }
             }
         }
+
         for (String word : FATIGUE_WORDS) {
             int count = countOccurrences(normalized, word);
             if (count > 0) {
@@ -171,13 +152,6 @@ public class StyleStatService {
         mergeImagery(stat, normalized, genreCode);
     }
 
-    /**
-     * 重复意象累计：按外置清单逐字统计（子串匹配，非分词）。
-     *
-     * 只累加不衰减——与疲劳词同语义（"全篇出现了多少次"），超频判定交给渲染侧，
-     * 因为"该不该点名"要看的是**全篇累计**而非窗口：实测「敲钟/金锤/股权」这类意象
-     * 每隔几章出现一次，任何有限窗口都会漏掉（这与跨段的能力展示套路是同一类问题）。
-     */
     private void mergeImagery(StyleStatEntity stat, String normalized, String genreCode) {
         List<String> phrases = RepetitionWatchlistCatalog.get().forGenre(genreCode);
         if (phrases.isEmpty()) {
@@ -194,51 +168,24 @@ public class StyleStatService {
         }
     }
 
-    /**
-     * 本章对白中**与早期章节逐字相同**的句子（去空白后精确相等）。
-     *
-     * 只认精确相等，不做近重复：这条判据要进 BLOCKING 走定向修订，误报的代价是白改一稿；
-     * 而"同一句台词隔几章一字不差地又出现"本身就是硬伤，放宽口径反而会把正常呼应也扫进来。
-     * 近重复（改一两个字）仍走 {@link #merge} 的 MINOR 记账与风格警示那条通道。
-     *
-     * @return 重复的对白原文（含引号，已去空白）；无重复时返回空表
-     */
+    /** 本章对白中与早期章节去空白后逐字相同的句子。 */
     public List<String> crossChapterDialogueRepeats(StyleStatEntity stat, String content) {
         if (stat == null || StringUtils.isBlank(content) || stat.getUsedDialogueLines() == null
                 || stat.getUsedDialogueLines().isEmpty()) {
             return List.of();
         }
-        List<String> repeats = new ArrayList<>();
+        Set<String> usedSet = new HashSet<>(stat.getUsedDialogueLines());
+        Set<String> repeatSet = new LinkedHashSet<>();
         for (String utterance : DialogueRatioPolicy.utterances(content)) {
-            String line = utterance.replaceAll("\\s", "").trim();
-            if (line.length() < MIN_DIALOGUE_LINE_LENGTH || repeats.contains(line)) {
+            String line = stripAsciiWhitespace(utterance);
+            if (line.length() < MIN_DIALOGUE_LINE_LENGTH || !usedSet.contains(line)) {
                 continue;
             }
-            if (stat.getUsedDialogueLines().contains(line)) {
-                repeats.add(line);
-            }
+            repeatSet.add(line);
         }
-        return repeats;
+        return repeatSet.isEmpty() ? List.of() : new ArrayList<>(repeatSet);
     }
 
-    /**
-     * 是否与已见句集重复：精确相等，**或**近重复（改一两个字）。
-     * 近重复是模型最偏爱的重复方式——只看精确相等会整类漏掉（实测跨章精确重复 0 条，
-     * 而第 9/10 章结尾仅差一个"他"字）。
-     */
-    private static boolean isRepeat(List<String> usedSentences, String sentence) {
-        for (String used : usedSentences) {
-            if (used.equals(sentence) || isNearDuplicate(used, sentence)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * 近重复：字符 n-gram 的 Jaccard 相似度达阈值。
-     * 长度差超过一倍时先短路——那已经不是"改一两个字"，既省算力也避免误判。
-     */
     static boolean isNearDuplicate(String a, String b) {
         if (a == null || b == null) {
             return false;
@@ -248,34 +195,63 @@ public class StyleStatService {
         if (minLen < MIN_SENTENCE_LENGTH || maxLen > minLen * 2) {
             return false;
         }
-        Set<String> ga = ngrams(a);
-        Set<String> gb = ngrams(b);
-        if (ga.isEmpty() || gb.isEmpty()) {
+        return isNearDuplicate(sortedUniqueTrigrams(a), sortedUniqueTrigrams(b));
+    }
+
+    /** 将 3-gram 编码为排序去重 long[]，消除 Jaccard 比对中的 HashSet 风暴。 */
+    private static long[] sortedUniqueTrigrams(String text) {
+        int len = text.length();
+        if (len < NEAR_DUPLICATE_NGRAM) {
+            return new long[0];
+        }
+        int n = len - NEAR_DUPLICATE_NGRAM + 1;
+        long[] grams = new long[n];
+        for (int i = 0; i < n; i++) {
+            grams[i] = ((long) text.charAt(i) << 32)
+                    | ((long) text.charAt(i + 1) << 16)
+                    | (long) text.charAt(i + 2);
+        }
+        Arrays.sort(grams);
+        int unique = 1;
+        for (int i = 1; i < n; i++) {
+            if (grams[i] != grams[unique - 1]) {
+                grams[unique++] = grams[i];
+            }
+        }
+        return unique == n ? grams : Arrays.copyOf(grams, unique);
+    }
+
+    private static boolean isNearDuplicate(long[] ga, long[] gb) {
+        int la = ga.length;
+        int lb = gb.length;
+        if (la == 0 || lb == 0) {
             return false;
         }
-        Set<String> intersection = new HashSet<>(ga);
-        intersection.retainAll(gb);
-        Set<String> union = new HashSet<>(ga);
-        union.addAll(gb);
-        return !union.isEmpty() && (double) intersection.size() / union.size() >= NEAR_DUPLICATE_JACCARD;
+        int minSize = Math.min(la, lb);
+        int maxSize = Math.max(la, lb);
+        if ((double) minSize / maxSize < NEAR_DUPLICATE_JACCARD) {
+            return false;
+        }
+        int i = 0;
+        int j = 0;
+        int intersection = 0;
+        while (i < la && j < lb) {
+            long va = ga[i];
+            long vb = gb[j];
+            if (va == vb) {
+                intersection++;
+                i++;
+                j++;
+            } else if (va < vb) {
+                i++;
+            } else {
+                j++;
+            }
+        }
+        int union = la + lb - intersection;
+        return union > 0 && (double) intersection / union >= NEAR_DUPLICATE_JACCARD;
     }
 
-    /** 字符 n-gram 集合；文本短于 n 时退化为整串（避免空集导致除零与漏判） */
-    private static Set<String> ngrams(String text) {
-        Set<String> grams = new HashSet<>();
-        if (text.length() < NEAR_DUPLICATE_NGRAM) {
-            grams.add(text);
-            return grams;
-        }
-        for (int i = 0; i + NEAR_DUPLICATE_NGRAM <= text.length(); i++) {
-            grams.add(text.substring(i, i + NEAR_DUPLICATE_NGRAM));
-        }
-        return grams;
-    }
-
-    /**
-     * 渲染风格警示节（拼入下一章记忆前缀）；无重复句且无超频词时返回空串
-     */
     public String renderWarning(StyleStatEntity stat) {
         if (stat == null) {
             return "";
@@ -305,12 +281,6 @@ public class StyleStatService {
         return sb.toString();
     }
 
-    /**
-     * 渲染修订侧疲劳词禁新增名单（注入修订 prompt）：全文词表 + 已累计逼近/达到阈值的词点名。
-     *
-     * 风格账闸只告知不拒稿，修订优先修 BLOCKING；新增疲劳词仍会推高全书累计，
-     * 并由后续章节的风格警示持续提示。
-     */
     public String renderReviseFatigueBlacklist(StyleStatEntity stat) {
         StringBuilder sb = new StringBuilder("【疲劳词禁新增名单】修订稿严禁新增或推高以下词的全书累计次数（跨章累计达到")
                 .append(FATIGUE_THRESHOLD).append("次即进入全书风格警示，代价由后续每一章承担）：");
@@ -325,10 +295,6 @@ public class StyleStatService {
         return sb.toString();
     }
 
-    /**
-     * 渲染正文侧疲劳词预警（前置注入正文 prompt）：
-     * 只提示当前已累计/逼近阈值的词与少量重点高频词，不再一次性倾倒全部 64 词字典诱发白熊效应。
-     */
     public String renderContentFatigueBlacklist(StyleStatEntity stat) {
         List<String> focusWords = new ArrayList<>();
         if (stat != null && stat.getFatigueWords() != null && !stat.getFatigueWords().isEmpty()) {
@@ -350,7 +316,6 @@ public class StyleStatService {
         return sb.toString();
     }
 
-    /** 全书累计已逼近/达到阈值（≥阈值-1）的疲劳词：正文/修订两侧 prompt 共用同一判定口径 */
     private List<String> nearLimitWords(StyleStatEntity stat) {
         if (stat == null || stat.getFatigueWords() == null) {
             return List.of();
@@ -362,18 +327,6 @@ public class StyleStatService {
                 .collect(Collectors.toList());
     }
 
-    /**
-     * 渲染**重复意象警示**（注入正文 prompt）：把全书累计达到阈值的意象点名，并要求换载体。
-     *
-     * 为什么要"换什么"而不只是"别再用"：只下禁令时模型最容易的做法是把同一个意象
-     * 换个说法继续用（实测「敲钟/金锤/股权」反复出现正是这个形态）。故点名后必须给替换方向——
-     * 这与 {@code UsedPatternPolicy} 第三节（角色冲突"至少换两项"）是同一套措辞纪律。
-     *
-     * 阈值取 {@link #IMAGERY_THRESHOLD}：比疲劳词宽松（意象是叙事元素，适度复现是正常的
-     * 伏笔呼应；要抓的是"变成作者口头禅"那种密度）。
-     *
-     * @return 无超频意象时返回 null（调用方直接跳过，不占 prompt 预算）
-     */
     public String renderImageryWarning(StyleStatEntity stat) {
         List<String> overused = overusedImagery(stat);
         if (overused.isEmpty()) {
@@ -389,7 +342,6 @@ public class StyleStatService {
         return sb.toString();
     }
 
-    /** 全书累计超频（≥{@link #IMAGERY_THRESHOLD}）的意象：按次数降序，最多 {@link #MAX_RENDER_IMAGERY} 条 */
     private List<String> overusedImagery(StyleStatEntity stat) {
         if (stat == null || stat.getImageryWords() == null || stat.getImageryWords().isEmpty()) {
             return List.of();
@@ -402,10 +354,6 @@ public class StyleStatService {
                 .collect(Collectors.toList());
     }
 
-    /**
-     * 提取高质感自然句作为本书文风指纹：
-     * 取消“含数字优先 + 越长越好”的报告腔激励，改抽中短节奏（18-45字附近）、不含阿拉伯数字统计与疲劳词的生动叙事句。
-     */
     public List<String> extractFingerprints(String content) {
         if (StringUtils.isBlank(content)) {
             return List.of();
@@ -428,11 +376,6 @@ public class StyleStatService {
         return candidates.stream().limit(FINGERPRINT_PER_CHAPTER).collect(Collectors.toList());
     }
 
-    /**
-     * 指纹库滚动合并：新句插到尾部（最新文风优先展示），FIFO 挤出最老，上限 {@link #MAX_FINGERPRINTS}。
-     * 防御 null 入参；指纹句本身已在 usedSentences 中（正文合并时已收录），后续章节逐字复用
-     * 会被既有跨章重复句查重命中，与"禁止逐字复用"的注入措辞形成自洽闭环
-     */
     public void mergeFingerprints(List<String> fingerprints, List<String> additions) {
         if (fingerprints == null || additions == null || additions.isEmpty()) {
             return;
@@ -447,10 +390,6 @@ public class StyleStatService {
         }
     }
 
-    /**
-     * 渲染文风基准节（注入正文 prompt）：示例句代表本书已建立的密度与句式节奏，
-     * 明令对齐而非逐字复用（复用会被跨章重复句查重命中）
-     */
     public String renderFingerprints(List<String> fingerprints) {
         if (fingerprints == null || fingerprints.isEmpty()) {
             return "";
@@ -482,58 +421,60 @@ public class StyleStatService {
         return false;
     }
 
-    /**
-     * **章内相邻整句重复**（机械）：同一句在正文中紧邻或极近距离内一字不差地出现两次。
-     *
-     * 为什么要与跨章查重分开单列：{@link #crossChapterDialogueRepeats} 只比"本章 vs 历史章节"，
-     * 本章自己内部撞车不在它的射程内；而相邻整句复制是最刺眼的一类硬伤（读者立刻看出"这段写了两遍"），
-     * 且**它常常不是写手原始稿就有的**——段落密度审校的改写补丁把"删除该段"误写成"保留原句再接一遍"
-     * 时会引入，而那条路径的采纳闸门只查机械文风违规与语义锚，重复句两条都不碰。
-     *
-     * 口径只认**精确相等**（去空白后）：误报代价是白改一稿，与跨章对白查重同款。
-     * 近重复（改一两个字）不走这里——正常行文里"他点点头"这类短句的近似复现是自然现象，
-     * 交给风格警示的软通道，不进 BLOCKING。
-     *
-     * 判定范围取**整章**而非只看紧邻两句：重复的两句之间常隔着别的短句（如"她没睡。"），
-     * 只比相邻会漏掉这种形态。同一句在章内出现两次以上时，只报一次（去重）。
-     *
-     * @return 重复句原文（去空白前保留原样，便于回显给修订）；无重复时返回空表
-     */
+    /** 章内长句去空白后精确重复检测（BLOCKING）。 */
     public static List<String> intraChapterDuplicateSentences(String content) {
         if (StringUtils.isBlank(content)) {
             return List.of();
         }
         String normalized = content.replace("\\n", "\n");
-        List<String> sentences = Arrays.stream(normalized.split("[。！？…\\n]+"))
-                .map(String::trim)
-                .filter(StringUtils::isNotEmpty)
-                .collect(Collectors.toList());
-        Map<String, String> firstSeen = new LinkedHashMap<>();
+        Set<String> seen = new HashSet<>();
         Set<String> reported = new LinkedHashSet<>();
-        for (String raw : sentences) {
+        for (String raw : SENTENCE_SPLIT.split(normalized)) {
             String trimmed = raw.trim();
-            String key = trimmed.replaceAll("\\s", "");
-            // 短句不参与：称呼、短答、"他点点头"这类复用是正常文体，与查重下限同一把尺
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            String key = stripAsciiWhitespace(trimmed);
             if (key.length() < MIN_SENTENCE_LENGTH) {
                 continue;
             }
-            if (firstSeen.containsKey(key)) {
+            if (!seen.add(key)) {
                 reported.add(trimmed);
-            } else {
-                firstSeen.put(key, trimmed);
             }
         }
-        return new ArrayList<>(reported);
+        return reported.isEmpty() ? List.of() : new ArrayList<>(reported);
     }
 
-    /**
-     * 按中英文句末符与换行切句
-     */
     private List<String> splitSentences(String text) {
-        return Arrays.stream(text.split("[。！？…\\n]+"))
-                .map(String::trim)
-                .filter(StringUtils::isNotEmpty)
-                .collect(Collectors.toList());
+        String[] parts = SENTENCE_SPLIT.split(text);
+        List<String> result = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                result.add(trimmed);
+            }
+        }
+        return result;
+    }
+
+    private static String stripAsciiWhitespace(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        int len = text.length();
+        StringBuilder sb = null;
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B') {
+                if (sb == null) {
+                    sb = new StringBuilder(len - 1);
+                    sb.append(text, 0, i);
+                }
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb == null ? text : sb.toString();
     }
 
     private int countOccurrences(String text, String word) {
@@ -545,5 +486,4 @@ public class StyleStatService {
         }
         return count;
     }
-
 }

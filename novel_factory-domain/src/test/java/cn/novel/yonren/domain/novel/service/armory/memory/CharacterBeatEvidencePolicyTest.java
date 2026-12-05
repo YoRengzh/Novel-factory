@@ -13,6 +13,7 @@ import com.alibaba.fastjson2.JSON;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -282,5 +283,23 @@ class CharacterBeatEvidencePolicyTest {
         prepareAndBind(summary, manuscript);
         assertNull(beat.getDecision());
         assertTrue(CharacterBeatEvidencePolicy.observations(summary, beat, manuscript, List.of()).isEmpty());
+    }
+
+    @Test
+    void renderRecentBeatLinesMatchesTailOrderAndBoundsToLimit() {
+        List<ChapterSummaryEntity> summaries = new ArrayList<>();
+        for (int i = 1; i <= 16; i++) {
+            String text = "第" + i + "章配角苏青推门走进院子。";
+            var manuscript = new ChapterManuscript(i, "章" + i, text);
+            var beat = beat("苏青", "推门走进院子", null);
+            beat.setSupport(Map.of(BeatField.decision, observable(text)));
+            var summary = summary(manuscript, beat);
+            prepareAndBind(summary, manuscript);
+            summaries.add(summary);
+        }
+        List<String> lines = CharacterBeatEvidencePolicy.renderRecentBeatLines(summaries, 12);
+        assertEquals(12, lines.size());
+        assertTrue(lines.get(0).startsWith("- 第5章 苏青"));
+        assertTrue(lines.get(11).startsWith("- 第16章 苏青"));
     }
 }

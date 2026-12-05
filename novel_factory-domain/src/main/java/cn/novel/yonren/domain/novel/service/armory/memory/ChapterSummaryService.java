@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
@@ -102,25 +103,21 @@ public class ChapterSummaryService {
     public ChapterSummaryEntity summarize(StoryVO storyVO, ChapterPlanItemEntity item, String content,
                                           int globalNo, String ledgerPrompt, List<String> pendingForeshadowing,
                                           List<ChapterSummaryEntity> historyForAnchor) {
+        lastLedgerMismatch.remove();
+        lastSeedNewSync.remove();
         String lastRaw = null;
+        String prompt = buildPrompt(item, content, globalNo, ledgerPrompt, pendingForeshadowing, historyForAnchor);
         for (int attempt = 1; attempt <= 2; attempt++) {
             try {
                 // maxTokens/temperature 不再硬编码，由 scene-models 的 summary 场景配置驱动
                 String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
-                        .userPrompt(buildPrompt(item, content, globalNo, ledgerPrompt,
-                                pendingForeshadowing, historyForAnchor))
+                        .userPrompt(prompt)
                         .label("summary-第" + globalNo + "章")
                         .scene(ModelScene.CHAPTER_SUMMARY)
                         .build());
                 lastRaw = raw;
 
-                ChapterSummaryEntity summary = tryConvert(raw);
-                if (summary == null) {
-                    summary = JsonParseFallback.parse(raw, this::tryConvert);
-                    if (summary != null) {
-                        log.info("章节摘要经四级解析降级修复后解析成功，chapterNo: {}", globalNo);
-                    }
-                }
+                ChapterSummaryEntity summary = JsonParseFallback.parse(raw, this::tryConvert);
                 if (summary == null) {
                     // 容错：模型常把 foreshadowingNew（List<String>）误输出成对象数组，此处先修正结构再解析
                     summary = tryConvertWithForeshadowFix(raw);
@@ -153,7 +150,9 @@ public class ChapterSummaryService {
                 }
                 log.warn("章节摘要第 {}/2 次输出无法解析，chapterNo: {}", attempt, globalNo);
             } catch (Exception e) {
+                LlmErrorClassifier.rethrowControlSignal(e);
                 log.warn("章节摘要第 {}/2 次尝试异常，chapterNo: {}", attempt, globalNo, e);
+                if (!LlmErrorClassifier.classify(e).isRetryable()) break;
             }
         }
 
@@ -165,7 +164,7 @@ public class ChapterSummaryService {
             return salvaged;
         }
         throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                "第 " + globalNo + " 章摘要彻底失败（含修复后重解、一次重试与 summary 字段抢救），记忆无法入账，本批终止；"
+                "第 " + globalNo + " 章摘要彻底失败，记忆无法入账，本批终止；"
                         + "此前章节已通过逐章检查点落盘，可在请求中携带 resumeStoryDir 续写补齐后续章节");
     }
 
@@ -403,7 +402,8 @@ public class ChapterSummaryService {
                 .append("（如「结盟」「决裂」「师徒，已生裂痕」）——仅当本章正文中关系**发生变化或首次确立**时才提取，")
                 .append("关系未变的章节严禁重复上报；")
                 .append("evidence 必须是正文连续原句（≤50 字）。")
-                .append("\n不要输出 Markdown，不要输出解释。");
+                .append("\n不要输出 Markdown，不要输出解释。")
+                .append("\n\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
         if (StringUtils.isNotBlank(ledgerPrompt)) {
             sb.append("\n\n【当前账本（正文创作前的事实基准）】\n").append(ledgerPrompt);
         }
@@ -427,8 +427,7 @@ public class ChapterSummaryService {
             }
         }
         sb.append("\n\n【本章正文】")
-                .append("\n").append(nullToBlank(content))
-                .append("\n\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
+                .append("\n").append(nullToBlank(content));
         return sb.toString();
     }
 
@@ -543,36 +542,27 @@ public class ChapterSummaryService {
             if (matched == 0) {
                 log.warn("本章回收清单 {} 条在待收账本里一条都没匹配上（措辞漂移？）——账本按文本核销，"
                         + "对不上就不会关账，该线会被反复要求回收：{}", cleaned.size(), cleaned);
-                // 结构化留痕：这是账本核销失配的计量点，
-                // 只写日志无法聚合统计——伏笔结构化 ID 改造的效果验证依赖这个数字
-                lastLedgerMismatch = new LedgerMismatch(cleaned.size(),
-                        pendingForeshadowing.size(), List.copyOf(cleaned));
+                lastLedgerMismatch.set(new LedgerMismatch(cleaned.size(),
+                        pendingForeshadowing.size(), List.copyOf(cleaned)));
             } else {
-                lastLedgerMismatch = null;
+                lastLedgerMismatch.remove();
             }
         } else {
-            lastLedgerMismatch = null;
+            lastLedgerMismatch.remove();
         }
         return cleaned;
     }
 
-    /**
-     * 最近一次 {@code sanitizeResolved} 的失配事实（null = 未发生失配）。
-     *
-     * 用字段而非返回值传递：{@code sanitizeResolved} 在 {@code summarize} 内部被调用，
-     * 改动其签名会波及既有调用点；本字段只由调用方在 {@code summarize} 返回后读取一次，
-     * 语义是"本次摘要是否发生了账本失配"，单线程逐章生成下无竞争。
-     */
-    private volatile LedgerMismatch lastLedgerMismatch;
+    private final ThreadLocal<LedgerMismatch> lastLedgerMismatch = new ThreadLocal<>();
 
     /** 账本失配事实：登记回收条数 + 当时账本待收条数 + 登记的原文清单 */
     public record LedgerMismatch(int resolvedCount, int pendingCount, List<String> resolved) {
     }
 
-    /** 取出并清空最近一次失配事实（供调用方落盘后即忘） */
+    /** 取出并清空当前线程最近一次失配事实 */
     public LedgerMismatch consumeLedgerMismatch() {
-        LedgerMismatch mismatch = lastLedgerMismatch;
-        lastLedgerMismatch = null;
+        LedgerMismatch mismatch = lastLedgerMismatch.get();
+        lastLedgerMismatch.remove();
         return mismatch;
     }
 
@@ -692,9 +682,7 @@ public class ChapterSummaryService {
      * 故"seeds 多于 new"是**设计内的常态**，本方法只按内容做集合补齐，不推断缺口来源。
      */
     private void syncSeedsIntoNew(ChapterSummaryEntity summary, List<String> pendingForeshadowing) {
-        // 每次调用先清空：未发生补齐时必须显式置 null，否则上一章的补齐事实会被
-        // 本章的 consume 读走（字段传递的前提是"每次都有明确赋值"）
-        lastSeedNewSync = null;
+        lastSeedNewSync.remove();
         if (summary.getForeshadowSeeds() == null || summary.getForeshadowSeeds().isEmpty()) {
             return;
         }
@@ -746,28 +734,20 @@ public class ChapterSummaryService {
         summary.setForeshadowingNew(newList);
         log.info("章节摘要补齐种子到新埋清单 {} 条（模型只填了 foreshadowSeeds），chapterNo: {}，新增：{}",
                 added.size(), summary.getChapterNo(), added);
-        // 结构化留痕：这是"摘要模型两个字段输出不对称"的量化点——
-        // 只写日志无法聚合，无法回答"补进来的条目后来有没有被回收"（ID 改造效果验证依赖它）
-        lastSeedNewSync = new SeedNewSync(summary.getChapterNo() == null ? 0 : summary.getChapterNo(),
-                added.size(), List.copyOf(added));
+        lastSeedNewSync.set(new SeedNewSync(summary.getChapterNo() == null ? 0 : summary.getChapterNo(),
+                added.size(), List.copyOf(added)));
     }
 
-    /**
-     * 最近一次 {@link #syncSeedsIntoNew} 的补齐事实（null = 未发生补齐）。
-     *
-     * 与 {@link #lastLedgerMismatch} 同款约定：字段传递、调用方在 summarize 返回后读取一次，
-     * 单线程逐章生成下无竞争。
-     */
-    private volatile SeedNewSync lastSeedNewSync;
+    private final ThreadLocal<SeedNewSync> lastSeedNewSync = new ThreadLocal<>();
 
     /** 种子补 new 的补齐事实：章号 + 补齐条数 + 补齐内容 */
     public record SeedNewSync(int chapterNo, int addedCount, List<String> added) {
     }
 
-    /** 取出并清空最近一次补齐事实（供调用方落盘后即忘） */
+    /** 取出并清空当前线程最近一次补齐事实 */
     public SeedNewSync consumeSeedNewSync() {
-        SeedNewSync sync = lastSeedNewSync;
-        lastSeedNewSync = null;
+        SeedNewSync sync = lastSeedNewSync.get();
+        lastSeedNewSync.remove();
         return sync;
     }
 

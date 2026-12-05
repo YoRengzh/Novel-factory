@@ -510,7 +510,7 @@ public class StoryRepository implements IStoryRepository {
             Path journal = storyDir.resolve(StorageKeys.CHAPTER_COMMIT_FILE);
             ChapterCommit guarded = guardCommit(storyDir, commit);
             writeStringAtomic(journal, chapterCommitJson(guarded));
-            applyChapterCommit(storyDir, journal, guarded);
+            applyChapterCommit(storyDir, journal, guarded, false);
         });
     }
 
@@ -533,7 +533,7 @@ public class StoryRepository implements IStoryRepository {
             Path journal = storyDir.resolve(StorageKeys.CHAPTER_COMMIT_FILE);
             ChapterCommit guarded = guardCommit(storyDir, commit);
             writeStringAtomic(journal, chapterCommitJson(guarded));
-            applyChapterCommit(storyDir, journal, guarded);
+            applyChapterCommit(storyDir, journal, guarded, false);
         });
     }
 
@@ -571,12 +571,14 @@ public class StoryRepository implements IStoryRepository {
         if (commit == null || !commit.hasMatchingSummary()) {
             throw new IOException("章节提交日志缺少同章正文或摘要：" + journal);
         }
-        applyChapterCommit(storyDir, journal, commit);
+        applyChapterCommit(storyDir, journal, commit, true);
         log.info("已恢复未完成的章节提交：{} 第 {} 章", storyDir.getFileName(), commit.chapter().getChapterNo());
     }
 
-    private void applyChapterCommit(Path storyDir, Path journal, ChapterCommit commit) throws IOException {
-        validateCommitGuard(storyDir, commit);
+    private void applyChapterCommit(Path storyDir, Path journal, ChapterCommit commit, boolean verifyGuard) throws IOException {
+        if (verifyGuard) {
+            validateCommitGuard(storyDir, commit);
+        }
         validateCommitAcceptance(commit);
         if (commit.edit() != null) {
             // 待回流标记必须先于正文替换写入：同一日志重放时，任何中间态都带着"摘要待重建"的凭据。
@@ -671,7 +673,8 @@ public class StoryRepository implements IStoryRepository {
             sources.put(relativeKey(storyDir, source),
                     Files.notExists(source) ? "-" : ChapterManuscript.digest(Files.readString(source, StandardCharsets.UTF_8)));
         }
-        for (int chapterNo : readChapterNumbers(storyDir)) {
+        List<Integer> physicalNumbers = readChapterNumbers(storyDir);
+        for (int chapterNo : physicalNumbers) {
             if (chapterNo == commit.chapter().getChapterNo()) continue;
             String file = String.format("%s%04d%s", StorageKeys.CHAPTER_FILE_PREFIX, chapterNo, StorageKeys.CHAPTER_FILE_SUFFIX);
             sources.put(StorageKeys.CHAPTER_DIR + "/" + file,
@@ -679,7 +682,7 @@ public class StoryRepository implements IStoryRepository {
                             StandardCharsets.UTF_8)));
         }
         var guard = new CommitGuard(disk == null ? null : ChapterManuscript.of(disk).hash(),
-                readChapterNumbers(storyDir), sources);
+                physicalNumbers, sources);
         return new ChapterCommit(commit.chapter(), commit.summaries(), commit.updatedBlueprints(), commit.state(),
                 commit.acceptance(), commit.edit(), commit.epoch(), guard);
     }
@@ -712,12 +715,12 @@ public class StoryRepository implements IStoryRepository {
                 state == null ? commit.updatedBlueprints() : state.stages(), true);
         if (state != null) {
             putCommitTarget(targets, StorageKeys.CONSISTENCY_INDEX_FILE, state.consistency());
-            putCommitTarget(targets, StorageKeys.QUALITY_DEBT_FILE, state.debts(), true);
+            putClearableCommitTarget(targets, storyDir, StorageKeys.QUALITY_DEBT_FILE, state.debts());
             putCommitTarget(targets, StorageKeys.STYLE_STAT_FILE, state.style());
             putCommitTarget(targets, StorageKeys.STYLE_FINGERPRINT_FILE, state.fingerprints(), true);
             putCommitTarget(targets, StorageKeys.VOLUME_FILE, state.volumes(), true);
-            putCommitTarget(targets, StorageKeys.FORESHADOW_SCHEDULE_FILE, state.schedules(), true);
-            putCommitTarget(targets, StorageKeys.FORESHADOW_SETTLEMENT_FILE, state.settlements(), true);
+            putClearableCommitTarget(targets, storyDir, StorageKeys.FORESHADOW_SCHEDULE_FILE, state.schedules());
+            putClearableCommitTarget(targets, storyDir, StorageKeys.FORESHADOW_SETTLEMENT_FILE, state.settlements());
         }
         if (commit.advancesEpoch()) {
             targets.put(StorageKeys.MEMORY_DIR + "/" + StorageKeys.CHAPTER_WORK_EPOCH_FILE,
@@ -730,6 +733,12 @@ public class StoryRepository implements IStoryRepository {
             if (!actual.equals(entry.getValue()) && !actual.equals(targets.get(entry.getKey()))) {
                 throw new IllegalStateException("正式提交依据文件被外部修改，拒绝重放：" + entry.getKey());
             }
+        }
+    }
+
+    private static void putClearableCommitTarget(Map<String, String> targets, Path storyDir, String file, List<?> value) {
+        if (value != null && (!value.isEmpty() || Files.exists(workFile(storyDir, file)))) {
+            putCommitTarget(targets, file, value);
         }
     }
 
@@ -939,7 +948,7 @@ public class StoryRepository implements IStoryRepository {
             Path journal = storyDir.resolve(StorageKeys.CHAPTER_COMMIT_FILE);
             ChapterCommit guarded = guardCommit(storyDir, commit);
             writeStringAtomic(journal, chapterCommitJson(guarded));
-            applyChapterCommit(storyDir, journal, guarded);
+            applyChapterCommit(storyDir, journal, guarded, false);
         });
     }
 
@@ -969,9 +978,7 @@ public class StoryRepository implements IStoryRepository {
 
     @Override
     public void writeQualityDebts(Path storyDir, List<QualityDebtEntity> debts) throws IOException {
-        if (debts == null || debts.isEmpty()) return;
-        Path file = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.QUALITY_DEBT_FILE);
-        withStoryLock(storyDir, () -> writeStringAtomic(file, JSON.toJSONString(debts)));
+        writeClearableJsonList(storyDir, StorageKeys.QUALITY_DEBT_FILE, debts);
     }
 
     @Override
@@ -982,9 +989,7 @@ public class StoryRepository implements IStoryRepository {
 
     @Override
     public void writeForeshadowSettlements(Path storyDir, List<ForeshadowSettlementEntity> settlements) throws IOException {
-        if (settlements == null || settlements.isEmpty()) return;
-        Path file = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.FORESHADOW_SETTLEMENT_FILE);
-        withStoryLock(storyDir, () -> writeStringAtomic(file, JSON.toJSONString(settlements)));
+        writeClearableJsonList(storyDir, StorageKeys.FORESHADOW_SETTLEMENT_FILE, settlements);
     }
 
     @Override
@@ -995,9 +1000,18 @@ public class StoryRepository implements IStoryRepository {
 
     @Override
     public void writeForeshadowSchedule(Path storyDir, List<ForeshadowScheduleEntity> schedules) throws IOException {
-        if (schedules == null || schedules.isEmpty()) return;
-        Path file = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.FORESHADOW_SCHEDULE_FILE);
-        withStoryLock(storyDir, () -> writeStringAtomic(file, JSON.toJSONString(schedules)));
+        writeClearableJsonList(storyDir, StorageKeys.FORESHADOW_SCHEDULE_FILE, schedules);
+    }
+
+    private void writeClearableJsonList(Path storyDir, String fileName, List<?> items) throws IOException {
+        if (items == null) return;
+        Path file = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(fileName);
+        withStoryLock(storyDir, () -> {
+            if (items.isEmpty() && !Files.exists(file)) {
+                return;
+            }
+            writeStringAtomic(file, JSON.toJSONString(items));
+        });
     }
 
     @Override
@@ -2332,6 +2346,7 @@ public class StoryRepository implements IStoryRepository {
                 memory.resolve(StorageKeys.ROLLING_OUTLINE_FILE),
                 memory.resolve(StorageKeys.VOLUME_FILE),
                 memory.resolve(StorageKeys.QUALITY_DEBT_FILE),
+                memory.resolve(StorageKeys.QUALITY_ISSUE_ACTIONS_FILE),
                 memory.resolve(StorageKeys.FORESHADOW_SETTLEMENT_FILE),
                 memory.resolve(StorageKeys.FORESHADOW_SCHEDULE_FILE),
                 memory.resolve(StorageKeys.STYLE_STAT_FILE),

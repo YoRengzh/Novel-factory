@@ -380,4 +380,47 @@ class QualityReviewServiceTest {
         assertEquals(1, snapshot.divergences().size());
         assertTrue(snapshot.divergences().get(0).contains("第96章"), snapshot.divergences().toString());
     }
+
+    @Test
+    void latestSnapshot_fallsBackToPreviousLineWhenLastLineCorrupted() {
+        String valid = "{\"windowStart\":81,\"windowEnd\":90,\"overall\":8.2,\"avg\":{\"dialogue\":8.5}}";
+        String corrupted = "{\"windowStart\":91,\"windowEnd\":";
+
+        QualityReviewService.QualitySnapshot snapshot =
+                QualityReviewService.latestSnapshot(List.of(valid, corrupted));
+
+        assertNotNull(snapshot);
+        assertEquals(81, snapshot.windowStart());
+        assertEquals(90, snapshot.windowEnd());
+        assertEquals(8.2, snapshot.overall(), 0.001);
+    }
+
+    @Test
+    void reviewWindow_scoresSampledChaptersInParallelWhenExecutorConfigured() throws Exception {
+        when(storyRepository.readChapterNumbers(storyDir)).thenReturn(numbers(1, 10));
+        when(storyRepository.readChapter(eq(storyDir), anyInt()))
+                .thenAnswer(inv -> ChapterContentEntity.builder()
+                        .chapterNo(inv.getArgument(1))
+                        .title("第" + inv.getArgument(1) + "章")
+                        .content("正文内容".repeat(50))
+                        .build());
+        when(llmGateway.complete(any(), any())).thenReturn(REVIEW_JSON);
+
+        QualityReviewService parallelService = service();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            parallelService.setParallelLlmExecutor(pool);
+            parallelService.reviewWindow(storyDir, storyVO(), summaries(), 10);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        verify(llmGateway, times(3)).complete(any(), any());
+        ArgumentCaptor<String> line = ArgumentCaptor.forClass(String.class);
+        verify(storyRepository).appendQualityTrend(eq(storyDir), line.capture());
+        JSONArray samples = JSON.parseObject(line.getValue()).getJSONArray("samples");
+        assertEquals(3, samples.size());
+        assertEquals(1, samples.getJSONObject(0).getIntValue("chapterNo"));
+        assertEquals(10, samples.getJSONObject(2).getIntValue("chapterNo"));
+    }
 }

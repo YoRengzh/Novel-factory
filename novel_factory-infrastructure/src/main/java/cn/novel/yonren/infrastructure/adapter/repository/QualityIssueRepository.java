@@ -27,7 +27,7 @@ import java.util.concurrent.CancellationException;
 /** Uses StoryRepository's existing shared lock; only quality-issue-actions.json is writable here. */
 @Repository
 public class QualityIssueRepository implements IQualityIssueRepository {
-    private static final String FILE = "quality-issue-actions.json";
+    private static final String FILE = StorageKeys.QUALITY_ISSUE_ACTIONS_FILE;
     private static final long MAX_STATE_BYTES = 8L * 1024 * 1024;
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)

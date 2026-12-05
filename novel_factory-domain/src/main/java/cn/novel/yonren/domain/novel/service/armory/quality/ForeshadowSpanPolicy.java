@@ -4,13 +4,19 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 
 
 public final class ForeshadowSpanPolicy {
+    private static final Pattern NORMALIZE_DELIMITERS = Pattern.compile("[\\s\u3000“”\"「」『』]");
 
 
     public static final int SHORT_SPAN_CHAPTERS = 3;
@@ -54,56 +60,77 @@ public final class ForeshadowSpanPolicy {
         return strict.size() >= MIN_SAMPLES_FOR_FEEDBACK ? strict : spans(summaries, false, voided);
     }
 
+    public record Analysis(List<Span> spans, List<Pending> pending) {
+    }
+
+    /** 单次扫描同时计算严格口径下的 spans 与 pending，供批末体检复用。 */
+    public static Analysis analyze(List<ChapterSummaryEntity> summaries, int currentChapter,
+                                   Collection<String> voided) {
+        if (summaries == null || summaries.isEmpty()) {
+            return new Analysis(List.of(), List.of());
+        }
+        List<Seed> seeds = collectSeeds(summaries, true, voided);
+        if (seeds.isEmpty()) {
+            return new Analysis(List.of(), List.of());
+        }
+        List<Span> spans = new ArrayList<>();
+        BitSet closed = forEachResolution(summaries, seeds, (seed, span) -> spans.add(span));
+        List<Pending> pending = new ArrayList<>();
+        if (currentChapter > 0) {
+            for (int i = 0; i < seeds.size(); i++) {
+                Seed seed = seeds.get(i);
+                if (!closed.get(i) && seed.chapterNo() < currentChapter) {
+                    pending.add(new Pending(seed.chapterNo(), currentChapter - seed.chapterNo(),
+                            seed.content(), seed.scheduledPayoffChapter()));
+                }
+            }
+        }
+        return new Analysis(spans, pending);
+    }
+
     private static List<Span> spans(List<ChapterSummaryEntity> summaries, boolean strict,
                                     Collection<String> voided) {
         List<Span> result = new ArrayList<>();
         if (summaries == null || summaries.isEmpty()) {
             return result;
         }
-        // 汇总埋设条目（回收时只在更早的章里找配对）
-        Set<String> voidedSet = normalizedVoided(voided);
-        List<Seed> seeds = new ArrayList<>();
-        for (ChapterSummaryEntity summary : summaries) {
-            if (summary == null || summary.getChapterNo() == null) {
-                continue;
-            }
-            seeds.addAll(seedsOf(summary, strict, voidedSet));
-        }
-        for (ChapterSummaryEntity summary : summaries) {
-            if (summary == null || summary.getChapterNo() == null) {
-                continue;
-            }
-            int resolveNo = summary.getChapterNo();
-            List<String> resolved = summary.getForeshadowingResolved();
-            if (resolved == null || resolved.isEmpty()) {
-                continue;
-            }
-            for (String raw : resolved) {
-                if (StringUtils.isBlank(raw)) {
-                    continue;
-                }
-                int matched = matchSeedIndex(seeds, resolveNo, raw);
-                if (matched >= 0) {
-                    result.add(new Span(seeds.get(matched).chapterNo(), resolveNo, raw.trim()));
-                }
-            }
-        }
+        List<Seed> seeds = collectSeeds(summaries, strict, voided);
+        forEachResolution(summaries, seeds, (seed, span) -> result.add(span));
         return result;
     }
 
+    private static List<Seed> collectSeeds(List<ChapterSummaryEntity> summaries, boolean strict, Collection<String> voided) {
+        Set<String> excluded = normalizedVoided(voided);
+        List<Seed> seeds = new ArrayList<>();
+        for (ChapterSummaryEntity summary : summaries) {
+            if (summary != null && summary.getChapterNo() != null) seeds.addAll(seedsOf(summary, strict, excluded));
+        }
+        return seeds;
+    }
+
+    private record SeedIndex(Map<String, List<Integer>> byId, Map<String, List<Integer>> byNorm) {
+        static SeedIndex build(List<Seed> seeds) {
+            Map<String, List<Integer>> ids = new HashMap<>();
+            Map<String, List<Integer>> norms = new HashMap<>();
+            for (int i = 0; i < seeds.size(); i++) {
+                Seed seed = seeds.get(i);
+                if (seed.foreshadowId() != null) {
+                    ids.computeIfAbsent(seed.foreshadowId().toUpperCase(java.util.Locale.ROOT),
+                            ignored -> new ArrayList<>()).add(i);
+                }
+                if (!seed.normalized().isEmpty()) {
+                    norms.computeIfAbsent(seed.normalized(), ignored -> new ArrayList<>()).add(i);
+                }
+            }
+            return new SeedIndex(ids, norms);
+        }
+    }
+
     /**
-     * 为一条回收登记找最匹配的埋设种子：**ID 全等优先，其次归一化全等，最后最长公共子串**。
-     *
-     * 纯 ID 不含语义内容，文本全等或子串匹配无法识别该类回收，
-     * 必须与账本侧保持同一 ID 核销口径，避免在途数被虚高。
-     *
-     * ID 形态但无对应埋设时**不回退文本**：一条纯 ID 的回收登记不含语义，
-     * 拿 {@code [F142-1]} 去做子串匹配只会撞出噪声（老数据无 ID 的线由文本路径覆盖）。
-     * 带前缀又带描述的形态（{@code [F7-2] 描述}）在 ID 未命中时用**剩余描述**回退文本匹配。
-     *
-     * @return 命中的种子下标（无命中返回 -1）；只有**严格早于回收章**的埋设参与匹配
+     * 为一条回收登记找最匹配的未消费埋设种子：ID 全等优先，其次归一化全等，最后最长公共子串。
      */
-    private static int matchSeedIndex(List<Seed> seeds, int resolveNo, String raw) {
+    private static int matchSeedIndex(List<Seed> seeds, SeedIndex index, BitSet matched,
+                                      int resolveNo, String raw) {
         String id = ForeshadowIds.normalize(raw);
         String textPart = raw;
         if (id == null) {
@@ -114,14 +141,14 @@ public final class ForeshadowSpanPolicy {
             }
         }
         if (id != null) {
-            for (int i = 0; i < seeds.size(); i++) {
-                Seed seed = seeds.get(i);
-                if (seed.chapterNo() < resolveNo && seed.foreshadowId() != null
-                        && seed.foreshadowId().equalsIgnoreCase(id)) {
-                    return i;
+            List<Integer> idHits = index.byId().get(id.toUpperCase(java.util.Locale.ROOT));
+            if (idHits != null) {
+                for (int idx : idHits) {
+                    if (!matched.get(idx) && seeds.get(idx).chapterNo() < resolveNo) {
+                        return idx;
+                    }
                 }
             }
-            // 带描述的 ID 形态：剩余文本仍可作为回退（老数据埋设无 ID）
             if (StringUtils.isBlank(textPart) || textPart.equals(raw)) {
                 return -1;
             }
@@ -130,38 +157,42 @@ public final class ForeshadowSpanPolicy {
         if (target.isEmpty()) {
             return -1;
         }
+        List<Integer> exactHits = index.byNorm().get(target);
+        if (exactHits != null) {
+            for (int idx : exactHits) {
+                if (!matched.get(idx) && seeds.get(idx).chapterNo() < resolveNo) {
+                    return idx;
+                }
+            }
+        }
         int bestIdx = -1;
-        int bestScore = 0;
+        int bestScore = MATCH_MIN_CHARS - 1;
         for (int i = 0; i < seeds.size(); i++) {
+            if (matched.get(i)) {
+                continue;
+            }
             Seed seed = seeds.get(i);
             if (seed.chapterNo() >= resolveNo) {
                 continue;
             }
-            String candidate = normalize(seed.content());
-            if (candidate.isEmpty()) {
+            String candidate = seed.normalized();
+            if (Math.min(candidate.length(), target.length()) <= bestScore) {
                 continue;
             }
-            int score = candidate.equals(target) ? Integer.MAX_VALUE
-                    : longestCommonSubstring(candidate, target);
+            int score = longestCommonSubstring(candidate, target);
             if (score > bestScore) {
                 bestScore = score;
                 bestIdx = i;
             }
         }
-        return bestScore >= MATCH_MIN_CHARS ? bestIdx : -1;
+        return bestIdx;
     }
 
-    /**
-     * 已被回收登记命中的埋设种子集合（按 record 值相等判定）。
-     *
-     * 与 {@link #spans} 共用 {@link #matchSeedIndex}——两处若各持一套配对逻辑，
-     * "寿命跨度算作已回收"与"在途统计算作未回收"会对同一条线给出相反结论。
-     */
-    private static Set<Seed> closedSeeds(List<ChapterSummaryEntity> summaries, List<Seed> seeds) {
-        Set<Seed> closed = new HashSet<>();
-        if (seeds.isEmpty()) {
-            return closed;
-        }
+    private static BitSet forEachResolution(List<ChapterSummaryEntity> summaries, List<Seed> seeds,
+                                            BiConsumer<Seed, Span> consumer) {
+        BitSet matched = new BitSet(seeds.size());
+        if (seeds.isEmpty()) return matched;
+        SeedIndex index = SeedIndex.build(seeds);
         for (ChapterSummaryEntity summary : safeList(summaries)) {
             if (summary == null || summary.getChapterNo() == null
                     || summary.getForeshadowingResolved() == null) {
@@ -172,13 +203,15 @@ public final class ForeshadowSpanPolicy {
                 if (StringUtils.isBlank(raw)) {
                     continue;
                 }
-                int idx = matchSeedIndex(seeds, resolveNo, raw);
+                int idx = matchSeedIndex(seeds, index, matched, resolveNo, raw);
                 if (idx >= 0) {
-                    closed.add(seeds.get(idx));
+                    matched.set(idx);
+                    Seed seed = seeds.get(idx);
+                    consumer.accept(seed, new Span(seed.chapterNo(), resolveNo, raw.trim()));
                 }
             }
         }
-        return closed;
+        return matched;
     }
 
     /** 平均跨度（章）；无样本返回 0（调用方据此跳过指标，而不是报 0） */
@@ -256,20 +289,11 @@ public final class ForeshadowSpanPolicy {
         if (summaries == null || summaries.isEmpty() || currentChapter <= 0) {
             return result;
         }
-        Set<String> voidedSet = normalizedVoided(voided);
-        List<Seed> seeds = new ArrayList<>();
-        for (ChapterSummaryEntity summary : safeList(summaries)) {
-            if (summary != null && summary.getChapterNo() != null) {
-                // 在途统计与寿命指标同口径（严格）：只算声明了兑现义务的条目
-                seeds.addAll(seedsOf(summary, true, voidedSet));
-            }
-        }
-        // 已回收判定与 spans 共用同一条匹配路径（ID 全等 → 归一化全等 → LCS）：
-        // 此前这里自持一套"埋设章 + 归一化全等"的判定，模型回抄 ID 或改写措辞的回收
-        // 全被判成"仍在途"——同一份数据里寿命指标认为已收、在途指标认为没收
-        Set<Seed> closed = closedSeeds(summaries, seeds);
-        for (Seed seed : seeds) {
-            if (!closed.contains(seed) && seed.chapterNo() < currentChapter) {
+        List<Seed> seeds = collectSeeds(summaries, true, voided);
+        BitSet closed = forEachResolution(summaries, seeds, (seed, span) -> { });
+        for (int i = 0; i < seeds.size(); i++) {
+            Seed seed = seeds.get(i);
+            if (!closed.get(i) && seed.chapterNo() < currentChapter) {
                 result.add(new Pending(seed.chapterNo(), currentChapter - seed.chapterNo(), seed.content(),
                         seed.scheduledPayoffChapter()));
             }
@@ -298,8 +322,11 @@ public final class ForeshadowSpanPolicy {
     /** 同上（带弃置排除） */
     public static double pendingAgeMedian(List<ChapterSummaryEntity> summaries, int currentChapter,
                                           Collection<String> voided) {
-        List<Pending> all = pending(summaries, currentChapter, voided);
-        if (all.isEmpty()) {
+        return pendingAgeMedian(pending(summaries, currentChapter, voided));
+    }
+
+    public static double pendingAgeMedian(List<Pending> all) {
+        if (all == null || all.isEmpty()) {
             return 0.0;
         }
         List<Integer> ages = all.stream().map(Pending::ageChapters).sorted().toList();
@@ -342,7 +369,7 @@ public final class ForeshadowSpanPolicy {
 
     // ==================== 内部 ====================
 
-    private record Seed(int chapterNo, String content, Integer scheduledPayoffChapter, String foreshadowId) {
+    private record Seed(int chapterNo, String content, String normalized, Integer scheduledPayoffChapter, String foreshadowId) {
     }
 
     private static List<Seed> seedsOf(ChapterSummaryEntity summary, boolean strict, Set<String> voided) {
@@ -358,10 +385,12 @@ public final class ForeshadowSpanPolicy {
                 continue;
             }
             // 已弃置的条目一律不计（与账本同口径——账本读 foreshadowingNew，已被 strip 掉）
-            if (voided.contains(normalize(entry.getContent()))) {
+            String content = entry.getContent().trim();
+            String normalized = normalize(content);
+            if (voided.contains(normalized)) {
                 continue;
             }
-            list.add(new Seed(summary.getChapterNo(), entry.getContent().trim(),
+            list.add(new Seed(summary.getChapterNo(), content, normalized,
                     entry.getScheduledPayoffChapter(), entry.getForeshadowId()));
         }
         return list;
@@ -393,7 +422,7 @@ public final class ForeshadowSpanPolicy {
 
 
     public static String normalize(String value) {
-        return value == null ? "" : value.replaceAll("[\\s\u3000“”\"「」『』]", "");
+        return value == null ? "" : NORMALIZE_DELIMITERS.matcher(value).replaceAll("");
     }
 
 

@@ -103,4 +103,19 @@ class OutlineSegmentParserTest {
         assertNull(outline.segments().get(0).ageStart(), "无年龄标记时为 null（不编造）");
         assertTrue(outline.segments().get(0).milestone().contains("学院试炼"));
     }
+
+    @Test
+    @DisplayName("卷号支持二十一至九十九，非法三字卷号安全跳过不抛 NPE")
+    void parse_threeCharVolumeNumeralsAndSafeFallback() {
+        String goal = "【卷二十一·新篇】（201-210章）\n201-210章（30岁）破局出关。\n"
+                + "【卷十十一·错】（211-220章）\n211-220章（31岁）继续前行。";
+        OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse(goal);
+
+        assertEquals(21, OutlineSegmentParser.chineseNumeral("二十一"));
+        assertEquals(99, OutlineSegmentParser.chineseNumeral("九十九"));
+        assertNull(OutlineSegmentParser.chineseNumeral("十十一"));
+        assertEquals(1, outline.volumes().size());
+        assertEquals(21, outline.volumes().get(0).volumeNo());
+        assertEquals(2, outline.segments().size());
+    }
 }

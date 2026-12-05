@@ -61,6 +61,8 @@ public class ForeshadowScheduleEntity {
     public static class ScheduleItem {
         /** 这条线要达成什么（蓝图写的**意图**，供段计划理解后落到具体情节） */
         private String intent;
+        /** 绑定的稳定伏笔 ID（如 F7-2），matchPlant 匹配种子时回填，供 ID 精确核销 */
+        private String foreshadowId;
         /** 计划埋设章（硬约束：回填时按它 ± 窗口匹配 seed） */
         private Integer plantChapter;
         /** 计划回收章（长视野决定，可跨阶段） */

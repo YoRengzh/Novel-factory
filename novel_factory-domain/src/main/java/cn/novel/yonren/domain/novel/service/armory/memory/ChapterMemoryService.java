@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -787,22 +788,10 @@ public class ChapterMemoryService {
     }
 
     private void appendCharacterBeats(StringBuilder sb, List<ChapterSummaryEntity> summaries) {
-        List<String> lines = new ArrayList<>();
-        for (ChapterSummaryEntity summary : summaries) {
-            if (summary.getCharacterBeats() == null) continue;
-            for (ChapterSummaryEntity.CharacterBeat beat : summary.getCharacterBeats()) {
-                if (beat == null || StringUtils.isBlank(beat.getName())) continue;
-                String fields = CharacterBeatEvidencePolicy.renderFields(summary, beat, summaries);
-                if (fields.isEmpty()) continue;
-                StringBuilder line = new StringBuilder("- 第").append(summary.getChapterNo()).append("章 ")
-                        .append(beat.getName()).append(fields);
-                lines.add(line.toString());
-            }
-        }
+        List<String> lines = CharacterBeatEvidencePolicy.renderRecentBeatLines(summaries, 12);
         if (!lines.isEmpty()) {
             sb.append("\n【配角独立行动轨迹】\n");
-            int from = Math.max(0, lines.size() - 12);
-            lines.subList(from, lines.size()).forEach(line -> sb.append(line).append("\n"));
+            lines.forEach(line -> sb.append(line).append("\n"));
         }
     }
 
@@ -845,6 +834,8 @@ public class ChapterMemoryService {
      * 追加人物状态投影补上这一层：认知与承诺分开陈述，未解决条目明确标注不得当作确定知识。
      * 旧摘要没有人物增量时投影为空串，行为与引入前一致。
      */
+    private static final int SUMMARY_ACTIVE_WINDOW = 6;
+
     public String renderLedgerPrompt(List<ChapterSummaryEntity> summaries) {
         StringBuilder sb = new StringBuilder();
         appendLedgerPromptLines(sb, "角色", buildCharacterLedger(summaries));
@@ -852,6 +843,71 @@ public class ChapterMemoryService {
         appendLedgerPromptLines(sb, "势力", buildLedger(summaries, ChapterSummaryEntity::getFactionStates));
         sb.append(CharacterStateProjector.render(summaries, null, null));
         return sb.length() == 0 ? null : sb.toString();
+    }
+
+    /** 摘要专用活跃账本：仅保留近 6 章活跃条目、角色首项（主角）以及本章正文或计划提及的实体。 */
+    public String renderSummaryLedgerPrompt(List<ChapterSummaryEntity> summaries, ChapterPlanItemEntity item, String content) {
+        if (summaries == null || summaries.isEmpty()) {
+            return null;
+        }
+        int latestNo = ordered(summaries).stream()
+                .map(ChapterSummaryEntity::getChapterNo)
+                .filter(Objects::nonNull)
+                .max(Integer::compareTo)
+                .orElse(0);
+        String hay = buildMentionHaystack(item, content);
+        List<LedgerEntry> characters = filterSummaryEntries(buildCharacterLedger(summaries), latestNo, hay, true);
+        List<LedgerEntry> items = filterSummaryEntries(
+                buildLedger(summaries, ChapterSummaryEntity::getItemStates), latestNo, hay, false);
+        List<LedgerEntry> factions = filterSummaryEntries(
+                buildLedger(summaries, ChapterSummaryEntity::getFactionStates), latestNo, hay, false);
+        StringBuilder sb = new StringBuilder();
+        appendLedgerPromptLines(sb, "角色", characters);
+        appendLedgerPromptLines(sb, "物品", items);
+        appendLedgerPromptLines(sb, "势力", factions);
+        List<String> cast = characters.stream().map(LedgerEntry::getName).filter(StringUtils::isNotBlank).toList();
+        sb.append(CharacterStateProjector.render(summaries, null, cast.isEmpty() ? null : cast));
+        return sb.length() == 0 ? null : sb.toString();
+    }
+
+    private static String buildMentionHaystack(ChapterPlanItemEntity item, String content) {
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.isNotBlank(content)) {
+            sb.append(content).append('\n');
+        }
+        if (item != null) {
+            if (item.getCharacters() != null) {
+                sb.append(String.join(" ", item.getCharacters())).append('\n');
+            }
+            if (StringUtils.isNotBlank(item.getGoal())) {
+                sb.append(item.getGoal()).append('\n');
+            }
+            if (item.getKeyEvents() != null) {
+                sb.append(String.join(" ", item.getKeyEvents()));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static List<LedgerEntry> filterSummaryEntries(List<LedgerEntry> entries, int latestNo,
+                                                          String haystack, boolean keepFirstAsProtagonist) {
+        if (entries == null || entries.isEmpty()) {
+            return List.of();
+        }
+        List<LedgerEntry> kept = new ArrayList<>();
+        for (int i = 0; i < entries.size(); i++) {
+            LedgerEntry entry = entries.get(i);
+            if (entry == null || StringUtils.isBlank(entry.getName())) {
+                continue;
+            }
+            boolean recent = entry.getLastChapterNo() == null || entry.getLastChapterNo() > latestNo - SUMMARY_ACTIVE_WINDOW;
+            boolean protagonist = keepFirstAsProtagonist && i == 0;
+            boolean mentioned = !haystack.isEmpty() && haystack.contains(entry.getName());
+            if (recent || protagonist || mentioned) {
+                kept.add(entry);
+            }
+        }
+        return kept;
     }
 
     /** 末态红线携带的持有物条数上限（按最近更新章号取最新） */
@@ -1050,33 +1106,7 @@ public class ChapterMemoryService {
      * 那个指标度量的问题，这里正是它的成因之一。
      */
     public List<String> buildForeshadowContextList(List<ChapterSummaryEntity> summaries, int limit) {
-        List<PendingForeshadow> pending = buildPendingForeshadowDetailed(summaries);
-        if (pending.isEmpty() || limit <= 0) {
-            return List.of();
-        }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
-        int latestNo = ordered.get(ordered.size() - 1) == null
-                ? 0 : (ordered.get(ordered.size() - 1).getChapterNo() == null
-                ? 0 : ordered.get(ordered.size() - 1).getChapterNo());
-        Set<String> overdueContents = ForeshadowSpanPolicy.pending(summaries, latestNo, List.of()).stream()
-                .filter(p -> p.scheduledPayoffChapter() != null && latestNo > p.scheduledPayoffChapter())
-                .map(ForeshadowSpanPolicy.Pending::content)
-                .filter(StringUtils::isNotBlank)
-                .collect(Collectors.toSet());
-
-        LinkedHashSet<String> merged = new LinkedHashSet<>();
-        // ① 逾期项先占位，滞留最久（埋设章号最小）的靠前
-        pending.stream()
-                .filter(p -> overdueContents.contains(p.content()))
-                .sorted(Comparator.comparingInt(PendingForeshadow::chapterNo))
-                .map(PendingForeshadow::content)
-                .forEach(merged::add);
-        // ② 再用最新若干填满（保持原有行为）
-        pending.stream()
-                .sorted(Comparator.comparingInt(PendingForeshadow::chapterNo).reversed())
-                .map(PendingForeshadow::content)
-                .forEach(merged::add);
-        return merged.stream().limit(limit).toList();
+        return foreshadowContext(summaries, limit).stream().map(PendingForeshadow::content).toList();
     }
 
     /**
@@ -1090,14 +1120,14 @@ public class ChapterMemoryService {
      * 无 ID 的老数据不带前缀，行为与纯文本版逐字相同。
      */
     public List<String> buildForeshadowContextListWithIds(List<ChapterSummaryEntity> summaries, int limit) {
+        return foreshadowContext(summaries, limit).stream().map(ChapterMemoryService::renderWithId).toList();
+    }
+
+    private List<PendingForeshadow> foreshadowContext(List<ChapterSummaryEntity> summaries, int limit) {
+        if (limit <= 0) return List.of();
         List<PendingForeshadow> pending = buildPendingForeshadowDetailed(summaries);
-        if (pending.isEmpty() || limit <= 0) {
-            return List.of();
-        }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
-        int latestNo = ordered.get(ordered.size() - 1) == null
-                ? 0 : (ordered.get(ordered.size() - 1).getChapterNo() == null
-                ? 0 : (ordered.get(ordered.size() - 1).getChapterNo()));
+        if (pending.isEmpty()) return List.of();
+        int latestNo = latestChapterNo(summaries);
         Set<String> overdueContents = ForeshadowSpanPolicy.pending(summaries, latestNo, List.of()).stream()
                 .filter(p -> p.scheduledPayoffChapter() != null && latestNo > p.scheduledPayoffChapter())
                 .map(ForeshadowSpanPolicy.Pending::content)
@@ -1112,7 +1142,7 @@ public class ChapterMemoryService {
         pending.stream()
                 .sorted(Comparator.comparingInt(PendingForeshadow::chapterNo).reversed())
                 .forEach(merged::add);
-        return merged.stream().limit(limit).map(ChapterMemoryService::renderWithId).toList();
+        return merged.stream().limit(limit).toList();
     }
 
     /** 渲染为 {@code [F7-2] 描述}；无 ID 时退化为纯描述（老数据） */
@@ -1149,13 +1179,7 @@ public class ChapterMemoryService {
      * 避免熔断条目被审校反复标记"未回收"造成 severity 回潮
      */
     public List<String> buildAuditForeshadowList(List<ChapterSummaryEntity> summaries) {
-        if (summaries == null || summaries.isEmpty()) {
-            return List.of();
-        }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
-        int latestNo = ordered.get(ordered.size() - 1).getChapterNo() == null
-                ? 0 : ordered.get(ordered.size() - 1).getChapterNo();
-        return priorityService.score(buildPendingForeshadowDetailed(ordered), latestNo).stream()
+        return scoredForeshadows(summaries).stream()
                 .filter(s -> s.tier() != ForeshadowPriorityService.Tier.BREAKER)
                 .map(s -> s.item().content())
                 .limit(FORESHADOW_CONTEXT_LIMIT)
@@ -1167,19 +1191,22 @@ public class ChapterMemoryService {
      * 未填保留在内——蓝图是阶段级编排者，冻结条目仅在能被剧情自然触达时可编排兑现，严禁为清账强行回收
      */
     public List<String> buildBlueprintForeshadowList(List<ChapterSummaryEntity> summaries) {
-        if (summaries == null || summaries.isEmpty()) {
-            return List.of();
-        }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
-        int latestNo = ordered.get(ordered.size() - 1).getChapterNo() == null
-                ? 0 : ordered.get(ordered.size() - 1).getChapterNo();
-        List<ForeshadowPriorityService.ScoredForeshadow> scored =
-                priorityService.score(buildPendingForeshadowDetailed(ordered), latestNo);
+        var scored = scoredForeshadows(summaries);
         List<String> lines = new ArrayList<>();
         appendBlueprintTier(lines, scored, ForeshadowPriorityService.Tier.HARD, "【硬】");
         appendBlueprintTier(lines, scored, ForeshadowPriorityService.Tier.SOFT, "【软】");
         appendBlueprintTier(lines, scored, ForeshadowPriorityService.Tier.BREAKER, "【未填·冻结】");
         return lines.size() > BLUEPRINT_FORESHADOW_LIMIT ? lines.subList(0, BLUEPRINT_FORESHADOW_LIMIT) : lines;
+    }
+
+    private List<ForeshadowPriorityService.ScoredForeshadow> scoredForeshadows(List<ChapterSummaryEntity> summaries) {
+        if (summaries == null || summaries.isEmpty()) return List.of();
+        return priorityService.score(buildPendingForeshadowDetailed(summaries), latestChapterNo(summaries));
+    }
+
+    private static int latestChapterNo(List<ChapterSummaryEntity> summaries) {
+        return summaries.stream().filter(Objects::nonNull).map(ChapterSummaryEntity::getChapterNo)
+                .filter(Objects::nonNull).max(Integer::compareTo).orElse(0);
     }
 
     private void appendBlueprintTier(List<String> lines, List<ForeshadowPriorityService.ScoredForeshadow> scored,
@@ -1200,7 +1227,7 @@ public class ChapterMemoryService {
         if (summaries == null || summaries.isEmpty()) {
             return List.of();
         }
-        return priorityService.score(buildPendingForeshadowDetailed(ordered(summaries)), latestNo).stream()
+        return priorityService.score(buildPendingForeshadowDetailed(summaries), latestNo).stream()
                 .filter(s -> s.tier() == ForeshadowPriorityService.Tier.BREAKER)
                 .toList();
     }
@@ -1238,54 +1265,60 @@ public class ChapterMemoryService {
         if (summaries == null || summaries.isEmpty()) {
             return List.of();
         }
-        List<PendingForeshadow> pending = new ArrayList<>();
-        for (ChapterSummaryEntity summary : ordered(summaries)) {
+        Map<String, PendingForeshadow> pending = new LinkedHashMap<>();
+        Map<String, Set<String>> contentsById = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (ChapterSummaryEntity summary : summaries.stream().filter(Objects::nonNull)
+                .sorted(Comparator.comparingInt(s -> Objects.requireNonNullElse(s.getChapterNo(), 0))).toList()) {
             Map<String, ChapterSummaryEntity.SeedEntry> seeds = seedsOf(summary);
-            int chapterNo = summary.getChapterNo() == null ? 0 : summary.getChapterNo();
             if (summary.getForeshadowingNew() != null) {
-                summary.getForeshadowingNew().stream()
-                        .filter(StringUtils::isNotBlank)
-                        .forEach(item -> {
-                            String content = item.trim();
-                            if (pending.stream().noneMatch(p -> p.content().equals(content))) {
-                                ChapterSummaryEntity.SeedEntry seed = matchSeed(seeds, content);
-                                pending.add(new PendingForeshadow(chapterNo, content,
-                                        seed == null ? null : seed.getExcerpt(),
-                                        seed == null ? null : seed.getImportance(),
-                                        // ID 随种子带出：老数据为 null，下游回退文本匹配
-                                        seed == null ? null : seed.getForeshadowId()));
-                            }
-                        });
+                for (String item : summary.getForeshadowingNew()) {
+                    if (StringUtils.isBlank(item)) continue;
+                    String content = item.trim();
+                    if (pending.containsKey(content)) continue;
+                    var seed = matchSeed(seeds, content);
+                    String id = seed == null ? null : seed.getForeshadowId();
+                    pending.put(content, new PendingForeshadow(Objects.requireNonNullElse(summary.getChapterNo(), 0),
+                            content, seed == null ? null : seed.getExcerpt(), seed == null ? null : seed.getImportance(), id));
+                    if (StringUtils.isNotBlank(id)) {
+                        contentsById.computeIfAbsent(id, key -> new LinkedHashSet<>()).add(content);
+                    }
+                }
             }
-            if (summary.getForeshadowingResolved() != null) {
-                summary.getForeshadowingResolved().stream()
-                        .filter(StringUtils::isNotBlank)
-                        .map(String::trim)
-                        // **ID 优先**：模型回抄 ID（如 F7-2）时按 ID 精确核销——
-                        // 这是解决"措辞漂移导致账永远关不掉"的正解（「2026」那条线第 93/95 章
-                        // 其实已兑现，却因摘要措辞与账本原文对不上而到第 100 章仍被催收）。
-                        // 回退：非 ID 形态（老数据/模型仍复述文本）走既有双向 contains。
-                        .forEach(resolved -> pending.removeIf(p -> isResolved(p, resolved)));
+            if (summary.getForeshadowingResolved() == null) continue;
+            for (String item : summary.getForeshadowingResolved()) {
+                if (StringUtils.isBlank(item)) continue;
+                String resolved = item.trim();
+                String pureId = ForeshadowIds.normalize(resolved);
+                String id = pureId != null ? pureId : ForeshadowIds.extractPrefix(resolved);
+                if (id != null) {
+                    var contents = contentsById.remove(id);
+                    if (contents != null) {
+                        contents.forEach(pending::remove);
+                        continue;
+                    }
+                    if (pureId != null) {
+                        // 老账可能把 ID 本身当作描述；只核销全等的无 ID 条目。
+                        var legacy = pending.get(resolved);
+                        if (legacy != null && StringUtils.isBlank(legacy.foreshadowId())) pending.remove(resolved);
+                        continue;
+                    }
+                }
+                String description = id == null ? resolved : ForeshadowIds.stripPrefix(resolved);
+                if (description.isEmpty()) continue;
+                pending.values().removeIf(entry -> {
+                    if (!entry.content().contains(description) && !description.contains(entry.content())) return false;
+                    if (StringUtils.isNotBlank(entry.foreshadowId())) {
+                        var indexed = contentsById.get(entry.foreshadowId());
+                        if (indexed != null) {
+                            indexed.remove(entry.content());
+                            if (indexed.isEmpty()) contentsById.remove(entry.foreshadowId());
+                        }
+                    }
+                    return true;
+                });
             }
         }
-        return pending;
-    }
-
-    /**
-     * 单条回收登记是否核销该待收条目：**ID 精确匹配优先，文本包含回退**。
-     *
-     * ID 匹配取全等（{@code F7-2}），不做模糊——ID 是机械分配的结构化凭据，
-     * 拼错即视为未命中并回退文本路径，绝不"猜一个相近的 ID"（误关会永久丢掉一条真伏笔）。
-     * 模型可能带方括号回抄（{@code [F7-2]}），故先归一化 ID 形态再比对。
-     */
-    private static boolean isResolved(PendingForeshadow pending, String resolved) {
-        if (StringUtils.isNotBlank(pending.foreshadowId())) {
-            String registered = normalizeForeshadowIdForm(resolved);
-            if (registered != null && pending.foreshadowId().equalsIgnoreCase(registered)) {
-                return true;
-            }
-        }
-        return pending.content().contains(resolved) || resolved.contains(pending.content());
+        return new ArrayList<>(pending.values());
     }
 
     /**
@@ -1575,8 +1608,10 @@ public class ChapterMemoryService {
      * 因此"首现章 == 最近提及章"等价于该条目全篇只在一章里出现过。
      * 空值视为"无法判定"，按"曾多次出现"处理（宁可多渲染，不可误降级）。
      */
-    private static boolean mentionedOnce(LedgerEntry entry) {
-        return entry.getFirstChapterNo() != null && entry.getFirstChapterNo().equals(entry.getLastChapterNo());
+    private static boolean mentionedOnce(LedgerEntry entry, int latestNo) {
+        return entry.getFirstChapterNo() != null
+                && entry.getFirstChapterNo().equals(entry.getLastChapterNo())
+                && entry.getLastChapterNo() < latestNo;
     }
 
     private void appendLedger(StringBuilder sb, String title, List<ChapterSummaryEntity> ordered,
@@ -1608,7 +1643,7 @@ public class ChapterMemoryService {
         List<LedgerEntry> oneOff = new ArrayList<>();
         List<LedgerEntry> recurring = new ArrayList<>();
         for (LedgerEntry entry : active) {
-            if (mentionedOnce(entry)) {
+            if (mentionedOnce(entry, latestNo)) {
                 oneOff.add(entry);
             } else {
                 recurring.add(entry);
@@ -1680,9 +1715,8 @@ public class ChapterMemoryService {
      * 种子匹配：content 精确相等优先，其次互为包含（模型登记 content 与伏笔描述偶有出入）
      */
     private ChapterSummaryEntity.SeedEntry matchSeed(Map<String, ChapterSummaryEntity.SeedEntry> seeds, String content) {
-        if (seeds.containsKey(content)) {
-            return seeds.get(content);
-        }
+        var exact = seeds.get(content);
+        if (exact != null) return exact;
         for (Map.Entry<String, ChapterSummaryEntity.SeedEntry> entry : seeds.entrySet()) {
             if (entry.getKey().contains(content) || content.contains(entry.getKey())) {
                 return entry.getValue();

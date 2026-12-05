@@ -76,6 +76,19 @@ class QdrantVectorStoreTest {
     }
 
     @Test
+    void collectionDimensionsDistinguishesMissingCollectionsFromUnreadableMetadata() throws Exception {
+        String collection = "novel-memory-story-a";
+        when(client.collectionExistsAsync(collection)).thenReturn(Futures.immediateFuture(true));
+        when(client.getCollectionInfoAsync(collection)).thenReturn(Futures.immediateFuture(info(8, 0)),
+                Futures.immediateFailedFuture(new IllegalStateException("damaged collection")));
+        when(client.collectionExistsAsync("novel-memory-missing")).thenReturn(Futures.immediateFuture(false));
+
+        assertEquals(8, store.collectionDimensions(collection));
+        assertNull(store.collectionDimensions("novel-memory-missing"));
+        assertThrows(IllegalStateException.class, () -> store.collectionDimensions(collection));
+    }
+
+    @Test
     void listCollectionsOnlyReturnsManagedNamesWithDimensionsCountsAndIsolatedErrors() {
         String block = "novel-reference-blocks-v2-abcd-d2";
         String broken = "novel-reference-blocks-broken";

@@ -676,9 +676,14 @@ public class StoryManageService {
         }
         try {
             Path storyDir = resolveStoryDir(storyDirName);
+            String worldId = readWorldIdQuietly(storyDir);
             repo(() -> storyRepository.deleteStory(storyDir));
             try {
                 storyMemoryService.deleteStoryMemory(storyDir);
+                if (worldId != null) {
+                    storyMemoryService.deleteStoryFromWorld(
+                            storyProperties.toStoryVO().getModule(), storyDir, worldId);
+                }
             } catch (Exception me) {
                 // 集合清理是 fail-soft（deleteStoryMemory 内部只 WARN），这里兜底不让它影响删除结果
                 log.warn("故事记忆向量集合清理失败（不影响删除结果）：{}", me.getMessage());
@@ -687,6 +692,15 @@ public class StoryManageService {
             return new DeleteStoryResponseDTO(true, storyDirName);
         } finally {
             jobRegistry.endStoryOperation(storyDirName);
+        }
+    }
+
+    private String readWorldIdQuietly(Path storyDir) {
+        try {
+            String bible = storyRepository.readStoryBible(storyDir);
+            return cn.novel.yonren.types.utils.StoryBibleParser.parse(bible).worldId();
+        } catch (Exception e) {
+            return null;
         }
     }
 

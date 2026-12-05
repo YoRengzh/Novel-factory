@@ -294,4 +294,18 @@ class StyleStatServiceTest {
         assertEquals(1, StyleStatService.intraChapterDuplicateSentences(content).size(),
                 "同一句多次重复只报一条");
     }
+
+    @Test
+    @DisplayName("3-gram 双指针近重复：略改字命中，长度差超两倍或差异过大不命中")
+    void isNearDuplicate_trigramTwoPointerBoundaries() {
+        assertTrue(StyleStatService.isNearDuplicate(
+                "他推开那扇吱呀作响的木门走进黑暗里",
+                "她推开那扇吱呀作响的木门走进黑暗里"));
+        assertFalse(StyleStatService.isNearDuplicate(
+                "他推开木门走了进去。",
+                "他推开木门走了进去。" + "风吹得屋檐铃铛响个不停".repeat(3)));
+        assertFalse(StyleStatService.isNearDuplicate(
+                "清晨街口的早点摊已经支起来了。",
+                "深夜码头的货轮拉响了低沉汽笛。"));
+    }
 }

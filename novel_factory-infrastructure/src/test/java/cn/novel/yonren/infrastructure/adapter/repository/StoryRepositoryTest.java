@@ -8,6 +8,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
 import cn.novel.yonren.domain.novel.model.entity.CheckpointEntity;
+import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
 import cn.novel.yonren.types.enums.CheckpointType;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
@@ -709,6 +710,42 @@ class StoryRepositoryTest {
         AppException e = assertThrows(AppException.class,
                 () -> repository.restoreCheckpoint(storyDir, "../../etc/checkpoint"));
         assertTrue(e.getInfo().contains("格式非法") || e.getInfo().contains("越界"));
+    }
+
+    @Test
+    void writeClearableDebtList_clearsExistingFileWhenEmpty_withoutCreatingMissingFile() throws Exception {
+        Path fresh = workspace.resolve("20260902-story-0039");
+        Files.createDirectories(fresh.resolve(StorageKeys.MEMORY_DIR));
+        Path debtFile = fresh.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.QUALITY_DEBT_FILE);
+
+        repository.writeQualityDebts(fresh, List.of());
+        assertFalse(Files.exists(debtFile), "原本无债务文件时写空表不应新建空文件");
+
+        QualityDebtEntity debt = QualityDebtEntity.builder()
+                .chapterNo(1).issues(List.of()).build();
+        repository.writeQualityDebts(fresh, List.of(debt));
+        assertEquals(1, repository.readQualityDebts(fresh).size());
+
+        repository.writeQualityDebts(fresh, List.of());
+        assertTrue(Files.exists(debtFile));
+        assertTrue(repository.readQualityDebts(fresh).isEmpty(), "已落盘债务清零后必须覆写为 []");
+    }
+
+    @Test
+    void checkpointSnapshotAndRestore_preservesQualityIssueActions() throws Exception {
+        Path storyDir = workspace.resolve("20260902-story-0040");
+        writeChapters(storyDir, 1, "开端", "开场正文");
+        Path actions = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.QUALITY_ISSUE_ACTIONS_FILE);
+        Files.createDirectories(actions.getParent());
+        Files.writeString(actions, "{\"version\":1,\"entries\":[{\"id\":\"a1\"}]}");
+
+        String cpId = repository.snapshotCheckpoint(storyDir, CheckpointType.AUTO, null);
+        assertTrue(repository.readCheckpoint(storyDir, cpId).getFilesManifest()
+                .contains("memory/" + StorageKeys.QUALITY_ISSUE_ACTIONS_FILE));
+
+        Files.writeString(actions, "{\"version\":1,\"entries\":[{\"id\":\"a1\"},{\"id\":\"a2\"}]}");
+        repository.restoreCheckpoint(storyDir, cpId);
+        assertEquals("{\"version\":1,\"entries\":[{\"id\":\"a1\"}]}", Files.readString(actions));
     }
 
     private void writeChapters(Path storyDir, int chapterNo, String title, String content) throws IOException {

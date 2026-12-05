@@ -27,6 +27,24 @@ class ChapterMemoryServiceTest {
 
     private final ChapterMemoryService service = new ChapterMemoryService(new ForeshadowPriorityService());
 
+    @Test
+    void idResolutionKeepsSimilarTextAndDoesNotRemoveAReplantedSeed() {
+        var first = new ChapterSummaryEntity.SeedEntry("石门暗号", null, 2);
+        first.setForeshadowId("F1-1");
+        var old = ChapterSummaryEntity.builder().chapterNo(1).foreshadowSeeds(List.of(first))
+                .foreshadowingNew(List.of("石门暗号", "他看到代号F1-10")).build();
+        var closed = ChapterSummaryEntity.builder().chapterNo(2).foreshadowingResolved(List.of("暗号")).build();
+        var replanted = new ChapterSummaryEntity.SeedEntry("石门暗号", null, 2);
+        replanted.setForeshadowId("F3-1");
+        var newer = ChapterSummaryEntity.builder().chapterNo(3).foreshadowSeeds(List.of(replanted))
+                .foreshadowingNew(List.of("石门暗号")).foreshadowingResolved(List.of("F1-1")).build();
+        var finalChapter = ChapterSummaryEntity.builder().chapterNo(4).foreshadowingResolved(List.of("[f3-1]")).build();
+        assertEquals(List.of("他看到代号F1-10", "石门暗号"), service.buildPendingForeshadowing(Arrays.asList(newer, null, old, closed)));
+        assertEquals(List.of("他看到代号F1-10"), service.buildPendingForeshadowing(List.of(old, closed, newer, finalChapter)));
+        finalChapter.setForeshadowingResolved(List.of("[f3-1] 模型改写了描述"));
+        assertEquals(List.of("他看到代号F1-10"), service.buildPendingForeshadowing(List.of(old, closed, newer, finalChapter)));
+    }
+
     /**
      * 时间欠账前缀的两处常量必须同值：{@code ChapterWorker#TIME_ARREARS_PREFIX} 注入、
      * {@code ChapterMemoryService#TIME_ARREARS_CONFLICT_PREFIX} 分组——它们是刻意解耦的字符串常量
@@ -1074,6 +1092,18 @@ class ChapterMemoryServiceTest {
         assertTrue(prefix.contains("仅出现过一次的条目"), "应有一段降级展示：" + prefix);
         assertTrue(prefix.contains("油纸包点心"), "一次性条目仍保留名字（防后文生造同名物）");
         assertFalse(prefix.contains("油纸已渗油"), "一次性条目的状态不得渲染——这是省预算的主要来源");
+    }
+
+    @Test
+    void prefix_preservesFirstChapterAndNewlyIntroducedEntityStateForImmediateNextChapter() {
+        List<ChapterSummaryEntity> onlyFirstChapter = List.of(
+                summary(1, states(state("林安", "右臂骨裂，持有半枚铁符"),
+                        state("半枚铁符", "刻有北境军印"))));
+
+        String ch2Prefix = service.buildMemoryPrefix(onlyFirstChapter, null, null);
+        assertTrue(ch2Prefix.contains("右臂骨裂，持有半枚铁符"), "写第 2 章时第 1 章主角状态不得蒸发：" + ch2Prefix);
+        assertTrue(ch2Prefix.contains("刻有北境军印"), "写第 2 章时第 1 章关键道具状态不得蒸发：" + ch2Prefix);
+        assertFalse(ch2Prefix.contains("仅出现过一次的条目"), "紧接下一章不得降级为仅列名：" + ch2Prefix);
     }
 
     private ChapterSummaryEntity summary(int chapterNo, ChapterSummaryEntity.StateEntry... states) {

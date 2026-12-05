@@ -124,6 +124,24 @@ class ConsistencyIndexServiceTest {
     }
 
     @Test
+    void mechanismNameWithChinesePunctuationAndConnectorDoesNotLoop() {
+        StoryVO story = mechanismStory("潮汐感知，危险预警及地底盐脉的回声定位带来的路径判断。", 3);
+
+        assertTrue(service.mentionsMechanism("潮汐感知让她找到最近的出口。", story));
+        assertTrue(service.mentionsMechanism("她靠地底盐脉的回声定位找到了出口。", story));
+        assertTrue(service.mechanismUsageIssues(List.of(), story, 3,
+                "潮汐感知让她找到最近的出口。").isEmpty());
+        assertFalse(service.mentionsMechanism("演练的危险预警结束了。", story));
+        assertEquals(1, service.mechanismUsageIssues(List.of(), story, 3, "演练的危险预警结束了。").size());
+    }
+
+    @Test
+    void explicitlyListedNamesAndShortNamesWithTrailingPunctuationStillMatch() {
+        assertTrue(service.mentionsMechanism("她启用了光谱回溯。", mechanismStory("潮汐感知 / 光谱回溯", 3)));
+        assertTrue(service.mentionsMechanism("她取出星钥。", mechanismStory("《星钥》。", 3)));
+    }
+
+    @Test
     void describesMechanismNeedsLongParagraphWithPrincipleKeyword() {
         StoryVO story = mechanismStory("剑意提取系统", 3);
         String withPrinciple = "剑意提取系统的运作原理是把剑意拆成可储存的片段，" + "字".repeat(40);
@@ -289,6 +307,27 @@ class ConsistencyIndexServiceTest {
                 List.of(), "以4岁幼童的身份苏醒", null, null).contains("起始年龄：4岁"));
         assertTrue(ConsistencyIndexService.renderSettingsAgeAnchorIfNoSummaries(
                 null, "以4岁幼童的身份苏醒", null, null).contains("起始年龄：4岁"));
+        String anchor = ConsistencyIndexService.renderSettingsAgeAnchor("以4岁幼童的身份苏醒", null, null);
+        assertTrue(anchor.contains("认知与身体能力"));
+        assertTrue(anchor.contains("本书已经确立的年龄、能力、身份和处境"));
+    }
+
+    @Test
+    void adultAgeAnchorUsesOnlyRulesApplicableToTheCurrentStory() {
+        var age = new ChapterSummaryEntity.ConsistencyFact();
+        age.setType("NUMBER");
+        age.setSubject("角色年龄");
+        age.setScope("工程师");
+        age.setValue("42岁");
+        var summary = ChapterSummaryEntity.builder().chapterNo(1).consistencyFacts(List.of(age)).build();
+
+        String anchor = ConsistencyIndexService.renderTimeAnchor(List.of(summary));
+
+        assertTrue(anchor.contains("工程师年龄：42岁"));
+        assertTrue(anchor.contains("同一角色在本书中的事实"));
+        assertFalse(anchor.contains("童言"));
+        assertFalse(anchor.contains("煤炉"));
+        assertFalse(anchor.contains("暖瓶"));
     }
 
     @Test

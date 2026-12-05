@@ -38,6 +38,13 @@ class ChapterSummaryServiceTest {
     }
 
     @Test
+    void exhaustedQuotaDoesNotRepeatSummaryCall() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenThrow(new IllegalStateException("insufficient_quota"));
+        assertThrows(AppException.class, () -> service.summarize(storyVO(), planItem(1), "正文", 1, null));
+        verify(llmGateway).complete(any(), any(LlmCall.class));
+    }
+
+    @Test
     void summarizeNewBeatsDoNotRequireFiveFieldsAndIsolateUnsupportedConsequence() {
         stubModel("""
                 {"summary":"苏青捏碎玉简。","characterBeats":[

@@ -52,8 +52,10 @@ public class CheckpointService {
         storyRepository.restoreCheckpoint(storyDir, checkpointId);
 
         try {
+            String worldId = cn.novel.yonren.types.utils.StoryBibleParser
+                    .parse(storyRepository.readStoryBible(storyDir)).worldId();
             storyMemoryService.rebuildIndex(storyProperties.toStoryVO().getModule(), storyDir,
-                    storyRepository.readChapterSummaries(storyDir), null);
+                    storyRepository.readChapterSummaries(storyDir), worldId);
         } catch (Exception e) {
             log.warn("回滚后向量索引对账失败，已跳过（不阻塞）：{}", e.getMessage());
         }

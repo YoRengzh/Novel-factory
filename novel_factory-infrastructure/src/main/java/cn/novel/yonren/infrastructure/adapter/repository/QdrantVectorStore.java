@@ -73,6 +73,7 @@ public class QdrantVectorStore implements VectorStore {
     private static final String CURSOR_PREFIX = "qdrant-v1-";
     private static final int MAX_CURSOR_LENGTH = 100_000;
     private final String collectionPrefix;
+    private final String worldCollectionPrefix;
     //熔断到哪个时刻
     private volatile long circuitOpenUntilMs = 0;
     /**
@@ -87,9 +88,12 @@ public class QdrantVectorStore implements VectorStore {
     @Autowired
     public QdrantVectorStore(@Value("${story.vector-store.host:localhost}") String host,
                              @Value("${story.vector-store.port:6334}") int port,
-                             @Value("${story.memory.collection-prefix:novel-memory}") String collectionPrefix) {
+                             @Value("${story.prompt.story-memory.collection-prefix:novel-memory}") String collectionPrefix,
+                             @Value("${story.prompt.story-memory.world-collection-prefix:novel-world}") String worldCollectionPrefix) {
         validateCollectionName(collectionPrefix);
+        validateCollectionName(worldCollectionPrefix);
         this.collectionPrefix = collectionPrefix;
+        this.worldCollectionPrefix = worldCollectionPrefix;
         QdrantClient created = null;
         try {
             // QdrantGrpcClient 构建时会做一次版本健康检查，Qdrant 未启动会在此抛异常；
@@ -102,9 +106,13 @@ public class QdrantVectorStore implements VectorStore {
         this.client = created;
     }
 
-    /** 保留原两参数生产构造的源兼容性；Spring 显式使用带 prefix 的构造。 */
+    /** 保留原两/三参数生产构造的源兼容性；Spring 显式使用带 prefix 的构造。 */
     public QdrantVectorStore(String host, int port) {
-        this(host, port, "novel-memory");
+        this(host, port, "novel-memory", "novel-world");
+    }
+
+    public QdrantVectorStore(String host, int port, String collectionPrefix) {
+        this(host, port, collectionPrefix, "novel-world");
     }
 
     /** 测试只注入 mock，不构建 gRPC channel，也不连接任何真实服务。 */
@@ -116,6 +124,7 @@ public class QdrantVectorStore implements VectorStore {
         validateCollectionName(collectionPrefix);
         this.client = Objects.requireNonNull(client);
         this.collectionPrefix = collectionPrefix;
+        this.worldCollectionPrefix = "novel-world";
     }
 
     @Override
@@ -228,8 +237,7 @@ public class QdrantVectorStore implements VectorStore {
                 if (existing > 0 && existing != vectorSize) {
                     throw new VectorDimensionMismatchException("向量集合 " + collection + " 的维度是 " + existing
                             + "，与当前 embedding 模型的输出 " + vectorSize + " 维不一致。"
-                            + "不同模型的向量空间互不可比（即使维度相同也不可混用）——"
-                            + "请删除该集合后重新索引，或回退 embedding-api 配置");
+                            + "请恢复为 " + existing + " 维后重试");
                 }
                 return;
             }
@@ -302,8 +310,13 @@ public class QdrantVectorStore implements VectorStore {
             List<PointStruct> structs = new ArrayList<>(slice.size());
             for (VectorPoint p : slice) {
                 Map<String, JsonWithInt.Value> payload = new HashMap<>();
-                p.getPayload().forEach((k, v) -> payload.put(k,
-                        JsonWithInt.Value.newBuilder().setStringValue(v).build()));
+                if (p.getPayload() != null) {
+                    p.getPayload().forEach((k, v) -> {
+                        if (k != null && v != null) {
+                            payload.put(k, JsonWithInt.Value.newBuilder().setStringValue(v).build());
+                        }
+                    });
+                }
                 structs.add(PointStruct.newBuilder()
                         .setId(parsePointId(p.getId()))
                         .setVectors(Vectors.newBuilder()
@@ -399,6 +412,9 @@ public class QdrantVectorStore implements VectorStore {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("向量检索被中断", e);
         } catch (Exception e) {
+            if (isNotFoundFailure(e)) {
+                return List.of();
+            }
             tripCircuitOnConnectionFailure(e);
             throw new IllegalStateException("向量检索失败: " + e.getMessage(), e);
         }
@@ -430,6 +446,7 @@ public class QdrantVectorStore implements VectorStore {
                     points.add(StoredPoint.builder()
                             .id(pointIdOf(point.getId()))
                             .kind(payload.get("kind"))
+                            .storyId(payload.get("storyId"))
                             .text(payload.get("text"))
                             .build());
                 }
@@ -447,6 +464,8 @@ public class QdrantVectorStore implements VectorStore {
         }
     }
 
+    private static final int DELETE_BATCH_POINTS = 500;
+
     @Override
     public void delete(String collection, List<String> ids) {
         validateCollectionName(collection);
@@ -454,22 +473,50 @@ public class QdrantVectorStore implements VectorStore {
             return;
         }
         QdrantClient qdrant = requireClient();
-        PointsIdsList idList = PointsIdsList.newBuilder()
-                .addAllIds(ids.stream().map(QdrantVectorStore::parsePointId).toList())
-                .build();
+        for (int start = 0; start < ids.size(); start += DELETE_BATCH_POINTS) {
+            List<String> slice = ids.subList(start, Math.min(start + DELETE_BATCH_POINTS, ids.size()));
+            PointsIdsList idList = PointsIdsList.newBuilder()
+                    .addAllIds(slice.stream().map(QdrantVectorStore::parsePointId).toList())
+                    .build();
+            try {
+                qdrant.deleteAsync(DeletePoints.newBuilder()
+                        .setCollectionName(collection)
+                        .setPoints(PointsSelector.newBuilder().setPoints(idList).build())
+                        .setWait(true)
+                        .build()).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("向量删除被中断", e);
+            } catch (Exception e) {
+                if (isNotFoundFailure(e)) {
+                    return;
+                }
+                tripCircuitOnConnectionFailure(e);
+                throw new IllegalStateException("向量删除失败: " + e.getMessage(), e);
+            }
+        }
+        log.info("向量按 id 删除完成：{} 个点 ← {}", ids.size(), collection);
+    }
+
+    @Override
+    public Integer collectionDimensions(String collection) {
+        validateCollectionName(collection);
+        QdrantClient qdrant = requireClient();
         try {
-            qdrant.deleteAsync(DeletePoints.newBuilder()
-                    .setCollectionName(collection)
-                    .setPoints(PointsSelector.newBuilder().setPoints(idList).build())
-                    .setWait(true)
-                    .build()).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            log.info("向量按 id 删除完成：{} 个点 ← {}", ids.size(), collection);
+            if (!qdrant.collectionExistsAsync(collection).get(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                return null;
+            }
+            int dimensions = vectorSizeOf(qdrant, collection);
+            if (dimensions <= 0) {
+                throw new IllegalStateException("无法确认向量集合维度：" + collection);
+            }
+            return dimensions;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("向量删除被中断", e);
+            throw new IllegalStateException("读取向量集合维度被中断", e);
         } catch (Exception e) {
             tripCircuitOnConnectionFailure(e);
-            throw new IllegalStateException("向量删除失败: " + e.getMessage(), e);
+            throw new IllegalStateException("读取向量集合维度失败：" + collection, e);
         }
     }
 
@@ -542,7 +589,7 @@ public class QdrantVectorStore implements VectorStore {
         try {
             validateCollectionName(name);
             return matchesPrefix(name, "novel-references") || matchesPrefix(name, "novel-reference-blocks")
-                    || matchesPrefix(name, "novel-world")
+                    || matchesPrefix(name, worldCollectionPrefix)
                     || (name.startsWith(collectionPrefix + "-") && name.length() > collectionPrefix.length() + 1);
         } catch (IllegalArgumentException e) {
             return false;
@@ -618,8 +665,22 @@ public class QdrantVectorStore implements VectorStore {
         String msg = String.valueOf(e.getCause() != null ? e.getCause() : e);
         if (msg.contains("UNAVAILABLE") || msg.contains("Connect") || msg.contains("Connection refused")) {
             circuitOpenUntilMs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(3);
-            log.warn("Qdrant 连接失败，进入 10 分钟熔断期（期间向量链路直接降级，不再尝试连接）：{}", msg);
+            log.warn("Qdrant 连接失败，进入 3 分钟熔断期（期间向量链路直接降级，不再尝试连接）：{}", msg);
         }
+    }
+
+    private static boolean isNotFoundFailure(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof io.grpc.StatusRuntimeException sre
+                    && sre.getStatus().getCode() == io.grpc.Status.Code.NOT_FOUND) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null && m.contains("NOT_FOUND")) {
+                return true;
+            }
+        }
+        return false;
     }
 
 }

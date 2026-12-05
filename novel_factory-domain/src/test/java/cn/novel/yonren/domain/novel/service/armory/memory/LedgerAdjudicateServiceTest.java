@@ -261,4 +261,40 @@ class LedgerAdjudicateServiceTest {
         vo.setModule(new StoryVO.Module());
         return vo;
     }
+
+    @Test
+    @DisplayName("混合裁决时保留不可裁决的 NO_MATCH 反编造留痕，不得静默抹除")
+    void preservesNoMatchEntriesWhenAdjudicatingPartialItems() {
+        ChapterSummaryEntity summary = new ChapterSummaryEntity();
+        summary.setChapterNo(12);
+        ChapterSummaryEntity.StateEntry partial = pendingState("周伯通");
+        ChapterSummaryEntity.StateEntry fabricated = pendingState("幽冥使");
+        fabricated.setEvidenceTier(EvidenceMatch.Tier.NO_MATCH.getCode());
+        summary.setPendingFacts(new ArrayList<>(List.of(partial, fabricated)));
+
+        ChapterSummaryEntity.ConsistencyFact partialFact = new ChapterSummaryEntity.ConsistencyFact();
+        partialFact.setType("TIME");
+        partialFact.setSubject("主角");
+        partialFact.setValue("三更");
+        partialFact.setEvidence("夜半时分");
+        partialFact.setEvidenceTier(EvidenceMatch.Tier.PHRASE_PARTIAL.getCode());
+        ChapterSummaryEntity.ConsistencyFact fabricatedFact = new ChapterSummaryEntity.ConsistencyFact();
+        fabricatedFact.setType("TIME");
+        fabricatedFact.setSubject("配角");
+        fabricatedFact.setValue("五更");
+        fabricatedFact.setEvidence("编造原文");
+        fabricatedFact.setEvidenceTier(EvidenceMatch.Tier.NO_MATCH.getCode());
+        summary.setPendingConsistencyFacts(new ArrayList<>(List.of(partialFact, fabricatedFact)));
+
+        stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,\"quote\":\"断臂绷带透着暗红血迹\"},"
+                + "{\"index\":2,\"supported\":true,\"quote\":\"夜半时分\"}]}");
+        // CONTENT 里没有 "夜半时分"，因此第 2 条走未通过留在挂起层
+        int rescued = service.adjudicate(storyVO(), summary, CONTENT);
+
+        assertEquals(1, rescued);
+        assertNotNull(summary.getPendingFacts());
+        assertEquals(1, summary.getPendingFacts().size());
+        assertEquals("幽冥使", summary.getPendingFacts().get(0).getName(), "NO_MATCH 状态挂起项必须保留");
+        assertEquals(2, summary.getPendingConsistencyFacts().size(), "NO_MATCH 一致性事实挂起项必须保留");
+    }
 }

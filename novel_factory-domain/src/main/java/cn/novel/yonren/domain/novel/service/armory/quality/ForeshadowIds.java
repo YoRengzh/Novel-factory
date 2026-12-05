@@ -2,6 +2,8 @@ package cn.novel.yonren.domain.novel.service.armory.quality;
 
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.regex.Pattern;
+
 /**
  * **伏笔稳定 ID 的形态工具（唯一实现）**：识别 {@code F7-2} / {@code [F7-2]} / {@code （F7-2）}。
  *
@@ -16,7 +18,7 @@ import org.apache.commons.lang3.StringUtils;
 public final class ForeshadowIds {
 
     /** ID 本体形态：{@code F<埋设章号>-<章内序号>}（字母大小写不敏感） */
-    private static final String ID_PATTERN = "[Ff]\\d+-\\d+";
+    private static final Pattern ID_PATTERN = Pattern.compile("[Ff]\\d+-\\d+");
 
     private ForeshadowIds() {
     }
@@ -34,7 +36,7 @@ public final class ForeshadowIds {
         } else if (v.startsWith("（") && v.endsWith("）") && v.length() > 2) {
             v = v.substring(1, v.length() - 1).trim();
         }
-        return v.matches(ID_PATTERN) ? v : null;
+        return ID_PATTERN.matcher(v).matches() ? v : null;
     }
 
     /** 提取账本行的 ID 前缀（{@code [F7-2] 描述} → {@code F7-2}）；无前缀返回 null */
@@ -47,7 +49,7 @@ public final class ForeshadowIds {
             return null;
         }
         String candidate = pendingLine.substring(1, close).trim();
-        return candidate.matches(ID_PATTERN) ? candidate : null;
+        return ID_PATTERN.matcher(candidate).matches() ? candidate : null;
     }
 
     /** 剥离账本行的 ID 前缀（{@code [F7-2] 描述} → {@code 描述}）；无前缀原样返回 */

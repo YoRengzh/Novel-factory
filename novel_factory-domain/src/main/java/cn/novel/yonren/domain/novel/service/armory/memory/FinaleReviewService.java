@@ -9,7 +9,9 @@ import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
@@ -40,7 +42,7 @@ public class FinaleReviewService {
 
     private static final BeanOutputConverter<FinaleAuditOutput> CONVERTER = new BeanOutputConverter<>(
             FinaleAuditOutput.class,
-            JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS).build());
+            JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS).disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build());
 
     private static final String REVIEW_SYSTEM_PROMPT = """
             你是小说流水线的终局审查员，负责在故事收官前对照全书级资产生成完结质量审计结论。
@@ -100,6 +102,7 @@ public class FinaleReviewService {
             }
             return alignAndValidate(finalStage, output, textByChapter);
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("终局审查异常，回退 legacy 完结判定（fail-soft），stage: {}", finalStage.getStageNo(), e);
             return null;
         }
@@ -124,17 +127,6 @@ public class FinaleReviewService {
      */
     private String chapterMemoryText(ChapterSummaryEntity summary) {
         return ChapterMemoryText.of(summary);
-    }
-
-    private void appendStates(StringBuilder sb, List<ChapterSummaryEntity.StateEntry> states) {
-        if (states == null) {
-            return;
-        }
-        for (ChapterSummaryEntity.StateEntry state : states) {
-            if (state != null && StringUtils.isNotBlank(state.getName())) {
-                sb.append("（").append(state.getName()).append("：").append(StringUtils.defaultString(state.getStatus())).append("）");
-            }
-        }
     }
 
     private String buildUserPrompt(StageBlueprintEntity stage,
@@ -317,6 +309,7 @@ public class FinaleReviewService {
         try {
             return CONVERTER.convert(raw);
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             throw new IllegalArgumentException(e);
         }
     }

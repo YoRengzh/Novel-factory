@@ -111,9 +111,9 @@ public final class CharacterStateProjector {
         return replay(summaries, beforeChapter).snapshot();
     }
 
-    private record Replay(Snapshot snapshot, List<CharacterEffect> events) {}
+    record Replay(Snapshot snapshot, List<CharacterEffect> events) {}
 
-    private static Replay replay(List<ChapterSummaryEntity> summaries, Integer beforeChapter) {
+    static Replay replay(List<ChapterSummaryEntity> summaries, Integer beforeChapter) {
         Map<String, CharacterEffect> facts = new LinkedHashMap<>();
         Map<String, String> aliases = new LinkedHashMap<>();
         Set<String> unresolved = new LinkedHashSet<>();

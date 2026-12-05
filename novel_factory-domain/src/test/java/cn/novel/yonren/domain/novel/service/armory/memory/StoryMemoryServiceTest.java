@@ -17,6 +17,8 @@ import cn.novel.yonren.types.exception.AppException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.retry.TransientAiException;
 import org.springframework.web.client.ResourceAccessException;
@@ -32,6 +34,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -67,6 +70,7 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
     void setUp() {
         embeddingGateway = mock(EmbeddingGateway.class);
         vectorStore = mock(VectorStore.class);
+        when(vectorStore.collectionDimensions(anyString())).thenReturn((Integer) null);
         chapterMemoryService = mock(ChapterMemoryService.class);
         properties = new StoryMemoryProperties();
         service = spy(new StoryMemoryService(embeddingGateway, vectorStore, chapterMemoryService, properties));
@@ -76,6 +80,7 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
             List<String> texts = inv.getArgument(1);
             return texts.stream().map(t -> new float[8]).toList();
         });
+        when(embeddingGateway.embedResolved(any(), anyList())).thenCallRealMethod();
     }
 
     // ==================== 回滚索引对账（自旧系统对齐） ====================
@@ -193,6 +198,7 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         Files.createDirectories(storyDir.resolve("memory"));
         Files.writeString(storyDir.resolve("memory/embedding-index-meta.json"), "{\"signature\":\"old-model\"}");
         org.mockito.Mockito.reset(vectorStore);
+        when(vectorStore.collectionDimensions(anyString())).thenReturn(8);
         service.rebuildIndex(module(), storyDir, List.of(), null);
 
         verify(vectorStore).clear(anyString());
@@ -636,6 +642,120 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
     }
 
     @Test
+    void indexVolumeThenFirstChapterSameConfig_skipsRebuildAndIndexesBible(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "世界设定：千禧年弄堂。");
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        var module = module();
+        String collection = "novel-memory-" + storyDir.getFileName();
+        when(vectorStore.count(collection)).thenReturn(0L);
+
+        service.indexVolume(module, storyDir, VolumeBlueprintEntity.builder()
+                .volumeNo(1).title("第一卷").themeShift("起步").build());
+
+        var metaAfterVol = com.alibaba.fastjson2.JSON.parseObject(
+                Files.readString(storyDir.resolve("memory").resolve("embedding-index-meta.json")));
+        org.junit.jupiter.api.Assertions.assertNotNull(metaAfterVol.getString("signature"));
+        org.junit.jupiter.api.Assertions.assertNull(metaAfterVol.getString("bibleHash"), "卷索引尚未嵌入设定，不得提前签入 bibleHash");
+
+        service.indexAfterChapter(module, storyDir, threeChapters().subList(0, 1), null);
+
+        verify(vectorStore, never()).clear(collection);
+        var metaAfterCh1 = com.alibaba.fastjson2.JSON.parseObject(
+                Files.readString(storyDir.resolve("memory").resolve("embedding-index-meta.json")));
+        org.junit.jupiter.api.Assertions.assertNotNull(metaAfterCh1.getString("bibleHash"));
+        ArgumentCaptor<List<VectorPoint>> captor = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore, times(2)).upsert(eq(collection), captor.capture());
+        assertTrue(captor.getAllValues().get(1).stream()
+                .anyMatch(p -> StoryMemoryService.KIND_BIBLE.equals(p.getPayload().get("kind"))));
+    }
+
+    @Test
+    void indexVolumeThenSwitchDimensionsBeforeFirstChapter_preservesCollection(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "世界设定：千禧年弄堂。");
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        var module = module();
+        module.getEmbeddingApi().setDimensions(8);
+        String collection = "novel-memory-" + storyDir.getFileName();
+        when(vectorStore.count(collection)).thenReturn(0L);
+
+        service.indexVolume(module, storyDir, VolumeBlueprintEntity.builder()
+                .volumeNo(1).title("第一卷").themeShift("起步").build());
+
+        when(vectorStore.collectionDimensions(collection)).thenReturn(8);
+        clearInvocations(vectorStore, embeddingGateway);
+        module.getEmbeddingApi().setDimensions(4);
+        service.indexAfterChapter(module, storyDir, threeChapters().subList(0, 1), null);
+
+        verify(vectorStore, never()).clear(collection);
+        verify(vectorStore, never()).upsert(anyString(), anyList());
+        verify(embeddingGateway, never()).embedResolved(any(), anyList());
+
+        module.getEmbeddingApi().setDimensions(8);
+        service.indexAfterChapter(module, storyDir, threeChapters().subList(0, 2), null);
+        ArgumentCaptor<List<VectorPoint>> writes = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore).upsert(eq(collection), writes.capture());
+        assertEquals(List.of("1", "2"), writes.getValue().stream()
+                .filter(point -> "chapter".equals(point.getPayload().get("kind")))
+                .map(point -> point.getPayload().get("chapterNo")).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void firstVolumeIndexBackfillsExistingChaptersWithoutClearingCollection(
+            boolean legacyMeta, @TempDir Path storyDir) throws Exception {
+        var module = module();
+        String collection = "novel-memory-" + storyDir.getFileName();
+        service.indexVolume(module, storyDir, VolumeBlueprintEntity.builder().volumeNo(2).build());
+
+        assertTrue(indexDirty(storyDir));
+        if (legacyMeta) {
+            Path metaFile = storyDir.resolve("memory").resolve("embedding-index-meta.json");
+            var meta = com.alibaba.fastjson2.JSON.parseObject(Files.readString(metaFile));
+            meta.put("dirty", false);
+            Files.writeString(metaFile, meta.toJSONString());
+        }
+        service.indexAfterChapter(module, storyDir, threeChapters(), null);
+
+        ArgumentCaptor<List<VectorPoint>> writes = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore, times(2)).upsert(eq(collection), writes.capture());
+        assertEquals(List.of("1", "2", "3"), writes.getValue().stream()
+                .filter(point -> "chapter".equals(point.getPayload().get("kind")))
+                .map(point -> point.getPayload().get("chapterNo")).toList());
+        verify(vectorStore, never()).clear(collection);
+        assertFalse(indexDirty(storyDir));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void indexMetaUsesConfigurationFromBeforeEmbedding(boolean volume, @TempDir Path storyDir) throws Exception {
+        var module = module();
+        module.getEmbeddingApi().setModel("original");
+        module.getEmbeddingApi().setDimensions(8);
+        String collection = "novel-memory-" + storyDir.getFileName();
+        when(embeddingGateway.embedResolved(eq(module), anyList())).thenAnswer(invocation -> {
+            module.getEmbeddingApi().setModel("updated");
+            module.getEmbeddingApi().setDimensions(4);
+            return List.of(new float[8]);
+        });
+
+        if (volume) {
+            service.indexVolume(module, storyDir, VolumeBlueprintEntity.builder().volumeNo(1).build());
+        } else {
+            service.indexAfterChapter(module, storyDir, threeChapters().subList(0, 1), null);
+        }
+
+        var meta = com.alibaba.fastjson2.JSON.parseObject(
+                Files.readString(storyDir.resolve("memory/embedding-index-meta.json")));
+        assertTrue(meta.getString("signature").endsWith("|original|8"));
+        when(vectorStore.collectionDimensions(collection)).thenReturn(8);
+        service.indexAfterChapter(module, storyDir, threeChapters().subList(0, 2), null);
+        verify(vectorStore, never()).clear(collection);
+        verify(vectorStore, never()).ensureCollection(collection, 4);
+    }
+
+    @Test
     void oneChapterCannotMonopolizeRecallBudget() {
         when(vectorStore.search(anyString(), any(), anyInt())).thenReturn(List.of(
                 point(0.95, "chapter", 5, "第五章片段甲"),
@@ -952,7 +1072,54 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
     private List<StoredPoint> storedPoints(List<VectorPoint> points) {
         return points.stream().map(p -> StoredPoint.builder()
                 .id((String) p.getId()).kind(p.getPayload().get("kind"))
+                .storyId(p.getPayload().get("storyId"))
                 .text(p.getPayload().get("text")).build()).toList();
+    }
+
+    @Test
+    void worldBibleShrinkDeletesAllObsoleteChunksOfOnlyThisBook(@TempDir Path storyDir) throws Exception {
+        Path bible = storyDir.resolve("story-bible.txt");
+        Files.writeString(bible, "旧".repeat(60_000));
+        String world = "novel-world-shared";
+        var summary = threeChapters().subList(0, 1);
+        service.rebuild(module(), storyDir, summary, "shared");
+        ArgumentCaptor<List<VectorPoint>> points = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore).upsert(eq(world), points.capture());
+        var own = storedPoints(points.getValue());
+        assertEquals(100, own.size());
+        var stored = new ArrayList<>(own);
+        stored.add(new StoredPoint("neighbor", "bible", "另一本小说", "different-story"));
+        when(vectorStore.listPoints(world)).thenReturn(stored);
+        Files.writeString(bible, "新设定");
+
+        service.indexAfterChapter(module(), storyDir, summary, "shared");
+
+        verify(vectorStore).delete(world, own.stream().map(StoredPoint::getId).toList());
+        verify(vectorStore, never()).clear(world);
+    }
+
+    @Test
+    void worldEmbeddingSwitchUsesNewCollectionAndCommitsLocalSignature(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "共享设定");
+        var module = module();
+        module.getEmbeddingApi().setModel("test-model");
+        module.getEmbeddingApi().setDimensions(8);
+        String oldWorld = service.worldCollectionOf(module, "shared");
+        var summaries = threeChapters();
+        service.indexAfterChapter(module, storyDir, summaries.subList(0, 1), "shared");
+        module.getEmbeddingApi().setModel("test-model-2");
+        String newWorld = service.worldCollectionOf(module, "shared");
+        assertNotEquals(oldWorld, newWorld);
+
+        service.indexAfterChapter(module, storyDir, summaries.subList(0, 2), "shared");
+        verify(vectorStore).ensureCollection(newWorld, 8);
+        verify(vectorStore, never()).clear(oldWorld);
+        clearInvocations(vectorStore);
+
+        service.indexAfterChapter(module, storyDir, summaries, "shared");
+
+        verify(vectorStore, never()).clear(anyString());
+        verify(vectorStore, never()).upsert(eq(newWorld), anyList());
     }
 
     private boolean indexDirty(Path storyDir) throws Exception {
@@ -1089,5 +1256,130 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         assertTrue(!mismatchWarned,
                 "改写已存在点不得被算成新增（否则每次回滚都误报点数不符）："
                         + appender.list.stream().map(e -> e.getFormattedMessage()).toList());
+    }
+
+    @Test
+    void rebuild_doesNotClearSharedWorldCollectionAndOnlyUpdatesOwnStoryPoints(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "小说名称：测试书\n世界观：共世设定");
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        List<ChapterSummaryEntity> summaries = threeChapters();
+
+        // 写下旧签名，触发 needsRebuild=true 进入 rebuild()
+        Files.createDirectories(storyDir.resolve("memory"));
+        Files.writeString(storyDir.resolve("memory/embedding-index-meta.json"),
+                "{\"signature\":\"old-signature\",\"schemaVersion\":1}");
+
+        service.rebuild(module(), storyDir, summaries, "shared-world");
+
+        verify(vectorStore).clear("novel-memory-" + storyDir.getFileName());
+        verify(vectorStore, never()).clear("novel-world-shared-world");
+        verify(vectorStore).upsert(eq("novel-world-shared-world"), anyList());
+    }
+
+    @Test
+    void rebuild_doesNotClearExistingCollectionWhenEmbeddingFails(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "小说名称：测试");
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        Files.createDirectories(storyDir.resolve("memory"));
+        Files.writeString(storyDir.resolve("memory/embedding-index-meta.json"), "{\"signature\":\"old-sig\"}");
+        when(embeddingGateway.embed(any(), anyList())).thenThrow(new IllegalStateException("远程嵌入超时"));
+
+        service.rebuild(module(), storyDir, threeChapters(), null);
+
+        verify(vectorStore, never()).clear(anyString());
+        verify(vectorStore, never()).upsert(anyString(), anyList());
+        assertEquals("old-sig", com.alibaba.fastjson2.JSON.parseObject(
+                Files.readString(storyDir.resolve("memory/embedding-index-meta.json"))).getString("signature"));
+    }
+
+    @Test
+    void rebuildAndRollbackRejectAnUnconfiguredDimensionChange(@TempDir Path storyDir) {
+        String collection = "novel-memory-" + storyDir.getFileName();
+        when(vectorStore.collectionDimensions(collection)).thenReturn(4);
+        when(vectorStore.count(collection)).thenReturn(1L);
+
+        service.rebuild(module(), storyDir, threeChapters(), null);
+        service.rebuildIndex(module(), storyDir, threeChapters(), null);
+
+        verify(embeddingGateway, times(2)).embedResolved(any(), anyList());
+        verify(vectorStore, never()).clear(collection);
+        verify(vectorStore, never()).upsert(eq(collection), anyList());
+        verify(vectorStore, never()).delete(eq(collection), anyList());
+    }
+
+    @Test
+    void retrieveRejectsDimensionSwitchAndAllowsRebuildWithSameDimensions(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "小说名称：测试");
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        List<ChapterSummaryEntity> summaries = threeChapters().subList(0, 2);
+        var m = module();
+        m.getEmbeddingApi().setModel("emb-v1");
+        m.getEmbeddingApi().setDimensions(8);
+        service.indexAfterChapter(m, storyDir, summaries, null);
+        String collection = "novel-memory-" + storyDir.getFileName();
+        when(vectorStore.collectionDimensions(collection)).thenReturn(8);
+        clearInvocations(vectorStore, embeddingGateway);
+
+        var repo = mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        when(repo.readChapterSummaries(storyDir)).thenReturn(summaries);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "storyRepository", repo);
+        m.getEmbeddingApi().setDimensions(4);
+        var degraded = service.retrieveWithOutcome(m, storyDir, "检索线索", null, null);
+        assertTrue(degraded.degraded());
+        verify(vectorStore, never()).clear(collection);
+        verify(embeddingGateway, never()).embed(any(), anyList());
+        verify(vectorStore, never()).search(anyString(), any(), anyInt());
+
+        m.getEmbeddingApi().setDimensions(8);
+        m.getEmbeddingApi().setModel("emb-v2");
+        when(vectorStore.search(anyString(), any(), anyInt())).thenReturn(List.of(
+                ScoredVectorPoint.builder().id("p1").score(0.9).payload(Map.of("kind", "chapter", "chapterNo", "1", "text", "旧章线索")).build()));
+
+        var recovered = service.retrieveWithOutcome(m, storyDir, "检索线索", null, null);
+        assertFalse(recovered.degraded());
+        assertEquals(1, recovered.hits().size());
+        verify(vectorStore).clear(collection);
+    }
+
+    @Test
+    void clearingWorldIdDeletesOldWorldPoints_andWorldDeletionClearsOnlyWorldPointer(@TempDir Path storyDir) throws Exception {
+        Files.writeString(storyDir.resolve("story-bible.txt"), "共享世界观内容");
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        var summaries = threeChapters().subList(0, 1);
+        service.indexAfterChapter(module(), storyDir, summaries, "world-a");
+        ArgumentCaptor<List<VectorPoint>> cap = ArgumentCaptor.forClass(List.class);
+        verify(vectorStore).upsert(eq("novel-world-world-a"), cap.capture());
+        String worldPointId = (String) cap.getValue().get(0).getId();
+
+        // 管理页删世界集合后清掉 worldCollection 但保留 signature
+        String prevSig = com.alibaba.fastjson2.JSON.parseObject(
+                Files.readString(storyDir.resolve("memory/embedding-index-meta.json"))).getString("signature");
+        service.markWorldCollectionDeleted(storyDir, "novel-world-world-a");
+        var metaAfterDrop = com.alibaba.fastjson2.JSON.parseObject(
+                Files.readString(storyDir.resolve("memory/embedding-index-meta.json")));
+        assertEquals(prevSig, metaAfterDrop.getString("signature"));
+        assertEquals(null, metaAfterDrop.getString("worldCollection"));
+
+        // 恢复世界记录后清空 bible 与 worldId：旧世界中的本书点应被清除
+        service.indexAfterChapter(module(), storyDir, threeChapters().subList(0, 2), "world-a");
+        when(vectorStore.listPoints("novel-world-world-a")).thenReturn(List.of(
+                StoredPoint.builder().id(worldPointId).kind("bible").storyId(storyDir.getFileName().toString()).text("共享世界观内容").build(),
+                StoredPoint.builder().id("other-book").kind("bible").storyId("another-book").text("他书").build()));
+        Files.writeString(storyDir.resolve("story-bible.txt"), "");
+        service.indexAfterChapter(module(), storyDir, threeChapters(), null);
+        verify(vectorStore).delete("novel-world-world-a", List.of(worldPointId));
+
+        // 规范化 worldId 前后空格与 baseUrl 尾随斜杠
+        var m1 = module();
+        m1.getEmbeddingApi().setBaseUrl("https://api.example.com/v1/");
+        m1.getEmbeddingApi().setModel("m1");
+        var m2 = module();
+        m2.getEmbeddingApi().setBaseUrl("https://api.example.com/v1");
+        m2.getEmbeddingApi().setModel("m1");
+        assertEquals(service.worldCollectionOf(m2, "shared"), service.worldCollectionOf(m1, " shared "));
     }
 }

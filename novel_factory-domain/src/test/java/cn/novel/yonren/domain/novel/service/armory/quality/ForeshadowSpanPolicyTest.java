@@ -365,4 +365,24 @@ class ForeshadowSpanPolicyTest {
 
         assertEquals(0L, ForeshadowSpanPolicy.missedCount(summaries, 10));
     }
+
+    @Test
+    @DisplayName("重复回收不再重复配对同一种子，且 analyze 与 spans/pending 口径一致")
+    void duplicateResolutionDoesNotReuseMatchedSeed_andAnalyzeMatchesSplitCalls() {
+        List<ChapterSummaryEntity> summaries = List.of(
+                chapter(1, List.of("北岭驿站丢失了一枚刻有松纹的铜牌"), null),
+                chapter(2, List.of("茶铺掌柜私下打听北岭旧案的卷宗"), null),
+                chapter(3, List.of(), List.of("北岭驿站丢失了一枚刻有松纹的铜牌")),
+                chapter(4, List.of(), List.of("北岭驿站丢失了一枚刻有松纹的铜牌")));
+
+        List<ForeshadowSpanPolicy.Span> spans = ForeshadowSpanPolicy.spans(summaries);
+        List<ForeshadowSpanPolicy.Pending> pending = ForeshadowSpanPolicy.pending(summaries, 5);
+        ForeshadowSpanPolicy.Analysis analysis = ForeshadowSpanPolicy.analyze(summaries, 5, List.of());
+
+        assertEquals(1, spans.size(), "同一埋设种子不应被重复消费两次：" + spans);
+        assertEquals(3, spans.get(0).resolveChapterNo());
+        assertEquals(spans, analysis.spans());
+        assertEquals(pending, analysis.pending());
+        assertEquals(1, analysis.pending().size());
+    }
 }
