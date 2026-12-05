@@ -408,15 +408,24 @@ public class ChapterPlanPromptService {
                 .append("重复确认条款只有新增信息或关系作用时保留，资源、期限和责任交代清楚后不再重复结算。")
                 .append("任务失败与后续成果之间须有可理解的补救或转变，不跳过寻找材料未果却直接完成救药这类必要接续。")
                 .append("场景只写交锋内容与落点，不写引号台词原话；纸条/回执这类书面物件上的字除外。");
-        // timeAdvance 语义 由「交付项」降级为「背景设定」）：
-        // 前几轮把"推进3-7天"改成"自决"，又加了"连续同日上限"，本质都还在把
-        // 时间推进当作每章要验收的任务——模型一旦读到任务就会去凑它，
-        // 凑出来的就是"第二天""过了几日"这类无信息过渡。真正要治的是这件事。
-        sb.append("\n\ntimeAdvance 是**选填**的背景说明：本章若都在同一天，留空即可，不必为凑数编日期。")
-                .append("需要跨时间时再写（如“次日清晨”“三日后”），写到哪天就是哪天。")
-                .append("**时间是情节的背景，不是每章的任务**——一个下午能写完的章，就让它停在那天；")
-                .append("不要为了“推进时间”而插入过夜/赶路/季节更替等无信息过渡。")
-                .append("唯一的硬约束：不得与已确立的时间线矛盾（例如主角已上高中，就不能写“小学三年级”）。");
+        Integer latestAnchorYear = StoryPacing.latestAnchorYear(dynamicContext.getChapterSummaries());
+        boolean pacingCaughtUp = blueprint != null && blueprint.getPacingBudgetStartYear() != null
+                && latestAnchorYear != null && latestAnchorYear >= blueprint.getPacingBudgetStartYear();
+        boolean hardJump = !pacingCaughtUp && blueprint != null
+                && blueprint.getPacingBudgetStartYear() != null
+                && blueprint.getPacingLagYears() != null
+                && blueprint.getPacingLagYears() >= cn.novel.yonren.domain.novel.service.armory.node.BuildStageBlueprintNode.PACING_HARD_JUMP_YEARS;
+        if (hardJump) {
+            sb.append("\n\n【本段强制时间跳接】本段处于追进度跳接段，末章 timeAdvance **必填**并显式包含目标年份「")
+                    .append(blueprint.getPacingBudgetStartYear())
+                    .append(" 年」（不得留空）；不得与已确立的时间线矛盾。");
+        } else {
+            sb.append("\n\ntimeAdvance 是**选填**的背景说明：本章若都在同一天，留空即可，不必为凑数编日期。")
+                    .append("需要跨时间时再写（如“次日清晨”“三日后”），写到哪天就是哪天。")
+                    .append("**时间是情节的背景，不是每章的任务**——一个下午能写完的章，就让它停在那天；")
+                    .append("不要为了“推进时间”而插入过夜/赶路/季节更替等无信息过渡。")
+                    .append("唯一的硬约束：不得与已确立的时间线矛盾（例如主角已上高中，就不能写“小学三年级”）。");
+        }
         // 可选核验形状单列；不把总体普通场景示例改成每场必须核验的模板。
         sb.append("\n\n【VerificationObligation 元素形状】仅在确有核验任务时放入 causality.verificationObligations 数组；")
                 .append("以下为字段占位说明，不是替代规则的授权。allowedAlternative 没有明确授权时省略。")
@@ -462,8 +471,12 @@ public class ChapterPlanPromptService {
         if (context == null) return null;
         var previous = previousSummary(history, start);
         StringBuilder brief = new StringBuilder();
+        if (StringUtils.isNotBlank(context.getChapterBrief())) {
+            brief.append(StringUtils.left(context.getChapterBrief().strip(), 200));
+        }
         if (previous != null && StringUtils.isNotBlank(previous.getSummary())) {
             String summary = previous.getSummary().strip();
+            if (!brief.isEmpty()) brief.append('\n');
             brief.append("上章结果：").append(StringUtils.right(summary, 180));
         }
         if (blueprint != null) {
@@ -471,11 +484,12 @@ public class ChapterPlanPromptService {
             String direction = beats == null ? "" : beats.stream().filter(java.util.Objects::nonNull)
                     .filter(beat -> beat.getChapterNo() != null && beat.getChapterNo() >= start && beat.getChapterNo() <= end)
                     .map(StageBlueprintEntity.MainLineBeat::getAdvance)
-                    .filter(StringUtils::isNotBlank).findFirst().orElse("");
+                    .filter(StringUtils::isNotBlank)
+                    .collect(java.util.stream.Collectors.joining("；"));
             String goal = StringUtils.defaultIfBlank(direction, blueprint.getStageGoal());
             if (StringUtils.isNotBlank(goal)) {
                 if (!brief.isEmpty()) brief.append('\n');
-                brief.append("当前待推进：").append(StringUtils.left(goal.strip(), 230));
+                brief.append("当前待推进：").append(StringUtils.left(goal.strip(), 320));
             }
         }
         return context.toBuilder().chapterNo(start)
@@ -548,11 +562,6 @@ public class ChapterPlanPromptService {
                     .append("若主角设定允许，此类术语只可作为短促的心理类比出现在正文，不进入计划事件名词。");
         }
         return rule.toString();
-    }
-
-    private boolean isDirectWriterMode() {
-        return storyProperties != null
-                && storyProperties.getWriterContextMode() == StoryProperties.WriterContextMode.DIRECT;
     }
 
     static void appendDensityFeedback(StringBuilder sb, List<ChapterSummaryEntity> summaries) {

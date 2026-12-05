@@ -164,55 +164,27 @@ public class ChapterPlanSegmentPlanner {
             log.info("{}章级主线推进闸门跳过：蓝图未给出 mainLineByChapter"
                     + "（老数据或补采失败，属已知降级而非静默）", label);
         }
-        String ladderIssue = ChapterPlanChecks.validateSuspenseAdvance(
-                parsed.plan().getChapters(), blueprint, summariesForPressure);
-        String mainLineIssue = ChapterPlanChecks.validateMainLineAdvance(parsed.plan().getChapters(), mainLine);
-        String timeAdvanceIssue = ChapterPlanChecks.validateTimeAdvance(parsed.plan().getChapters());
-        // 时间推进单调性须通过机械校验，不能只依赖 prompt 要求。
-        String timeOrderIssue = TimeAdvanceChecks.validateMonotonic(parsed.plan().getChapters());
-        if (timeOrderIssue != null) {
-            timeAdvanceIssue = timeAdvanceIssue == null
-                    ? timeOrderIssue : timeAdvanceIssue + "；" + timeOrderIssue;
-        }
-        // 跨章场景重演：与前两项正交——那两项管"推进说得对不对"，本项管"同一件事是不是被说了两遍"。
-        // 共用粗档原文不代表细推进重复，仍须检测相隔章节中的同一场景和动作。
-        String sceneReplayIssue = ChapterPlanChecks.validateSceneReplay(parsed.plan().getChapters(), suspenseLadder);
-        // 追进度跳接校验：蓝图挂 pacing 即本段需要时间跳跃——只写在散文里规划层永远不执行，
-        // 末章 timeAdvance 必须显式推进到预算年份才算跳了
         Integer pacingBudgetYear = blueprint == null ? null : blueprint.getPacingBudgetStartYear();
-        boolean jumpRequired = pacingBudgetYear != null
-                && blueprint.getPacingLagYears() != null && blueprint.getPacingLagYears() >= 1;
-        String pacingIssue = jumpRequired
-                ? ChapterPlanChecks.validateTimeAdvancePacing(parsed.plan().getChapters(), pacingBudgetYear)
-                : null;
-        // 对话承载闸门：把「有没有戏可演」从散文规则变成结构契约（dialogueScenes 声明 + 逐字比对 + 人名计数）。
-        // 明确的声明与核验才能区分实际人物互动和自由文本事件数量。
+        Integer latestAnchorYear = StoryPacing.latestAnchorYear(summariesForPressure);
+        boolean pacingCaughtUp = pacingBudgetYear != null && latestAnchorYear != null && latestAnchorYear >= pacingBudgetYear;
+        boolean jumpRequired = !pacingCaughtUp && pacingBudgetYear != null
+                && blueprint.getPacingLagYears() != null
+                && blueprint.getPacingLagYears() >= cn.novel.yonren.domain.novel.service.armory.node.BuildStageBlueprintNode.PACING_HARD_JUMP_YEARS;
         log.info("{}对话承载闸门启用：校验 {} 章（non-transition ≥{} / transition ≥{}；账本名册 {} 名）",
                 label, expected, ChapterPlanChecks.DIALOGUE_SCENES_MIN,
                 ChapterPlanChecks.DIALOGUE_SCENES_MIN_TRANSITION,
                 rosterNames == null ? 0 : rosterNames.size());
-        String dialogueIssue = ChapterPlanChecks.validateDialogueCarriage(parsed.plan().getChapters(), rosterNames);
-        // 伏笔净增闸门（高压期）：压力块在规划 prompt 里给了"净增上限 0"的**警告**，
-        // 自然语言警告可能未被遵从，需要结构校验核对净增约束。
-        // 本项把那条要求变成可驳回的结构校验（与其它规划闸门同款：带反馈重规划一次，二次放行）。
-        // 低压期本项恒为 null（只治"账已满还在铺新线"）。
-        String netGrowthIssue = ForeshadowLedgerPressurePolicy.validatePlanNetGrowth(
-                parsed.plan().getChapters(), summariesForPressure,
-                ForeshadowLedgerPressurePolicy.voidedOf(settlementsForPressure));
-        if (netGrowthIssue != null) {
-            log.warn("{}伏笔净增闸门未通过（高压期）：{}", label, netGrowthIssue);
-        }
-        // 跳月不得吞线：一次跨 ≥1 个月的章节必须交代已铺开的待收线索。
-        // 待收线索取上一段遗留、尚未回收的伏笔内容，避免时间跳跃使已铺线索静默消失。
         List<String> openThreads = openThreadsOf(summariesForPressure, startChapter);
-        String jumpSwallowIssue = ChapterPlanChecks.validateJumpDoesNotSwallowThreads(
-                parsed.plan().getChapters(), openThreads);
-        if (jumpSwallowIssue != null) {
-            log.warn("{}跳月吞线闸门未通过：{}", label, jumpSwallowIssue);
+        GateIssues firstIssues = evaluateGates(parsed.plan().getChapters(), blueprint, summariesForPressure,
+                mainLine, suspenseLadder, rosterNames, settlementsForPressure, openThreads,
+                jumpRequired, pacingBudgetYear);
+        if (firstIssues.netGrowthIssue() != null) {
+            log.warn("{}伏笔净增闸门未通过（高压期）：{}", label, firstIssues.netGrowthIssue());
         }
-        if (ladderIssue == null && mainLineIssue == null && timeAdvanceIssue == null
-                && sceneReplayIssue == null && pacingIssue == null && dialogueIssue == null
-                && netGrowthIssue == null && jumpSwallowIssue == null) {
+        if (firstIssues.jumpSwallowIssue() != null) {
+            log.warn("{}跳月吞线闸门未通过：{}", label, firstIssues.jumpSwallowIssue());
+        }
+        if (!firstIssues.hasAny()) {
             log.info("{}主线/章级推进闸门通过（档位表{}；章级推进 {} 条{}）", label,
                     ChapterPlanChecks.hasUsableLadder(blueprint) ? " " + suspenseLadder.size() + " 档" : "不可用",
                     mainLine == null ? 0 : mainLine.size(),
@@ -220,121 +192,106 @@ public class ChapterPlanSegmentPlanner {
             return withCausality(parsed, storyVO, blueprint, summariesForPressure,
                     startChapter, endChapter, job, usedPromptMap, storyDir);
         }
-        // 两类违规各自带**差异化修正指令** 教训：反馈不点名就等于让模型原样重生成一遍）
-        StringBuilder feedback = new StringBuilder();
-        if (ladderIssue != null) {
-            feedback.append(ChapterPlanChecks.suspenseFeedback(ladderIssue));
-        }
-        if (mainLineIssue != null) {
-            feedback.append(ChapterPlanChecks.mainLineFeedback(mainLineIssue));
-        }
-        if (timeAdvanceIssue != null) {
-            feedback.append(ChapterPlanChecks.timeAdvanceFeedback(timeAdvanceIssue));
-        }
-        // 单调性违规走自己的修正指令（差异化反馈，而非复用"缺声明"的模板）：
-        // 两类问题的修法不同——缺 timeAdvance 要"补声明"，倒退要"改日期/写法"，
-        // 混用模板会让模型对着错误指令改
-        if (timeOrderIssue != null) {
-            feedback.append(TimeAdvanceChecks.monotonicFeedback(timeOrderIssue));
-        }
-        if (pacingIssue != null) {
-            feedback.append(ChapterPlanChecks.timeAdvancePacingFeedback(pacingBudgetYear));
-        }
-        if (sceneReplayIssue != null) {
-            feedback.append(ChapterPlanChecks.sceneReplayFeedback(sceneReplayIssue));
-        }
-        if (dialogueIssue != null) {
-            feedback.append(ChapterPlanChecks.dialogueCarriageFeedback(dialogueIssue));
-        }
-        if (netGrowthIssue != null) {
-            feedback.append(ForeshadowLedgerPressurePolicy.netGrowthFeedback(netGrowthIssue));
-        }
-        if (jumpSwallowIssue != null) {
-            feedback.append(ChapterPlanChecks.jumpSwallowFeedback(jumpSwallowIssue));
-        }
-        log.warn("{}推进校验未通过，带违规信息重新规划一次：{}｜{}｜{}｜{}｜{}｜{}", label,
-                ladderIssue == null ? "-" : ladderIssue,
-                mainLineIssue == null ? "-" : mainLineIssue,
-                timeAdvanceIssue == null ? "-" : timeAdvanceIssue,
-                sceneReplayIssue == null ? "-" : sceneReplayIssue,
-                dialogueIssue == null ? "-" : dialogueIssue,
-                netGrowthIssue == null ? "-" : netGrowthIssue);
+        StringBuilder feedback = buildGateFeedback(firstIssues, pacingBudgetYear);
+        log.warn("{}推进校验未通过，带违规信息重新规划一次：{}", label, firstIssues.summary());
         PlannedSegment retry = invokeWithFallback(storyVO, ctx,
                 prompt + feedback, label, expected, usedPromptMap, false, job);
         prepareSegment(retry.plan(), expected, startChapter);
-        String stillBadLadder = ChapterPlanChecks.validateSuspenseAdvance(
-                retry.plan().getChapters(), blueprint, summariesForPressure);
-        String stillBadMainLine = ChapterPlanChecks.validateMainLineAdvance(retry.plan().getChapters(), mainLine);
-        String stillBadTimeAdvance = ChapterPlanChecks.validateTimeAdvance(retry.plan().getChapters());
-        String stillBadTimeOrder = TimeAdvanceChecks.validateMonotonic(retry.plan().getChapters());
-        if (stillBadTimeOrder != null) {
-            stillBadTimeAdvance = stillBadTimeAdvance == null
-                    ? stillBadTimeOrder : stillBadTimeAdvance + "；" + stillBadTimeOrder;
-        }
-        String stillBadSceneReplay = ChapterPlanChecks.validateSceneReplay(retry.plan().getChapters(), suspenseLadder);
-        String stillBadDialogue = ChapterPlanChecks.validateDialogueCarriage(retry.plan().getChapters(), rosterNames);
-        String stillBadPacing = jumpRequired
-                ? ChapterPlanChecks.validateTimeAdvancePacing(retry.plan().getChapters(), pacingBudgetYear) : null;
-        String stillBadNetGrowth = ForeshadowLedgerPressurePolicy.validatePlanNetGrowth(
-                retry.plan().getChapters(), summariesForPressure,
-                ForeshadowLedgerPressurePolicy.voidedOf(settlementsForPressure));
-        String stillBadJumpSwallow = ChapterPlanChecks.validateJumpDoesNotSwallowThreads(
-                retry.plan().getChapters(), openThreads);
-        if (jumpRequired && (stillBadTimeAdvance != null || stillBadPacing != null)) {
-            // 跳接段 fail-closed：放行等于整批继续在旧时间线上空转（实测：整批都在清偿旧债，
-            // 大纲声明的时间跳跃被无视）。时间跳跃无法靠事后体检补救——体检只能报警，打回人工才是唯一出口
+        GateIssues retryIssues = evaluateGates(retry.plan().getChapters(), blueprint, summariesForPressure,
+                mainLine, suspenseLadder, rosterNames, settlementsForPressure, openThreads,
+                jumpRequired, pacingBudgetYear);
+        if (jumpRequired && (retryIssues.timeOrderIssue() != null || retryIssues.pacingIssue() != null)) {
             throw new AppException(ResponseCode.UN_ERROR.getCode(),
                     label + "追进度跳接两次重规划仍未通过时间校验（大纲预算 " + pacingBudgetYear
                             + " 年，滞后 " + blueprint.getPacingLagYears() + " 年）。"
                             + "为防止整批在旧时间线空转，本批终止：请在大纲中显式声明时间跳跃，"
                             + "或调整段时间标记后重试");
         }
-        if (stillBadLadder != null || stillBadMainLine != null || stillBadTimeAdvance != null
-                || stillBadSceneReplay != null || stillBadDialogue != null || stillBadNetGrowth != null
-                || stillBadJumpSwallow != null) {
-            // 二次仍不通过 → 告警放行：宁可这一段推进弱一点，也不要因规划僵持让整批失败。
-            // 该情形会被体检的 suspenseAdvanceRate / suspenseHold 暴露（观测层看得见），不属静默吞掉
-            // （跳接段例外：上面已 fail-closed，走不到这里）
-            log.warn("{}推进校验二次未通过，放行本次计划（已重规划一次）：{}｜{}｜{}｜{}｜{}｜{}", label,
-                    stillBadLadder == null ? "-" : stillBadLadder,
-                    stillBadMainLine == null ? "-" : stillBadMainLine,
-                    stillBadTimeAdvance == null ? "-" : stillBadTimeAdvance,
-                    stillBadSceneReplay == null ? "-" : stillBadSceneReplay,
-                    stillBadDialogue == null ? "-" : stillBadDialogue,
-                    stillBadNetGrowth == null ? "-" : stillBadNetGrowth);
-            // 遗留违规随规划结果下行，放行不等于问题消失。
-            // 正文仍需知道哪些推进必须本章独有、哪些动作不得重演。
-            StringBuilder residual = new StringBuilder();
-            if (stillBadLadder != null) {
-                residual.append(ChapterPlanChecks.suspenseFeedback(stillBadLadder));
-            }
-            if (stillBadMainLine != null) {
-                residual.append(ChapterPlanChecks.mainLineFeedback(stillBadMainLine));
-            }
-            if (stillBadTimeAdvance != null) {
-                residual.append(ChapterPlanChecks.timeAdvanceFeedback(stillBadTimeAdvance));
-            }
-            if (stillBadTimeOrder != null) {
-                residual.append(TimeAdvanceChecks.monotonicFeedback(stillBadTimeOrder));
-            }
-            if (stillBadSceneReplay != null) {
-                residual.append(ChapterPlanChecks.sceneReplayFeedback(stillBadSceneReplay));
-            }
-            if (stillBadDialogue != null) {
-                residual.append(ChapterPlanChecks.dialogueCarriageFeedback(stillBadDialogue));
-            }
-            if (stillBadNetGrowth != null) {
-                residual.append(ForeshadowLedgerPressurePolicy.netGrowthFeedback(stillBadNetGrowth));
-            }
-            if (stillBadJumpSwallow != null) {
-                residual.append(ChapterPlanChecks.jumpSwallowFeedback(stillBadJumpSwallow));
-            }
-            retry = new PlannedSegment(retry.raw(), retry.plan(), residual.toString());
+        if (retryIssues.hasAnyNonPacing()) {
+            log.warn("{}推进校验二次未通过，放行本次计划（已重规划一次）：{}", label, retryIssues.summary());
+            retry = new PlannedSegment(retry.raw(), retry.plan(),
+                    buildGateFeedback(retryIssues, pacingBudgetYear).toString());
         } else {
             log.info("{}推进校验：重规划后通过", label);
         }
         return withCausality(retry, storyVO, blueprint, summariesForPressure,
                 startChapter, endChapter, job, usedPromptMap, storyDir);
+    }
+
+    private record GateIssues(String ladderIssue, String mainLineIssue, String timeOrderIssue,
+                              String pacingIssue, String sceneReplayIssue, String dialogueIssue,
+                              String netGrowthIssue, String jumpSwallowIssue) {
+        boolean hasAny() {
+            return hasAnyNonPacing() || pacingIssue != null;
+        }
+
+        boolean hasAnyNonPacing() {
+            return ladderIssue != null || mainLineIssue != null || timeOrderIssue != null
+                    || sceneReplayIssue != null || dialogueIssue != null
+                    || netGrowthIssue != null || jumpSwallowIssue != null;
+        }
+
+        String summary() {
+            return String.join("｜",
+                    orDash(ladderIssue), orDash(mainLineIssue), orDash(timeOrderIssue),
+                    orDash(pacingIssue), orDash(sceneReplayIssue), orDash(dialogueIssue),
+                    orDash(netGrowthIssue), orDash(jumpSwallowIssue));
+        }
+
+        private static String orDash(String s) {
+            return s == null ? "-" : s;
+        }
+    }
+
+    private static GateIssues evaluateGates(List<ChapterPlanItemEntity> chapters,
+                                            StageBlueprintEntity blueprint,
+                                            List<ChapterSummaryEntity> summariesForPressure,
+                                            List<StageBlueprintEntity.MainLineBeat> mainLine,
+                                            List<String> suspenseLadder,
+                                            List<String> rosterNames,
+                                            List<ForeshadowSettlementEntity> settlementsForPressure,
+                                            List<String> openThreads,
+                                            boolean jumpRequired,
+                                            Integer pacingBudgetYear) {
+        return new GateIssues(
+                ChapterPlanChecks.validateSuspenseAdvance(chapters, blueprint, summariesForPressure),
+                ChapterPlanChecks.validateMainLineAdvance(chapters, mainLine),
+                TimeAdvanceChecks.validateMonotonic(chapters),
+                jumpRequired ? ChapterPlanChecks.validateTimeAdvancePacing(chapters, pacingBudgetYear) : null,
+                ChapterPlanChecks.validateSceneReplay(chapters, suspenseLadder),
+                ChapterPlanChecks.validateDialogueCarriage(chapters, rosterNames),
+                ForeshadowLedgerPressurePolicy.validatePlanNetGrowth(
+                        chapters, summariesForPressure, ForeshadowLedgerPressurePolicy.voidedOf(settlementsForPressure)),
+                ChapterPlanChecks.validateJumpDoesNotSwallowThreads(chapters, openThreads));
+    }
+
+    private static StringBuilder buildGateFeedback(GateIssues issues, Integer pacingBudgetYear) {
+        StringBuilder feedback = new StringBuilder();
+        if (issues.ladderIssue() != null) {
+            feedback.append(ChapterPlanChecks.suspenseFeedback(issues.ladderIssue()));
+        }
+        if (issues.mainLineIssue() != null) {
+            feedback.append(ChapterPlanChecks.mainLineFeedback(issues.mainLineIssue()));
+        }
+        if (issues.timeOrderIssue() != null) {
+            feedback.append(TimeAdvanceChecks.monotonicFeedback(issues.timeOrderIssue()));
+        }
+        if (issues.pacingIssue() != null) {
+            feedback.append(ChapterPlanChecks.timeAdvancePacingFeedback(pacingBudgetYear));
+        }
+        if (issues.sceneReplayIssue() != null) {
+            feedback.append(ChapterPlanChecks.sceneReplayFeedback(issues.sceneReplayIssue()));
+        }
+        if (issues.dialogueIssue() != null) {
+            feedback.append(ChapterPlanChecks.dialogueCarriageFeedback(issues.dialogueIssue()));
+        }
+        if (issues.netGrowthIssue() != null) {
+            feedback.append(ForeshadowLedgerPressurePolicy.netGrowthFeedback(issues.netGrowthIssue()));
+        }
+        if (issues.jumpSwallowIssue() != null) {
+            feedback.append(ChapterPlanChecks.jumpSwallowFeedback(issues.jumpSwallowIssue()));
+        }
+        return feedback;
     }
 
     /**
@@ -368,6 +325,11 @@ public class ChapterPlanSegmentPlanner {
             }
         } catch (cn.novel.yonren.types.exception.AppException e) {
             throw e;
+        } catch (RuntimeException e) {
+            cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.rethrowControlSignal(e);
+            throw new cn.novel.yonren.types.exception.AppException(
+                    cn.novel.yonren.types.enums.ResponseCode.UN_ERROR.getCode(),
+                    "计划因果核验异常：" + e.getMessage(), e);
         } catch (Exception e) {
             throw new cn.novel.yonren.types.exception.AppException(
                     cn.novel.yonren.types.enums.ResponseCode.UN_ERROR.getCode(),
@@ -387,20 +349,31 @@ public class ChapterPlanSegmentPlanner {
         if (branchExploration && planBranchService.enabled()) {
             String branched = planBranchService.exploreAndPick(storyVO, ctx, prompt, label, usedPromptMap, job);
             if (branched != null) {
-                PlannedSegment branchedPlan = invokeWithDirection(storyVO, ctx, prompt,
-                        expectedChapterCount, branched, usedPromptMap, job);
+                String directionPrompt = prompt + "\n\n【已选规划方向】严格按此方向细化制定本段章节计划（保持原有 JSON schema 与输出格式不变）：\n"
+                        + branched;
+                PlannedSegment branchedPlan = tryPlan(storyVO, ctx, directionPrompt, "按方向生成",
+                        expectedChapterCount, usedPromptMap, job);
                 if (branchedPlan != null) {
                     return branchedPlan;
                 }
             }
             log.warn("{}分支推演未产出可用计划，回退单稿规划", label);
         }
+        PlannedSegment plan = tryPlan(storyVO, ctx, prompt, label, expectedChapterCount, usedPromptMap, job);
+        if (plan != null) return plan;
+        throw new AppException(ResponseCode.UN_ERROR.getCode(),
+                label + "计划生成与解析彻底失败（含修复后重解与一次重试），本批终止。"
+                        + "原始输出已记录于日志，可调整章节数量或重试");
+    }
+
+    private PlannedSegment tryPlan(StoryVO storyVO, PromptContext ctx, String prompt, String label,
+                                   int expectedChapterCount, Map<String, String> usedPromptMap, GenerationJob job) {
         Integer lastActual = null;
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            // 每轮调用前检查取消/熔断：一轮失败后重试前是自然的检查点，置位即停，不再烧下一次请求
             throwIfCancelled(job, label, attempt, MAX_ATTEMPTS);
-            String callPrompt = attempt > 1 && lastActual != null
-                    ? prompt + countCorrection(lastActual, expectedChapterCount) : prompt;
+            String callPrompt = lastActual == null ? prompt
+                    : (lastActual < 0 ? prompt + jsonRepairCorrection(expectedChapterCount)
+                    : prompt + countCorrection(lastActual, expectedChapterCount));
             String raw = llmInvokeService.invoke(storyVO, PromptScene.CHAPTER_PLAN, ctx, callPrompt, usedPromptMap);
             PlanAttempt parsed = parsePlanExpecting(raw, expectedChapterCount, label);
             if (parsed.plan() != null) {
@@ -408,34 +381,6 @@ public class ChapterPlanSegmentPlanner {
             }
             lastActual = parsed.actual();
             log.warn("{}计划第 {}/{} 次输出无法通过解析或章数校验{}", label, attempt, MAX_ATTEMPTS,
-                    attempt < MAX_ATTEMPTS ? "，将重试" : "");
-        }
-        throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                label + "计划生成与解析彻底失败（含修复后重解与一次重试），本批终止。"
-                        + "原始输出已记录于日志，可调整章节数量或重试");
-    }
-
-    /**
-     * 按分支推演的胜出方向生成正式章节计划：方向 JSON 注入 prompt 后走既有重试循环，
-     * 且按预期章数校验（可解析但章数不符计入失败重试）。全败返回 null（调用方回退单稿路径）。
-     */
-    private PlannedSegment invokeWithDirection(StoryVO storyVO, PromptContext ctx,
-                                               String prompt, int expectedChapterCount, String directionRaw,
-                                               Map<String, String> usedPromptMap, GenerationJob job) {
-        String directionPrompt = prompt + "\n\n【已选规划方向】严格按此方向细化制定本段章节计划（保持原有 JSON schema 与输出格式不变）：\n"
-                + directionRaw;
-        Integer lastActual = null;
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            throwIfCancelled(job, "按方向生成", attempt, MAX_ATTEMPTS);
-            String callPrompt = attempt > 1 && lastActual != null
-                    ? directionPrompt + countCorrection(lastActual, expectedChapterCount) : directionPrompt;
-            String raw = llmInvokeService.invoke(storyVO, PromptScene.CHAPTER_PLAN, ctx, callPrompt, usedPromptMap);
-            PlanAttempt parsed = parsePlanExpecting(raw, expectedChapterCount, "按方向生成");
-            if (parsed.plan() != null) {
-                return new PlannedSegment(raw, parsed.plan(), null);
-            }
-            lastActual = parsed.actual();
-            log.warn("按方向生成章节计划第 {}/{} 次输出无法通过解析或章数校验{}", attempt, MAX_ATTEMPTS,
                     attempt < MAX_ATTEMPTS ? "，将重试" : "");
         }
         return null;
@@ -455,14 +400,14 @@ public class ChapterPlanSegmentPlanner {
         if (job.isCancelRequested()) {
             log.info("{}规划第 {}/{} 次调用前检测到取消请求，停止规划（已完成章节均已落盘，可 resume 续写）",
                     label, attempt, maxAttempts);
-            throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                    "作业在规划期已请求取消，停止规划（已完成章节不受影响，可 resume 续写）");
+            String msg = "作业在规划期已请求取消，停止规划（已完成章节不受影响，可 resume 续写）";
+            throw new AppException(ResponseCode.UN_ERROR.getCode(), msg,
+                    new java.util.concurrent.CancellationException(msg));
         }
         if (job.isBudgetExceeded()) {
             log.info("{}规划第 {}/{} 次调用前检测到预算熔断，停止规划（已完成章节均已落盘，可 resume 续写）",
                     label, attempt, maxAttempts);
-            throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                    "作业在规划期已触发预算熔断，停止规划（已完成章节不受影响，可 resume 续写）");
+            throw new GenerationJob.BudgetExceededException();
         }
     }
 
@@ -492,11 +437,20 @@ public class ChapterPlanSegmentPlanner {
         ChapterPlanChecks.validateSegmentStructure(plan.getChapters(), expected, startChapter);
     }
 
-    /** 章数不符重试时的纠错指令：把上轮实际输出与目标章数明确钉给模型，责令补足重出 */
+    /** 章数不符重试时的纠错指令：按少章与多章区分要求 */
     private static String countCorrection(int lastActual, int expected) {
-        return "\n\n【上轮数量纠错，必须遵守】你上一次输出的章节计划只有 " + lastActual + " 章，"
-                + "本批必须规划完整 " + expected + " 章（chapterNo 连续递增），把缺失章节补齐后重新输出完整 JSON，"
+        String issue = lastActual < expected
+                ? "你上一次输出的章节计划只有 " + lastActual + " 章，少了 " + (expected - lastActual) + " 章，"
+                : "你上一次输出的章节计划有 " + lastActual + " 章，超出了 " + (lastActual - expected) + " 章，";
+        return "\n\n【上轮数量纠错，必须遵守】" + issue
+                + "本批必须规划完整 " + expected + " 章（chapterNo 连续递增），请严格按预期章数补齐或精简后重新输出完整 JSON，"
                 + "严禁再次少章或多章——即使剧情已被编排为提前收束，也要规划满 " + expected + " 章。";
+    }
+
+    /** JSON 结构解析失败重试时的纠错指令 */
+    private static String jsonRepairCorrection(int expected) {
+        return "\n\n【上轮格式纠错，必须遵守】你上一次输出的章节计划未能解析为合法 JSON（可能被截断或混入非 JSON 文本），"
+                + "请严格仅输出合法且闭合的完整 JSON 对象，包含完整 " + expected + " 章（chapterNo 连续递增）。";
     }
 
     /** 解析尝试结果：plan=null 时 actual 携带实际章数（-1=不可解析）供下一轮纠错 */

@@ -191,4 +191,34 @@ class PlanBranchServiceTest {
         assertEquals("裸 prompt", PlanBranchService.stripPlanSchema("裸 prompt"));
         assertNull(PlanBranchService.stripPlanSchema(null));
     }
+
+    @Test
+    void exploreAndPick_runsBranchesInParallelWhenExecutorConfigured() {
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), anyMap()))
+                .thenAnswer(inv -> {
+                    String prompt = inv.getArgument(3);
+                    Map<String, String> used = inv.getArgument(4);
+                    if (prompt.contains("规划视角A")) {
+                        used.put("branchA", "A");
+                        return DIRECTION_A;
+                    }
+                    used.put("branchB", "B");
+                    return DIRECTION_B;
+                });
+        when(llmGateway.complete(any(), any(LlmCall.class)))
+                .thenReturn("```json\n{\"winner\":\"B\",\"reason\":\"并行评审成功\"}\n```");
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        Map<String, String> used = new HashMap<>();
+        try {
+            service.setParallelLlmExecutor(pool);
+            String winner = service.exploreAndPick(storyVO(), PromptContext.builder().build(),
+                    "规划 prompt", "chapter-plan", used);
+            assertEquals(DIRECTION_B, winner);
+            assertEquals("A", used.get("branchA"));
+            assertEquals("B", used.get("branchB"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

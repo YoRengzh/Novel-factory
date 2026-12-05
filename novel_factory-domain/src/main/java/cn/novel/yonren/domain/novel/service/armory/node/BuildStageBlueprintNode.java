@@ -13,6 +13,7 @@ import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.AbstractArmorySupport;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowScheduleService;
@@ -26,12 +27,12 @@ import cn.novel.yonren.domain.novel.service.armory.quality.SuspenseLadderPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeProgressionPolicy;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.types.enums.PromptScene;
-import cn.novel.yonren.types.enums.ResponseCode;
-import cn.novel.yonren.types.exception.AppException;
 import com.alibaba.fastjson2.JSON;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
@@ -39,6 +40,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 
 /**
  * 阶段蓝图节点：滚动大纲的方向盘。
@@ -76,6 +80,14 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
 
     @Resource
     private IStoryRepository storyRepository;
+
+    @Autowired(required = false)
+    @Qualifier("parallelLlmExecutor")
+    private Executor parallelLlmExecutor;
+
+    void setParallelLlmExecutor(Executor parallelLlmExecutor) {
+        this.parallelLlmExecutor = parallelLlmExecutor;
+    }
 
     @Override
     public StrategyHandler<ArmoryCommandEntity, DefaultArmoryFactory.DynamicContext, StoryGenerateResultAggregate> get(ArmoryCommandEntity requestParameter, DefaultArmoryFactory.DynamicContext dynamicContext) {
@@ -115,9 +127,8 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
             // 缺了这里，"取消"在整个蓝图期不生效，用户按停止后仍继续烧 token。
             // 与 CallChapterPlanLlmNode / planNextSegment 同款语义：抛异常交由作业层按取消/熔断收敛终态
             GenerationJob planJob = dynamicContext == null ? null : dynamicContext.getJob();
-            if (planJob != null && (planJob.isCancelRequested() || planJob.isBudgetExceeded())) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                        "作业在阶段蓝图生成期已请求取消/触发熔断，停止规划（已完成章节不受影响，可 resume 续写）");
+            if (planJob != null) {
+                planJob.checkActive();
             }
             StageBlueprintEntity previous = rollingOutlineService.latestOf(blueprints);
             int windowStart = ( previous == null ? nextChapterNo : previous.getEndChapter() + 1 );
@@ -126,6 +137,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
             // 一次重试的成本（60s）远低于整批规划缺位——与段推进校验的"重规划一次"同款宽容度。
             StageBlueprintEntity blueprint = null;
             for (int attempt = 1; attempt <= 2 && blueprint == null; attempt++) {
+                if (planJob != null) {
+                    planJob.checkActive();
+                }
                 if (attempt > 1) {
                     log.warn("阶段蓝图生成/解析失败，自动重试一次（本批任务/退出条件/排期都挂在蓝图上，静默降级代价过高）");
                 }
@@ -161,13 +175,23 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                                                    StageBlueprintEntity previous,
                                                    int windowStart,
                                                    int batchEnd) {
-        // 上一阶段退出条件核验（外部审计，先于蓝图生成——核验结果进入生成 prompt 的结转指令）；
-        // 核验失败整体回退模型自评结转（fail-soft）
-        reviewPreviousExitConditions(requestParameter, dynamicContext, previous);
-
-        // 上一阶段出口清账补办：阶段已完结但尚无结算记录（旧版本跨过边界/崩溃跳过）时补一次裁决，
-        // VOID 出账 + RECOVER 注入本批规划 prompt（批次开头执行，先于蓝图生成 prompt 装配）
-        settleMissedBreakerForeshadows(requestParameter, dynamicContext, previous);
+        // 上一阶段退出条件核验与出口清账补办相互独立，配置并发池时并行执行。
+        if (parallelLlmExecutor != null && previous != null) {
+            CompletableFuture<BreakerReview> settlement = CompletableFuture.supplyAsync(
+                    () -> reviewMissedBreakerForeshadows(requestParameter, dynamicContext, previous),
+                    parallelLlmExecutor);
+            try {
+                reviewPreviousExitConditions(requestParameter, dynamicContext, previous);
+                applyBreakerReview(dynamicContext, previous, awaitFuture(settlement));
+            } finally {
+                if (!settlement.isDone()) settlement.cancel(true);
+                settlement.handle((unused, failure) -> null).join();
+            }
+        } else {
+            reviewPreviousExitConditions(requestParameter, dynamicContext, previous);
+            applyBreakerReview(dynamicContext, previous,
+                    reviewMissedBreakerForeshadows(requestParameter, dynamicContext, previous));
+        }
 
         RollingOutlineService.StageWindow window = rollingOutlineService.nextWindow(previous, windowStart);
         // hardTotal（全书硬性完结上限）随 prompt 注入：预算前置收敛 + 到顶强制收官
@@ -187,10 +211,20 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
             prompt += "\n可选castFocus提供本阶段明确核心人物的原名数组，泛称不算姓名；没有明确名单就省略，不为补卡编造人物。";
         }
         StoryContextEntity storyContext = requestParameter.getStoryContextEntity();
+        VolumeBlueprintEntity volumeAnchor = dynamicContext.getCurrentVolume();
+        String stageBrief = java.util.stream.Stream.of(
+                        dynamicContext.getCreativeNotes(),
+                        storyContext.getChapterGoal(),
+                        volumeAnchor == null ? storyContext.getOutline() : volumeAnchor.getThemeShift())
+                .filter(StringUtils::isNotBlank)
+                .map(s -> StringUtils.left(s.strip(), 180))
+                .collect(java.util.stream.Collectors.joining("\n"));
         PromptContext promptContext = PromptContext.builder()
                 .theme(storyContext.getTheme())
                 .style(storyContext.getStyle())
+                .chapterNo(windowStart)
                 .totalChapters(storyContext.getChapterCount())
+                .chapterBrief(StringUtils.trimToNull(stageBrief))
                 .build();
 
         Map<String, String> blueprintPrompts = new HashMap<>();
@@ -221,26 +255,30 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         // RollingOutlineService 第 3.1 条），此处兜底观测模型是否仍把冻结线排进了 tasks/exitConditions。
         warnFrozenLineViolations(previous, blueprint);
 
-        // 悬念档位表补采：档位表是"主线推进闸门"的唯一标尺，但在完整蓝图 prompt 里
-        // 它只是第 11 条要求——实测模型会在长 prompt 里**静默省略**这两个字段。缺了它，锚块不注入、
-        // 校验直接跳过、指标不出：整条推进链路会一声不响地空转。
-        //  不把可靠性押在一次服从上：缺了就**只问这两个字段**再补一次（短 prompt 服从率高），
-        //    仍拿不到才告警——绝不静默放过。
-        if (!SuspenseLadderPolicy.usable(blueprint.getSuspenseLadder())) {
-            repairSuspenseLadder(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
+        // 排期表补采与悬念档位/章级推进补采互无数据依赖，并发执行；档位补采先于章级推进。
+        // 后台只计算不修改共享上下文也不写盘，主线程在确认蓝图有效且未取消后统一提交。
+        CompletableFuture<PreparedSchedule> scheduleFuture = parallelLlmExecutor == null ? null : CompletableFuture.supplyAsync(
+                () -> prepareForeshadowSchedule(requestParameter, dynamicContext, storyContext, promptContext, blueprint),
+                parallelLlmExecutor);
+        PreparedSchedule preparedSchedule = null;
+        try {
+            if (!SuspenseLadderPolicy.usable(blueprint.getSuspenseLadder())) {
+                repairSuspenseLadder(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
+            }
+            repairMainLine(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
+            enforceMainLineDiscipline(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
+            preparedSchedule = scheduleFuture != null
+                    ? awaitFuture(scheduleFuture)
+                    : prepareForeshadowSchedule(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
+        } finally {
+            if (scheduleFuture != null) {
+                if (!scheduleFuture.isDone()) scheduleFuture.cancel(true);
+                scheduleFuture.handle((unused, failure) -> null).join();
+            }
         }
-
-        // 章级主线推进补采：与档位表同理——逐章数组放在长 prompt 里被省略的概率更高，
-        // 缺了就**只问这一项**再补一次。档位表在补采之后才确定，所以本补采放在它之后，
-        // 好把已定档位表一并喂进去（章级推进必须与档位相容，否则两张表会互相打架）。
-        repairMainLine(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
-        // 章级推进线别纪律：标签缺失/暗线超配额/暗线连排（治"整段滑进悬疑线、学习线蒸发"，
-        // 实测 106-110 段正是这样）——带反馈重问一次，仍不过 WARN 留痕（下游还有段计划对话承载闸门兜底）
-        enforceMainLineDiscipline(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
-
-        // 伏笔兑现排期表补采：同为"缺了就只问这一项"的聚焦补采。
-        // 放在最后——它要看阶段区间与 hardTotal，与档位/章级推进无依赖但同属"蓝图缺失字段"家族。
-        repairForeshadowSchedule(requestParameter, dynamicContext, storyContext, promptContext, blueprint);
+        if (blueprint.getEndChapter() != null && blueprint.getEndChapter() >= windowStart) {
+            applyPreparedSchedule(dynamicContext, preparedSchedule);
+        }
 
         log.info("阶段蓝图生成：第{}阶段（第{}-{}章），任务 {} 条，结转 {} 条",
                 blueprint.getStageNo(), blueprint.getStartChapter(), blueprint.getEndChapter(),
@@ -261,15 +299,8 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         return blueprint;
     }
 
-    /**
-     * 强制跳接的滞后阈值（年）：只有 ≥ 此值才置 {@code jumpRequired}，触发段计划的 fail-closed 强制跳接。
-     *
-     * 为什么是 2 而不是 1：fail-closed 的代价是**整批终止**（段计划两次重规划仍不合格即抛异常）。
-     * 1 年的滞后在快进段里很常见（大纲用 5 章覆盖 1 年），要求"末章 timeAdvance 必须含预算年"会硬停批次；
-     * 而这类小幅滞后完全可以用章后欠账回灌逐章追讨。只有 ≥2 年的结构性滞后
-     * （真正的跨年快进段）才值得动用硬闸门。
-     */
-    private static final int PACING_HARD_JUMP_YEARS = 2;
+    /** 强制跳接的滞后阈值（年）：只有 ≥ 此值才触发段计划的 fail-closed 强制跳接 */
+    public static final int PACING_HARD_JUMP_YEARS = 2;
 
     /**
      * 计算并写入追进度字段（transient，不落盘，每批重建）。
@@ -525,34 +556,35 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
      * fail-soft：拿不到排期表时不阻断规划——此时全链路行为与引入 P2b 前完全一致
      * （种子的 {@code scheduledPayoffChapter} 保持 null，清账过滤与漏收指标都不触发）。
      */
-    private void repairForeshadowSchedule(ArmoryCommandEntity requestParameter,
-                                          DefaultArmoryFactory.DynamicContext dynamicContext,
-                                          StoryContextEntity storyContext, PromptContext promptContext,
-                                          StageBlueprintEntity blueprint) {
+    private record PreparedSchedule(int stageNo, int startChapter, int endChapter,
+                                    List<ForeshadowScheduleEntity.ScheduleItem> items,
+                                    int freshCount, int carriedCount, long crossStage) {}
+
+    private PreparedSchedule prepareForeshadowSchedule(ArmoryCommandEntity requestParameter,
+                                                       DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                       StoryContextEntity storyContext,
+                                                       PromptContext promptContext,
+                                                       StageBlueprintEntity blueprint) {
         if (blueprint == null || blueprint.getStartChapter() == null || blueprint.getEndChapter() == null) {
-            return;
+            return null;
         }
+        if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
         Integer bookCap = dynamicContext.getMaxChapterCount();
-        // 缺少全书上限时，阶段末章仅作本次补采的排期边界，不能据此认定全书收官。
         int hardTotal = bookCap == null ? blueprint.getEndChapter() : bookCap;
         List<ForeshadowScheduleEntity> schedules = dynamicContext.getForeshadowSchedules() != null
-                ? dynamicContext.getForeshadowSchedules() : new ArrayList<>();
-        // 幂等守卫：同一阶段已经有排期表就跳过（重跑同一阶段/检查点恢复后重入时不该重复补采）。
-        // ⚠️ 与档位表/章级推进不同，排期表**不是** StageBlueprintEntity 的字段，主蓝图 prompt 产不出它，
-        // 因此"补采"就是它的**常规产出路径**（每生成一版蓝图一次调用），而非常规路径的兜底。
+                ? List.copyOf(dynamicContext.getForeshadowSchedules()) : List.of();
         if (schedules.stream().anyMatch(x -> x != null
                 && java.util.Objects.equals(x.getStageNo(), blueprint.getStageNo()))) {
             log.info("伏笔兑现排期表：第{}阶段已有排期，跳过补采（幂等）", blueprint.getStageNo());
-            return;
+            return null;
         }
         List<ForeshadowScheduleEntity.ScheduleItem> carried =
                 ForeshadowScheduleEntity.carriableItems(ForeshadowScheduleEntity.latestOf(schedules));
-        // 搁置条目仍结转跟踪，但只有可在末阶段实际兑现的排期才能替代补采。
         if (bookCap != null && bookCap <= blueprint.getEndChapter()
                 && carried.stream().anyMatch(item -> canPayOffInFinalStage(item, blueprint.getStartChapter(), bookCap))) {
             log.info("伏笔兑现排期表：第{}阶段已近全书末章且有可兑现的结转排期，跳过冗余补采",
                     blueprint.getStageNo());
-            return;
+            return null;
         }
 
         List<ForeshadowScheduleEntity.ScheduleItem> fresh =
@@ -560,16 +592,14 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         if (fresh == null) {
             log.warn("伏笔兑现排期补采未取得可用结果（第{}阶段）——本阶段不产生新排期，"
                     + "已有结转 {} 条继续生效；属已知降级而非静默", blueprint.getStageNo(), carried.size());
-            return;
+            return null;
         }
-        // ⚠️ 质量校验只在"还有后续章节"时进行：hardTotal <= 阶段末章 ⇒ 全书在本阶段收束，
-        // 跨阶段要求**永远无法满足**，照查会让调用方空转重问一件不可能的事。
         boolean crossStagePossible = hardTotal > blueprint.getEndChapter();
         if (crossStagePossible && fresh.stream().noneMatch(i -> i.getPayoffChapter() != null
                 && i.getPayoffChapter() > blueprint.getEndChapter())) {
-            // 质量校验：全在本阶段内收 ⇒ 又回到"埋下去立刻兑现"，正是 P2 要治的病。重问一次。
             log.warn("伏笔排期补采质量不合格（第{}阶段）：没有任何一条跨阶段（payoffChapter 全部 ≤ {}），重问一次",
                     blueprint.getStageNo(), blueprint.getEndChapter());
+            if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
             fresh = askSchedule(requestParameter, dynamicContext, storyContext, promptContext, blueprint, hardTotal, carried);
             if (fresh == null || fresh.stream().noneMatch(i -> i.getPayoffChapter() != null
                     && i.getPayoffChapter() > blueprint.getEndChapter())) {
@@ -577,17 +607,35 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                         + "该情形会让「本段内埋本段内收」继续存在，可经体检的伏笔跨度指标观测",
                         blueprint.getStageNo());
                 if (fresh == null) {
-                    return;
+                    return null;
                 }
             }
         }
+        if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
         List<ForeshadowScheduleEntity.ScheduleItem> merged =
                 rollingOutlineService.mergeScheduleItems(carried, fresh);
+        long crossStage = merged.stream().filter(i -> i.getPayoffChapter() != null
+                && i.getPayoffChapter() > blueprint.getEndChapter()).count();
+        return new PreparedSchedule(blueprint.getStageNo(), blueprint.getStartChapter(),
+                blueprint.getEndChapter(), merged, fresh.size(), carried.size(), crossStage);
+    }
+
+    private void applyPreparedSchedule(DefaultArmoryFactory.DynamicContext dynamicContext, PreparedSchedule prepared) {
+        if (prepared == null) {
+            return;
+        }
+        if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
+        List<ForeshadowScheduleEntity> schedules = dynamicContext.getForeshadowSchedules() != null
+                ? new ArrayList<>(dynamicContext.getForeshadowSchedules()) : new ArrayList<>();
+        if (schedules.stream().anyMatch(x -> x != null
+                && java.util.Objects.equals(x.getStageNo(), prepared.stageNo()))) {
+            return;
+        }
         schedules.add(ForeshadowScheduleEntity.builder()
-                .stageNo(blueprint.getStageNo())
-                .startChapter(blueprint.getStartChapter())
-                .endChapter(blueprint.getEndChapter())
-                .items(merged)
+                .stageNo(prepared.stageNo())
+                .startChapter(prepared.startChapter())
+                .endChapter(prepared.endChapter())
+                .items(prepared.items())
                 .build());
         dynamicContext.setForeshadowSchedules(schedules);
         Path storyDir = dynamicContext.getStoryDir();
@@ -598,10 +646,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                 log.error("伏笔排期表落盘失败，本轮仅内存生效", e);
             }
         }
-        long crossStage = merged.stream().filter(i -> i.getPayoffChapter() != null
-                && i.getPayoffChapter() > blueprint.getEndChapter()).count();
         log.info("伏笔兑现排期表（第{}阶段）：新增 {} 条 + 结转 {} 条 = {} 条，其中跨阶段 {} 条",
-                blueprint.getStageNo(), fresh.size(), carried.size(), merged.size(), crossStage);
+                prepared.stageNo(), prepared.freshCount(), prepared.carriedCount(),
+                prepared.items().size(), prepared.crossStage());
     }
 
     private static boolean canPayOffInFinalStage(ForeshadowScheduleEntity.ScheduleItem item, int start, int end) {
@@ -626,8 +673,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         String raw;
         try {
             raw = llmInvokeService.invoke(requestParameter.getStoryVO(), PromptScene.STAGE_BLUEPRINT,
-                    promptContext, repairPrompt, repairPrompts);
+                    repairPromptContext(promptContext), repairPrompt, repairPrompts);
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("伏笔排期补采调用失败：{}", e.getMessage());
             return null;
         }
@@ -672,8 +720,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         String raw;
         try {
             raw = llmInvokeService.invoke(requestParameter.getStoryVO(), PromptScene.STAGE_BLUEPRINT,
-                    promptContext, repairPrompt, repairPrompts);
+                    repairPromptContext(promptContext), repairPrompt, repairPrompts);
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("章级主线推进补采调用失败，第{}阶段的章级推进校验将跳过：{}",
                     blueprint.getStageNo(), e.getMessage());
             return;
@@ -721,9 +770,10 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         String raw;
         try {
             raw = llmInvokeService.invoke(requestParameter.getStoryVO(), PromptScene.STAGE_BLUEPRINT,
-                    promptContext, retryPrompt, retryPrompts);
+                    repairPromptContext(promptContext), retryPrompt, retryPrompts);
         } catch (Exception e) {
-            log.warn("章级推进线别纪律重问调用失败，按现状放行（体检/段计划闸门可见）：{}",
+            LlmErrorClassifier.rethrowControlSignal(e);
+            log.warn("第{}阶段章级推进线别纪律重问调用失败，按现状放行：{}",
                     blueprint.getStageNo(), e.getMessage());
             return;
         }
@@ -762,6 +812,7 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                 || previous.getExitConditions().isEmpty() || previous.getExitResults() != null) {
             return;
         }
+        if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
         Map<String, String> reviewPrompts = new HashMap<>();
         // storyVO/module 理论上必有（触发层装配），防御性兜底：缺模型配置时核验跳过走 fail-soft
         StoryVO.Module module = requestParameter.getStoryVO() == null
@@ -784,36 +835,42 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
      * 补一次未填伏笔裁决——VOID 出账（剥离随 DynamicContext 流转，落盘结算文件）、
      * RECOVER 由规划 prompt 按段起点注入限期回收。批次开头已清账/无遗漏/裁决失败均静默跳过（fail-soft）
      */
-    private void settleMissedBreakerForeshadows(ArmoryCommandEntity requestParameter,
-                                                DefaultArmoryFactory.DynamicContext dynamicContext,
-                                                StageBlueprintEntity previous) {
+    private record BreakerReview(List<ForeshadowSettlementEntity.SettlementDecision> decisions,
+                                 Map<String, String> prompts) {}
+
+    private BreakerReview reviewMissedBreakerForeshadows(ArmoryCommandEntity requestParameter,
+                                                         DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                         StageBlueprintEntity previous) {
         if (previous == null || previous.getEndChapter() == null
                 || previous.getEndChapter() > dynamicContext.getChapterOffset()) {
-            return;
+            return null;
         }
-        List<ForeshadowSettlementEntity> settlements = dynamicContext.getForeshadowSettlements() != null
-                ? dynamicContext.getForeshadowSettlements() : new ArrayList<>();
-        boolean alreadySettled = settlements.stream().anyMatch(s -> s != null
-                && previous.getEndChapter().equals(s.getStageEndChapter()));
-        if (alreadySettled) {
-            return;
+        var settlements = dynamicContext.getForeshadowSettlements();
+        if (settlements != null && settlements.stream().anyMatch(s -> s != null
+                && previous.getEndChapter().equals(s.getStageEndChapter()))) {
+            return null;
         }
+        if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
         Map<String, String> settlementPrompts = new HashMap<>();
         // storyVO/module 理论上必有（触发层装配），防御性兜底：缺模型配置时补办跳过走 fail-soft
         StoryVO.Module module = requestParameter.getStoryVO() == null
                 ? null : requestParameter.getStoryVO().getModule();
-        List<ForeshadowSettlementEntity.SettlementDecision> decisions = foreshadowSettlementService.settleStageBreakers(
+        List<ForeshadowSettlementEntity.SettlementDecision> decisions = foreshadowSettlementService.reviewStageBreakers(
                 module, previous, requestParameter.getStoryContextEntity().getChapterGoal(),
-                dynamicContext.getChapterSummaries(), settlements, settlementPrompts,
+                dynamicContext.getChapterSummaries(), settlementPrompts,
                 // 逾期排期线必须并入清账候选（否则"欠账"通道永不触发，见 settleStageBreakers 注释）
                 dynamicContext.getForeshadowSchedules());
-        if (!settlementPrompts.isEmpty()) {
-            // 结算 prompt 以 settlement: 前缀并入 usedPromptMap（与 exit-review:/blueprint: 前缀并存互不覆盖）
-            Map<String, String> used = dynamicContext.getUsedPromptMap() != null
-                    ? new HashMap<>(dynamicContext.getUsedPromptMap()) : new HashMap<>();
-            settlementPrompts.forEach((key, value) -> used.put("settlement:" + key, value));
-            dynamicContext.setUsedPromptMap(used);
+        return new BreakerReview(decisions, settlementPrompts);
+    }
+
+    private void applyBreakerReview(DefaultArmoryFactory.DynamicContext dynamicContext,
+                                    StageBlueprintEntity previous, BreakerReview review) {
+        if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
+        if (review == null) return;
+        if (!review.prompts().isEmpty()) {
+            mergeUsedPrompts(dynamicContext, "settlement:", review.prompts());
         }
+        var decisions = review.decisions();
         if (decisions == null) {
             log.warn("阶段出口清账补办失败，未填伏笔保持冻结（fail-soft），stage: {}", previous.getStageNo());
             return;
@@ -822,18 +879,27 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
             log.info("阶段出口清账补办：第{}阶段出口无长期未填伏笔，跳过", previous.getStageNo());
             return;
         }
+        var existing = dynamicContext.getForeshadowSettlements();
+        List<ForeshadowSettlementEntity> settlements = existing == null ? new ArrayList<>() : new ArrayList<>(existing);
+        foreshadowSettlementService.applyStageDecisions(previous, dynamicContext.getChapterSummaries(),
+                settlements, decisions);
         dynamicContext.setForeshadowSettlements(settlements);
         // 回写排期表：判 DONE 的线必须真的关账（置 PAID）、判 PARKED 的线要记长线在养——
         // 否则下一段仍会以「逾期补收」再下一次令
         int paid = foreshadowScheduleService.applySettlementOutcomes(
                 dynamicContext.getForeshadowSchedules(), decisions,
                 previous.getEndChapter() == null ? 0 : previous.getEndChapter());
+        boolean resolvedSynced = cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker
+                .syncResolvedForeshadows(decisions, dynamicContext.getChapterSummaries(), previous.getEndChapter());
         Path storyDir = dynamicContext.getStoryDir();
         if (storyDir != null) {
             try {
                 storyRepository.writeForeshadowSettlements(storyDir, settlements);
                 if (paid > 0) {
                     storyRepository.writeForeshadowSchedule(storyDir, dynamicContext.getForeshadowSchedules());
+                }
+                if (resolvedSynced && dynamicContext.getChapterSummaries() != null) {
+                    storyRepository.writeChapterSummaries(storyDir, dynamicContext.getChapterSummaries());
                 }
             } catch (Exception e) {
                 log.error("阶段出口清账补办结算落盘失败，本轮仅内存生效", e);
@@ -1064,10 +1130,7 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
      * 核验 prompt 并入 usedPromptMap 供复盘（exit-review: 前缀，合并式写入不覆盖 blueprint: 记录）
      */
     private void recordReviewPrompts(DefaultArmoryFactory.DynamicContext dynamicContext, Map<String, String> reviewPrompts) {
-        Map<String, String> used = dynamicContext.getUsedPromptMap() != null
-                ? new HashMap<>(dynamicContext.getUsedPromptMap()) : new HashMap<>();
-        reviewPrompts.forEach((key, value) -> used.put("exit-review:" + key, value));
-        dynamicContext.setUsedPromptMap(used);
+        mergeUsedPrompts(dynamicContext, "exit-review:", reviewPrompts);
     }
 
     /**
@@ -1107,8 +1170,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         String raw;
         try {
             raw = llmInvokeService.invoke(requestParameter.getStoryVO(), PromptScene.STAGE_BLUEPRINT,
-                    promptContext, repairPrompt, repairPrompts);
+                    repairPromptContext(promptContext), repairPrompt, repairPrompts);
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("悬念档位补采调用失败，第{}阶段的主线推进闸门将跳过：{}",
                     blueprint.getStageNo(), e.getMessage());
             return;
@@ -1127,11 +1191,57 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         log.info("悬念档位补采成功（第{}阶段）：{} 档", blueprint.getStageNo(), patch.suspenseLadder().size());
     }
 
+    /** 蓝图聚焦补采只补单个 JSON 字段，跳过 12K 动态教材保持短聚焦输入。 */
+    private static PromptContext repairPromptContext(PromptContext base) {
+        if (base == null) {
+            return PromptContext.builder().skipDynamicReferences(true).build();
+        }
+        return PromptContext.builder()
+                .theme(base.getTheme())
+                .style(base.getStyle())
+                .chapterType(base.getChapterType())
+                .chapterNo(base.getChapterNo())
+                .totalChapters(base.getTotalChapters())
+                .chapterBrief(base.getChapterBrief())
+                .targetFields(base.getTargetFields())
+                .directWriterMode(base.isDirectWriterMode())
+                .skipDynamicReferences(true)
+                .build();
+    }
+
+    private static <T> T awaitFuture(CompletableFuture<T> future) {
+        try {
+            return future.join();
+        } catch (CompletionException ce) {
+            Throwable cause = ce.getCause();
+            if (cause instanceof Exception ex) {
+                LlmErrorClassifier.rethrowControlSignal(ex);
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw ce;
+        }
+    }
+
+    private static void mergeUsedPrompts(DefaultArmoryFactory.DynamicContext dynamicContext, String prefix,
+                                         Map<String, String> entries) {
+        if (dynamicContext == null || entries == null || entries.isEmpty()) {
+            return;
+        }
+        synchronized (dynamicContext) {
+            Map<String, String> used = dynamicContext.getUsedPromptMap() != null
+                    ? new HashMap<>(dynamicContext.getUsedPromptMap()) : new HashMap<>();
+            entries.forEach((key, value) -> used.put(prefix + key, value));
+            dynamicContext.setUsedPromptMap(used);
+        }
+    }
+
     private void recordBlueprintPrompts(DefaultArmoryFactory.DynamicContext dynamicContext, Map<String, String> blueprintPrompts) {
-        Map<String, String> used = dynamicContext.getUsedPromptMap() != null
-                ? new HashMap<>(dynamicContext.getUsedPromptMap()) : new HashMap<>();
-        blueprintPrompts.forEach((key, value) -> used.put("blueprint:" + key, value));
-        dynamicContext.setUsedPromptMap(used);
+        mergeUsedPrompts(dynamicContext, "blueprint:", blueprintPrompts);
     }
 
 }

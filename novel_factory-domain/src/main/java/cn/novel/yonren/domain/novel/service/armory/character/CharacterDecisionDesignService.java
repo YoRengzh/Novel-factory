@@ -33,12 +33,12 @@ public class CharacterDecisionDesignService {
             try {
                 raw = gateway.complete(command.getStoryVO().getModule(), LlmCall.builder()
                         .systemPrompt("人物设计与历史事实分离。元数据由程序绑定，输出不提供source/adoption/locked。")
-                        .userPrompt(prompt).scene(ModelScene.CHAPTER_PLAN).label("character-design-" + (attempt + 1))
-                        .maxTokens(5000).build());
+                        .userPrompt(prompt).scene(ModelScene.CHAPTER_BEATS).label("character-design-" + (attempt + 1))
+                        .build());
             } catch (RuntimeException failure) {
                 LlmLocalRejectionException.rethrowIfPresent(failure);
-                ensureRunning(context);
                 if (mustPropagate(failure)) throw failure;
+                ensureRunning(context);
                 return new Result(List.of(), "DESIGN_CALL_FAILED:" + failure.getClass().getSimpleName());
             }
             ensureRunning(context);
@@ -83,8 +83,10 @@ public class CharacterDecisionDesignService {
 
     static void ensureRunning(DefaultArmoryFactory.DynamicContext context) {
         var job = context.getJob();
-        if (Thread.currentThread().isInterrupted() || job != null && (job.isCancelRequested() || job.isBudgetExceeded())) {
-            throw new IllegalStateException("人物设计已取消或触发预算停止");
+        if (job != null) {
+            job.checkActive();
+        } else if (Thread.currentThread().isInterrupted()) {
+            throw new java.util.concurrent.CancellationException("人物设计已中断");
         }
     }
 }

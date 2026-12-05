@@ -53,6 +53,7 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
         int batchStart = dynamicContext.getChapterOffset() + 1;
         int batchEnd = batchStart + requestParameter.getStoryContextEntity().getChapterCount() - 1;
         List<RollingOutlineService.StageSegment> segments = computeSegments(dynamicContext, batchStart, batchEnd);
+        boolean crossedStage = segments.size() > 1;
         if (isRollingSingleChapter() && batchEnd > batchStart) {
             segments = expandToSingleChapterSegments(segments, batchStart, batchEnd, dynamicContext.getStageBlueprint());
         }
@@ -91,7 +92,9 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
             dynamicContext.setPlannedSegmentEnd(first.endChapter());
             dynamicContext.setPlannedChapterCount(first.endChapter() - batchStart + 1);
             usedPromptMap.put("user:第" + first.startChapter() + "-" + first.endChapter() + "章", firstPrompt);
-            log.info("批次跨越阶段边界，分段惰性规划：首段 {}-{} 已装配，余 {} 段待生成推进后规划",
+            log.info(crossedStage
+                            ? "批次跨越阶段边界，分段惰性规划：首段 {}-{} 已装配，余 {} 段待生成推进后规划"
+                            : "单章滚动惰性规划：首段 {}-{} 已装配，余 {} 段待生成推进后规划",
                     first.startChapter(), first.endChapter(), segments.size() - 1);
         }
         dynamicContext.setUsedPromptMap(usedPromptMap);

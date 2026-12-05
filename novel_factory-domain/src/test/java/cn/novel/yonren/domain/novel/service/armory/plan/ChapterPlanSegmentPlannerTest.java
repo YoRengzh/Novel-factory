@@ -472,7 +472,9 @@ class ChapterPlanSegmentPlannerTest {
                 if (budget) job.setBudgetExceeded(true); else job.requestCancel();
                 return compliantPlan();
             });
-            assertThrows(AppException.class, () -> planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
+            Class<? extends RuntimeException> expected = budget
+                    ? GenerationJob.BudgetExceededException.class : AppException.class;
+            assertThrows(expected, () -> planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
                     1, 3, blueprintWithLadder(), null, usedPromptMap, null, null, job));
         }
         verify(llmInvokeService, times(2)).invoke(any(), any(), any(), anyString(), any());
@@ -505,5 +507,58 @@ class ChapterPlanSegmentPlannerTest {
                 new StoryVO(), PromptContext.builder().build(), "prompt",
                 1, 3, blueprintWithLadder(), null, usedPromptMap, null, null, job));
         verify(llmInvokeService, never()).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void planSegment_lagBelowHardJumpThresholdDoesNotRequireJumpAndTimeOrderDoesNotInjectTimeAdvanceHint() {
+        StageBlueprintEntity lagOne = blueprintWithLadder();
+        lagOne.setPacingBudgetStartYear(2050);
+        lagOne.setPacingLagYears(1);
+
+        // 构造时间线倒退的两章（2003年1月2日 -> 2003年1月1日）
+        String inverted = "{\"chapters\":["
+                + "{\"chapterNo\":1,\"schemaVersion\":2,\"title\":\"第1章\",\"goal\":\"目标1\",\"scenes\":[{\"id\":\"ch-1-s1\",\"characters\":[\"陈远\"],\"intention\":\"x\",\"resistance\":\"y\",\"entryStates\":[],\"outcome\":\"z\",\"function\":\"f\"}],\"timeAdvance\":\"推进3天，至2003年1月5日\",\"endingHook\":\"悬念\",\"chapterType\":\"normal\",\"suspenseBeat\":\"" + LADDER.get(0) + "\"},"
+                + "{\"chapterNo\":2,\"schemaVersion\":2,\"title\":\"第2章\",\"goal\":\"目标2\",\"scenes\":[{\"id\":\"ch-2-s1\",\"characters\":[\"陈远\"],\"intention\":\"x\",\"resistance\":\"y\",\"entryStates\":[],\"outcome\":\"z\",\"function\":\"f\"}],\"timeAdvance\":\"回到2003年1月2日\",\"endingHook\":\"悬念\",\"chapterType\":\"normal\",\"suspenseBeat\":\"" + LADDER.get(1) + "\"}"
+                + "]}";
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any()))
+                .thenReturn(inverted, compliantPlan().substring(0, compliantPlan().lastIndexOf(",{\"chapterNo\":3")) + "]}");
+
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
+                1, 2, lagOne, null, usedPromptMap);
+
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), promptCaptor.capture(), any());
+        String retryPrompt = promptCaptor.getAllValues().get(1);
+        org.junit.jupiter.api.Assertions.assertFalse(retryPrompt.contains("【时间声明提示】"), "时间倒退不得再同时注入留空提示");
+        org.junit.jupiter.api.Assertions.assertFalse(retryPrompt.contains("追进度跳接"), "滞后 1 年低于 PACING_HARD_JUMP_YEARS(2) 不得触发强跳");
+    }
+
+    @Test
+    void singleChapterRollingSkipsHardJumpAfterAnchorCatchesUp_andInvalidJsonRetryAvoidsMinusOne() {
+        StageBlueprintEntity lagTwo = StageBlueprintEntity.builder()
+                .stageNo(1).startChapter(1).endChapter(5).suspenseLadder(LADDER).build();
+        lagTwo.setPacingBudgetStartYear(2050);
+        lagTwo.setPacingLagYears(2);
+        var summaries = List.of(cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(1).summary("已进入预算年").timePoint("2050年秋").build());
+        String noAdvanceChapter2 = "{\"chapters\":["
+                + "{\"chapterNo\":2,\"schemaVersion\":2,\"title\":\"第2章\",\"goal\":\"同日续接\","
+                + "\"scenes\":[{\"id\":\"ch-2-s1\",\"characters\":[\"陈远\",\"林岚\"],\"intention\":\"核对线索\","
+                + "\"resistance\":\"时间紧迫\",\"entryStates\":[],\"outcome\":\"找到旧册\",\"function\":\"推进\","
+                + "\"causality\":{\"actors\":[],\"steps\":[{\"actor\":\"陈远\",\"action\":\"翻册\",\"because\":\"查旧账\"}]}}],"
+                + "\"timeAdvance\":\"\",\"endingHook\":\"门外脚步声\",\"chapterType\":\"normal\","
+                + "\"dialogueScenes\":[\"核对线索\",\"询问旧账\"],\"suspenseBeat\":\"" + LADDER.get(0) + "\"}"
+                + "]}";
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn("不是JSON", noAdvanceChapter2);
+
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        var planned = planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
+                2, 2, lagTwo, List.of("陈远", "林岚"), usedPromptMap, summaries, List.of(), null, null);
+
+        org.junit.jupiter.api.Assertions.assertNotNull(planned.plan());
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), promptCaptor.capture(), any());
+        String retryPrompt = promptCaptor.getAllValues().get(1);
+        org.junit.jupiter.api.Assertions.assertFalse(retryPrompt.contains("-1 章"), "JSON 解析失败重试不得注入 '只有 -1 章'");
+        org.junit.jupiter.api.Assertions.assertTrue(retryPrompt.contains("未能解析为合法 JSON"));
     }
 }

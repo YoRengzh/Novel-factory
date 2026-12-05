@@ -468,7 +468,9 @@ class PlanCausalityReviewServiceTest {
             for (boolean budget : List.of(false, true)) {
                 job.setCancelRequested(!budget);
                 job.setBudgetExceeded(budget);
-                assertThrows(AppException.class, this::review);
+                Class<? extends RuntimeException> expected = budget
+                        ? GenerationJob.BudgetExceededException.class : AppException.class;
+                assertThrows(expected, this::review);
             }
         }
         assertTrue(record.isEmpty());
@@ -484,7 +486,7 @@ class PlanCausalityReviewServiceTest {
         assertThrows(AppException.class, this::review);
         job.setCancelRequested(false);
         job.setBudgetExceeded(true);
-        assertThrows(AppException.class, this::review);
+        assertThrows(GenerationJob.BudgetExceededException.class, this::review);
         verify(gateway, times(1)).complete(any(), any());
     }
 
@@ -501,7 +503,7 @@ class PlanCausalityReviewServiceTest {
             job.setBudgetExceeded(true);
             throw new IllegalStateException("transport failure after fuse");
         }).when(gateway).complete(any(), any());
-        assertThrows(AppException.class, this::review);
+        assertThrows(GenerationJob.BudgetExceededException.class, this::review);
         assertEquals(0, resultKeys(record).size());
         verify(gateway, times(2)).complete(any(), any());
     }

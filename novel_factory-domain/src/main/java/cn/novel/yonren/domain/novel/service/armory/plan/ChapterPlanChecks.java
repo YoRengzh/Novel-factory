@@ -571,9 +571,8 @@ public final class ChapterPlanChecks {
 
 
     /**
-     * 追进度跳接校验：跳接段（蓝图挂 pacing 且滞后 ≥1 年）的末章 timeAdvance 必须显式推进到
-     * 预算年份（或其次年——段预算常写作两年区间）。只做包含性检查：timeAdvance 是
-     * 自由文本，能写出目标年份即代表跳跃真实发生；缺声明的情形由 {@link #validateTimeAdvance} 负责
+     * 追进度跳接校验：跳接段的末章 timeAdvance 必须显式推进到预算年份（或其次年），
+     * 不允许通过留空 timeAdvance 绕过强制时间跳跃。
      */
     public static String validateTimeAdvancePacing(List<ChapterPlanItemEntity> chapters, Integer budgetStartYear) {
         if (budgetStartYear == null || chapters == null || chapters.isEmpty()) {
@@ -581,7 +580,8 @@ public final class ChapterPlanChecks {
         }
         ChapterPlanItemEntity last = chapters.get(chapters.size() - 1);
         if (last == null || StringUtils.isBlank(last.getTimeAdvance())) {
-            return null;
+            return "末章（第" + (last == null ? "?" : last.getChapterNo())
+                    + "章）未声明 timeAdvance，未推进到预算年份 " + budgetStartYear;
         }
         for (int y : new int[]{budgetStartYear, budgetStartYear + 1}) {
             if (last.getTimeAdvance().contains(String.valueOf(y))) {

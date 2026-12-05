@@ -12,15 +12,22 @@ import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.ai.converter.BeanOutputConverter;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 
 
 @Service
@@ -46,7 +53,10 @@ public class PlanBranchService {
 
     private static final BeanOutputConverter<BranchVerdict> VERDICT_CONVERTER =
             new BeanOutputConverter<>(BranchVerdict.class,
-                    JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS).build());
+                    JsonMapper.builder()
+                            .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                            .build());
 
     /** 方向建议结构：分支稿只输出这个（小 JSON，几百 token），完整章节计划由胜出方向再生成一次 */
     public record BranchDirection(String structure, String direction, List<String> risks) {
@@ -54,7 +64,10 @@ public class PlanBranchService {
 
     private static final BeanOutputConverter<BranchDirection> DIRECTION_CONVERTER =
             new BeanOutputConverter<>(BranchDirection.class,
-                    JsonMapper.builder().enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS).build());
+                    JsonMapper.builder()
+                            .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                            .build());
 
     /** 评审输出：winner=A|B（A=稳健线，B=进取线） */
     public record BranchVerdict(String winner, String reason) {
@@ -63,6 +76,14 @@ public class PlanBranchService {
     private final LlmInvokeService llmInvokeService;
     private final LlmGateway llmGateway;
     private final StoryProperties storyProperties;
+
+    @Autowired(required = false)
+    @Qualifier("parallelLlmExecutor")
+    private Executor parallelLlmExecutor;
+
+    void setParallelLlmExecutor(Executor parallelLlmExecutor) {
+        this.parallelLlmExecutor = parallelLlmExecutor;
+    }
 
     /** 分支推演是否启用（story.plan.branches >= 2） */
     public boolean enabled() {
@@ -91,11 +112,43 @@ public class PlanBranchService {
     public String exploreAndPick(StoryVO storyVO, PromptContext ctx, String prompt,
                                  String label, Map<String, String> usedPromptMap, GenerationJob job) {
         String branchPrompt = stripPlanSchema(prompt);
-        // 每稿发出前的取消检查在 tryInvokeDirection 入口统一做（评审前的检查见下方 pick 前）
-        String rawA = tryInvokeDirection(storyVO, ctx, branchPrompt + VARIANT_A, label + "-branchA",
-                usedPromptMap, job);
-        String rawB = tryInvokeDirection(storyVO, ctx, branchPrompt + VARIANT_B, label + "-branchB",
-                usedPromptMap, job);
+        String rawA;
+        String rawB;
+        if (parallelLlmExecutor != null) {
+            throwIfCancelled(job, label);
+            Map<String, String> usedA = usedPromptMap == null ? null : new HashMap<>();
+            Map<String, String> usedB = usedPromptMap == null ? null : new HashMap<>();
+            CompletableFuture<String> futureA = CompletableFuture.supplyAsync(
+                    () -> tryInvokeDirection(storyVO, ctx, branchPrompt + VARIANT_A, label + "-branchA", usedA, job),
+                    parallelLlmExecutor);
+            CompletableFuture<String> futureB = null;
+            try {
+                futureB = CompletableFuture.supplyAsync(
+                        () -> tryInvokeDirection(storyVO, ctx, branchPrompt + VARIANT_B, label + "-branchB", usedB, job),
+                        parallelLlmExecutor);
+                rawA = awaitDirection(futureA);
+                rawB = awaitDirection(futureB);
+            } finally {
+                if (job != null) {
+                    boolean signalInterruption = futureA.isDone() && !futureA.isCancelled();
+                    if (!signalInterruption) futureA.cancel(true);
+                }
+                futureA.handle((unused, failure) -> null).join();
+                if (futureB != null) {
+                    if (job != null && !futureB.isDone()) futureB.cancel(true);
+                    futureB.handle((unused, failure) -> null).join();
+                }
+            }
+            if (usedPromptMap != null) {
+                usedPromptMap.putAll(usedA);
+                usedPromptMap.putAll(usedB);
+            }
+        } else {
+            rawA = tryInvokeDirection(storyVO, ctx, branchPrompt + VARIANT_A, label + "-branchA",
+                    usedPromptMap, job);
+            rawB = tryInvokeDirection(storyVO, ctx, branchPrompt + VARIANT_B, label + "-branchB",
+                    usedPromptMap, job);
+        }
         if (rawA == null && rawB == null) {
             return null;
         }
@@ -123,11 +176,14 @@ public class PlanBranchService {
         if (job == null) {
             return;
         }
-        if (job.isCancelRequested() || job.isBudgetExceeded()) {
-            log.info("分支推演 {} 调用前检测到{}，停止推演（已完成章节均已落盘，可 resume 续写）",
-                    label, job.isCancelRequested() ? "取消请求" : "预算熔断");
-            throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                    "作业在分支推演期已请求取消/触发熔断，停止规划（已完成章节不受影响，可 resume 续写）");
+        if (job.isBudgetExceeded() && !job.isCancelRequested()) {
+            throw new GenerationJob.BudgetExceededException();
+        }
+        if (job.isCancelRequested()) {
+            log.info("分支推演 {} 调用前检测到取消请求，停止推演（已完成章节均已落盘，可 resume 续写）", label);
+            String msg = "作业在分支推演期已请求取消，停止规划（已完成章节不受影响，可 resume 续写）";
+            throw new AppException(ResponseCode.UN_ERROR.getCode(), msg,
+                    new java.util.concurrent.CancellationException(msg));
         }
     }
 
@@ -173,8 +229,27 @@ public class PlanBranchService {
             BranchDirection direction = JsonParseFallback.parse(raw, DIRECTION_CONVERTER::convert);
             return direction == null ? null : raw;
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("分支方向调用失败（{}）：{}", label, e.getMessage());
             return null;
+        }
+    }
+
+    private static String awaitDirection(CompletableFuture<String> future) {
+        try {
+            return future.join();
+        } catch (CompletionException ce) {
+            Throwable cause = ce.getCause();
+            if (cause instanceof Exception ex) {
+                LlmErrorClassifier.rethrowControlSignal(ex);
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw ce;
         }
     }
 
@@ -195,7 +270,7 @@ public class PlanBranchService {
                     .scene(ModelScene.CHAPTER_JUDGE)
                     // 评审输出上限走 scene-models.chapter-judge.max-tokens（与章节评审同场景同配置，单一配置源）
                     .build());
-            BranchVerdict verdict = VERDICT_CONVERTER.convert(raw);
+            BranchVerdict verdict = JsonParseFallback.parse(raw, VERDICT_CONVERTER::convert);
             if (verdict == null || StringUtils.isBlank(verdict.winner())) {
                 log.warn("分支评审输出非法（输出 {} 字），默认采用稳健线 A：{}",
                         org.apache.commons.lang3.StringUtils.length(raw),
@@ -207,6 +282,7 @@ public class PlanBranchService {
             }
             return "A";
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("分支评审失败，默认采用稳健线 A：{}", e.getMessage());
             return "A";
         }

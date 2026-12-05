@@ -16,8 +16,6 @@ import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import org.apache.commons.lang3.StringUtils;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.types.enums.PromptScene;
-import cn.novel.yonren.types.enums.ResponseCode;
-import cn.novel.yonren.types.exception.AppException;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -87,9 +85,8 @@ public class BuildVolumeBlueprintNode extends AbstractArmorySupport {
             // 规划期协作取消/熔断检查（每轮迭代头部）：与 BuildStageBlueprintNode 同款——
             // 卷链式生成发生在阶段蓝图与章节计划之前，缺了这里取消在整个卷蓝图期不生效
             GenerationJob planJob = dynamicContext.getJob();
-            if (planJob != null && (planJob.isCancelRequested() || planJob.isBudgetExceeded())) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                        "作业在卷蓝图生成期已请求取消/触发熔断，停止规划（已完成章节不受影响，可 resume 续写）");
+            if (planJob != null) {
+                planJob.checkActive();
             }
             VolumeBlueprintEntity previous = rollingOutlineService.latestVolumeOf(volumes);
             VolumeBlueprintEntity volume = generateForWindow(requestParameter, dynamicContext, previous, batchEnd);
@@ -188,10 +185,18 @@ public class BuildVolumeBlueprintNode extends AbstractArmorySupport {
         }
 
         StoryContextEntity storyContext = requestParameter.getStoryContextEntity();
+        String volumeBrief = java.util.stream.Stream.of(
+                        dynamicContext == null ? null : dynamicContext.getCreativeNotes(),
+                        storyContext.getChapterGoal(),
+                        storyContext.getOutline())
+                .filter(StringUtils::isNotBlank)
+                .map(s -> StringUtils.left(s.strip(), 180))
+                .collect(java.util.stream.Collectors.joining("\n"));
         PromptContext promptContext = PromptContext.builder()
                 .theme(storyContext.getTheme())
                 .style(storyContext.getStyle())
                 .totalChapters(storyContext.getChapterCount())
+                .chapterBrief(StringUtils.trimToNull(volumeBrief))
                 .build();
 
         Map<String, String> volumePrompts = new HashMap<>();

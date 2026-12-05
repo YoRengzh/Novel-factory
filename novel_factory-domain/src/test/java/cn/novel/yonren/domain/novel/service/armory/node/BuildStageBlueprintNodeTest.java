@@ -38,6 +38,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -884,5 +885,142 @@ class BuildStageBlueprintNodeTest {
         assertNull(bp.getPacingAnchorYear());
         assertNull(bp.getPacingBudgetStartYear());
         assertNull(bp.getPacingLagYears());
+    }
+
+    @Test
+    void prepare_focusedRepairsSkipDynamicReferences() {
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn("{\"stageNo\":2,\"startChapter\":11,\"endChapter\":55,\"stageGoal\":\"主角筑基\"}",
+                        "{\"coreSuspense\":\"主角何时发现自己被夺舍\",\"suspenseLadder\":[\"a\",\"b\",\"c\"]}",
+                        "{" + MAINLINE_FIELD + "}",
+                        "{" + SCHEDULE_FIELD + "}");
+        DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10).stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10)))).build();
+
+        node.prepareBlueprint(command(45), ctx);
+
+        ArgumentCaptor<cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext> ctxCaptor =
+                ArgumentCaptor.forClass(cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext.class);
+        verify(llmInvokeService, times(4)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT),
+                ctxCaptor.capture(), anyString(), any());
+        List<cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext> captured = ctxCaptor.getAllValues();
+        assertFalse(captured.get(0).isSkipDynamicReferences(), "主蓝图生成保持动态资料注入");
+        assertTrue(captured.get(1).isSkipDynamicReferences(), "档位补采必须跳过动态资料");
+        assertTrue(captured.get(2).isSkipDynamicReferences(), "主线补采必须跳过动态资料");
+        assertTrue(captured.get(3).isSkipDynamicReferences(), "排期补采必须跳过动态资料");
+    }
+
+    @Test
+    void cancelledExitReviewDoesNotPublishConcurrentSettlement() throws Exception {
+        var previous = blueprint(1, 1, 10);
+        previous.setExitConditions(List.of("确认角色下落"));
+        var job = new cn.novel.yonren.domain.novel.service.job.GenerationJob("cancel-stage-exit");
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var cancelled = new java.util.concurrent.CountDownLatch(1);
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(10).job(job)
+                .storyDir(java.nio.file.Path.of("story"))
+                .stageBlueprints(new ArrayList<>(List.of(previous))).build();
+        when(foreshadowSettlementService.reviewStageBreakers(any(), eq(previous), any(), any(), any(), any()))
+                .thenAnswer(invocation -> {
+                    started.countDown();
+                    org.junit.jupiter.api.Assertions.assertTrue(cancelled.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                    return List.of(new cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity.SettlementDecision());
+                });
+        when(stageExitReviewService.review(any(), eq(previous), any(), any())).thenAnswer(invocation -> {
+            org.junit.jupiter.api.Assertions.assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            job.requestCancel();
+            cancelled.countDown();
+            job.checkActive();
+            return null;
+        });
+        var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            node.setParallelLlmExecutor(pool);
+            org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> node.prepareBlueprint(command(30), ctx));
+            verify(foreshadowSettlementService, never()).applyStageDecisions(any(), any(), any(), any());
+            verify(storyRepository, never()).writeForeshadowSettlements(any(), any());
+        } finally {
+            cancelled.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void prepare_runsIndependentStageRepairsInParallelAndMergesUsedPromptsSafely() {
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenAnswer(inv -> {
+                    String prompt = inv.getArgument(3);
+                    Map<String, String> used = inv.getArgument(4);
+                    if (prompt.contains("伏笔兑现排期表")) {
+                        used.put("schedule-key", "schedule-val");
+                        return "{\"foreshadowSchedule\":["
+                                + "{\"intent\":\"角色戊是否收角色丙为徒\",\"plantChapter\":12,\"payoffChapter\":30},"
+                                + "{\"intent\":\"某科技公司骗局的最终清算\",\"plantChapter\":20,\"payoffChapter\":38}]}";
+                    }
+                    if (prompt.contains("逐章主线推进")) {
+                        used.put("mainline-key", "mainline-val");
+                        return "{" + MAINLINE_FIELD + "}";
+                    }
+                    used.put("main-key", "main-val");
+                    return "{\"stageNo\":2,\"startChapter\":11,\"endChapter\":40,\"stageGoal\":\"主角筑基\","
+                            + "\"coreSuspense\":\"主角何时发现自己被夺舍\","
+                            + "\"suspenseLadder\":[\"不知情\",\"察觉\",\"线索\",\"对质\"]}";
+                });
+        DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10).stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10)))).build();
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            node.setParallelLlmExecutor(pool);
+            node.prepareBlueprint(command(30), ctx);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertNotNull(ctx.getStageBlueprint());
+        assertNotNull(ctx.getForeshadowSchedules());
+        assertEquals("main-val", ctx.getUsedPromptMap().get("blueprint:main-key"));
+        assertEquals("schedule-val", ctx.getUsedPromptMap().get("blueprint:schedule-key"));
+        assertEquals("mainline-val", ctx.getUsedPromptMap().get("blueprint:mainline-key"));
+    }
+
+    @Test
+    void cancelledParallelScheduleNeverMutatesContextOrPersistsToDisk() throws Exception {
+        var job = new cn.novel.yonren.domain.novel.service.job.GenerationJob("job-cancel-schedule");
+        var mainGenerated = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var scheduleReady = new java.util.concurrent.CountDownLatch(1);
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenAnswer(inv -> {
+                    String prompt = inv.getArgument(3);
+                    if (mainGenerated.compareAndSet(false, true)) {
+                        return "{\"stageNo\":2,\"startChapter\":11,\"endChapter\":40,\"stageGoal\":\"主角筑基\","
+                                + "\"coreSuspense\":\"核心悬念\",\"suspenseLadder\":[\"不知情\",\"察觉\",\"线索\",\"对质\"]}";
+                    }
+                    if (prompt.contains("伏笔兑现排期表")) {
+                        scheduleReady.countDown();
+                        return "{\"foreshadowSchedule\":[{\"intent\":\"废稿伏笔\",\"plantChapter\":12,\"payoffChapter\":30}]}";
+                    }
+                    org.junit.jupiter.api.Assertions.assertTrue(scheduleReady.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                    job.requestCancel();
+                    job.checkActive();
+                    return "{}";
+                });
+        var schedules = new ArrayList<ForeshadowScheduleEntity>();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10).job(job).storyDir(java.nio.file.Path.of("story"))
+                .stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10))))
+                .foreshadowSchedules(schedules)
+                .build();
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            node.setParallelLlmExecutor(pool);
+            org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> node.prepareBlueprint(command(30), ctx));
+            assertTrue(schedules.isEmpty(), "取消阶段不得修改共享 foreshadowSchedules");
+            verify(storyRepository, org.mockito.Mockito.never()).writeForeshadowSchedule(any(), any());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

@@ -13,8 +13,6 @@ import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.RollingOutlineService;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
-import cn.novel.yonren.types.enums.ResponseCode;
-import cn.novel.yonren.types.exception.AppException;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -57,9 +55,8 @@ public class CallChapterPlanLlmNode extends AbstractArmorySupport {
         // 可能连续 10-20 分钟（强制思考模型）——若入口不检查，"取消"在整个规划期都不生效，
         // 用户按停止后优雅关闭还会等待挂起的 HTTP 调用，表现为"彻底卡死"
         GenerationJob planJob = dynamicContext == null ? null : dynamicContext.getJob();
-        if (planJob != null && (planJob.isCancelRequested() || planJob.isBudgetExceeded())) {
-            throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                    "作业在规划阶段前已请求取消/触发熔断，停止规划（已生成章节不受影响，可 resume 续写）");
+        if (planJob != null) {
+            planJob.checkActive();
         }
         if (planJob != null) {
             // 规划期进度可见：此前 job-status 在整个规划期静止，"卡死"与"在跑"无法区分
@@ -69,10 +66,19 @@ public class CallChapterPlanLlmNode extends AbstractArmorySupport {
         }
 
         StoryContextEntity storyContext = requestParameter.getStoryContextEntity();
+        String planBrief = java.util.stream.Stream.of(
+                        dynamicContext == null ? null : dynamicContext.getCreativeNotes(),
+                        storyContext.getChapterGoal(),
+                        storyContext.getOutline())
+                .filter(org.apache.commons.lang3.StringUtils::isNotBlank)
+                .map(s -> org.apache.commons.lang3.StringUtils.left(s.strip(), 180))
+                .collect(java.util.stream.Collectors.joining("\n"));
         PromptContext ctx = PromptContext.builder()
                 .theme(storyContext.getTheme())
                 .style(storyContext.getStyle())
+                .chapterNo(dynamicContext == null ? 1 : dynamicContext.getChapterOffset() + 1)
                 .totalChapters(storyContext.getChapterCount())
+                .chapterBrief(org.apache.commons.lang3.StringUtils.trimToNull(planBrief))
                 .build();
 
         invokePlanWithFallback(requestParameter, dynamicContext, ctx);

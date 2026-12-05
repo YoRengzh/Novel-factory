@@ -199,8 +199,8 @@ public class PlanCausalityReviewService {
                     .systemPrompt("只核验既有证据与候选场景，不补写历史，不要求人工裁决。")
                     .userPrompt(prompt).label("plan-causality-" + start + "-" + end).build());
         } catch (Exception failure) {
+            cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.rethrowControlSignal(failure);
             checkPlanningActive(job);
-            LlmLocalRejectionException.rethrowIfPresent(failure);
             return unavailable(mode, "CAUSALITY_PLAN_UNAVAILABLE");
         }
         // 取消/预算信号必须传播，不能被 OBSERVE 或模型失败降级吞掉。
@@ -495,16 +495,23 @@ public class PlanCausalityReviewService {
      * 期间用户点取消或预算熔断都不该被 OBSERVE 或失败降级吞掉。
      */
     private static void checkPlanningActive(GenerationJob job) {
+        if (Thread.currentThread().isInterrupted()) {
+            String msg = "计划因果核验已中断";
+            throw new cn.novel.yonren.types.exception.AppException(
+                    cn.novel.yonren.types.enums.ResponseCode.UN_ERROR.getCode(), msg,
+                    new java.util.concurrent.CancellationException(msg));
+        }
         if (job == null) {
             return;
         }
         if (job.isCancelRequested()) {
+            String msg = "计划因果核验已被取消";
             throw new cn.novel.yonren.types.exception.AppException(
-                    cn.novel.yonren.types.enums.ResponseCode.UN_ERROR.getCode(), "计划因果核验已被取消");
+                    cn.novel.yonren.types.enums.ResponseCode.UN_ERROR.getCode(), msg,
+                    new java.util.concurrent.CancellationException(msg));
         }
         if (job.isBudgetExceeded()) {
-            throw new cn.novel.yonren.types.exception.AppException(
-                    cn.novel.yonren.types.enums.ResponseCode.UN_ERROR.getCode(), "计划因果核验因预算熔断终止");
+            throw new GenerationJob.BudgetExceededException();
         }
     }
 }

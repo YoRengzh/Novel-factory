@@ -838,6 +838,13 @@ class ChapterPlanChecksTest {
         assertNotNull(issue);
         assertTrue(issue.contains("2050"), issue);
         assertTrue(issue.contains("第77章"), issue);
+
+        List<ChapterPlanItemEntity> blankLast = List.of(
+                planItem(76, "推进一周"),
+                planItem(77, "   "));
+        String blankIssue = ChapterPlanChecks.validateTimeAdvancePacing(blankLast, 2050);
+        assertNotNull(blankIssue, "跳接段留空 timeAdvance 不得绕过强跳校验");
+        assertTrue(blankIssue.contains("2050"), blankIssue);
     }
 
     /** 预算年或次年命中即通过（段预算常写作两年区间） */
