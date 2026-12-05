@@ -216,6 +216,7 @@ class ChapterWorkerTest {
                 .thenReturn(ChapterMemoryService.NO_SECRECY);
         when(chapterMemoryService.buildMemoryBlocks(anyList(), any(), anyList(), anyList(), any(), any(), anyList(), any())).thenReturn(List.of());
         when(chapterMemoryService.renderLedgerPrompt(anyList())).thenReturn("");
+        when(chapterMemoryService.renderSummaryLedgerPrompt(anyList(), any(), anyString())).thenReturn("");
         when(chapterMemoryService.buildForeshadowContextList(anyList(), anyInt())).thenReturn(List.of());
         when(chapterWritingPlanService.prepare(any(), any(), anyInt(), anyString(), anyList()))
                 .thenReturn(new ChapterWritingPlan(List.of(writingSection(1, "交付药签"))));
@@ -429,7 +430,8 @@ class ChapterWorkerTest {
         assertEquals(writingCall.getSystemPrompt(), trace.get("chapter-1:system"));
         assertEquals(writingCall.getSystemPrompt(), frozen.writerSystemPrompt());
         assertTrue(sent.contains(format));
-        assertTrue(sent.indexOf(tail) > sent.indexOf(format));
+        assertTrue(sent.indexOf(tail) < sent.indexOf(format),
+                "Prefix-Cache-First：静态注入规则应前置到业务局面与输出格式之前");
         assertTrue(trace.containsKey("chapter-1:rule:语感切片"));
         assertTrue(frozen.writerUserPrompt().contains(tail));
         assertTrue(revised.contains(frozen.writerUserPrompt()));
@@ -674,7 +676,83 @@ class ChapterWorkerTest {
     }
 
     @Test
+    void hardBudgetWaitsForSuggestionUsageBeforeStartingAudit() throws Exception {
+        var ctx = deliveryContext(Mode.OFF, new GenerationJob("budgeted-suggestions"));
+        ctx.getChapterPlanAggregate().setChapters(List.of(item(1)));
+        storyProperties.getParagraphAudit().setEnabled(true);
+        storyProperties.getBudget().setHardTotalTokens(100L);
+        java.util.concurrent.Executor unexpectedExecutor = task -> { throw new AssertionError("硬预算作业必须串行"); };
+        org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "paragraphReviewExecutor", unexpectedExecutor);
+        chapterWorker.generateAll(command(), ctx);
+        var order = org.mockito.Mockito.inOrder(paragraphDensityAuditService, qualityGate);
+        order.verify(paragraphDensityAuditService).suggest(any(), anyString(), eq(1), anyInt());
+        order.verify(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+    }
+
+    @Test
+    void draftSuggestionsOverlapAuditAndAreSavedEvenWhenAuditFails() throws Exception {
+        var ctx = deliveryContext(Mode.OFF, null);
+        ctx.getChapterPlanAggregate().setChapters(List.of(item(1)));
+        storyProperties.getParagraphAudit().setEnabled(true);
+        var suggestionStarted = new java.util.concurrent.CountDownLatch(1);
+        var gateStarted = new java.util.concurrent.CountDownLatch(1);
+        try (var executor = new org.springframework.core.task.SimpleAsyncTaskExecutor()) {
+            org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "paragraphReviewExecutor", executor);
+            when(paragraphDensityAuditService.suggest(any(), anyString(), eq(1), anyInt())).thenAnswer(inv -> {
+                suggestionStarted.countDown();
+                if (!gateStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("审校未并发启动");
+                return List.of(new cn.novel.yonren.domain.novel.service.armory.audit.ParagraphDensityAuditService.Suggestion(
+                        "原句", "", "证据", "重复"));
+            });
+            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+                    .thenAnswer(inv -> {
+                        gateStarted.countDown();
+                        assertTrue(suggestionStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                        throw new IllegalStateException("审校不可用");
+                    });
+            assertThrows(IllegalStateException.class, () -> chapterWorker.generateAll(command(), ctx));
+            verify(writerSampleService).recordSuggestions(eq(STORY_DIR), any(), any(),
+                    org.mockito.ArgumentMatchers.argThat(list -> list.size() == 1));
+            verify(storyRepository, never()).commitChapter(any(), any(), any());
+        }
+    }
+
+    @Test
+    void cancellationDuringAuditDoesNotBlockOnPendingSuggestions() throws Exception {
+        var job = new GenerationJob("cancel-suggestions");
+        var ctx = deliveryContext(Mode.OFF, job);
+        ctx.getChapterPlanAggregate().setChapters(List.of(item(1)));
+        storyProperties.getParagraphAudit().setEnabled(true);
+        var suggestionStarted = new java.util.concurrent.CountDownLatch(1);
+        var suggestionInterrupted = new java.util.concurrent.CountDownLatch(1);
+        try (var executor = new org.springframework.core.task.SimpleAsyncTaskExecutor()) {
+            org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "paragraphReviewExecutor", executor);
+            when(paragraphDensityAuditService.suggest(any(), anyString(), eq(1), anyInt())).thenAnswer(inv -> {
+                suggestionStarted.countDown();
+                try {
+                    new java.util.concurrent.CountDownLatch(1).await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    suggestionInterrupted.countDown();
+                }
+                return List.of();
+            });
+            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+                    .thenAnswer(inv -> {
+                        assertTrue(suggestionStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                        job.requestCancel();
+                        throw new java.util.concurrent.CancellationException("取消审校");
+                    });
+            assertThrows(java.util.concurrent.CancellationException.class, () -> chapterWorker.generateAll(command(), ctx));
+            assertTrue(suggestionInterrupted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            verify(writerSampleService, never()).recordSuggestions(any(), any(), any(), anyList());
+            verify(storyRepository, never()).commitChapter(any(), any(), any());
+        }
+    }
+
+    @Test
     void continuationCountsOnlyTwoPrecedingFinalChaptersForParagraphEditing() throws Exception {
+        storyProperties.getParagraphAudit().setEnabled(true);
         var ctx = context(null);
         ctx.setChapterOffset(2);
         ctx.setStoryDir(STORY_DIR);
@@ -688,6 +766,37 @@ class ChapterWorkerTest {
 
         verify(paragraphDensityAuditService).suggest(any(), anyString(), eq(3), eq(4));
         verify(paragraphDensityAuditService).suggest(any(), anyString(), eq(4), eq(1));
+    }
+
+    @Test
+    void batchHealthWaitsForOutstandingQualityReview() throws Exception {
+        var ctx = context(new GenerationJob("quality-window"));
+        var window = new java.util.concurrent.CompletableFuture<Void>();
+        var submitted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.Executor direct = Runnable::run;
+        org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "qualityReviewExecutor", direct);
+        when(qualityReviewService.reviewWindowAsync(any(), any(), any(), eq(1), eq(direct), eq(ctx.getJob())))
+                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
+        when(qualityReviewService.reviewWindowAsync(any(), any(), any(), eq(2), eq(direct), eq(ctx.getJob())))
+                .thenAnswer(inv -> {
+                    submitted.countDown();
+                    return window;
+                });
+        var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var batch = worker.submit(() -> {
+                chapterWorker.generateAll(command(), ctx);
+                return null;
+            });
+            assertTrue(submitted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            org.mockito.Mockito.verifyNoInteractions(batchHealthService);
+            window.complete(null);
+            batch.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertNotNull(ctx.getJob().getLastHealthReport());
+        } finally {
+            window.complete(null);
+            worker.shutdownNow();
+        }
     }
 
     @Test
@@ -726,6 +835,18 @@ class ChapterWorkerTest {
                 any(), any(), any(), any(ChapterWritingPrompt.class), any(), any(), anyList(), any(), anyInt(), any());
         verify(llmInvokeService, times(1)).invokeWriting(any(), any(), any(), anyMap());
         verify(storyRepository, times(1)).commitChapter(eq(STORY_DIR), any(), any(ChapterCommitState.class));
+    }
+
+    @Test
+    void cancellationAfterMalformedDraftStopsBeforeAnotherWriterCall() throws Exception {
+        var job = new GenerationJob("cancel-before-writer-retry");
+        when(llmInvokeService.invokeWriting(any(), any(), any(ChapterWritingPrompt.class), anyMap())).thenAnswer(inv -> {
+            job.requestCancel();
+            return new LlmInvokeService.WritingCompletion("", null, null);
+        });
+        assertThrows(java.util.concurrent.CancellationException.class, () -> chapterWorker.generateAll(command(), context(job)));
+        verify(llmInvokeService).invokeWriting(any(), any(), any(), anyMap());
+        verify(storyRepository, never()).commitChapter(any(), any(), any());
     }
 
     @Test
@@ -1503,5 +1624,42 @@ class ChapterWorkerTest {
         assertTrue(sent.contains("不由得(5次)"));
         assertTrue(sent.contains("不要抢跑提前演完下一章的整夜或次日交割"));
         assertTrue(sent.contains("避免全章反复使用同一个小动作或语气词"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void stageExitRecheckUsesInMemoryStageEndChapterBeforeCommitAndFiltersByStageRange() throws Exception {
+        var ctx = context(null);
+        ctx.setChapterOffset(1);
+        ctx.setStoryDir(STORY_DIR);
+        StageBlueprintEntity stage2 = StageBlueprintEntity.builder()
+                .stageNo(2).startChapter(2).endChapter(2)
+                .exitConditions(List.of("拿到密信"))
+                .build();
+        ctx.setStageBlueprints(new ArrayList<>(List.of(stage2)));
+        ctx.setChapterSummaries(new ArrayList<>(List.of(
+                ChapterSummaryEntity.builder().chapterNo(1).summary("前阶段旧章").build())));
+        ctx.setChapterContents(new ArrayList<>(List.of(
+                new ChapterContentEntity(1, "第1章", "旧阶段不该混入的正文"))));
+        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
+                .chapters(List.of(item(2))).build());
+
+        when(stageExitReviewService.review(any(), eq(stage2), anyList(), anyMap()))
+                .thenReturn(new ArrayList<>(List.of(
+                        new StageBlueprintEntity.ExitConditionResult("拿到密信", false, null, null, "摘要未记"))));
+        when(stageExitReviewService.recheckAgainstChapterText(any(), eq(stage2), anyList(), anyMap(), anyMap()))
+                .thenAnswer(inv -> {
+                    java.util.Map<Integer, String> texts = inv.getArgument(3, java.util.Map.class);
+                    assertFalse(texts.containsKey(1), "不应混入上阶段内存正文");
+                    assertTrue(texts.containsKey(2), "未落盘前应包含本阶段末章内存正文");
+                    List<StageBlueprintEntity.ExitConditionResult> r = inv.getArgument(2, List.class);
+                    r.get(0).setMet(true);
+                    return r;
+                });
+
+        chapterWorker.generateAll(command(), ctx);
+
+        verify(stageExitReviewService).recheckAgainstChapterText(any(), eq(stage2), anyList(), anyMap(), anyMap());
+        assertTrue(stage2.getExitResults().get(0).getMet());
     }
 }

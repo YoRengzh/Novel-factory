@@ -187,4 +187,13 @@ class SegmentEditServiceTest {
         assertNull(SegmentEditService.cleanOutput(""));
         assertNull(SegmentEditService.cleanOutput("   \n  "));
     }
+
+    @Test
+    @DisplayName("清洗：原文带外引号时保留对白引号，且不误删正常短冒号叙事行")
+    void cleanOutputPreservesDialogueQuotesWhenOriginalQuotedAndKeepsNarrativeColonLine() {
+        assertEquals("“你先走，我垫后。”",
+                SegmentEditService.cleanOutput("{\"text\":\"“你先走，我垫后。”\"}", "“你先走。”"));
+        assertEquals("他低声道：\n“别动。”",
+                SegmentEditService.cleanOutput("他低声道：\n“别动。”", "他说话。"));
+    }
 }

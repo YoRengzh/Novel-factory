@@ -1,11 +1,9 @@
 package cn.novel.yonren.domain.novel.service.armory.rebase;
 
 import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect;
-import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
 import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import org.apache.commons.lang3.StringUtils;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,27 +68,5 @@ public final class RebaseReferenceTable {
             text.append("：").append(StringUtils.abbreviate(reference.value(), 160)).append('\n');
         }
         return text.toString();
-    }
-
-    /** 把引用 ID 解析为校验过的 FactReference；不存在或语义不符返回 null。 */
-    public static FactReference asFact(Reference reference, List<FactReference> facts) {
-        if (reference == null || facts == null) return null;
-        for (FactReference fact : facts) {
-            if (fact == null || !StringUtils.equals(fact.subject(), reference.character())) continue;
-            if (StringUtils.isNotBlank(reference.evidence()) && !fact.evidence().contains(reference.evidence())) {
-                continue;
-            }
-            return fact;
-        }
-        return null;
-    }
-
-    /** 场景引用列表，供补丁校验使用。 */
-    public List<String> sceneIds() {
-        List<String> ids = new ArrayList<>();
-        for (Reference reference : byId.values()) {
-            if ("SCENE".equals(reference.kind())) ids.add(reference.id());
-        }
-        return ids;
     }
 }

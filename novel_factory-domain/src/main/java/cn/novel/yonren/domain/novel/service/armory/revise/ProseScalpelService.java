@@ -8,6 +8,7 @@ import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.prompt.WritingContractPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy;
@@ -39,9 +40,16 @@ public class ProseScalpelService {
 
     private static final double MIN_KEEP_RATIO = 0.80;
     private static final double SCALPEL_TEMPERATURE = 0.2;
+    private static final String TERMINAL_PUNCTUATIONS = "，,、。！？!?；;";
     private static final Pattern BROKEN_DURATION_CLAUSE = Pattern.compile(
             "(?:^|[。！？!?；;\\r\\n])\\h*(?:缓|等|停|过|顿|静|默|僵|撑|熬)了[，,、。！？!?]");
     private static final Pattern INLINE_ASIDE = Pattern.compile("[—–]+([^—–。！？!?；;\\r\\n]+)[—–]*");
+    private static final Pattern SCALPEL_SIGNAL_PATTERN = Pattern.compile(
+            "(?:不是|并非|不再是)[^，,。！？!?\\r\\n“”「」]{1,24}[，,。]\\s*(?:而是|是)"
+                    + "|不像[^，,。！？!?\\r\\n“”「」]{1,20}[，,]?\\s*更像"
+                    + "|没有立刻[^，,。！？!?\\r\\n“”「」]{1,20}[，,]?\\s*而是"
+                    + "|——[^—\\r\\n]{4,}——"
+                    + "|(?i)\\b(?:somehow|actually|basically|literally|until|however)\\b");
 
     private static final JsonMapper JSON = JsonMapper.builder()
             .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
@@ -98,20 +106,37 @@ public class ProseScalpelService {
                     ChapterLengthPolicy.effectiveCharacterCount(patched));
             return patched;
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("第 {} 章去解释刮油刀异常，保留原稿：{}", chapterNo, e.getMessage());
             return null;
         }
     }
 
-    /** 锁 1：只删不扩锁——禁止 replacement 长于 anchor。 */
+    /** 门控：仅当命中机械超标问题或典型 AI 解释腔/破折号注解/孤立英文虚词时才值得调用刮油刀。 */
+    public static boolean shouldTrim(String content) {
+        if (StringUtils.isBlank(content)) {
+            return false;
+        }
+        int effectiveChars = ChapterLengthPolicy.effectiveCharacterCount(content);
+        if (!NarrativeStylePolicy.inspect(content).issues(effectiveChars).isEmpty()) {
+            return true;
+        }
+        return SCALPEL_SIGNAL_PATTERN.matcher(content).find();
+    }
+
+    /** 锁 1：只删不扩锁——禁止 replacement 长于 anchor，等长仅允许末尾标点修正。 */
     static List<ChapterReviseService.Patch> filterShrinkOnlyPatches(List<ChapterReviseService.Patch> rawPatches, int maxPatches) {
         List<ChapterReviseService.Patch> result = new ArrayList<>();
         for (ChapterReviseService.Patch patch : rawPatches) {
             if (patch == null || StringUtils.isBlank(patch.getAnchor()) || patch.getReplacement() == null) {
                 continue;
             }
-            if (patch.getAnchor().equals(patch.getReplacement())
-                    || patch.getReplacement().length() > patch.getAnchor().length()) {
+            String anchor = patch.getAnchor();
+            String replacement = patch.getReplacement();
+            if (anchor.equals(replacement) || replacement.length() > anchor.length()) {
+                continue;
+            }
+            if (replacement.length() == anchor.length() && !isPunctuationOnlyAdjustment(anchor, replacement)) {
                 continue;
             }
             result.add(patch);
@@ -122,7 +147,20 @@ public class ProseScalpelService {
         return result;
     }
 
-    /** 锁 2：优先批量套用并核对白、关键事件、语法残句与人物/数字锚点；不通过或锚点重叠时逐条安全试套。 */
+    private static boolean isPunctuationOnlyAdjustment(String anchor, String replacement) {
+        int len = anchor.length();
+        if (len == 0 || replacement.length() != len) {
+            return false;
+        }
+        char a = anchor.charAt(len - 1);
+        char r = replacement.charAt(len - 1);
+        return a != r
+                && TERMINAL_PUNCTUATIONS.indexOf(a) >= 0
+                && TERMINAL_PUNCTUATIONS.indexOf(r) >= 0
+                && anchor.regionMatches(0, replacement, 0, len - 1);
+    }
+
+    /** 锁 2：优先批量套用；不通过时逐条试套并累计校验长度底线，避免末条越线牵连整批作废。 */
     private String applySafely(String content, List<ChapterReviseService.Patch> validPatches,
                                List<String> keyEvents, List<String> anchors, int chapterNo) {
         List<String> asides = INLINE_ASIDE.matcher(content).results()
@@ -131,7 +169,8 @@ public class ProseScalpelService {
         if (batch.applied() && NarrativeStylePolicy.quotedTextUnchanged(content, batch.content())
                 && asides.stream().allMatch(batch.content()::contains)
                 && !introducesBrokenDurationClause(content, batch.content())
-                && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()) {
+                && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()
+                && passesLengthFloor(content, batch.content(), chapterNo, false)) {
             return batch.content();
         }
         String current = content;
@@ -142,7 +181,6 @@ public class ProseScalpelService {
                 continue;
             }
             String candidate = single.content();
-            // 与原稿比对，避免先去掉破折号、再由另一条补丁删掉唯一信息。
             if (!asides.stream().allMatch(candidate::contains)) {
                 continue;
             }
@@ -153,6 +191,9 @@ public class ProseScalpelService {
             PatchIntegrityPolicy.Verdict verdict = PatchIntegrityPolicy.check(current, candidate, keyEvents, anchors, 0, 0);
             if (!verdict.acceptable()) {
                 log.info("第 {} 章跳过破坏关键事件/实体/数字锚点的单条刮油补丁：{}", chapterNo, verdict.reason());
+                continue;
+            }
+            if (!passesLengthFloor(content, candidate, chapterNo, true)) {
                 continue;
             }
             current = candidate;
@@ -183,17 +224,21 @@ public class ProseScalpelService {
             log.info("第 {} 章刮油补丁被完整性锁拦截，保留原稿：{}", chapterNo, verdict.reason());
             return false;
         }
+        return passesLengthFloor(original, patched, chapterNo, true);
+    }
+
+    private boolean passesLengthFloor(String original, String candidate, int chapterNo, boolean logOnFail) {
         int originalEffective = ChapterLengthPolicy.effectiveCharacterCount(original);
-        int patchedEffective = ChapterLengthPolicy.effectiveCharacterCount(patched);
+        int candidateEffective = ChapterLengthPolicy.effectiveCharacterCount(candidate);
         int ratioFloor = (int) (originalEffective * MIN_KEEP_RATIO);
-        // 原稿本身未坍缩（≥800字）时，绝不允许刮油把正常稿刮破 800 字坍缩线；
-        // 原稿本身已短于 800 字（短样稿/分段稿）时，仅按自身 80% 比例约束。
         int floor = originalEffective >= ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS
                 ? Math.max(ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS, ratioFloor)
                 : ratioFloor;
-        if (patchedEffective < floor) {
-            log.info("第 {} 章刮油后有效字 {} 低于下限 {}（原 {}），回退保留原稿",
-                    chapterNo, patchedEffective, floor, originalEffective);
+        if (candidateEffective < floor) {
+            if (logOnFail) {
+                log.info("第 {} 章刮油后有效字 {} 低于下限 {}（原 {}），回退跳过",
+                        chapterNo, candidateEffective, floor, originalEffective);
+            }
             return false;
         }
         return true;

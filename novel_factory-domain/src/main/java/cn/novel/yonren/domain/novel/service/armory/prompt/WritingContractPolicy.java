@@ -20,6 +20,7 @@ public final class WritingContractPolicy {
                 context == null ? null : context.getStyle());
         StringBuilder rule = new StringBuilder("【语言与语域契约】客观叙述、人物对话和内心判断须符合故事时代与世界设定；")
                 .append("人物措辞符合身份、已知信息与作者风格；明确的认知超前、特殊训练或世界设定不能被年龄常识抹平。")
+                .append("但内在认知超前不等于突破身体与身份边界：对外话术深度、体能动作、手部精细操作与危险物接触须贴合角色当前生理年龄与社会身份。")
                 .append("复杂判断可用内心、对白、讲述或行动表达，不统一改成物件与短促口语。");
         if (context != null) {
             append(rule, "作者风格", context.getStyle());

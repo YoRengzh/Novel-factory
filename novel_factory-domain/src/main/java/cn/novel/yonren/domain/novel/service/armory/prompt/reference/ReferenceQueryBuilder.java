@@ -55,7 +55,7 @@ public final class ReferenceQueryBuilder {
         return value.substring(0, cut).stripTrailing();
     }
 
-    private static String task(PromptScene scene) {
+    static String task(PromptScene scene) {
         if (scene == null) {
             return "未指定任务";
         }

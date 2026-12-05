@@ -267,29 +267,63 @@ public class DynamicReferenceService {
     }
 
     /**
-     * 缓存维度：场景 + 题材 + 风格 + 章节类型 + 章号 + 本章要点 + 模型接入（baseUrl+model）+ 选择模式 + 索引内容哈希。
-     * 不同故事（题材/风格不同）与不同模型/模式不串选择结果；章节要点参与键使选择细到单章语义
-     * （代价是逐章各占一条缓存），索引文件增删/改写立即失效
+     * 缓存键包含参与选材的章号、剧情要点、生效 REFERENCE_SELECT 模型与索引摘要，避免复用不同剧情或不同模型的资料。
      */
     private String buildCacheKey(StoryVO.Module module, PromptScene scene, PromptContext ctx, List<ReferenceIndexEntry> index) {
-        String baseUrl = null;
-        String model = null;
-        if (module != null) {
-            if (module.getAiApi() != null) {
-                baseUrl = module.getAiApi().getBaseUrl();
-            }
-            if (module.getChatModel() != null) {
-                model = module.getChatModel().getModel();
+        StoryVO.Module apiModule = module;
+        if (module != null && llmRuntimeConfig != null) {
+            StoryVO.Module overlaid = llmRuntimeConfig.applyApi(module);
+            if (overlaid != null) {
+                apiModule = overlaid;
             }
         }
+        String baseUrl = apiModule != null && apiModule.getAiApi() != null ? apiModule.getAiApi().getBaseUrl() : null;
+        StoryVO.Module.ChatModel staticSelector = module != null && module.getSceneModels() != null
+                ? module.getSceneModels().get(cn.novel.yonren.types.enums.ModelScene.REFERENCE_SELECT.getConfigKey())
+                : null;
+        StoryVO.Module.ChatModel fallbackModel = staticSelector != null
+                ? staticSelector : (module == null ? null : module.getChatModel());
+        StoryVO.Module.ChatModel effectiveSelector = fallbackModel;
+        if (llmRuntimeConfig != null) {
+            StoryVO.Module.ChatModel overlaidModel = llmRuntimeConfig.applyModel(
+                    cn.novel.yonren.types.enums.ModelScene.REFERENCE_SELECT, fallbackModel);
+            if (overlaidModel != null) {
+                effectiveSelector = overlaidModel;
+            }
+        }
+        String selectorBaseUrl = effectiveSelector != null && org.apache.commons.lang3.StringUtils.isNotBlank(effectiveSelector.getBaseUrl())
+                ? effectiveSelector.getBaseUrl() : baseUrl;
+        String model = effectiveSelector != null ? effectiveSelector.getModel() : null;
+        String briefDigest = shortDigest(ctx.getChapterBrief());
+        String indexDigest = index == null ? "[]" : shortDigest(index.stream()
+                .map(ReferenceIndexEntry::getFileName)
+                .filter(java.util.Objects::nonNull)
+                .sorted()
+                .collect(Collectors.joining("\n")));
         return scene + "|" + ctx.getTheme() + "|" + ctx.getStyle() + "|"
                 + (ctx.getChapterType() == null ? "-" : ctx.getChapterType().getCode()) + "|"
-                + (ctx.getChapterNo() == null ? "-" : ctx.getChapterNo()) + "|"
-                + java.util.Objects.toString(ctx.getChapterBrief(), "") + "|"
-                + String.valueOf(baseUrl) + "|" + String.valueOf(model) + "|"
+                + ctx.getChapterNo() + "|" + ctx.getTotalChapters() + "|" + briefDigest + "|"
+                + String.valueOf(selectorBaseUrl) + "|" + String.valueOf(model) + "|"
                 + llmRuntimeConfig.effectiveReferenceMode(selectorProperties.getMode()) + "|"
                 + usagePolicy.version() + "|" + ctx.getTargetFields() + "|"
-                + referenceIndexLoader.corpusVersion() + "|" + index.hashCode();
+                + referenceIndexLoader.corpusVersion() + "|" + indexDigest;
+    }
+
+    private static String shortDigest(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                sb.append(String.format("%02x", hash[i]));
+            }
+            return text.length() + ":" + sb;
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return text.length() + ":" + text.hashCode();
+        }
     }
 
     private List<PromptRule> loadRules(List<String> fileNames, int maxSelected, int maxRecallChars, PromptScene scene,

@@ -264,4 +264,25 @@ class ReferenceUsagePolicyTest {
             return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
+
+    @Test
+    void userUploadedReferencesAreEligibleAcrossDocumentAndBlockPaths(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir)
+            throws IOException {
+        java.nio.file.Path refDir = tempDir.resolve("references");
+        java.nio.file.Files.createDirectories(refDir);
+        java.nio.file.Files.writeString(refDir.resolve("custom-guide.md"), "# 自定义技巧\n内容正文", StandardCharsets.UTF_8);
+
+        var loader = new cn.novel.yonren.domain.novel.service.armory.prompt.PromptRuleFileLoader();
+        org.springframework.test.util.ReflectionTestUtils.setField(loader, "userAssetRoot", tempDir);
+        ReferenceUsagePolicy userAware = new ReferenceUsagePolicy();
+        org.springframework.test.util.ReflectionTestUtils.setField(userAware, "fileLoader", loader);
+
+        assertTrue(userAware.allowsDocument("custom-guide", PromptScene.CHAPTER_PLAN, fantasy));
+        assertTrue(userAware.canSelectDocument("custom-guide", PromptScene.CHAPTER_CONTENT, fantasy));
+        assertTrue(userAware.allowsSection("custom-guide", "自定义技巧", PromptScene.CHAPTER_PLAN, fantasy));
+        assertEquals("# 自定义技巧\n内容正文",
+                userAware.documentContent("custom-guide", "# 自定义技巧\n内容正文", PromptScene.CHAPTER_PLAN, fantasy));
+        assertFalse(userAware.allowsDocument("unregistered-new-doc", PromptScene.CHAPTER_CONTENT, fantasy),
+                "磁盘不存在的未知文档仍必须拒绝");
+    }
 }

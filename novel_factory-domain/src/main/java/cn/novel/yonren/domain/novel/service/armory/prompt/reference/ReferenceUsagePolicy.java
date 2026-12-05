@@ -1,11 +1,14 @@
 package cn.novel.yonren.domain.novel.service.armory.prompt.reference;
 
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
+import cn.novel.yonren.domain.novel.service.armory.prompt.PromptRuleFileLoader;
+import cn.novel.yonren.domain.novel.service.armory.prompt.UserAssetStore;
 import cn.novel.yonren.types.enums.GenreType;
 import cn.novel.yonren.types.enums.PromptScene;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Component;
 
@@ -41,6 +44,9 @@ public class ReferenceUsagePolicy {
             "\\s*(?:留到|放到|推迟到|推到|延至|安排在)(?:下(?:一)?章|后续章节)");
     private final Registry registry;
 
+    @Autowired(required = false)
+    private PromptRuleFileLoader fileLoader;
+
     public ReferenceUsagePolicy() {
         this(loadLocal());
     }
@@ -58,17 +64,27 @@ public class ReferenceUsagePolicy {
     /** 整文件安全资格：任一小节在本场景不合格就拒绝整文。 */
     public boolean allowsDocument(String docId, PromptScene scene, PromptContext ctx) {
         Entry entry = docId == null ? null : registry.documents().get(docId);
+        if (entry == null) {
+            return isUserReference(docId, scene);
+        }
         return eligibleFile(entry, scene, ctx) && entry.chapterKeywordsByHeading().isEmpty();
     }
 
     /** 文件级选择器可以选中按章裁剪的小节，但不能据此回传整篇原文。 */
     boolean canSelectDocument(String docId, PromptScene scene, PromptContext ctx) {
         Entry entry = docId == null ? null : registry.documents().get(docId);
+        if (entry == null) {
+            return isUserReference(docId, scene);
+        }
         return eligibleFile(entry, scene, ctx) && entry.matchesAnyHeading(ctx);
     }
 
     String documentContent(String docId, String content, PromptScene scene, PromptContext ctx) {
-        return selectContent(registry.documents().get(docId), content, scene, ctx);
+        Entry entry = docId == null ? null : registry.documents().get(docId);
+        if (entry == null) {
+            return isUserReference(docId, scene) && content != null ? content : "";
+        }
+        return selectContent(entry, content, scene, ctx);
     }
 
     /** 小节资格：块级检索在候选阶段逐条调用，依赖项不能因身份豁免。 */
@@ -77,7 +93,10 @@ public class ReferenceUsagePolicy {
             return false;
         }
         Entry entry = registry.documents().get(docId);
-        if (entry == null || !allows(entry.metadata(), scene, ctx)) {
+        if (entry == null) {
+            return isUserReference(docId, scene);
+        }
+        if (!allows(entry.metadata(), scene, ctx)) {
             return false;
         }
         // 混合文档的"全文"不是普通小节：必须按整文安全口径判断。
@@ -109,6 +128,14 @@ public class ReferenceUsagePolicy {
 
     private Entry fixedEntry(String path) {
         return path == null ? null : registry.fixed().get(path.startsWith("assets/") ? path.substring(7) : path);
+    }
+
+    private boolean isUserReference(String docId, PromptScene scene) {
+        if (scene == null) {
+            return false;
+        }
+        java.nio.file.Path root = fileLoader != null ? fileLoader.userAssetRoot() : java.nio.file.Path.of("data");
+        return UserAssetStore.hasUserReference(root, docId);
     }
 
     private static boolean eligibleFile(Entry entry, PromptScene scene, PromptContext ctx) {

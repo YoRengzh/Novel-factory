@@ -420,8 +420,7 @@ public class QualityGate {
         int maxAttempts = Math.max(1, storyProperties.getRevise().getMaxAttempts());
         // 上一轮采纳闸门拒绝原因（方案2回传）：让次轮修订知道为何被拒，定向避免而非盲改
         String previousRejectionReason = null;
-        // 无进展检测：使用问题描述归一化后的多重集指纹。
-        // 仅条数相同但问题已变化，仍说明修订有推进，不能误判无进展。
+        // 无进展检测：第一轮保留原稿问题的独立探索机会（previousBlockingFingerprint 首轮为 null），次轮起对比问题指纹
         String previousBlockingFingerprint = null;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             reviseRounds = attempt;
@@ -475,6 +474,25 @@ public class QualityGate {
                 var beforeRevision = new ChapterManuscript(globalNo, chapterContent.getTitle(), chapterContent.getContent());
                 var rewrite = new ChapterContentEntity(chapterContent.getChapterNo(),
                         StringUtils.defaultIfBlank(revised.getTitle(), chapterContent.getTitle()), revised.getContent());
+                boolean enforceCollapse = storyProperties.getAudit() == null
+                        || storyProperties.getAudit().isEnforceCollapseFloor();
+                boolean newlyCollapsed = enforceCollapse
+                        && !ChapterLengthPolicy.isCollapsed(beforeRevision.content())
+                        && ChapterLengthPolicy.isCollapsed(rewrite.getContent());
+                boolean addedChapterRef = StyleViolationPolicy.checkChapterReference(beforeRevision.content()) == null
+                        && StyleViolationPolicy.checkChapterReference(rewrite.getContent()) != null;
+                boolean addedDupSentence = StyleStatService.intraChapterDuplicateSentences(rewrite.getContent()).size()
+                        > StyleStatService.intraChapterDuplicateSentences(beforeRevision.content()).size();
+                if (newlyCollapsed || addedChapterRef || addedDupSentence) {
+                    previousRejectionReason = newlyCollapsed
+                            ? "上一轮修订导致篇幅坍缩不足 " + ChapterLengthPolicy.COLLAPSE_FLOOR_CHARACTERS + " 字被撤回"
+                            : addedChapterRef
+                            ? "上一轮修订新引入章节编号泄露被撤回，严禁出现“第X章/本章”等元信息"
+                            : "上一轮修订新引入章内整句重复被撤回";
+                    log.warn("第 {} 章第 {}/{} 轮单调守卫撤回修订：{}", globalNo, attempt, maxAttempts, previousRejectionReason);
+                    continue;
+                }
+
                 StoryVO story = requestParameter.getStoryVO();
                 List<ChapterIssueEntity> rewriteScan = rescanRevisionMechanics(story, item, rewrite, summaries, styleStat, globalNo);
                 ChapterContentEntity trimmed = null;
@@ -486,10 +504,15 @@ public class QualityGate {
                             rewrite.getContent(), globalNo, storyContext);
                     if (writerContext != null) writerContext.checkCancellation();
                     if (StringUtils.isNotBlank(polished) && !polished.equals(rewrite.getContent())
-                            && !ChapterLengthPolicy.isCollapsed(polished)) {
+                            && !(enforceCollapse && ChapterLengthPolicy.isCollapsed(polished))) {
+                        boolean polishedAddedRef = StyleViolationPolicy.checkChapterReference(beforeRevision.content()) == null
+                                && StyleViolationPolicy.checkChapterReference(polished) != null;
+                        boolean polishedAddedDup = StyleStatService.intraChapterDuplicateSentences(polished).size()
+                                > StyleStatService.intraChapterDuplicateSentences(beforeRevision.content()).size();
                         var candidate = new ChapterContentEntity(rewrite.getChapterNo(), rewrite.getTitle(), polished);
                         trimmedScan = rescanRevisionMechanics(story, item, candidate, summaries, styleStat, globalNo);
-                        if (hasNewMechanicalBlocking(rewriteScan, trimmedScan)
+                        if (polishedAddedRef || polishedAddedDup
+                                || hasNewMechanicalBlocking(rewriteScan, trimmedScan)
                                 || SecrecyViolationPolicy.addsHits(rewrite.getContent(), polished, secrecyGuard.keywords())) {
                             log.info("第 {} 章刮油引入新的机械硬伤，保留未刮油的重写稿", globalNo);
                         } else {
@@ -510,6 +533,7 @@ public class QualityGate {
                                 : writerContext.forVerification(beforeRevision, null))
                         : null;
                 boolean needsLlmVerify = auditEnabled() && (hasContinuityCheck
+                        || reviseResult.decision().isFullRewrite()
                         || !currentSemanticBlocking.isEmpty() || deliveryContract != null);
                 ChapterContentEntity selected = rewrite;
                 List<ChapterIssueEntity> rescan = rewriteScan;
@@ -557,6 +581,9 @@ public class QualityGate {
                             review.factConflict() ? "引入新的事实矛盾" : "计划完整性复核未通过");
                     continue;
                 }
+                List<ChapterIssueEntity> nextMechanicalBlocking = blockingOf(rescan);
+                List<ChapterIssueEntity> nextSemanticBlocking = review.blocking();
+                List<ChapterIssueEntity> newBlocking = mergeBlocking(nextMechanicalBlocking, nextSemanticBlocking);
                 chapterContent.setContent(selected.getContent());
                 chapterContent.setTitle(selected.getTitle());
                 deliveryReview = review.delivery();
@@ -564,9 +591,6 @@ public class QualityGate {
                 log.info("第 {} 章第 {}/{} 轮修订已采纳，原因：{}", globalNo, attempt, maxAttempts,
                         reviseResult.decision().getReason());
                 mechanicalMinor = nonBlockingOf(rescan);
-                List<ChapterIssueEntity> nextMechanicalBlocking = blockingOf(rescan);
-                List<ChapterIssueEntity> nextSemanticBlocking = review.blocking();
-                List<ChapterIssueEntity> newBlocking = mergeBlocking(nextMechanicalBlocking, nextSemanticBlocking);
                 if (!review.explanationIssues().isEmpty()) {
                     semanticMinors = review.explanationIssues();
                     semanticFeedbackHash = ChapterManuscript.of(chapterContent).hash();

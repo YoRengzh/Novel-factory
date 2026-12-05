@@ -795,4 +795,22 @@ class ChapterCandidateServiceTest {
 
         verify(llmGateway, atLeastOnce()).complete(any(), any());
     }
+
+    @Test
+    void generateChallengers_propagatesControlSignalsWithoutSwallowingOrCallingJudge() {
+        for (RuntimeException signal : List.of(
+                new cn.novel.yonren.domain.novel.service.job.GenerationJob.BudgetExceededException(),
+                new CancellationException("用户取消"),
+                new LlmLocalRejectionException("本地欠费拦截"))) {
+            org.mockito.Mockito.clearInvocations(llmGateway);
+            org.mockito.Mockito.doThrow(signal).when(llmInvokeService)
+                    .invokeWithScene(any(), any(), any(), anyString(), any(), any(), anyString(), any());
+
+            RuntimeException thrown = assertThrows(signal.getClass(), () -> serviceWithProperties().challenge(
+                    command, item, PromptContext.builder().build(), "prompt", chapterContent, lowConfidenceGate,
+                    List.of(), StyleStatEntity.builder().build(), 1, null));
+            assertSame(signal, thrown);
+            verify(llmGateway, org.mockito.Mockito.never()).complete(any(), any());
+        }
+    }
 }

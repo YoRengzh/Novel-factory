@@ -160,6 +160,80 @@ class ChapterAuditServiceTest {
     }
 
     @Test
+    void multiSegmentFactEvidenceCannotRestoreACorrectedFact() {
+        String obsolete = "北塔：已经拆除";
+        String otherFact = "档案保存在库房。";
+        String current = "她走进了北塔。";
+        String body = "旧簿上还写着" + obsolete + "，勘误已公布。" + current;
+        var sources = new AuditEvidence(List.of("拆除的是南塔。"), null, List.of(otherFact), null, null,
+                List.of(), List.of(obsolete));
+        String raw = """
+                {"issues":[{"dimension":"continuity","severity":"BLOCKING","evidence":"%s",
+                "factEvidence":"%s……%s","description":"北塔状态矛盾"}]}
+                """.formatted(current, obsolete, otherFact);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw);
+
+        var result = service.auditWithEvidence(storyVO(), planItem(), body, null, null, null,
+                2, null, null, sources);
+
+        assertEquals("MINOR", result.getIssues().get(0).getSeverity());
+        assertTrue(result.getIssues().get(0).getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+    }
+
+    @Test
+    void orderedOmissionExcerptsRequireEveryFactSegmentToHaveAnEstablishedSource() {
+        String first = "她还扶着床沿";
+        String last = "她独自登上了高塔";
+        String intervening = "侍卫在楼下等候";
+        String body = first + "。" + intervening + "。" + last + "。";
+        String state = "右腿尚未痊愈。";
+        String constraint = "行走必须由人搀扶。";
+        String quotedFacts = state + "……" + constraint;
+        String ledger = state + "\n" + constraint;
+        String raw = """
+                {"issues":[{"dimension":"continuity","severity":"BLOCKING","evidence":"%s……%s",
+                "factEvidence":"%s","description":"恢复过程缺失"}]}
+                """.formatted(first, last, quotedFacts);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw,
+                raw.replace(quotedFacts, state + "\\r\\n\\r\\n" + constraint), raw.replace(constraint, intervening));
+
+        var supported = service.audit(storyVO(), planItem(), body, ledger, null, null, 5);
+        var supportedWithLineBreaks = service.audit(storyVO(), planItem(), body, ledger, null, null, 5);
+        var unsupported = service.audit(storyVO(), planItem(), body, ledger, null, null, 5);
+
+        assertEquals("BLOCKING", supported.getIssues().get(0).getSeverity());
+        assertEquals("BLOCKING", supportedWithLineBreaks.getIssues().get(0).getSeverity());
+        assertEquals("MINOR", unsupported.getIssues().get(0).getSeverity());
+    }
+
+    @Test
+    void auditRetainsConclusionAndEvidenceWhileRemovingReviewProcess() {
+        String fact = "钟楼已经封锁。";
+        String quote = "她推门走进钟楼。";
+        String description = "进入钟楼与封锁状态冲突。";
+        String longConclusion = "远处回廊的回声反复出现。".repeat(20) + "（P1）";
+        String raw = """
+                {"issues":[
+                {"dimension":"continuity","severity":"BLOCKING","evidence":"%s",
+                "factEvidence":"%s","description":"%s检查C1/C2：%s（A5）"},
+                {"dimension":"pacing","severity":"MINOR","evidence":"%s","description":"%s"}
+                ]}
+                """.formatted(quote, fact, description, "核对过程。".repeat(90), quote, longConclusion);
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw);
+
+        var result = service.audit(storyVO(), planItem(), quote, fact, null, null, 2);
+
+        var blocking = result.getIssues().get(0);
+        assertEquals("BLOCKING", blocking.getSeverity());
+        assertEquals(description, blocking.getDescription());
+        assertEquals(quote, blocking.getEvidence());
+        assertEquals(fact, blocking.getFactEvidence());
+        String minorDescription = result.getIssues().get(1).getDescription();
+        assertEquals(150, minorDescription.length());
+        assertTrue(minorDescription.endsWith("…（P1）"));
+    }
+
+    @Test
     void pacingOrHookReportsDoNotBlockOnAPlanOrAProseLocationAlone() {
         var item = planItem();
         item.setKeyEvents(List.of("交出药签"));
@@ -393,6 +467,41 @@ class ChapterAuditServiceTest {
     }
 
     @Test
+    void audit_keepsMultiSegmentFactEvidenceWhenAllSegmentsGrounded_andRejectsFabricatedOrSelfQuoted() {
+        String body = "菜账纸写着：青菜八分，豆腐一角二，咸菜五分，肉四角。底下合计六角五。\n"
+                + "他念叨道：你回来说肉涨了两分，青菜涨了一分，豆腐没涨。八分加一角四加五分加四角八，七角五。";
+        String evidence = "你回来说肉涨了两分，青菜涨了一分，豆腐没涨。八分加一角四加五分加四角八，七角五。";
+        String groundedPair = "\"青菜八分，豆腐一角二，咸菜五分，肉四角。底下合计六角五。\" 及 \"肉涨了两分，青菜涨了一分，豆腐没涨\"";
+        String oneFakePair = "\"青菜八分，豆腐一角二，咸菜五分，肉四角。底下合计六角五。\" 及 \"鸡蛋涨了一毛\"";
+        String selfQuotedPair = "\"肉涨了两分，青菜涨了一分，豆腐没涨\" 及 \"八分加一角四加五分加四角八，七角五\"";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                "{\"issues\":[{\"dimension\":\"consistency\",\"severity\":\"BLOCKING\",\"evidence\":\""
+                        + evidence + "\",\"factEvidence\":" + com.alibaba.fastjson2.JSON.toJSONString(groundedPair)
+                        + ",\"description\":\"账面数字与口算依据矛盾\"}]}",
+                "{\"issues\":[{\"dimension\":\"consistency\",\"severity\":\"BLOCKING\",\"evidence\":\""
+                        + evidence + "\",\"factEvidence\":" + com.alibaba.fastjson2.JSON.toJSONString(oneFakePair)
+                        + ",\"description\":\"含未出现引文\"}]}",
+                "{\"issues\":[{\"dimension\":\"consistency\",\"severity\":\"BLOCKING\",\"evidence\":\""
+                        + evidence + "\",\"factEvidence\":" + com.alibaba.fastjson2.JSON.toJSONString(selfQuotedPair)
+                        + ",\"description\":\"全自证\"}]}");
+
+        var kept = service.audit(storyVO(), planItem(), body, null, null, null, 2);
+        var fakePending = service.audit(storyVO(), planItem(), body, null, null, null, 2);
+        var selfPending = service.audit(storyVO(), planItem(), body, null, null, null, 2);
+
+        assertEquals("BLOCKING", kept.getIssues().get(0).getSeverity());
+        assertTrue(fakePending.getIssues().get(0).getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+        assertTrue(selfPending.getIssues().get(0).getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+
+        String prompt = service.buildPrompt(planItem(), body, null, null, null, 2, null);
+        assertTrue(prompt.contains("严禁把逐维度自检过程、自我纠错草稿"));
+        String anchoredPrompt = service.buildPrompt(planItem(), body, null, null, null, 1, null, null,
+                new AuditEvidence(List.of(), "【时序锚】主角起始年龄：4岁", List.of(), null, null, List.of()));
+        assertTrue(anchoredPrompt.contains("分别按角色当时的身体状态、训练、身份和处境核对行动及表达"));
+        assertFalse(anchoredPrompt.contains("拎滚烫开水壶"));
+    }
+
+    @Test
     void auditDoesNotUseUnfulfilledPlansAsEstablishedFacts() {
         String planned = "药签已交给执事保管。";
         String body = "他从袖里取出药签。";
@@ -569,6 +678,41 @@ class ChapterAuditServiceTest {
                 () -> service.audit(storyVO(), planItem(), "正文", null, null, null, 1));
 
         assertTrue(e.getInfo().contains("审校彻底失败"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"issues\":null}", "{\"issues\":[", "{\"issues\":[,]}", "{\"issues\":[{}]}",
+            "{\"issues\":[null]}", "{\"issues\":[],\"issues\":[]}", "{\"issues\":[]} {\"issues\":[]}",
+            "输出如下：{\"issues\":[]} {\"issues\":[",
+            "输出如下：\n```json\n{\"issues\":[\n```",
+            "输出如下：\n```json\n{\"issues\":[]} {\"issues\":[\n```"})
+    void incompleteAuditCannotAuthorizeCleanPass(String raw) {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw, "{\"issues\":[]}");
+        var result = service.audit(storyVO(), planItem(), "正文", null, null, null, 1);
+        assertTrue(result.getIssues().isEmpty());
+        verify(llmGateway, times(2)).complete(any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "```JSON\n{\"issues\":[]}\n```",
+            "以下是审校结果：\n```json\n{\"issues\":[]}\n```",
+            "以下是审校结果：\n```JSON\n{\"issues\":[]}\n```"
+    })
+    void auditAcceptsUppercaseFenceAndPrefixBeforeCodeFence(String raw) {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(raw);
+        var result = service.audit(storyVO(), planItem(), "正文", null, null, null, 1);
+        assertTrue(result.getIssues().isEmpty());
+        verify(llmGateway, times(1)).complete(any(), any());
+    }
+
+    @Test
+    void deterministicGatewayFailureIsReportedWithoutAnotherAudit() {
+        when(llmGateway.complete(any(), any())).thenThrow(new IllegalStateException("insufficient_quota"));
+        var failure = assertThrows(AppException.class,
+                () -> service.audit(storyVO(), planItem(), "正文", null, null, null, 1));
+        assertTrue(failure.getInfo().contains("尝试 1 次，调用异常 QUOTA_EXHAUSTED"));
+        verify(llmGateway).complete(any(), any());
     }
 
     @Test
@@ -1235,6 +1379,96 @@ class ChapterAuditServiceTest {
         assertTrue(prompt.contains("谁使什么、以何种方式、到哪里"));
         assertTrue(prompt.contains("跨楼层/跨房间物理隔离"));
         assertTrue(prompt.contains("无人介绍却直呼陌生人姓名"));
+    }
+
+    @Test
+    void compactWriterReference_stripsReferenceTailAndBoundsLength() {
+        String core = "核心任务上下文：护送药签至北门。";
+        String withSuffix = core + "\n\n==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n【ref-guide】\n很长的参考教材";
+        assertEquals(core, ChapterAuditService.compactWriterReference(withSuffix));
+
+        String withPrefix = "==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n【anti-ai】\n静态规则\n\n类型：玄幻。格调：正剧。\n\n" + core;
+        String compactedPrefix = ChapterAuditService.compactWriterReference(withPrefix);
+        assertTrue(compactedPrefix.contains(core));
+        assertFalse(compactedPrefix.contains("静态规则"));
+
+        String huge = "核心行\n".repeat(1600);
+        String bounded = ChapterAuditService.compactWriterReference(huge);
+        assertTrue(bounded.contains("[冻结写作依据已按预算裁剪]"));
+        assertTrue(bounded.length() <= 6050);
+    }
+
+    @Test
+    void renderCompactBeforeVersion_foldsUnchangedParagraphsOnLongTextAndKeepsShortText() {
+        String shortText = "短稿两句，不超过阈值。";
+        assertEquals(shortText, ChapterAuditService.renderCompactBeforeVersion(shortText, "改后短稿"));
+
+        String unchanged1 = "清晨山风吹过青石台阶，苏尘把药篮背上肩头，沿着湿滑的石径一步步朝北屋走去，沿途只见几盏长明灯微微晃动。".repeat(10);
+        String changed = "原本写错的一句：他在第2章见过这张字条。";
+        String unchanged2 = "药园门口的旧铜铃忽然响了三下，执事掀帘走出，目光扫过人群后把登记簿摊在青木案台上。".repeat(10);
+        String before = unchanged1 + "\n\n" + changed + "\n\n" + unchanged2;
+        String revised = unchanged1 + "\n\n" + "修改后的正确描述：他早已记下字条纹路。" + "\n\n" + unchanged2;
+
+        String compacted = ChapterAuditService.renderCompactBeforeVersion(before, revised);
+        assertTrue(compacted.contains(changed), "改动段必须完整保留原文");
+        assertTrue(compacted.contains("[未改动段落共 1 段"), "未改动长段应折叠");
+        assertTrue(compacted.length() < before.length() / 2);
+    }
+
+    @Test
+    void verifyFixesInternal_rejectsTruncatedJsonAndIncludesRetryDiagnostic() {
+        when(llmGateway.complete(any(), any(LlmCall.class)))
+                .thenReturn("{\"verdicts\":[{\"index\":1,\"fixed\":true",
+                        "{\"verdicts\":[{\"index\":1,\"fixed\":true}],\"continuityChecked\":true,\"introducedConflicts\":[]}");
+        var item = planItem();
+        var ctx = new RewriteContext(null, null, new ChapterManuscript(1, item.getTitle(), "原稿"));
+
+        var verification = service.verifyFixes(storyVO(), item, "修订稿", List.of(blocking("原证据")),
+                null, null, 1, ctx);
+
+        assertFalse(verification.degraded());
+        assertTrue(verification.unfixed().isEmpty());
+        assertTrue(capturedCalls(2).get(1).getUserPrompt().contains("上次核验未完成"));
+    }
+
+    @Test
+    void renderCompactBeforeVersion_handlesSingleNewlineDupDeletionAndReordering() {
+        String pA = "清晨雾色漫过石阶，苏尘把药篮放上石台，推开北屋木门看着屋内灯影。".repeat(15);
+        String pB = "执事站在廊檐底下清点竹签，脸色冷峻却并未立即开口喝止门外的人。".repeat(15);
+        String target = "苏尘抬头看了一眼悬在梁上的旧铁牌，想起师父临走前的叮嘱。";
+
+        // 单换行分段局部修订：不得将中段 target 误折叠或省略
+        String singleLineBefore = pA + "\n" + target + "\n" + pB;
+        String singleLineRevised = pA + "\n" + "苏尘低下头摩挲袖口布纹，没有说话。" + "\n" + pB;
+        String singleCompacted = ChapterAuditService.renderCompactBeforeVersion(singleLineBefore, singleLineRevised);
+        assertTrue(singleCompacted.contains(target), "单换行局部修订必须完整保留改动原句");
+        assertTrue(singleCompacted.contains("[未改动段落共 1 段"), "未改单换行段落应按段折叠");
+
+        // 删除重复段落：不得因无序 Set 判等而宣称与下方修订稿完全一致
+        String dupBefore = pA + "\n\n" + pA + "\n\n" + pB;
+        String dupAfter = pA + "\n\n" + pB;
+        String dupCompacted = ChapterAuditService.renderCompactBeforeVersion(dupBefore, dupAfter);
+        assertTrue(dupCompacted.contains(pA), "删除重复段时必须保留被删除的原段落");
+
+        // 段落调序：不得因无序 Set 全部命中而误报完全一致
+        String reorderBefore = pA + "\n\n" + pB + "\n\n" + pA;
+        String reorderAfter = pB + "\n\n" + pA;
+        String reorderCompacted = ChapterAuditService.renderCompactBeforeVersion(reorderBefore, reorderAfter);
+        assertFalse(reorderCompacted.startsWith("[未改动段落共 3 段"), "段落调序不得伪报全一致");
+    }
+
+    @Test
+    void verifyFixesInternal_rejectsDuplicateKeysAndTrailingGarbage() {
+        when(llmGateway.complete(any(), any(LlmCall.class)))
+                .thenReturn("{\"verdicts\":[{\"index\":1,\"fixed\":false,\"fixed\":true}],\"continuityChecked\":true,\"introducedConflicts\":[]}",
+                        "{\"verdicts\":[{\"index\":1,\"fixed\":true}],\"continuityChecked\":true,\"introducedConflicts\":[]} {\"extra\":1}");
+        var item = planItem();
+        var ctx = new RewriteContext(null, null, new ChapterManuscript(1, item.getTitle(), "原稿"));
+
+        var verification = service.verifyFixes(storyVO(), item, "修订稿", List.of(blocking("原证据")),
+                null, null, 1, ctx);
+
+        assertTrue(verification.degraded(), "重复键与尾随垃圾 token 均不得放行");
     }
 
     private ChapterPlanItemEntity planItem() {

@@ -27,6 +27,7 @@ public final class StyleViolationPolicy {
     /** 章节编号元信息泄露正则：匹配"第12章""第十二章""本章""上一章""下一章"等作者层面的元信息 */
     private static final java.util.regex.Pattern CHAPTER_REF_PATTERN =
             java.util.regex.Pattern.compile("第[\\d一二三四五六七八九十百千零〇两]+章|本章|上一章|下一章|前一章|后一章|此章");
+    private static final java.util.regex.Pattern NEWLINES = java.util.regex.Pattern.compile("\\n+");
 
     private static final String[] ELEVATION_KEYWORDS = {
             "从此", "这就是", "归根结底", "总而言之",
@@ -118,7 +119,7 @@ public final class StyleViolationPolicy {
     }
 
     private static String checkEndingElevation(String content) {
-        String[] paragraphs = content.split("\\n+");
+        String[] paragraphs = NEWLINES.split(content);
         // 从后往前找第一个长度达标的非空段落
         String lastParagraph = null;
         for (int i = paragraphs.length - 1; i >= 0; i--) {
@@ -170,9 +171,13 @@ public final class StyleViolationPolicy {
             return null;
         }
         java.util.regex.Matcher m = CHAPTER_REF_PATTERN.matcher(content);
+        List<int[]> ranges = null;
         Map<String, Integer> hits = new LinkedHashMap<>();
         while (m.find()) {
-            if (insideDialogue(content, m.start())) {
+            if (ranges == null) {
+                ranges = dialogueRanges(content);
+            }
+            if (inRanges(ranges, m.start())) {
                 continue;
             }
             hits.merge(m.group(), 1, Integer::sum);
@@ -183,31 +188,120 @@ public final class StyleViolationPolicy {
                 .collect(Collectors.joining("、"));
     }
 
-    /** 引号字符（中文弯引号成对出现；ASCII 双引号按奇偶配对计） */
-    private static boolean isQuoteChar(char c) {
-        return c == '\u201C' || c == '\u201D' || c == '\u300C' || c == '\u300D'
-                || c == '\u300E' || c == '\u300F' || c == '"';
-    }
-
     /**
-     * 判定某下标是否位于引号（对白）内部：统计其之前的引号字符数，奇数即在引号内。
-     * 正文用成对弯引号，奇偶判据足够稳健；混排 ASCII 双引号亦按同一奇偶口径处理。
+     * 按自然段用栈构建成对对白引号区间：未闭合引号在段尾截断，孤立闭引号忽略，防止单处漏引号翻转后半章。
      */
-    static boolean insideDialogue(String content, int pos) {
-        int quotes = 0;
-        for (int i = 0; i < pos && i < content.length(); i++) {
-            if (isQuoteChar(content.charAt(i))) {
-                quotes++;
+    private static List<int[]> dialogueRanges(String content) {
+        List<int[]> ranges = new ArrayList<>();
+        int cap = 16;
+        char[] expectedClose = new char[cap];
+        int depth = 0;
+        int outerStart = -1;
+        int len = content.length();
+        for (int i = 0; i < len; i++) {
+            char c = content.charAt(i);
+            if (c == '\n') {
+                if (depth > 0 && outerStart >= 0) {
+                    ranges.add(new int[]{outerStart, i});
+                    depth = 0;
+                    outerStart = -1;
+                }
+                continue;
+            }
+            char close = expectedClosing(c);
+            if (close != 0) {
+                if (depth == 0) {
+                    outerStart = i;
+                }
+                if (depth == expectedClose.length) {
+                    expectedClose = java.util.Arrays.copyOf(expectedClose, expectedClose.length * 2);
+                }
+                expectedClose[depth++] = close;
+            } else if (isClosingQuote(c)) {
+                int matchIdx = -1;
+                for (int k = depth - 1; k >= 0; k--) {
+                    if (expectedClose[k] == c) {
+                        matchIdx = k;
+                        break;
+                    }
+                }
+                if (matchIdx >= 0) {
+                    depth = matchIdx;
+                    if (depth == 0 && outerStart >= 0) {
+                        ranges.add(new int[]{outerStart, i});
+                        outerStart = -1;
+                    }
+                }
+            } else if (c == '"') {
+                if (depth > 0 && expectedClose[depth - 1] == '"') {
+                    depth--;
+                    if (depth == 0 && outerStart >= 0) {
+                        ranges.add(new int[]{outerStart, i});
+                        outerStart = -1;
+                    }
+                } else {
+                    if (depth == 0) {
+                        outerStart = i;
+                    }
+                    if (depth == expectedClose.length) {
+                        expectedClose = java.util.Arrays.copyOf(expectedClose, expectedClose.length * 2);
+                    }
+                    expectedClose[depth++] = '"';
+                }
             }
         }
-        return quotes % 2 == 1;
+        if (depth > 0 && outerStart >= 0) {
+            ranges.add(new int[]{outerStart, len});
+        }
+        return ranges;
+    }
+
+    private static char expectedClosing(char opening) {
+        return switch (opening) {
+            case '\u201C' -> '\u201D';
+            case '\u300C' -> '\u300D';
+            case '\u300E' -> '\u300F';
+            default -> 0;
+        };
+    }
+
+    private static boolean isClosingQuote(char c) {
+        return c == '\u201D' || c == '\u300D' || c == '\u300F';
+    }
+
+    private static boolean inRanges(List<int[]> ranges, int pos) {
+        int lo = 0;
+        int hi = ranges.size() - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            int[] r = ranges.get(mid);
+            if (pos < r[0]) {
+                hi = mid - 1;
+            } else if (pos >= r[1]) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean insideDialogue(String content, int pos) {
+        if (content == null || pos < 0 || pos >= content.length()) {
+            return false;
+        }
+        return inRanges(dialogueRanges(content), pos);
     }
 
     public static boolean hasChapterReference(String content) {
         if (StringUtils.isBlank(content)) return false;
         java.util.regex.Matcher m = CHAPTER_REF_PATTERN.matcher(content);
+        List<int[]> ranges = null;
         while (m.find()) {
-            if (!insideDialogue(content, m.start())) {
+            if (ranges == null) {
+                ranges = dialogueRanges(content);
+            }
+            if (!inRanges(ranges, m.start())) {
                 return true;
             }
         }

@@ -434,4 +434,49 @@ class ProseScalpelServiceTest {
         verify(gateway).complete(any(), captor.capture());
         assertTrue(captor.getValue().getUserPrompt().contains("严禁删成“缓了，”“等了，”“停了，”这类缺少补语的残句"));
     }
+
+    @Test
+    void rejectsEqualLengthRewriteWhileAllowingPunctuationFix() {
+        String original = "他拿起桌上旧灯盏准备出门。\n\n" + longManuscript();
+        LlmGateway gateway = (module, call) -> """
+                {"patches":[
+                  {"anchor":"他拿起桌上旧灯盏准备出门。","replacement":"她放下手里新瓷碗转身离去。"},
+                  {"anchor":"刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。","replacement":""}
+                ]}
+                """;
+        String trimmed = new ProseScalpelService(gateway, enabledProps(8))
+                .trim(new StoryVO.Module(), item(), original, 1);
+
+        assertNotNull(trimmed);
+        assertTrue(trimmed.contains("他拿起桌上旧灯盏准备出门。"), "等长替换剧情句必须被只删不扩锁拦下");
+        assertFalse(trimmed.contains("她放下手里新瓷碗转身离去。"));
+    }
+
+    @Test
+    void skipsSinglePatchCrossingEightyPercentFloorWhileKeepingEarlierPatches() {
+        String safeFluff = "刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。";
+        String hugeChunk = "刘全蹲在药棚西侧晒艾草，苏尘低头查看炭火，风吹青麻绳窸窣作响。".repeat(25);
+        String original = safeFluff + "\n\n" + hugeChunk;
+        LlmGateway gateway = (module, call) -> "{\"patches\":["
+                + "{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(safeFluff) + ",\"replacement\":\"\"},"
+                + "{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(hugeChunk) + ",\"replacement\":\"\"}"
+                + "]}";
+
+        String trimmed = new ProseScalpelService(gateway, enabledProps(8))
+                .trim(new StoryVO.Module(), item(), original, 1);
+
+        assertNotNull(trimmed, "超 80% 的单条大删补丁应仅自身被跳过，保留前面安全的去冗余补丁");
+        assertFalse(trimmed.contains(safeFluff));
+        assertTrue(trimmed.contains("刘全蹲在药棚西侧晒艾草"));
+    }
+
+    @Test
+    void shouldTrim_skipsCleanProseAndTriggersOnExplanationSignals() {
+        String clean = "苏尘推开北屋木门，灶台还留着半碗凉水。他把药篮放到条凳边，拿起铁勺舀了一瓢水倒进锅里。\n\n"
+                + "刘全站在廊檐下咳嗽了一声：“今日的青穗草只剩三捆，你点清楚再入库。”".repeat(12);
+        assertFalse(ProseScalpelService.shouldTrim(clean));
+        assertTrue(ProseScalpelService.shouldTrim(clean + "\n\n这不是偶然，而是早就写好的圈套。"));
+        assertTrue(ProseScalpelService.shouldTrim(clean + "\n\n他递过炭条——专门用来画阵纹用的——示意对方收下。"));
+        assertTrue(ProseScalpelService.shouldTrim(clean + "\n\n局面 somehow 变得安静下来。"));
+    }
 }

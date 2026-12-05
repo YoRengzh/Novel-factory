@@ -206,4 +206,35 @@ class ChapterRebaseServiceTest {
         var service = new ChapterRebaseService((module, call) -> patch("s2", "改", "改"), props(true));
         assertNull(service.propose(story(), legacy, List.of(), null, null));
     }
+
+    @Test
+    void duplicateScenePatchIsRejected_andNullCausalityKeepsOriginal_andKeyEventsNormalized() {
+        var dupService = new ChapterRebaseService((module, call) ->
+                "{\"status\":\"PROPOSED\",\"patches\":["
+                        + "{\"sceneId\":\"s2\",\"intention\":\"A\",\"resistance\":\"R\",\"outcome\":\"O\",\"function\":\"F\"},"
+                        + "{\"sceneId\":\"s2\",\"intention\":\"B\",\"resistance\":\"R\",\"outcome\":\"O\",\"function\":\"F\"}"
+                        + "]}", props(true));
+        RebaseRecord dupRecord = dupService.propose(story(), item(), List.of(), null, null);
+        assertEquals("INVALID", dupRecord.status());
+        assertTrue(dupRecord.diagnostics().contains("REBASE_DUPLICATE_PATCH: s2"));
+
+        var existingCausality = new SceneCausality(List.of(), List.of(), null, List.of());
+        var original = ChapterPlanItemEntity.builder().chapterNo(3).title("资格牌前").schemaVersion(2)
+                .goal("取得大考资格").endingHook("拿牌")
+                .mainLineAdvance("【关系】取得资格")
+                .characters(List.of("苏尘", "林昭"))
+                .scenes(List.of(new ScenePlan("s1", List.of("苏尘", "林昭"), "旧意图", "阻力", List.of(),
+                        "旧结果", "推进", List.of(), "廊下", null, existingCausality)))
+                .build();
+        var preserveService = new ChapterRebaseService((module, call) ->
+                "{\"status\":\"PROPOSED\",\"patches\":[{\"sceneId\":\"s1\",\"intention\":\"新意图\","
+                        + "\"resistance\":\"阻力\",\"outcome\":\"新结果\",\"function\":\"推进\"}]}", props(true));
+        RebaseRecord proposed = preserveService.propose(story(), original, List.of(), null, null);
+        assertEquals("PROPOSED", proposed.status());
+        assertTrue(proposed.changes().stream().noneMatch(c -> "causality".equals(c.field())));
+        @SuppressWarnings("unchecked")
+        List<String> keyEvents = (List<String>) proposed.candidatePlan().get("keyEvents");
+        assertNotNull(keyEvents);
+        assertTrue(keyEvents.get(0).contains("新意图"));
+    }
 }

@@ -1,23 +1,23 @@
 package cn.novel.yonren.domain.novel.service.armory.prompt.reference;
 
-import cn.novel.yonren.domain.novel.model.valobj.prompt.ReferenceSelection;
-
-import cn.novel.yonren.domain.novel.model.valobj.prompt.ReferenceIndexEntry;
-
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.ReferenceIndexEntry;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.ReferenceSelection;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.enums.PromptScene;
+import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.stereotype.Component;
-
-import lombok.RequiredArgsConstructor;
 
 import java.util.List;
 import java.util.Objects;
@@ -25,9 +25,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * LLM 资料选择器：把参考资料索引交给模型，由模型根据当前写作任务
- * 判断需要哪些资料（对应 skill 机制的"模型根据 name/description 决定是否使用"层）。
- * 选择失败降级为空列表，不阻塞主生成流程
+ * LLM 资料选择器：按索引与当前写作任务挑选动态参考资料，失败降级为空列表（控制信号除外）。
  */
 @Slf4j
 @Component
@@ -40,6 +38,7 @@ public class LlmReferenceSelector {
             ReferenceSelection.class,
             JsonMapper.builder()
                     .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                     .build());
 
     private static final String SYSTEM_PROMPT = """
@@ -53,15 +52,6 @@ public class LlmReferenceSelector {
             4. 如果没有任何资料对本次任务有帮助，返回空列表。
             """;
 
-    /**
-     * 从索引中选出本次任务需要的资料文件名
-     *
-     * @param module 请求级供应商/模型配置
-     * @param scene 当前场景（大纲/正文）
-     * @param ctx       装配上下文（题材/风格/章节进度）
-     * @param index     参考资料索引
-     * @return 选中的文件名列表（已按索引白名单过滤）；失败返回空列表
-     */
     public List<String> select(StoryVO.Module module, PromptScene scene, PromptContext ctx, List<ReferenceIndexEntry> index) {
         if (index == null || index.isEmpty()) {
             return List.of();
@@ -70,14 +60,13 @@ public class LlmReferenceSelector {
                 .map(ReferenceIndexEntry::getFileName)
                 .collect(Collectors.toSet());
         try {
-            // maxTokens/temperature 不再硬编码，由 scene-models 的 ref-select 场景配置驱动
             String raw = llmGateway.complete(module, LlmCall.builder()
                     .systemPrompt(SYSTEM_PROMPT)
                     .userPrompt(buildUserPrompt(scene, ctx, index))
                     .label("ref-select-" + scene.name().toLowerCase().replace('_', '-'))
                     .scene(ModelScene.REFERENCE_SELECT)
                     .build());
-            ReferenceSelection selection = CONVERTER.convert(raw);
+            ReferenceSelection selection = JsonParseFallback.parse(raw, CONVERTER::convert);
             List<String> selected = selection == null || selection.getReferences() == null
                     ? List.of()
                     : selection.getReferences().stream()
@@ -89,6 +78,7 @@ public class LlmReferenceSelector {
             log.info("资料选择完成，选中 {} 份：{}", selected.size(), selected);
             return selected;
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("资料选择失败，本次跳过动态资料注入", e);
             return List.of();
         }
@@ -97,13 +87,17 @@ public class LlmReferenceSelector {
     private String buildUserPrompt(PromptScene scene, PromptContext ctx, List<ReferenceIndexEntry> index) {
         StringBuilder sb = new StringBuilder();
         sb.append("【当前任务】");
-        if (scene == PromptScene.CHAPTER_PLAN) {
-            sb.append("规划全书章节大纲");
-        } else {
-            sb.append("撰写第 ").append(ctx.getChapterNo()).append("/").append(ctx.getTotalChapters()).append(" 章正文");
+        if (scene == PromptScene.CHAPTER_CONTENT && ctx.getChapterNo() != null) {
+            sb.append("撰写第 ").append(ctx.getChapterNo());
+            if (ctx.getTotalChapters() != null) {
+                sb.append("/").append(ctx.getTotalChapters());
+            }
+            sb.append(" 章正文");
             if (ctx.getChapterType() != null) {
                 sb.append("（章节类型：").append(ctx.getChapterType().getDesc()).append("）");
             }
+        } else {
+            sb.append(ReferenceQueryBuilder.task(scene));
         }
         sb.append("\n【题材】").append(StringUtils.defaultIfBlank(ctx.getTheme(), "未指定"));
         sb.append("\n【风格】").append(StringUtils.defaultIfBlank(ctx.getStyle(), "未指定"));

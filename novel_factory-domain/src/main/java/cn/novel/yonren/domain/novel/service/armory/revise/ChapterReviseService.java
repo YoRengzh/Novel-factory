@@ -17,6 +17,7 @@ import cn.novel.yonren.domain.novel.model.valobj.contract.ChapterContract;
 import cn.novel.yonren.domain.novel.service.armory.prompt.WritingContractPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.StyleViolationPolicy;
 import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmLocalRejectionException;
 import cn.novel.yonren.types.utils.JsonParseFallback;
@@ -164,6 +165,9 @@ public class ChapterReviseService {
                             .build(),
                     null);
         }
+        if (StringUtils.isBlank(originalContent)) {
+            return new ReviseResult(buildRejected("原稿内容为空，无法修订"), null);
+        }
 
         if (writerContext != null) {
             writerContext.checkCancellation();
@@ -190,6 +194,9 @@ public class ChapterReviseService {
                                         .reviewCandidates(missingEvents(originalContent, patched, item))
                                         .build(),
                                 patchedEntity(patched));
+                    }
+                    if ("__NON_RETRYABLE_ERROR__".equals(patch.rewriteReason())) {
+                        return new ReviseResult(buildRejected(patch.outcome().failureReason()), null);
                     }
                     if (patch.rewriteReason() != null) {
                         rewriteReason = "确需调整整章结构的依据：" + patch.rewriteReason();
@@ -254,9 +261,8 @@ public class ChapterReviseService {
         } catch (IncompleteRevision refusal) {
             return new ReviseResult(buildPlanAdjustmentRejected(refusal.getMessage()), null);
         } catch (Exception e) {
-            LlmLocalRejectionException.rethrowIfPresent(e);
+            cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.rethrowControlSignal(e);
             if (writerContext != null) writerContext.checkCancellation();
-            if (e instanceof java.util.concurrent.CancellationException cancellation) throw cancellation;
             log.warn("章节修订异常，chapterNo: {}", globalNo, e);
             return new ReviseResult(buildRejected("修订异常：" + e.getMessage()), null);
         }
@@ -316,7 +322,7 @@ public class ChapterReviseService {
         } catch (IncompleteRevision refusal) {
             return new ReviseResult(buildPlanAdjustmentRejected(refusal.getMessage()), null);
         } catch (RuntimeException failure) {
-            LlmLocalRejectionException.rethrowIfPresent(failure);
+            cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.rethrowControlSignal(failure);
             writerContext.checkCancellation();
             if (isAuthorizationFailure(failure)) throw failure;
             return new ReviseResult(buildRejected("坍缩重写调用或处理失败：" + failure.getClass().getSimpleName()), null);
@@ -369,10 +375,12 @@ public class ChapterReviseService {
                     .scene(ModelScene.CHAPTER_REVISE)
                     .build());
         } catch (Exception e) {
-            LlmLocalRejectionException.rethrowIfPresent(e);
+            cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.rethrowControlSignal(e);
             if (writerContext != null) writerContext.checkCancellation();
-            if (e instanceof java.util.concurrent.CancellationException cancellation) throw cancellation;
             if (isAuthorizationFailure(e)) throw e;
+            if (!cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.classify(e).isRetryable()) {
+                return new PatchAttempt(new PatchOutcome(null, "补丁不可重试错误：" + e.getMessage()), "__NON_RETRYABLE_ERROR__");
+            }
             return patchFailure("补丁调用异常，需重新输出补丁");
         }
         if (writerContext != null) writerContext.checkCancellation();
@@ -727,9 +735,25 @@ public class ChapterReviseService {
                             int globalNo,
                             List<ChapterIssueEntity> blockingIssues,
                             boolean scoped) {
-        // 1. 字数闸（硬）：修订稿腰斩 = 内容缺失，不是风格问题
-        if (revised.getContent().length() < originalContent.length() * MIN_LENGTH_RATIO) {
+        // 1. 字数闸（优先有效字符数，防止空白/标点凑字数；纯符号输入回退 raw length）
+        int originalEffective = ChapterLengthPolicy.effectiveCharacterCount(originalContent);
+        if (originalEffective > 0) {
+            if (ChapterLengthPolicy.effectiveCharacterCount(revised.getContent())
+                    < originalEffective * MIN_LENGTH_RATIO) {
+                return "修订稿有效字数不足原稿 " + (int) (MIN_LENGTH_RATIO * 100) + "%";
+            }
+        } else if (revised.getContent().length() < originalContent.length() * MIN_LENGTH_RATIO) {
             return "修订稿字数不足原稿 " + (int) (MIN_LENGTH_RATIO * 100) + "%";
+        }
+        if (StyleViolationPolicy.checkChapterReference(originalContent) == null) {
+            String leakedRef = StyleViolationPolicy.checkChapterReference(revised.getContent());
+            if (leakedRef != null) {
+                return "修订稿新引入章节编号泄露：" + leakedRef;
+            }
+        }
+        if (StyleStatService.intraChapterDuplicateSentences(revised.getContent()).size()
+                > StyleStatService.intraChapterDuplicateSentences(originalContent).size()) {
+            return "修订稿新引入章内整句重复";
         }
         String styleRegression = NarrativeStylePolicy.regressionReason(originalContent, revised.getContent());
         if (styleRegression != null) {
@@ -739,27 +763,6 @@ public class ChapterReviseService {
             log.info("第 {} 章修订含剧情或事实问题，交由复审判断，文风观测：{}", globalNo, styleRegression);
         }
 
-        // 2. 风格账：只告知、不拒绝——BLOCKING 修复优先于文风瑕疵
-        if (styleStat != null) {
-            StyleStatEntity temp = deepCopy(styleStat);
-            if (temp == null) {
-                log.warn("第 {} 章修订风格账深拷贝失败，跳过风格告知（不再因此拒稿）", globalNo);
-            } else {
-                styleStatService.merge(temp, revised.getContent());
-                if (temp.getRepeatedSentences().size() > styleStat.getRepeatedSentences().size()) {
-                    log.warn("第 {} 章修订稿引入新的跨章重复句，已放行（BLOCKING 修复优先；风格由后续章节警示治理）",
-                            globalNo);
-                }
-                for (Map.Entry<String, Integer> entry : temp.getFatigueWords().entrySet()) {
-                    Integer before = styleStat.getFatigueWords().get(entry.getKey());
-                    if (entry.getValue() >= StyleStatService.FATIGUE_THRESHOLD
-                            && (before == null || before < StyleStatService.FATIGUE_THRESHOLD)) {
-                        log.warn("第 {} 章修订稿使疲劳词 '{}' 达到超频阈值，已放行（同上）",
-                                globalNo, entry.getKey());
-                    }
-                }
-            }
-        }
         List<String> keyEvents = item.getKeyEvents();
         if (keyEvents != null && !keyEvents.isEmpty()) {
             // 逐条判定（含"原稿未覆盖的不强求"这条放行规则）统一走 PatchIntegrityPolicy，
@@ -837,14 +840,6 @@ public class ChapterReviseService {
             // 不修补半截理由，也不从补丁/正文的字符串或嵌套对象中猜测完成状态。
         }
         return Boolean.FALSE.equals(status.getCompleted()) ? status : null;
-    }
-
-    private StyleStatEntity deepCopy(StyleStatEntity stat) {
-        try {
-            return JSON.parseObject(JSON.toJSONString(stat), StyleStatEntity.class);
-        } catch (Exception e) {
-            return null;
-        }
     }
 
     private RevisionDecisionEntity buildPlanAdjustmentRejected(String reason) {

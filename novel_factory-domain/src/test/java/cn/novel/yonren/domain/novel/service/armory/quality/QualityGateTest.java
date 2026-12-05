@@ -1907,4 +1907,152 @@ class QualityGateTest {
         }
         return text.toString();
     }
+
+    @Test
+    void monotonicGuard_rollsBackWhenRevisionCollapsesOrLeaksChapterRef() {
+        revise.setMaxAttempts(1);
+        audit.setEnforceCollapseFloor(true);
+        String healthyOriginal = ParagraphStructurePolicy.reparagraph(distinctNarration(45));
+        chapterContent.setContent(healthyOriginal);
+
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).reason("误删正文").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content("太短了。").build()));
+        when(chapterAuditService.verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        GateResult collapsedResult = qualityGate.auditAndReviseIfEnabled(
+                command, item, chapterContent, List.of(), styleStat, 1, null);
+        assertEquals(healthyOriginal, chapterContent.getContent(), "原本未坍缩的原稿被改坍缩后应撤回保留原稿");
+        assertFalse(collapsedResult.unresolvedBlocking().isEmpty());
+
+        // 新增章节编号泄露同样撤回
+        String leakedRevision = healthyOriginal + "他在第一章的记录里见过这名号。";
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).reason("改写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("新标题").content(leakedRevision).build()));
+        qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        assertEquals(healthyOriginal, chapterContent.getContent(), "修订新引入章节编号泄露应撤回保留原稿");
+    }
+
+    @Test
+    void scopedMechanicalPatchThatIntroducesAFactConflictKeepsOriginal() {
+        revise.setMaxAttempts(1);
+        audit.setEnforceCollapseFloor(true);
+        String body = ParagraphStructurePolicy.reparagraph(distinctNarration(45));
+        String polluted = body + "他想起第12章的事，药方一直在自己手里。";
+        String patched = body + "他想起当时的事，药方早已交给师兄。";
+        chapterContent.setContent(polluted);
+        var original = new ChapterManuscript(1, chapterContent.getTitle(), polluted);
+        var context = new cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext(null, null, original);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(false).build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("第1章").content(patched).build()));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(patched), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false, null, true));
+
+        qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null, context);
+
+        verify(chapterAuditService).verifyFixes(any(), any(), eq(patched), anyList(), any(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+        assertEquals(polluted, chapterContent.getContent());
+    }
+
+    @Test
+    void pureMechanicalPatchClearedSkipsLlmVerifyFixes() {
+        revise.setMaxAttempts(1);
+        audit.setEnforceCollapseFloor(true);
+        String polluted = ParagraphStructurePolicy.reparagraph(distinctNarration(45)) + "他想起第12章的事。";
+        String cleaned = ParagraphStructurePolicy.reparagraph(distinctNarration(45)) + "他想起十二天前的事。";
+        chapterContent.setContent(polluted);
+
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(AuditResultEntity.builder().issues(List.of()).build());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(false).reason("清理章节号").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("第1章").content(cleaned).build()));
+
+        GateResult result = qualityGate.auditAndReviseIfEnabled(
+                command, item, chapterContent, List.of(), styleStat, 1, null);
+
+        assertTrue(result.unresolvedBlocking().isEmpty());
+        assertEquals(cleaned, chapterContent.getContent());
+        verify(chapterAuditService, org.mockito.Mockito.never())
+                .verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
+    }
+
+    @Test
+    void scopedVerifyFixesStillReceivesFullLedgerPrompt_notScopedExcerpt() {
+        revise.setMaxAttempts(1);
+        audit.setEnforceCollapseFloor(true);
+        String body = ParagraphStructurePolicy.reparagraph(distinctNarration(45));
+        String polluted = body + "他在药园拾起黑玉牌。";
+        String patched = body + "他在药园拾起青玉牌。";
+        chapterContent.setContent(polluted);
+        var original = new ChapterManuscript(1, chapterContent.getTitle(), polluted);
+        var context = new cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext(null, null, original);
+        when(chapterMemoryService.renderLedgerPrompt(anyList())).thenReturn("- 角色甲：从未交出未涉事账本项X。");
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(false).build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("第1章").content(patched).build()));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(patched), anyList(), anyString(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class)))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null, context);
+
+        var ledgerCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(chapterAuditService).verifyFixes(any(), any(), eq(patched), anyList(), ledgerCaptor.capture(), any(), anyInt(),
+                any(), anyList(), any(), any(AuditEvidence.class));
+        assertTrue(ledgerCaptor.getValue().contains("从未交出未涉事账本项X"), "修订复核必须拿到完整账本，不能盲区漏检");
+    }
+
+    @Test
+    void fullRewriteWithoutWriterContextStillRunsVerifyFixes_andMonotonicGuardShortCircuitsBeforeVerify() {
+        revise.setMaxAttempts(1);
+        audit.setEnforceCollapseFloor(true);
+        String healthyOriginal = ParagraphStructurePolicy.reparagraph(distinctNarration(45));
+        chapterContent.setContent(healthyOriginal);
+
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        // 场景 A：整章重写 (fullRewrite=true) 即使无 writerContext 也必走复核
+        String rewritten = ParagraphStructurePolicy.reparagraph(distinctNarration(45)) + "尾声收拢。";
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("重写").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("第1章").content(rewritten).build()));
+        when(chapterAuditService.verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt()))
+                .thenReturn(new ChapterAuditService.FixVerification(List.of(), false));
+
+        qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        verify(chapterAuditService).verifyFixes(any(), any(), eq(rewritten), anyList(), any(), any(), anyInt());
+
+        // 场景 B：前置单调守卫直接拦截坍缩稿，一次也不调 verifyFixes
+        org.mockito.Mockito.clearInvocations(chapterAuditService);
+        chapterContent.setContent(healthyOriginal);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenReturn(blockingResult());
+        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new ChapterReviseService.ReviseResult(
+                        RevisionDecisionEntity.builder().accepted(true).fullRewrite(true).reason("误删").build(),
+                        ChapterContentEntity.builder().chapterNo(1).title("第1章").content("过短。").build()));
+
+        qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        assertEquals(healthyOriginal, chapterContent.getContent());
+        verify(chapterAuditService, org.mockito.Mockito.never())
+                .verifyFixes(any(), any(), any(), anyList(), any(), any(), anyInt());
+    }
 }

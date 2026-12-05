@@ -266,6 +266,8 @@ public class StoryProperties {
         private boolean enabled = false;
         /** 单章最多套用的删减补丁数 */
         private int maxPatches = 8;
+        /** 仅在初稿命中机械风格超标或典型 AI 解释腔信号时才触发刮油（Java 默认 false 兼容单测，yml 开启） */
+        private boolean gateBySignals = false;
     }
 
 }

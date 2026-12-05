@@ -119,7 +119,9 @@ public class ChapterEditService {
             // 摘要已跟上正文：清除待回流标记。若仍有更早章节的待办，保留其起始章。
             IStoryRepository.PendingChapterEdit pending = storyRepository.readPendingChapterEdit(storyDir);
             storyRepository.writeConsistencyIndex(storyDir, consistencyIndexService.rebuild(summaries, storyVO));
-            storyMemoryService.indexChapter(storyVO.getModule(), storyDir, summaries, chapterNo, null);
+            String worldId = cn.novel.yonren.types.utils.StoryBibleParser
+                    .parse(storyRepository.readStoryBible(storyDir)).worldId();
+            storyMemoryService.indexChapter(storyVO.getModule(), storyDir, summaries, chapterNo, worldId);
             if (pending != null && pending.fromChapter() == chapterNo
                     && chapterNo == summaries.size() && !newSummary.isPartial()) {
                 storyRepository.writePendingChapterEdit(storyDir, null);

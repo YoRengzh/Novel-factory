@@ -134,20 +134,6 @@ public class VectorReferenceRetriever {
     }
 
     private String buildQueryText(PromptScene scene, PromptContext ctx) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("写作场景：").append(scene == PromptScene.CHAPTER_PLAN ? "规划全书章节大纲" : "撰写章节正文");
-        if (ctx.getTheme() != null) {
-            sb.append("；题材：").append(ctx.getTheme());
-        }
-        if (ctx.getStyle() != null) {
-            sb.append("；风格：").append(ctx.getStyle());
-        }
-        if (ctx.getChapterType() != null) {
-            sb.append("；章节类型：").append(ctx.getChapterType().getDesc());
-        }
-        if (ctx.getChapterBrief() != null) {
-            sb.append("；本章要点：").append(ctx.getChapterBrief());
-        }
-        return sb.toString();
+        return ReferenceQueryBuilder.build(scene, ctx);
     }
 }

@@ -70,7 +70,7 @@ public class ReferenceIndexManagementService {
     @Resource(name = "referenceIndexExecutor")
     private ThreadPoolExecutor executor;
 
-    @Value("${story.memory.collection-prefix:novel-memory}")
+    @Value("${story.prompt.story-memory.collection-prefix:novel-memory}")
     private String memoryCollectionPrefix = "novel-memory";
 
     @Resource
@@ -333,11 +333,19 @@ public class ReferenceIndexManagementService {
                 continue;
             }
             try {
-                BookSource ownerBook = collection.kind().equals("story") && !collection.owners().isEmpty()
-                        ? readBookSources().get(collection.owners().get(0).storyDirName()) : null;
+                var booksByDir = readBookSources();
+                BookSource ownerBook = "story".equals(collection.kind()) && !collection.owners().isEmpty()
+                        ? booksByDir.get(collection.owners().get(0).storyDirName()) : null;
                 dropManagedCollection(collection);
                 if (ownerBook != null && ownerBook.path() != null && ownerBook.error() == null && storyMemoryService != null) {
                     storyMemoryService.markCollectionDeleted(storyProperties.getModule(), ownerBook.path());
+                } else if ("world".equals(collection.kind()) && storyMemoryService != null) {
+                    for (ReferenceIndexDTO.Owner owner : collection.owners()) {
+                        BookSource book = booksByDir.get(owner.storyDirName());
+                        if (book != null && book.path() != null && book.error() == null) {
+                            storyMemoryService.markWorldCollectionDeleted(book.path(), collection.name());
+                        }
+                    }
                 }
                 generation.incrementAndGet();
                 results.add(new ReferenceIndexDTO.CollectionResult(collection.id(), collection.name(), "completed", "集合已删除，原文保留"));
@@ -657,7 +665,9 @@ public class ReferenceIndexManagementService {
             boolean canRebuild = reference ? session != null || indexLoader.getIndex().isEmpty()
                     : !owners.isEmpty() && session != null && owners.stream()
                         .allMatch(owner -> books.get(owner.storyDirName()).error() == null)
-                        && !(kind.equals("world") && books.values().stream().anyMatch(book -> book.error() != null));
+                        && !(kind.equals("world") && (books.values().stream().anyMatch(book -> book.error() != null)
+                        || (storyMemoryService != null && !info.name().equals(storyMemoryService.worldCollectionOf(
+                                storyProperties.getModule(), worldIdOf(info.name()))))));
             boolean canDelete = !kind.equals("world") || books.values().stream().noneMatch(book -> book.error() != null);
             collections.add(new ReferenceIndexDTO.CollectionView(id, info.name(), kind, state, info.dimensions(),
                     info.pointCount(), error, canDelete, canDelete, canRebuild, owners));
@@ -710,7 +720,8 @@ public class ReferenceIndexManagementService {
 
     private String worldIdOf(String name) {
         if (name == null || !name.startsWith(worldPrefix() + "-")) throw new IllegalArgumentException("共享世界集合不合法");
-        return name.substring(worldPrefix().length() + 1);
+        String nameWithoutPrefix = name.substring(worldPrefix().length() + 1);
+        return nameWithoutPrefix.replaceFirst("\\.e-[0-9a-f]{16}$", "");
     }
 
     private String effectiveReferenceMode() {

@@ -218,17 +218,23 @@ public class BatchHealthService {
         // 进度对齐——大纲（chapterGoal）按章段预算的时间/年龄 vs 时序锚实际值。
         // chapterGoal 缺失或无结构时豁免（fail-soft，与 stagePlanningCoverage 的 legacy 豁免同款）
         addOutlinePacing(metrics, recommendations, chapters, chapterGoal);
-        // 伏笔类指标必须与账本同口径：先取清账弃置清单，排除掉"已被判死的条目"
         List<String> voided = ForeshadowSettlementEntity.voidedContents(settlements);
-        addForeshadowSpan(metrics, recommendations, chapters, voided);
-        addForeshadowPending(metrics, recommendations, chapters, voided);
-        // 漏收伏笔数另需排除"长线在养"：那条指标的定位是「有意养的长线」与「被写忘了的线」的分界线，
-        // 在养项已被阶段出口明确裁定为前者，再算它漏收就与该指标自己的定义打架。
-        // 注意「在途伏笔滞留中位数」不排除在养项——它的说明里写明"本项偏高说明长线在养"，
-        // 在养本就该算在途。
-        List<String> notMissed = new java.util.ArrayList<>(voided);
-        notMissed.addAll(ForeshadowSettlementEntity.parkedContents(settlements));
-        addForeshadowMissed(metrics, recommendations, chapters, notMissed);
+        int currentChapter = chapters.get(chapters.size() - 1).getChapterNo();
+        ForeshadowSpanPolicy.Analysis voidedAnalysis = ForeshadowSpanPolicy.analyze(chapters, currentChapter, voided);
+        addForeshadowSpan(metrics, recommendations, chapters, voidedAnalysis.spans());
+        addForeshadowPending(metrics, recommendations, voidedAnalysis.pending());
+        // 漏收伏笔数另需排除"长线在养"，以免有意养的长线被错算作漏收。
+        List<String> parked = ForeshadowSettlementEntity.parkedContents(settlements);
+        List<ForeshadowSpanPolicy.Pending> missedScopePending;
+        if (parked.isEmpty()) {
+            missedScopePending = voidedAnalysis.pending();
+        } else {
+            List<String> notMissed = new ArrayList<>(voided.size() + parked.size());
+            notMissed.addAll(voided);
+            notMissed.addAll(parked);
+            missedScopePending = ForeshadowSpanPolicy.pending(chapters, currentChapter, notMissed);
+        }
+        addForeshadowMissed(metrics, recommendations, currentChapter, missedScopePending);
         addSettlementAudit(metrics, recommendations, settlements);
         // 主观质量评分（唯一的 LLM 打分通道）与"评分-机械背离"：读数与自检，不作门禁
         addQualityReview(metrics, recommendations,
@@ -443,17 +449,11 @@ public class BatchHealthService {
 
     private void addForeshadowPending(List<BatchHealthReport.Metric> metrics,
                                       List<String> recommendations,
-                                      List<ChapterSummaryEntity> chapters,
-                                      List<String> voided) {
-        int current = chapters.stream()
-                .filter(c -> c != null && c.getChapterNo() != null)
-                .mapToInt(ChapterSummaryEntity::getChapterNo)
-                .max().orElse(0);
-        List<ForeshadowSpanPolicy.Pending> pending = ForeshadowSpanPolicy.pending(chapters, current, voided);
+                                      List<ForeshadowSpanPolicy.Pending> pending) {
         if (pending.isEmpty()) {
             return;
         }
-        double median = ForeshadowSpanPolicy.pendingAgeMedian(chapters, current, voided);
+        double median = ForeshadowSpanPolicy.pendingAgeMedian(pending);
         long stale = pending.stream()
                 .filter(p -> p.ageChapters() >= FORESHADOW_PENDING_STALE)
                 .count();
@@ -478,18 +478,20 @@ public class BatchHealthService {
 
     private void addForeshadowMissed(List<BatchHealthReport.Metric> metrics,
                                      List<String> recommendations,
-                                     List<ChapterSummaryEntity> chapters,
-                                     List<String> voided) {
-        int current = chapters.stream()
-                .filter(c -> c != null && c.getChapterNo() != null)
-                .mapToInt(ChapterSummaryEntity::getChapterNo)
-                .max().orElse(0);
-        long missed = ForeshadowSpanPolicy.missedCount(chapters, current, voided);
-        long scheduled = ForeshadowSpanPolicy.pending(chapters, current, voided).stream()
-                .filter(p -> p.scheduledPayoffChapter() != null)
-                .count();
+                                     int current,
+                                     List<ForeshadowSpanPolicy.Pending> inFlight) {
+        long scheduled = 0;
+        long missed = 0;
+        for (ForeshadowSpanPolicy.Pending p : inFlight) {
+            Integer payoff = p.scheduledPayoffChapter();
+            if (payoff != null) {
+                scheduled++;
+                if (current > payoff) {
+                    missed++;
+                }
+            }
+        }
         if (scheduled == 0) {
-            // 无排期数据（P2b 未上线）：完全不产生该指标——报 0 会让人误以为"漏收为零"
             return;
         }
         BatchHealthReport.Level level = lowerIsBetter(missed, FORESHADOW_MISSED_OK, FORESHADOW_MISSED_DEGRADED);
@@ -543,10 +545,7 @@ public class BatchHealthService {
     private void addForeshadowSpan(List<BatchHealthReport.Metric> metrics,
                                    List<String> recommendations,
                                    List<ChapterSummaryEntity> chapters,
-                                   List<String> voided) {
-        // 防伪线先于指标本身：寿命指标只统计 resolvable=TRUE 的条目，
-        // 若模型大面积漏标，样本会被掏空——"指标消失"与"伏笔变健康"在报告上长得一模一样。
-        // 所以未标注占比必须**先报**，让人知道该不该相信紧随其后的寿命数字。
+                                   List<ForeshadowSpanPolicy.Span> spans) {
         double unlabeled = ForeshadowSpanPolicy.unlabeledRate(chapters);
         if (unlabeled > 0) {
             metrics.add(new BatchHealthReport.Metric("foreshadowUnlabeled", "伏笔未标注占比",
@@ -565,7 +564,6 @@ public class BatchHealthService {
                         + "属已知情况；若新章也高，说明摘要 prompt 未生效）");
             }
         }
-        List<ForeshadowSpanPolicy.Span> spans = ForeshadowSpanPolicy.spans(chapters, voided);
         if (spans.size() < ForeshadowSpanPolicy.MIN_SAMPLES_FOR_FEEDBACK) {
             // 样本不足：跳过而非报 0，避免"新书前几章"被误判为 0 跨度
             return;

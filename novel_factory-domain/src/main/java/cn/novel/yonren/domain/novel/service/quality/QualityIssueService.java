@@ -2,13 +2,10 @@ package cn.novel.yonren.domain.novel.service.quality;
 
 import cn.novel.yonren.domain.novel.adapter.repository.IQualityIssueRepository;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
-import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
-import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.valobj.quality.*;
 import cn.novel.yonren.domain.novel.service.armory.audit.ChapterAuditService;
 import cn.novel.yonren.domain.novel.service.job.JobRegistry;
-import com.alibaba.fastjson2.JSON;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -136,13 +133,6 @@ public class QualityIssueService {
 
     private static void checkCancelled() {
         if (Thread.currentThread().isInterrupted()) throw cancelled(null);
-    }
-
-    private static boolean isCancellation(Throwable failure) {
-        for (int depth = 0; failure != null && depth < 32; depth++, failure = failure.getCause()) {
-            if (failure instanceof CancellationException || failure instanceof InterruptedException) return true;
-        }
-        return Thread.currentThread().isInterrupted();
     }
 
     private static CancellationException cancelled(Throwable cause) {

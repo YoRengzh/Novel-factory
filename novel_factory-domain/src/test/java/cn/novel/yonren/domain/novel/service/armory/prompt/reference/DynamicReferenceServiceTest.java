@@ -533,6 +533,35 @@ class DynamicReferenceServiceTest {
         verify(retriever, never()).retrieve(any(), any(), any(), any());
     }
 
+    @Test
+    void chapterNumberUsedBySelectorSeparatesCacheEntries() {
+        when(selector.select(any(), any(), any(), anyList()))
+                .thenReturn(List.of("dialogue-writing"));
+
+        service.selectAsRules(null, PromptScene.CHAPTER_CONTENT, contentCtx(ChapterType.NORMAL));
+        service.selectAsRules(null, PromptScene.CHAPTER_CONTENT, PromptContext.builder()
+                .theme("悬疑推理").style("刑侦")
+                .chapterNo(9).totalChapters(10).chapterType(ChapterType.NORMAL).build());
+
+        verify(selector, times(2)).select(any(), any(), any(), anyList());
+    }
+
+    @Test
+    void chapterPlanRefreshesSelectionWhenPlotChangesAtSameChapter() {
+        when(referenceIndexLoader.getIndex()).thenReturn(List.of(entry("chapter-guide")));
+        when(selector.select(any(), any(), any(), anyList()))
+                .thenReturn(List.of("chapter-guide"));
+
+        service.selectAsRules(null, PromptScene.CHAPTER_PLAN, PromptContext.builder()
+                .theme("悬疑推理").style("刑侦").chapterNo(1).totalChapters(20)
+                .chapterBrief("第一章要点").build());
+        service.selectAsRules(null, PromptScene.CHAPTER_PLAN, PromptContext.builder()
+                .theme("悬疑推理").style("刑侦").chapterNo(1).totalChapters(20)
+                .chapterBrief("调整规划后的新要点").build());
+
+        verify(selector, times(2)).select(any(), any(), any(), anyList());
+    }
+
     private PromptContext planCtx() {
         return PromptContext.builder().theme("悬疑推理").style("刑侦").totalChapters(10).build();
     }

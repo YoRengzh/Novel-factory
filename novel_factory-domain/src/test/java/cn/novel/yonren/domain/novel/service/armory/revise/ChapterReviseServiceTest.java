@@ -1000,6 +1000,30 @@ class ChapterReviseServiceTest {
                 .build();
     }
 
+    @Test
+    void revise_rejectsBlankOriginalAndBlankPaddingAndNewChapterRefLeak() {
+        var blankResult = service.revise(storyVO(), planItem(), "   ",
+                List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
+        assertFalse(blankResult.decision().isAccepted());
+        assertNull(blankResult.revisedContent());
+
+        // 用空白和标点凑够 raw length，但有效字数不足 80% -> 必须拒收
+        String paddedShort = "短。".concat("   \n\t。，".repeat(10));
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                JSON.toJSONString(java.util.Map.of("chapterNo", 1, "title", "测试章", "content", paddedShort)));
+        var paddedResult = service.revise(storyVO(), planItem(), "原稿正文比较长，包含很多有效汉字内容。",
+                List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
+        assertFalse(paddedResult.decision().isAccepted(), "空白标点凑字数不得绕过有效字数闸门");
+
+        // 修订稿新引入章节编号泄露 -> 必须拒收
+        String leaked = "小陈拔剑，事件A发生，事件B也发生，随后他翻到第一章里的旧账。";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                JSON.toJSONString(java.util.Map.of("chapterNo", 1, "title", "测试章", "content", leaked)));
+        var leakResult = service.revise(storyVO(), planItem(), "小陈拔剑，事件A发生，事件B也发生，结尾呼应钩子。",
+                List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
+        assertFalse(leakResult.decision().isAccepted(), "修订稿新引入章节编号泄露应被闸门拒绝");
+    }
+
     private StyleStatEntity styleStatWithRepeatedSentence() {
         StyleStatEntity stat = emptyStyleStat();
         // 先让 service 按自己的切分规则记录长句，保证测试句子与运行时一致

@@ -14,6 +14,7 @@ import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import cn.novel.yonren.domain.novel.model.valobj.rebase.RebaseProposal;
 import cn.novel.yonren.domain.novel.model.valobj.rebase.RebaseRecord;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
 import cn.novel.yonren.domain.novel.service.armory.plan.CharacterFactReferences;
 import cn.novel.yonren.domain.novel.service.armory.plan.ScenePlanPolicy;
@@ -83,6 +84,7 @@ public class ChapterRebaseService {
                     .build());
             return consume(raw, item, originalHash, stateHash, references, storyVO);
         } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("第 {} 章重基候选生成失败，保留原计划：{}", chapterNo, e.getMessage());
             return invalid(item, originalHash, stateHash, storyVO, "REBASE_UNAVAILABLE: " + e.getMessage());
         }
@@ -118,18 +120,23 @@ public class ChapterRebaseService {
         for (ScenePlan scene : original.getScenes()) {
             if (scene != null) byId.put(scene.id(), scene);
         }
-        List<RebaseRecord.Change> changes = new ArrayList<>();
-        List<ScenePlan> patched = new ArrayList<>();
-        Set<String> patchedIds = new LinkedHashSet<>();
-        for (ScenePlan scene : original.getScenes()) {
-            if (scene == null) continue;
-            RebaseProposal.ScenePatch patch = patchFor(proposal, scene.id());
-            if (patch == null) {
-                patched.add(scene);
+        Map<String, RebaseProposal.ScenePatch> patchMap = new LinkedHashMap<>();
+        for (RebaseProposal.ScenePatch patch : safe(proposal.patches())) {
+            if (patch == null || StringUtils.isBlank(patch.sceneId()) || !byId.containsKey(patch.sceneId())) {
+                problems.add("REBASE_UNKNOWN_SCENE: " + (patch == null ? null : patch.sceneId()));
                 continue;
             }
-            if (!patchedIds.add(scene.id())) {
-                problems.add("REBASE_DUPLICATE_PATCH: " + scene.id());
+            if (patchMap.putIfAbsent(patch.sceneId(), patch) != null) {
+                problems.add("REBASE_DUPLICATE_PATCH: " + patch.sceneId());
+            }
+        }
+        List<RebaseRecord.Change> changes = new ArrayList<>();
+        List<ScenePlan> patched = new ArrayList<>();
+        for (ScenePlan scene : original.getScenes()) {
+            if (scene == null) continue;
+            RebaseProposal.ScenePatch patch = patchMap.get(scene.id());
+            if (patch == null) {
+                patched.add(scene);
                 continue;
             }
             if (StringUtils.isBlank(patch.intention()) && StringUtils.isBlank(patch.resistance())
@@ -148,18 +155,15 @@ public class ChapterRebaseService {
                 problems.add("REBASE_INCOMPLETE_PATCH: " + scene.id() + " 缺少 intention/outcome/function");
                 continue;
             }
+            SceneCausality nextCausality = patch.causality() != null ? patch.causality() : scene.causality();
             ScenePlan updated = new ScenePlan(scene.id(), scene.characters(), patch.intention(),
                     StringUtils.defaultString(patch.resistance()), scene.entryStates(), patch.outcome(),
-                    patch.function(), scene.milestoneRefs(), scene.location(), scene.time(), patch.causality());
+                    patch.function(), scene.milestoneRefs(), scene.location(), scene.time(), nextCausality);
             diff(scene, updated, patch, changes);
             patched.add(updated);
         }
-        for (RebaseProposal.ScenePatch patch : safe(proposal.patches())) {
-            if (patch != null && patch.sceneId() != null && !byId.containsKey(patch.sceneId())) {
-                problems.add("REBASE_UNKNOWN_SCENE: " + patch.sceneId());
-            }
-        }
         ChapterPlanItemEntity candidate = copyWithScenes(original, patched);
+        ScenePlanPolicy.normalize(candidate);
         problems.addAll(invariantViolations(original, candidate, references));
         problems.addAll(ScenePlanPolicy.violations(candidate));
         if (!problems.isEmpty()) {
@@ -236,13 +240,6 @@ public class ChapterRebaseService {
             }
         }
         return false;
-    }
-
-    private RebaseProposal.ScenePatch patchFor(RebaseProposal proposal, String sceneId) {
-        for (RebaseProposal.ScenePatch patch : safe(proposal.patches())) {
-            if (patch != null && Objects.equals(patch.sceneId(), sceneId)) return patch;
-        }
-        return null;
     }
 
     private void diff(ScenePlan before, ScenePlan after, RebaseProposal.ScenePatch patch,

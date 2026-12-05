@@ -12,6 +12,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * 段落级文本编辑：选中一段正文，让 AI 只改这一段——润色 / 扩写 / 续写。
@@ -44,6 +45,8 @@ public class SegmentEditService {
     private static final int CONTEXT_CHARS = 600;
     /** 输出上限：段落级编辑不该产出整章篇幅，上限压小也顺带省钱 */
     private static final int MAX_TOKENS = 2048;
+    private static final Pattern LEADING_META_LINE = Pattern.compile(
+            "^(?:(?:以下是)?(?:改写|润色|扩写|续写|修改|优化)(?:后|结果|后的内容|后的文本|后的段落)?|结果|输出|正文)[：:]\\s*$");
 
     private final LlmInvokeService llmInvokeService;
 
@@ -83,7 +86,7 @@ public class SegmentEditService {
                     prompt, usedPrompts,
                     cn.novel.yonren.types.enums.ModelScene.CHAPTER_REVISE,
                     "segment-edit-" + action + "-第" + chapterNo + "章", MAX_TOKENS);
-            String cleaned = cleanOutput(raw);
+            String cleaned = cleanOutput(raw, selected);
             if (StringUtils.isBlank(cleaned)) {
                 log.warn("段落编辑第{}章 {} 动作输出为空，按未改动返回", chapterNo, action);
                 return new SegmentEditResponseDTO(selected, action, true, "模型未返回可用内容，正文未改动");
@@ -188,11 +191,14 @@ public class SegmentEditService {
      * {@code {"text":"..."}} 而不是纯文本。不解包的话整串 JSON 会被当成改写结果塞回正文。
      */
     static String cleanOutput(String raw) {
+        return cleanOutput(raw, null);
+    }
+
+    static String cleanOutput(String raw, String originalSelected) {
         if (StringUtils.isBlank(raw)) {
             return null;
         }
         String text = raw.trim();
-        // 去掉 ``` 围栏（模型对"不要 Markdown"的服从率并不高）
         if (text.startsWith("```")) {
             int firstLineEnd = text.indexOf('\n');
             if (firstLineEnd > 0) {
@@ -204,22 +210,25 @@ public class SegmentEditService {
             }
             text = text.trim();
         }
-        // JSON Mode 的产物：{"text": "..."} / {"content": "..."} / {"result": "..."} / {"edited": "..."}
         text = unwrapJsonText(text);
-        // 去掉整体包裹的引号
-        if ((text.startsWith("「") && text.endsWith("」")) || (text.startsWith("\"") && text.endsWith("\""))
-                || (text.startsWith("“") && text.endsWith("”"))) {
+        boolean keepOuterQuotes = originalSelected != null && isWrappedInQuotes(originalSelected.trim());
+        if (!keepOuterQuotes && isWrappedInQuotes(text)) {
             text = text.substring(1, text.length() - 1).trim();
         }
-        // 去掉"改写后："这类前缀（只处理首行短前缀，避免误删正文）
-        String firstLine = text.split("\n", 2)[0];
-        if (firstLine.length() <= 12 && firstLine.endsWith("：")) {
-            int nl = text.indexOf('\n');
-            if (nl > 0) {
+        int nl = text.indexOf('\n');
+        if (nl > 0) {
+            String firstLine = text.substring(0, nl).trim();
+            if (LEADING_META_LINE.matcher(firstLine).matches()) {
                 text = text.substring(nl + 1).trim();
             }
         }
         return StringUtils.trimToNull(text);
+    }
+
+    private static boolean isWrappedInQuotes(String text) {
+        return text.length() >= 2 && ((text.startsWith("「") && text.endsWith("」"))
+                || (text.startsWith("\"") && text.endsWith("\""))
+                || (text.startsWith("“") && text.endsWith("”")));
     }
 
     /**

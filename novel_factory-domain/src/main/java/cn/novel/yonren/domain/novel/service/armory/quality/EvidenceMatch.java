@@ -78,15 +78,45 @@ public final class EvidenceMatch {
     }
 
     public static String normalize(String text) {
-        if (text == null) {
+        if (text == null || text.isEmpty()) {
             return "";
         }
-        return text.replace("\\n", "\n")
-                .replaceAll("[\\s\\u3000]+", "")
-                .replace('“', '"').replace('”', '"')
-                .replace('‘', '"').replace('’', '"')
-                .replace('\'', '"')
-                .replaceAll("^[\"「『]+|[\"」』]+$", "");
+        int len = text.length();
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            // 字面 "\n" 视为换行空白一并跳过
+            if (c == '\\' && i + 1 < len && text.charAt(i + 1) == 'n') {
+                i++;
+                continue;
+            }
+            if (c == '\u3000' || Character.isWhitespace(c)) {
+                continue;
+            }
+            if (c == '“' || c == '”' || c == '‘' || c == '’' || c == '\'') {
+                c = '"';
+            }
+            sb.append(c);
+        }
+        int start = 0;
+        int end = sb.length();
+        while (start < end) {
+            char c = sb.charAt(start);
+            if (c == '"' || c == '「' || c == '『') {
+                start++;
+            } else {
+                break;
+            }
+        }
+        while (end > start) {
+            char c = sb.charAt(end - 1);
+            if (c == '"' || c == '」' || c == '』') {
+                end--;
+            } else {
+                break;
+            }
+        }
+        return sb.substring(start, end);
     }
 
     /** 证据裁剪：trim 后截断到上限（与摘要 prompt 的字数约束对齐） */

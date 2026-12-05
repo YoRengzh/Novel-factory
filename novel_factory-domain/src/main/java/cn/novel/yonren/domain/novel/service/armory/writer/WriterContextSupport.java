@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Stream;
+import java.util.regex.Pattern;
 
 /** DIRECT 路径的按需装配：不建立全量规划前缀，只准备正文会实际消费的语义材料。 */
 public final class WriterContextSupport {
@@ -23,7 +24,8 @@ public final class WriterContextSupport {
     private static final int DIRECT_RECENT_SYNOPSIS_ITEM_CHARS = 220;
     private static final int DIRECT_RECENT_SYNOPSIS_CHAPTERS = 3;
     private static final int CONTINUITY_LIMIT = 4;
-    private static final String MATCH_DELIMITERS = "[\\s，。；：、“”‘’（）()《》]";
+    private static final Pattern MATCH_DELIMITERS = Pattern.compile("[\\s，。；：、“”‘’（）()《》]");
+    private static final Pattern WORD_BOUNDARY = Pattern.compile("[^\\p{IsHan}A-Za-z0-9]+");
     private static final String RECENT_SYNOPSIS_HEADER =
             "【近章前情】续接已发生的交涉与结果。摘要供写手衔接，各人物只能使用自己已获知的信息。";
 
@@ -42,7 +44,7 @@ public final class WriterContextSupport {
                                             List<ChapterSummaryEntity> summaries,
                                             ChapterPlanItemEntity item) {
         String plan = planText(item);
-        String normalizedPlan = plan.replaceAll(MATCH_DELIMITERS, "");
+        String normalizedPlan = MATCH_DELIMITERS.matcher(plan).replaceAll("");
         if (normalizedPlan.length() < 4) {
             return "";
         }
@@ -170,12 +172,22 @@ public final class WriterContextSupport {
             appendClipped(text, "世界与处境", story.getWorldSetting(), INITIAL_SETTING_CLIP_CHARS);
             appendClipped(text, "主人公", story.getProtagonist(), INITIAL_SETTING_CLIP_CHARS);
             appendClipped(text, "主要人物", story.getCharacterProfiles(), INITIAL_SETTING_CLIP_CHARS);
+            String ageAnchor = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
+                    .renderSettingsAgeAnchor(story.getWorldSetting(), story.getProtagonist(), story.getOutline());
+            if (StringUtils.isNotBlank(ageAnchor)) {
+                text.append('\n').append(ageAnchor.strip());
+            }
             return text.length() > 30 ? text.toString() : "";
         }
         StringBuilder compact = new StringBuilder("【常驻核心设定锚·不可违背，严禁在正文中复读】\n");
         appendClipped(compact, "世界规则与处境", story.getWorldSetting(), 200);
         appendClipped(compact, "主人公锚点", story.getProtagonist(), 180);
         appendClipped(compact, "主要人物与代词", story.getCharacterProfiles(), 180);
+        String timeAnchor = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
+                .renderTimeAnchor(summaries);
+        if (StringUtils.isNotBlank(timeAnchor)) {
+            compact.append('\n').append(timeAnchor.strip());
+        }
         return compact.length() > 32 ? compact.toString() : "";
     }
 
@@ -274,9 +286,9 @@ public final class WriterContextSupport {
         if (StringUtils.isBlank(pending)) {
             return false;
         }
-        String normalized = pending.replaceAll(MATCH_DELIMITERS, "");
+        String normalized = MATCH_DELIMITERS.matcher(pending).replaceAll("");
         if (normalized.length() >= 4 && normalizedPlan.contains(normalized)) return true;
-        for (String token : pending.split(MATCH_DELIMITERS)) {
+        for (String token : MATCH_DELIMITERS.split(pending)) {
             if (token.length() >= 4 && plan.contains(token)) return true;
         }
         return false;
@@ -287,13 +299,10 @@ public final class WriterContextSupport {
         if (StringUtils.isBlank(pending)) {
             return false;
         }
-        for (String segment : pending.split("[^\\p{IsHan}A-Za-z0-9]+")) {
-            if (segment.length() < 4) {
-                continue;
-            }
+        for (String segment : WORD_BOUNDARY.split(pending)) {
             for (int i = 0; i <= segment.length() - 4; i++) {
                 String gram = segment.substring(i, i + 4);
-                if (!containsStopGram(gram) && normalizedPlan.contains(gram)) {
+                if (normalizedPlan.contains(gram) && FOUR_GRAM_STOPWORDS.stream().noneMatch(gram::contains)) {
                     return true;
                 }
             }
@@ -301,12 +310,4 @@ public final class WriterContextSupport {
         return false;
     }
 
-    private static boolean containsStopGram(String gram) {
-        for (String stop : FOUR_GRAM_STOPWORDS) {
-            if (gram.contains(stop)) {
-                return true;
-            }
-        }
-        return false;
-    }
 }

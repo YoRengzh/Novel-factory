@@ -278,6 +278,21 @@ public class UserAssetStore {
         return new ClassPathResource("assets/references/" + name + ".md").exists();
     }
 
+    /** 检查用户自备参考资料目录是否存在指定资料（用于 ReferenceUsagePolicy 动态放行非内置资料） */
+    public static boolean hasUserReference(Path userAssetRoot, String docId) {
+        if (userAssetRoot == null || StringUtils.isBlank(docId)
+                || docId.contains("..") || docId.contains("/") || docId.contains("\\")) {
+            return false;
+        }
+        String trimmed = docId.trim();
+        if (!trimmed.matches("^[a-z0-9][a-z0-9-]*$")) {
+            return false;
+        }
+        Path refDir = userAssetRoot.resolve("references").normalize();
+        Path file = refDir.resolve(trimmed + ".md").normalize();
+        return file.startsWith(refDir) && Files.isRegularFile(file);
+    }
+
     private static boolean builtinStyleExists(String code) {
         return new ClassPathResource("assets/styles/" + code + ".md").exists();
     }

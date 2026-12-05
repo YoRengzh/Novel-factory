@@ -93,6 +93,14 @@ class WriterContextSupportTest {
         assertTrue(ch2.contains("【常驻核心设定锚"));
         assertTrue(ch2.contains("主人公锚点：苏尘是个外门杂役。"));
         assertTrue(ch2.length() < 620, "第2章起常驻设定卡必须精简控制体积");
+
+        var childStory = cn.novel.yonren.domain.novel.model.entity.StoryContextEntity.builder()
+                .worldSetting("主角在2002年以4岁幼童的身份苏醒。")
+                .protagonist("陆瑾瑜，灵魂是前世创始人。")
+                .build();
+        String childCh1 = WriterContextSupport.initialFacts(childStory, List.of());
+        assertTrue(childCh1.contains("起始年龄：4岁"));
+        assertTrue(childCh1.contains("本书已经确立的年龄、能力、身份和处境"));
     }
 
     @Test

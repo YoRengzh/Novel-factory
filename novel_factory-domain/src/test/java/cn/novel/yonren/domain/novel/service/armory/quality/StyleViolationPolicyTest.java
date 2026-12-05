@@ -195,4 +195,17 @@ class StyleViolationPolicyTest {
         assertFalse(StyleViolationPolicy.hasChapterReference(dialogue));
         assertFalse(hasDesc(StyleViolationPolicy.check(dialogue), "章节编号元信息泄露"));
     }
+
+    @Test
+    void unclosedQuoteInEarlierParagraphDoesNotInvertFollowingNarration() {
+        String content = "“上一句忘了写右引号。\n"
+                + "他在第3章交代过这件事，此刻必须被检出。";
+        assertTrue(StyleViolationPolicy.hasChapterReference(content),
+                "前一段漏写闭合引号时，后一段叙述里的章节指代仍须命中");
+        assertTrue(hasDesc(StyleViolationPolicy.check(content), "章节编号元信息泄露"));
+
+        String orphanClose = "”他合上书页，在第4章记下了结论。";
+        assertTrue(StyleViolationPolicy.hasChapterReference(orphanClose),
+                "孤立右引号不得把后续整段翻转成对白");
+    }
 }

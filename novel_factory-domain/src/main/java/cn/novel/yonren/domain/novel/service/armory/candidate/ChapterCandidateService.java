@@ -11,7 +11,7 @@ import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
-import cn.novel.yonren.domain.novel.service.armory.llm.LlmLocalRejectionException;
+import static cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier.rethrowControlSignal;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
@@ -40,7 +40,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -69,12 +68,17 @@ public class ChapterCandidateService {
     private static final BeanOutputConverter<JudgeVerdict> JUDGE_CONVERTER =
             new BeanOutputConverter<>(JudgeVerdict.class);
 
-    /** 候选并发生成线程池（daemon，不阻塞 JVM 退出；MDC 手工透传保住 usage 按 jobId 归因） */
-    private static final ExecutorService CANDIDATE_POOL = Executors.newFixedThreadPool(2, r -> {
+    /** 候选并发生成线程池（daemon，随实例关闭，不阻塞 JVM 退出；MDC 手工透传保住 usage 按 jobId 归因） */
+    private final ExecutorService candidatePool = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "chapter-candidate");
         t.setDaemon(true);
         return t;
     });
+
+    @jakarta.annotation.PreDestroy
+    void shutdownCandidatePool() {
+        candidatePool.shutdownNow();
+    }
 
     @Resource
     private LlmInvokeService llmInvokeService;
@@ -90,6 +94,9 @@ public class ChapterCandidateService {
 
     @Resource
     private StoryProperties storyProperties;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private cn.novel.yonren.domain.novel.service.job.JobRegistry jobRegistry;
 
     /** 评审输出：winner=A|B，reason 供样本复盘 */
     public record JudgeVerdict(String winner, String reason) {
@@ -138,6 +145,7 @@ public class ChapterCandidateService {
         if (props == null || !props.isEnabled() || chapterContent == null || !triggered(incumbentGate, props)) {
             return incumbentGate;
         }
+        checkCancellation();
         // 不重建 GateResult：未采纳时必须保留原稿对应的全部结论、反馈指纹与交付报告。
         ChapterContentEntity incumbentSnapshot = ChapterContentEntity.builder()
                 .chapterNo(chapterContent.getChapterNo()).title(chapterContent.getTitle())
@@ -208,7 +216,7 @@ public class ChapterCandidateService {
             chapterContent.setContent(best.getContent());
             var challengerContext = RewriteContext.scoped(
                     selected.revisionContext() == null ? userPrompt : selected.revisionContext(),
-                    selected.systemPrompt(), ChapterManuscript.of(chapterContent), null, false);
+                    selected.systemPrompt(), ChapterManuscript.of(chapterContent), this::checkCancellation, false);
             GateResult challengerGate = qualityGate.auditAndReviseIfEnabled(
                     requestParameter, item, chapterContent, summaries, styleStat, globalNo, storyDir, challengerContext);
             if (!verifiedPass(challengerGate)) {
@@ -253,22 +261,6 @@ public class ChapterCandidateService {
                 chapterContent.setTitle(incumbentSnapshot.getTitle());
                 chapterContent.setContent(incumbentSnapshot.getContent());
             }
-        }
-    }
-
-    /** 复审取消/本地确定性拒绝须向上传递；finally 仍恢复原稿，不能将停机信号伪装成候选降级。 */
-    private static void rethrowControlSignal(Throwable failure) {
-        LlmLocalRejectionException.rethrowIfPresent(failure);
-        Throwable cause = failure;
-        for (int depth = 0; cause != null && depth < 64; depth++, cause = cause.getCause()) {
-            if (cause instanceof CancellationException cancellation) throw cancellation;
-            if (cause instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-                CancellationException cancellation = new CancellationException("候选复审已中断");
-                cancellation.initCause(cause);
-                throw cancellation;
-            }
-            if (cause.getCause() == cause) break;
         }
     }
 
@@ -343,17 +335,28 @@ public class ChapterCandidateService {
                         MDC.clear();
                     }
                 }
-            }, n > 1 ? CANDIDATE_POOL : Runnable::run));
+            }, n > 1 ? candidatePool : Runnable::run));
         }
         List<Challenger> challengers = new ArrayList<>();
-        for (CompletableFuture<Challenger> future : futures) {
-            try {
-                Challenger candidate = future.join();
-                if (candidate != null) {
-                    challengers.add(candidate);
+        try {
+            for (CompletableFuture<Challenger> future : futures) {
+                try {
+                    Challenger candidate = future.join();
+                    if (candidate != null) {
+                        challengers.add(candidate);
+                    }
+                } catch (Exception e) {
+                    Throwable cause = e instanceof java.util.concurrent.CompletionException && e.getCause() != null
+                            ? e.getCause() : e;
+                    rethrowControlSignal(cause);
+                    log.warn("第 {} 章候选生成失败，跳过该稿：{}", globalNo, cause.getMessage());
                 }
-            } catch (Exception e) {
-                log.warn("第 {} 章候选生成失败，跳过该稿：{}", globalNo, e.getMessage());
+            }
+        } finally {
+            for (CompletableFuture<Challenger> future : futures) {
+                if (!future.isDone()) {
+                    future.cancel(true);
+                }
             }
         }
         return challengers;
@@ -366,6 +369,7 @@ public class ChapterCandidateService {
         String lastRaw = null;
         LlmInvokeService.WritingCompletion completion = null;
         for (int attempt = 1; attempt <= 2; attempt++) {
+            checkCancellation();
             try {
                 String raw;
                 if (writingPrompt == null) {
@@ -390,6 +394,7 @@ public class ChapterCandidateService {
                 }
                 log.warn("第 {} 章候选第 {}/2 次输出无法解析", globalNo, attempt);
             } catch (Exception e) {
+                rethrowControlSignal(e);
                 log.warn("第 {} 章候选第 {}/2 次生成异常：{}", globalNo, attempt, e.getMessage());
             }
         }
@@ -534,6 +539,7 @@ public class ChapterCandidateService {
                                String factBaseline, String registerBaseline) {
         String lastRaw = null;
         for (int attempt = 1; attempt <= 2; attempt++) {
+            checkCancellation();
             try {
                 boolean challengerIsA = ThreadLocalRandom.current().nextBoolean();
                 String textA = challengerIsA ? challenger : incumbent;
@@ -594,10 +600,24 @@ public class ChapterCandidateService {
                 return new JudgeAttempt(
                         new JudgeVerdict(challengerWins ? "challenger" : "incumbent", verdict.reason()), lastRaw);
             } catch (Exception e) {
+                rethrowControlSignal(e);
                 log.warn("第 {} 章候选评审第 {}/2 次失败：{}", globalNo, attempt, e.getMessage());
             }
         }
         return new JudgeAttempt(null, StringUtils.abbreviate(lastRaw, 200));
+    }
+
+    private void checkCancellation() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new java.util.concurrent.CancellationException("生成请求已中断");
+        }
+        if (jobRegistry != null) {
+            String jobId = MDC.get("trace-id");
+            var job = jobId == null ? null : jobRegistry.get(jobId);
+            if (job != null) {
+                job.checkActive();
+            }
+        }
     }
 
     private ChapterContentEntity tryConvert(String raw) {
