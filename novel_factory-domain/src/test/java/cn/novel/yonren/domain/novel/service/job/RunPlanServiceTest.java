@@ -214,4 +214,20 @@ class RunPlanServiceTest {
         assertNull(service.nextBatchCommand(command(12, null), null, 10));
         assertNull(service.nextBatchCommand(command(12, null), "  ", 10));
     }
+
+    @Test
+    @DisplayName("有限性校验：仅配置 warnTotalTokens 不算有效停机熔断，必须配置 hardTotalTokens 等真实停机条件")
+    void validateBounded_warnTokensAloneIsNotBounded() {
+        enablePlan(null, 12, 0, "CRITICAL");
+        StoryProperties.BudgetProperties budget = new StoryProperties.BudgetProperties();
+        budget.setWarnTotalTokens(1_200_000L);
+        props.setBudget(budget);
+
+        String rejectReason = service.validateBounded();
+        assertTrue(rejectReason != null && rejectReason.contains("无界"),
+                "仅配 warnTotalTokens 不得误判为有熔断：" + rejectReason);
+
+        budget.setHardTotalTokens(2_500_000L);
+        assertNull(service.validateBounded(), "配置 hardTotalTokens 后应通过有限性校验");
+    }
 }

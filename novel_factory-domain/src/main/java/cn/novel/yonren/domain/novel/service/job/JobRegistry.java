@@ -178,16 +178,8 @@ public class JobRegistry {
      */
     public GenerationJob cancel(String jobId) {
         GenerationJob job = jobs.get(jobId);
-        if (job == null) {
-            return null;
-        }
-        if (!job.requestCancel()) {
-            return job;
-        }
-        if (job.getStatus() == JobStatus.CREATED) {
-            job.markCancelled();
-        } else if (job.getStatus() == JobStatus.RUNNING) {
-            job.markCancelling();
+        if (job != null) {
+            job.cancelNow();
         }
         return job;
     }

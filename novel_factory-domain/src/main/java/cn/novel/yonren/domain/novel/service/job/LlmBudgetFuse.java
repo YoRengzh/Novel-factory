@@ -4,9 +4,6 @@ import cn.novel.yonren.domain.novel.config.StoryProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-
 /**
  * LLM 预算熔断（防失控 job 烧钱）：网关在每次 usage 记账时上报本调用 token 数，
  * 按作业（jobId，一次批次）累计；达到预警线打 WARN，达到硬上限置位 job 的预算熔断信号——
@@ -21,11 +18,6 @@ public class LlmBudgetFuse {
 
     private final StoryProperties storyProperties;
     private final JobRegistry jobRegistry;
-
-    /** jobId → 累计 token（merge 原子累加） */
-    private final ConcurrentHashMap<String, Long> jobTokens = new ConcurrentHashMap<>();
-    /** 已打 WARN 的作业（每作业至多一次，防日志刷屏） */
-    private final Set<String> warned = ConcurrentHashMap.newKeySet();
 
     public LlmBudgetFuse(StoryProperties storyProperties, JobRegistry jobRegistry) {
         this.storyProperties = storyProperties;
@@ -42,32 +34,22 @@ public class LlmBudgetFuse {
                 return;
             }
             // 用量观测与预算开关解耦：即使未配置熔断阈值，也必须累计真实 token。
-            long total = jobTokens.merge(jobId, totalTokens, Long::sum);
             GenerationJob job = jobRegistry.get(jobId);
-            if (job != null) {
-                job.setTokensUsed(total);
-            }
-            // 作业已从注册表淘汰（终态保留窗口之外）或已完成：计数与预警标记不再需要，
-            // 就地清理防 map 无界增长（自动续批链每批一个新 jobId，长驻进程会持续累积）
-            if (job == null || isTerminal(job)) {
-                jobTokens.remove(jobId);
-                warned.remove(jobId);
-            }
+            if (job == null) return;
+            long total = job.addTokens(totalTokens);
 
             StoryProperties.BudgetProperties budget = storyProperties.getBudget();
             if (budget == null
                     || (budget.getWarnTotalTokens() == null && budget.getHardTotalTokens() == null)) {
                 return;
             }
-            long hard = budget.getHardTotalTokens() == null ? Long.MAX_VALUE : budget.getHardTotalTokens();
-            long warn = budget.getWarnTotalTokens() == null ? Long.MAX_VALUE : budget.getWarnTotalTokens();
-            if (total >= hard) {
-                if (job != null && job.requestBudgetExceeded()) {
+            if (budget.getHardTotalTokens() != null && total >= budget.getHardTotalTokens()) {
+                if (job.requestBudgetExceeded()) {
                     log.error("作业 {} 预算熔断：累计 token {} 达硬上限 {}，当前章完成后停止"
                             + "（已完成章节均已通过逐章检查点落盘，可 resume 续写）",
                             jobId, total, budget.getHardTotalTokens());
                 }
-            } else if (total >= warn && warned.add(jobId)) {
+            } else if (budget.getWarnTotalTokens() != null && total >= budget.getWarnTotalTokens() && job.markBudgetWarning()) {
                 log.warn("作业 {} token 用量预警：累计 {} 已达预警线 {}（硬上限 {}）",
                         jobId, total, budget.getWarnTotalTokens(), budget.getHardTotalTokens());
             }
@@ -76,11 +58,4 @@ public class LlmBudgetFuse {
         }
     }
 
-    /** 作业是否已到终态（终态后不再累计与熔断，计数可就地回收） */
-    private static boolean isTerminal(GenerationJob job) {
-        cn.novel.yonren.types.enums.JobStatus s = job.getStatus();
-        return s == cn.novel.yonren.types.enums.JobStatus.COMPLETED
-                || s == cn.novel.yonren.types.enums.JobStatus.FAILED
-                || s == cn.novel.yonren.types.enums.JobStatus.CANCELLED;
-    }
 }

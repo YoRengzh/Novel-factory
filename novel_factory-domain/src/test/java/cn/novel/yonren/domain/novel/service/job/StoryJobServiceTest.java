@@ -330,6 +330,74 @@ class StoryJobServiceTest {
         assertNull(probe.get(), "worker 线程 MDC 未清理，会污染后续日志归因");
     }
 
+    @Test
+    void budgetExceededDuringPlanning_marksCompletedRatherThanFailed() throws Exception {
+        when(storyGenerateService.generate(any(), any(), any())).thenAnswer(inv -> {
+            GenerationJob running = inv.getArgument(1);
+            running.requestBudgetExceeded();
+            running.checkActive();
+            throw new AssertionError("应抛出预算停机信号");
+        });
+
+        GenerationJob job = storyJobService.submit(ArmoryCommandEntity.builder().build());
+        awaitTerminal(job);
+
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.COMPLETED, job.getStatus(),
+                "规划期或写前触达预算熔断应标为 COMPLETED 而非 FAILED");
+    }
+
+    @Test
+    void diskFailureRemainsFailedAfterBudgetWasExceeded() throws Exception {
+        when(storyGenerateService.generate(any(), any(), any())).thenAnswer(inv -> {
+            GenerationJob running = inv.getArgument(1);
+            running.requestBudgetExceeded();
+            throw new AppException("0001", "章节提交失败");
+        });
+
+        GenerationJob job = storyJobService.submit(ArmoryCommandEntity.builder().build());
+        awaitTerminal(job);
+
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.FAILED, job.getStatus());
+        assertEquals("章节提交失败", job.getErrorMessage());
+        assertTrue(job.isBudgetExceeded());
+    }
+
+    @Test
+    void failureAfterCancelRequestRemainsFailedAndKeepsErrorMessage() throws Exception {
+        when(storyGenerateService.generate(any(), any(), any())).thenAnswer(inv -> {
+            GenerationJob running = inv.getArgument(1);
+            running.requestCancel();
+            throw new AppException("0001", "磁盘写入失败：No space left");
+        });
+
+        GenerationJob job = storyJobService.submit(ArmoryCommandEntity.builder().build());
+        awaitTerminal(job);
+
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.FAILED, job.getStatus());
+        assertEquals("磁盘写入失败：No space left", job.getErrorMessage());
+        assertTrue(job.isCancelRequested());
+    }
+
+    @Test
+    void statusDtoExposesBudgetAndCopiesDurationsSafely() throws Exception {
+        when(storyGenerateService.generate(any(), any(), any())).thenAnswer(inv -> {
+            GenerationJob running = inv.getArgument(1);
+            running.addTokens(4200L);
+            running.requestBudgetExceeded();
+            running.recordChapterDuration(1, 1200L);
+            return StoryGenerateResultAggregate.builder().storyDirName("20260903-story-0001").build();
+        });
+        GenerationJob job = storyJobService.submit(ArmoryCommandEntity.builder().build());
+        awaitTerminal(job);
+        var dto = storyJobService.statusDto(job.getJobId());
+        assertNotNull(dto);
+        assertTrue(dto.isBudgetExceeded());
+        assertEquals(4200L, dto.getTokensUsed());
+        assertEquals(1200L, dto.getChapterDurations().get("1"));
+        job.recordChapterDuration(2, 2400L);
+        assertNull(dto.getChapterDurations().get("2"), "DTO 须持有独立快照副本而非可变 Map 引用");
+    }
+
     private void awaitTerminal(GenerationJob job) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 10_000;
         while (System.currentTimeMillis() < deadline) {

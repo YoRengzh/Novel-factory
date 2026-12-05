@@ -89,6 +89,15 @@ class LlmBudgetFuseTest {
     }
 
     @Test
+    void concurrentUsageRecordsAccumulateOnTheJobAndTripTheFuse() {
+        storyProperties.getBudget().setHardTotalTokens(4000L);
+        var fuse = fuse(job);
+        java.util.stream.IntStream.range(0, 4000).parallel().forEach(i -> fuse.record("job-1", 1L));
+        assertEquals(4000L, job.getTokensUsed());
+        assertTrue(job.isBudgetExceeded());
+    }
+
+    @Test
     void notConfigured_disabled() {
         storyProperties.setBudget(new StoryProperties.BudgetProperties());
         LlmBudgetFuse fuse = fuse(job);

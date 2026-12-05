@@ -54,4 +54,10 @@ public class JobStatusResponseDTO {
      */
     private Object healthReport;
 
+    /** 是否已触发预算熔断停机 */
+    private boolean budgetExceeded;
+
+    /** 累计消耗 token 总量 */
+    private long tokensUsed;
+
 }

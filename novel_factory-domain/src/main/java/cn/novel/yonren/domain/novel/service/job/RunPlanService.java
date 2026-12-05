@@ -63,7 +63,7 @@ public class RunPlanService {
         boolean hasBatchLimit = plan != null && plan.getMaxBatches() > 0;
         StoryProperties.BudgetProperties budget = storyProperties.getBudget();
         boolean hasBudgetFuse = budget != null
-                && (budget.getHardTotalTokens() != null || budget.getWarnTotalTokens() != null);
+                && budget.getHardTotalTokens() != null && budget.getHardTotalTokens() > 0;
         if (hasTarget || hasBatchLimit || hasBudgetFuse) {
             return null;
         }

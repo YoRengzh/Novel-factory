@@ -17,6 +17,7 @@ import cn.novel.yonren.types.exception.AppException;
 import cn.novel.yonren.types.utils.SnowflakeIdWorker;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -117,6 +118,7 @@ public class StoryJobService {
         MDC.put("trace-id", job.getJobId());
         cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory.DynamicContext dynamicContext =
                 storyGenerateService.newDynamicContext(job);
+        boolean persistedInFinish = false;
         try {
             // 排队期已取消：registry 已置 CANCELLED（markRunning 对终态拒绝）或取消信号已置位——
             // 跳过整棵规则树，不烧 token
@@ -126,21 +128,33 @@ public class StoryJobService {
             }
             persistJobStatusIfPossible(command, job);
             StoryGenerateResultAggregate result = storyGenerateService.generate(command, job, dynamicContext);
-            finishJob(command, job, result);
+            persistedInFinish = finishJob(command, job, result);
         } catch (Throwable e) {
-            if (job.isCancelRequested()) {
-                // 取消信号已置位时发生的异常（含规划期取消检查抛出）：按 CANCELLED 终态处理，
-                // 不伪称失败——用户视角"我取消了"和"它坏了"是两回事
+            boolean hasBudgetSignal = ExceptionUtils.indexOfType(
+                    e, GenerationJob.BudgetExceededException.class) >= 0;
+            boolean hasCancelSignal = !hasBudgetSignal && (ExceptionUtils.indexOfType(
+                    e, java.util.concurrent.CancellationException.class) >= 0
+                    || ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0);
+            if (hasCancelSignal) {
                 job.markCancelled();
                 job.setCurrentStage("CANCELLED_DURING_RUN");
                 log.info("作业 {} 在取消请求后终止：{}", job.getJobId(), extractMessage(e));
+            } else if (hasBudgetSignal) {
+                String storyDirName = dynamicContext.getStoryDir() == null
+                        ? null : dynamicContext.getStoryDir().getFileName().toString();
+                job.setCurrentStage("BUDGET_EXCEEDED");
+                job.markCompleted(storyDirName);
+                log.warn("作业 {} 因触发预算硬上限停止（已完成章节已落盘）：累计 token {}",
+                        job.getJobId(), job.getTokensUsed());
             } else {
                 job.markFailed(extractMessage(e));
                 log.error("作业 {} 执行失败：{}", job.getJobId(), job.getErrorMessage(), e);
             }
         } finally {
             // 终态落盘（fail-soft）+ 线程复用前清理 MDC
-            persistJobStatusIfPossible(command, job);
+            if (!persistedInFinish) {
+                persistJobStatusIfPossible(command, job);
+            }
             MDC.remove("trace-id");
         }
     }
@@ -149,20 +163,26 @@ public class StoryJobService {
      * 正常路径收尾（终态 + 自动续批）。
      * 自动续批只在"正常完成"分支尝试：失败/取消/熔断都不续——失败续批只会把同一个错误再犯一遍，且更贵
      */
-    private void finishJob(ArmoryCommandEntity command, GenerationJob job, StoryGenerateResultAggregate result) {
-        if (job.isCancelRequested()) {
-            job.markCancelled();
-        } else if (GenerationJob.PLAN_ADJUSTMENT_REQUIRED.equals(job.getCurrentStage())) {
+    private boolean finishJob(ArmoryCommandEntity command, GenerationJob job, StoryGenerateResultAggregate result) {
+        if (GenerationJob.PLAN_ADJUSTMENT_REQUIRED.equals(job.getCurrentStage())) {
             job.markFailed(job.getErrorMessage());
             log.warn("作业 {} 等待调整计划：{}", job.getJobId(), job.getErrorMessage());
+            return false;
+        } else if (job.isCancelRequested()) {
+            job.markCancelled();
+            return false;
         } else if (job.isBudgetExceeded()) {
             // 预算熔断：正常停止而非失败——已完成章节均已落盘，终态按完结处理（缺口可 resume 补齐）
+            job.setCurrentStage("BUDGET_EXCEEDED");
             job.markCompleted(result == null ? null : result.getStoryDirName());
             log.warn("作业 {} 因预算熔断停止：累计 token {}，已完成章节均已落盘，可携带 resumeStoryDir 续写补齐",
                     job.getJobId(), job.getTokensUsed());
+            return false;
         } else {
             job.markCompleted(result == null ? null : result.getStoryDirName());
+            persistJobStatusIfPossible(command, job);
             scheduleNextBatchIfNeeded(command, job, result);
+            return true;
         }
     }
 
@@ -227,34 +247,6 @@ public class StoryJobService {
         return numbers == null ? 0 : numbers.size();
     }
 
-    /** 已完成章数（观测/日志用，不抛异常） */
-    private int countChaptersQuietly(String storyDirName) {
-        if (StringUtils.isBlank(storyDirName)) {
-            return 0;
-        }
-        try {
-            return countChapters(storyDirName);
-        } catch (Exception e) {
-            return 0;
-        }
-    }
-
-    /** 批末体检结论（读盘重算，纯机械零 LLM 成本）；读取失败返回 null（不做健康判停） */
-    private BatchHealthReport assessHealth(String storyDirName) {
-        return assessHealth(storyDirName, 0, 0);
-    }
-
-    /**
-     * 批末体检结论（带**批次窗口**）：{@code [batchStart, batchEnd]} 内的章节才参与判停。
-     *
-     * 为什么判停必须窗口化：指标此前在全书历史上计算，于是"这本书写得健不健康"
-     * 与"这一批写得健不健康"被混为一谈——早期批次的坏账会把 overall 永久压在停线上
-     *（自动续批永久停机，且旧债后来全清也恢复不了）；反向的"这批突然劣化"则会被
-     * 大量历史好数据稀释到看不出。全书口径仍可用于观测（{@code batchStart<=0} 即全量）。
-     *
-     * 窗口只过滤**章节级**数据（摘要/质量债）；阶段蓝图是全书长期锚（数量少、语义为"方向"），
-     * 不受窗口约束——过滤掉它会让"阶段规划覆盖"类指标失真。
-     */
     private BatchHealthReport assessHealth(String storyDirName, int batchStart, int batchEnd) {
         try {
             Path storyDir = storyRepository.resolveStoryDirectory(storyDirName);
@@ -358,21 +350,26 @@ public class StoryJobService {
         return job == null ? null : toJobStatusDTO(job);
     }
 
-    /** 作业状态 → DTO 拆装 */
+    /** 作业状态 → DTO 拆装（持作业锁拍摄不可变快照，防轮询序列化并发修改与撕裂读） */
     private JobStatusResponseDTO toJobStatusDTO(GenerationJob job) {
         JobStatusResponseDTO dto = new JobStatusResponseDTO();
-        dto.setJobId(job.getJobId());
-        dto.setStatus(job.getStatus() == null ? null : job.getStatus().name());
-        dto.setStoryDirName(job.getStoryDirName());
-        dto.setRunDirName(job.getRunDirName());
-        dto.setCurrentStage(job.getCurrentStage());
-        dto.setCurrentChapter(job.getCurrentChapter());
-        dto.setTotalChapters(job.getTotalChapters());
-        dto.setStartedAtMs(job.getStartedAtMs());
-        dto.setFinishedAtMs(job.getFinishedAtMs());
-        dto.setErrorMessage(job.getErrorMessage());
-        dto.setChapterDurations(job.getChapterDurations());
-        dto.setHealthReport(job.getLastHealthReport());
+        synchronized (job) {
+            dto.setJobId(job.getJobId());
+            dto.setStatus(job.getStatus() == null ? null : job.getStatus().name());
+            dto.setStoryDirName(job.getStoryDirName());
+            dto.setRunDirName(job.getRunDirName());
+            dto.setCurrentStage(job.getCurrentStage());
+            dto.setCurrentChapter(job.getCurrentChapter());
+            dto.setTotalChapters(job.getTotalChapters());
+            dto.setStartedAtMs(job.getStartedAtMs());
+            dto.setFinishedAtMs(job.getFinishedAtMs());
+            dto.setErrorMessage(job.getErrorMessage());
+            dto.setChapterDurations(job.getChapterDurations() == null
+                    ? java.util.Map.of() : new java.util.LinkedHashMap<>(job.getChapterDurations()));
+            dto.setHealthReport(job.getLastHealthReport());
+            dto.setBudgetExceeded(job.isBudgetExceeded());
+            dto.setTokensUsed(job.getTokensUsed());
+        }
         return dto;
     }
 }

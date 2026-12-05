@@ -22,6 +22,21 @@ import java.util.concurrent.ConcurrentHashMap;
 @NoArgsConstructor
 public class GenerationJob {
 
+    public static final class BudgetExceededException extends java.util.concurrent.CancellationException {
+        public BudgetExceededException() {
+            super("作业已触发预算硬上限");
+        }
+    }
+
+    public void checkActive() {
+        if (cancelRequested || Thread.currentThread().isInterrupted()) {
+            throw new java.util.concurrent.CancellationException("生成请求已取消或中断");
+        }
+        if (budgetExceeded) {
+            throw new BudgetExceededException();
+        }
+    }
+
     public static final String PLAN_ADJUSTMENT_REQUIRED = "PLAN_ADJUSTMENT_REQUIRED";
     public static final String DELIVERY_REVIEW_FAILED = "DELIVERY_REVIEW_FAILED";
     public static final String DELIVERY_REVIEW_UNAVAILABLE = "DELIVERY_REVIEW_UNAVAILABLE";
@@ -31,7 +46,7 @@ public class GenerationJob {
     private volatile JobStatus status;
 
     /** 故事目录名（resume 时提交即知；首发由 worker 首章进度回填） */
-    private String storyDirName;
+    private volatile String storyDirName;
 
     /** 本批 run 目录名（run-job-<jobId>，树尾持久化时回填） */
     private String runDirName;
@@ -60,6 +75,23 @@ public class GenerationJob {
 
     /** 本作业累计 token 用量（网关逐调用累加，观测用，随 job-status.json 落盘） */
     private volatile long tokensUsed;
+    @Getter(lombok.AccessLevel.NONE)
+    @Setter(lombok.AccessLevel.NONE)
+    private transient boolean budgetWarningLogged;
+
+    synchronized long addTokens(long count) {
+        if (count <= 0 || isTerminal()) {
+            return tokensUsed;
+        }
+        tokensUsed += Math.min(count, Long.MAX_VALUE - tokensUsed);
+        return tokensUsed;
+    }
+
+    synchronized boolean markBudgetWarning() {
+        if (budgetWarningLogged) return false;
+        budgetWarningLogged = true;
+        return true;
+    }
 
     /**
      * 本作业内已「思考烧穿输出预算」的模型名黑名单（key = 场景 configKey + "|" + 模型名）。
@@ -112,21 +144,40 @@ public class GenerationJob {
         chapterDurations.put(String.valueOf(chapterNo), durationMs);
     }
 
+    private boolean isTerminal() {
+        return status == JobStatus.FAILED || status == JobStatus.COMPLETED || status == JobStatus.CANCELLED;
+    }
+
     /** 置位取消信号；终态返回 false（取消不再受理） */
     public synchronized boolean requestCancel() {
-        if (status == JobStatus.FAILED || status == JobStatus.COMPLETED || status == JobStatus.CANCELLED) {
+        if (isTerminal()) {
             return false;
         }
         cancelRequested = true;
         return true;
     }
 
-    /** 置位预算熔断信号；终态返回 false */
+    /** 置位预算熔断信号；终态或已熔断返回 false */
     public synchronized boolean requestBudgetExceeded() {
-        if (status == JobStatus.FAILED || status == JobStatus.COMPLETED || status == JobStatus.CANCELLED) {
+        if (isTerminal() || budgetExceeded) {
             return false;
         }
         budgetExceeded = true;
+        return true;
+    }
+
+    /** 原子协作取消：排队中直接转 CANCELLED，运行中转 CANCELLING，终态拒绝并返回 false */
+    public synchronized boolean cancelNow() {
+        if (isTerminal()) {
+            return false;
+        }
+        cancelRequested = true;
+        if (status == JobStatus.CREATED) {
+            finishedAtMs = System.currentTimeMillis();
+            status = JobStatus.CANCELLED;
+        } else if (status == JobStatus.RUNNING) {
+            status = JobStatus.CANCELLING;
+        }
         return true;
     }
 
@@ -140,11 +191,17 @@ public class GenerationJob {
     }
 
     public synchronized void markCancelled() {
+        if (isTerminal()) {
+            return;
+        }
         finishedAtMs = System.currentTimeMillis();
         status = JobStatus.CANCELLED;
     }
 
     public synchronized void markCompleted(String storyDirName) {
+        if (isTerminal()) {
+            return;
+        }
         if (storyDirName != null) {
             this.storyDirName = storyDirName;
         }
@@ -159,6 +216,9 @@ public class GenerationJob {
     }
 
     public synchronized void markFailed(String errorMessage) {
+        if (isTerminal()) {
+            return;
+        }
         this.errorMessage = errorMessage;
         finishedAtMs = System.currentTimeMillis();
         status = JobStatus.FAILED;

@@ -107,4 +107,28 @@ class GenerationJobTest {
                 "章号键必须带引号，否则不是合法 JSON");
         assertEquals(93590L, node.get("chapterDurations").get("12").asLong());
     }
+
+    @Test
+    void terminalStateIsImmutableAndCancelNowTransitionsAtomically() {
+        GenerationJob completed = new GenerationJob("job-done");
+        completed.markRunning();
+        completed.markCompleted("20260903-story-0001");
+        completed.markFailed("should not overwrite");
+        completed.markCancelled();
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.COMPLETED, completed.getStatus());
+        assertNull(completed.getErrorMessage());
+        assertFalse(completed.cancelNow());
+
+        GenerationJob queued = new GenerationJob("job-queued");
+        assertTrue(queued.cancelNow());
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.CANCELLED, queued.getStatus());
+        assertTrue(queued.isCancelRequested());
+        assertFalse(queued.cancelNow());
+
+        GenerationJob running = new GenerationJob("job-running");
+        running.markRunning();
+        assertTrue(running.cancelNow());
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.CANCELLING, running.getStatus());
+        assertTrue(running.isCancelRequested());
+    }
 }
