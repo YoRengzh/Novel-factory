@@ -232,11 +232,13 @@ docs/workspace/stories/
 
 **预算熔断**
 `job/LlmBudgetFuse`
-网关每次调用（**成功与失败路径都算**）经 `SpringAiLlmGateway.recordUsage` → `budgetFuse.record(jobId, totalTokens)` 上报；`ConcurrentHashMap.merge` 原子累加，jobId 取自 MDC 的 `trace-id`，同时回填 `GenerationJob.tokensUsed`。用量观测与预算开关**解耦**——没配阈值也照常累计。命中硬上限时置信号，`ChapterWorker` 在每章迭代开头检查并 break——**当前章完整落盘，可 resume**。默认阈值 `warn-total-tokens: 1200000` / `hard-total-tokens: 2500000`。
+网关用 MDC 中的 `trace-id` 找到作业，将供应商上报的 token 累加到 `GenerationJob.tokensUsed`。同一作业的并发回调同步累加，日志写入失败也会计数。达到硬上限后，规划、写作或审校在下一处预算检查停止，续写从已提交章节恢复。默认预警线为 120 万 token，硬上限为 250 万 token。
+
+段落建议默认关闭。开启后，它和主审读取同一份冻结初稿。在没有硬上限的作业中，两者可以重叠执行，进程最多增加一个段落建议请求。设有硬上限时，段落建议先返回并记账，再启动主审。
 
 **错误分类**
 `armory/llm/LlmErrorClassifier`
-7 类错误，每类带两个**正交布尔**：`retryable`（同模型重试是否有意义）与 `modelLevel`（换模型是否有意义）。规则表按顺序匹配（顺序敏感：`content_policy_violation` 必须先于宽泛的 403/额度判断），且遍历 cause 链取全部 message 拼接后匹配（HTTP 码常埋在内层 cause），深度上限 8 防自引用；异常类型优先于 message 关键词。
+7 类错误分别标记同模型重试和换模型的适用性。分类器识别异常类型，并匹配前 8 层异常消息中的供应商错误码。正文、摘要和审校在网关返回不可重试的错误后结束本轮调用。取消、中断和本地拒绝向上传递。
 
 **降级链**
 `armory/llm/ModelFallbackChain`

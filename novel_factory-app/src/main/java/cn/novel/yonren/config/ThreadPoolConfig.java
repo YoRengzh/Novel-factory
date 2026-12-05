@@ -1,58 +1,21 @@
 package cn.novel.yonren.config;
 
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.scheduling.annotation.EnableAsync;
+import org.springframework.core.task.SimpleAsyncTaskExecutor;
 import org.springframework.scheduling.concurrent.CustomizableThreadFactory;
 
-import java.util.concurrent.*;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
-@EnableAsync
 @Configuration
-@EnableConfigurationProperties(ThreadPoolConfigProperties.class)
 public class ThreadPoolConfig {
 
-    @Bean
-    @ConditionalOnMissingBean(name = "threadPoolExecutor")
-    public ThreadPoolExecutor threadPoolExecutor(ThreadPoolConfigProperties properties) throws ClassNotFoundException, InstantiationException, IllegalAccessException {
-        // 实例化策略
-        RejectedExecutionHandler handler;
-        switch (properties.getPolicy()){
-            case "AbortPolicy":
-                handler = new ThreadPoolExecutor.AbortPolicy();
-                break;
-            case "DiscardPolicy":
-                handler = new ThreadPoolExecutor.DiscardPolicy();
-                break;
-            case "DiscardOldestPolicy":
-                handler = new ThreadPoolExecutor.DiscardOldestPolicy();
-                break;
-            case "CallerRunsPolicy":
-                handler = new ThreadPoolExecutor.CallerRunsPolicy();
-                break;
-            default:
-                handler = new ThreadPoolExecutor.AbortPolicy();
-                break;
-        }
-        // 创建线程池
-        return new ThreadPoolExecutor(properties.getCorePoolSize(),
-                properties.getMaxPoolSize(),
-                properties.getKeepAliveTime(),
-                TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(properties.getBlockQueueSize()),
-                Executors.defaultThreadFactory(),
-                handler);
-    }
-
-    /**
-     * 异步生成作业专用执行器：单线程串行 + AbortPolicy。
-     * 串行避免 LLM 并发花费与故事目录竞争
-     * 拒绝策略必须 Abort——队列满时抛拒绝异常由 submit 转 503，绝不能用 CallerRuns 吞掉"立即返回 jobId"语义
-     */
     /** 资料重建独立于小说生成，维护期间由 JobRegistry 全局门闩拒绝新的生成提交。 */
     @Bean(name = "referenceIndexExecutor", destroyMethod = "shutdown")
     @ConditionalOnMissingBean(name = "referenceIndexExecutor")
@@ -63,6 +26,62 @@ public class ThreadPoolConfig {
                 new ThreadPoolExecutor.AbortPolicy());
     }
 
+    /** 冻结初稿的只读段落建议与主审重叠，每次最多占用一个额外请求。 */
+    @Bean(name = "paragraphReviewExecutor", destroyMethod = "close")
+    @ConditionalOnMissingBean(name = "paragraphReviewExecutor")
+    public SimpleAsyncTaskExecutor paragraphReviewExecutor() {
+        return createMdcExecutor("novel-paragraph-review-", 1);
+    }
+
+    /** 并行 LLM 辅助调用池（蓝图补采、双分支推演、质量多章抽评）。 */
+    @Bean(name = "parallelLlmExecutor", destroyMethod = "close")
+    @ConditionalOnMissingBean(name = "parallelLlmExecutor")
+    public SimpleAsyncTaskExecutor parallelLlmExecutor() {
+        return createMdcExecutor("novel-parallel-llm-", 4);
+    }
+
+    /** 异步全书质量抽评观测池，有界排队+AbortPolicy 绝不阻塞主写作线程。 */
+    @Bean(name = "qualityReviewExecutor")
+    @ConditionalOnMissingBean(name = "qualityReviewExecutor")
+    public ThreadPoolExecutor qualityReviewExecutor() {
+        return new ThreadPoolExecutor(1, 1, 60, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(4),
+                new CustomizableThreadFactory("novel-quality-review-"),
+                new ThreadPoolExecutor.AbortPolicy()) {
+            @Override
+            public void execute(Runnable command) {
+                var context = MDC.getCopyOfContextMap();
+                super.execute(() -> {
+                    if (context != null) MDC.setContextMap(context);
+                    try {
+                        command.run();
+                    } finally {
+                        MDC.clear();
+                    }
+                });
+            }
+        };
+    }
+
+    private SimpleAsyncTaskExecutor createMdcExecutor(String prefix, int concurrencyLimit) {
+        var executor = new SimpleAsyncTaskExecutor(prefix);
+        executor.setConcurrencyLimit(concurrencyLimit);
+        executor.setDaemon(true);
+        executor.setTaskDecorator(task -> {
+            var context = MDC.getCopyOfContextMap();
+            return () -> {
+                if (context != null) MDC.setContextMap(context);
+                try {
+                    task.run();
+                } finally {
+                    MDC.clear();
+                }
+            };
+        });
+        return executor;
+    }
+
+    /** 异步生成作业专用执行器：单线程串行 + AbortPolicy，队列满时由 submit 转 503。 */
     @Bean(name = "jobExecutor")
     @ConditionalOnMissingBean(name = "jobExecutor")
     public ThreadPoolExecutor jobExecutor() {
@@ -71,5 +90,4 @@ public class ThreadPoolConfig {
                 new CustomizableThreadFactory("novel-job-"),
                 new ThreadPoolExecutor.AbortPolicy());
     }
-
 }
