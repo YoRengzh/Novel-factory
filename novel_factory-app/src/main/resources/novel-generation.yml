@@ -32,14 +32,11 @@ story:
         temperature: 0.7 # 非推理模型，沿用常规采样温度（>0 保证方向分支有差异）；kimi-k3 才是必须 1.0
         enable-thinking: false
       chapter-plan:
-        # 必调且对延迟敏感的规划场景应避免无法控制思考预算的模型。
-        # 思考占满输出预算时无法产出计划；应急处置见 novel.llm.on-budget-burn。
+        # 结构化章节计划：关闭思考，保持低延时低成本输出
         model: qwen3.8-max
-        # 输出上限需同时覆盖思考和计划；过小会让思考占满预算而产生空正文。
-        # 供应商也可能按模型能力限制输出，应结合模型配置核对有效上限。
-        max-tokens: 100000
-        temperature: 1.0 # 必须 1.0，理由见上方说明
-        enable-thinking: true
+        max-tokens: 6144
+        temperature: 0.5
+        enable-thinking: false
       chapter-beats:
         model: qwen3.8-flash
         # 节拍输出上限需覆盖结构化正文与可能的思考开销，避免空输出触发额外降级调用。
@@ -49,9 +46,8 @@ story:
         enable-thinking: false
       chapter-content:
         model: glm-5.2
-        # 正文是核心交付物，输出预算需覆盖正文与可能的思考开销。
-        # 完整计划和写作约束会扩大输入前缀，不能仅按最终正文字数估算预算。
-        max-tokens: 100000
+        # 正文是核心交付物，不开启思考并保留充裕但节制的输出上限
+        max-tokens: 12288
         temperature: 0.8 # 轻装写作模式搭配较高温度，释放情绪张力与自然口语
         enable-thinking: false
       chapter-rewrite:
@@ -66,26 +62,33 @@ story:
         enable-thinking: false
       audit:
         model: qwen3.7-plus
-        max-tokens: 33768
+        max-tokens: 6144
         temperature: 0.1
         enable-thinking: false
       paragraph-audit:
         model: qwen3.8-flash
-        max-tokens: 8192
+        max-tokens: 4096
         temperature: 0.1
         enable-thinking: false
       revise:
         model: qwen3.7-plus
-        max-tokens: 16384
+        max-tokens: 8192
         temperature: 0.4
         enable-thinking: false
       summary:
         model: qwen3.8-flash
-        max-tokens: 33768
+        max-tokens: 4096
         temperature: 0.2
         enable-thinking: false
       ledger-adjudicate:
         model: qwen3.8-flash
+        max-tokens: 4096
+        temperature: 0.1
+        enable-thinking: false
+      foreshadow-adjudicate:
+        # 同出口核验的 pro 档，独立输出上限；统一模型或 OAuth 模式下不执行，不走通用覆盖/降级。
+        # 未单配端点时沿用公共 API；独立端点则须同时配置其地址和密钥。
+        model: deepseek-v4-pro
         max-tokens: 4096
         temperature: 0.1
         enable-thinking: false
@@ -194,7 +197,7 @@ story:
     enabled: true
     enforce-minimum-chapter-length: true
 
-  # 段落审校只保存逐处删改建议，默认关闭以减少对正文风格的过度削平与额外 LLM 消耗
+  # 已废弃：原逐段建议链路已彻底移除，由下方 prose-scalpel 替代（仅保留兼容历史绑定）
   paragraph-audit:
     enabled: false
     max-patches: 3
@@ -205,10 +208,10 @@ story:
     max-attempts: 2
     patch-enabled: true
 
-  # 只删不扩·主编去解释刮油刀（在 DIRECT 初稿后剥除“不是A而是B”、事后复盘与静态简历）
+  # 主编轻精修（信号门控刮油刀）：剥离旁白注解、自我解释与“动作+冒号+短台词”机械交替
   prose-scalpel:
     enabled: true
-    max-patches: 8
+    max-patches: 6
     gate-by-signals: true
 
   # 候选选优（六期）：审校低置信通过（MINOR 残留/修订过才闭环）时，重写候选，
@@ -229,6 +232,13 @@ story:
   ledger-adjudicate:
     enabled: true
     max-items: 12
+
+  # 独立伏笔灰区裁决；关闭时不发起额外模型调用。
+  foreshadow-adjudicate:
+    enabled: false
+    max-items: 6
+    candidate-limit: 20
+    timeout-seconds: 60
 
   budget:
     warn-total-tokens: 1200000
@@ -291,5 +301,5 @@ story:
     # 每次装配一行 INFO（grep「前缀预算」得各块字数与占比），预算触及核心块或占比≥90% 时升 WARN。
     budget:
       total-prefix-chars: 18000  # 上限（字符）；<=0 关闭总额约束（退化为逐块直拼，便于对比排查）。
-      plan-prefix-chars: 20000   # 章节计划**输入段**（故事设定 + 记忆前缀）上限（字符）；<=0 关闭。
+      plan-prefix-chars: 8000    # 章节计划**输入段**（故事设定 + 记忆前缀）上限（字符）；<=0 关闭。
 

@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.commons.lang3.StringUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -42,6 +44,8 @@ import java.util.Arrays;
 /** 官方 Sign in with ChatGPT（OSS 动态客户端）与 Responses API 实现。 */
 @Component
 public class OpenAiChatGptGateway implements ChatGptGateway {
+
+    private static final Logger log = LoggerFactory.getLogger(OpenAiChatGptGateway.class);
 
     private static final String ISSUER = "https://auth.openai.com";
     private static final String AUTHORIZE_ENDPOINT = ISSUER + "/api/accounts/authorize";
@@ -217,6 +221,11 @@ public class OpenAiChatGptGateway implements ChatGptGateway {
 
     @Override
     public Completion complete(String model, String instructions, String input) {
+        return complete(model, instructions, input, null);
+    }
+
+    @Override
+    public Completion complete(String model, String instructions, String input, Boolean enableThinking) {
         String selected = require(model, "ChatGPT 模式尚未选择模型");
         ObjectNode body = JSON.createObjectNode();
         body.put("model", selected);
@@ -229,6 +238,45 @@ public class OpenAiChatGptGateway implements ChatGptGateway {
         user.put("content", StringUtils.defaultString(input));
         body.put("store", false);
         body.put("stream", true);
+        if (enableThinking == null) {
+            return sendResponsesRequest(body);
+        }
+        if (Boolean.TRUE.equals(enableThinking)) {
+            body.putObject("reasoning").put("effort", "medium");
+            try {
+                return sendResponsesRequest(body);
+            } catch (IllegalStateException ex) {
+                if (!isReasoningReject(ex.getMessage())) {
+                    throw ex;
+                }
+                log.warn("ChatGPT Responses 接口拒绝 reasoning.effort=medium，去除 reasoning 字段重试：{}", ex.getMessage());
+                body.remove("reasoning");
+                return sendResponsesRequest(body);
+            }
+        }
+        body.putObject("reasoning").put("effort", "none");
+        try {
+            return sendResponsesRequest(body);
+        } catch (IllegalStateException ex) {
+            if (!isReasoningReject(ex.getMessage())) {
+                throw ex;
+            }
+            log.warn("ChatGPT Responses 接口拒绝 reasoning.effort=none，降级 minimal 重试：{}", ex.getMessage());
+            body.putObject("reasoning").put("effort", "minimal");
+            try {
+                return sendResponsesRequest(body);
+            } catch (IllegalStateException ex2) {
+                if (!isReasoningReject(ex2.getMessage())) {
+                    throw ex2;
+                }
+                log.warn("ChatGPT Responses 接口拒绝 reasoning.effort=minimal，去除 reasoning 字段重试：{}", ex2.getMessage());
+                body.remove("reasoning");
+                return sendResponsesRequest(body);
+            }
+        }
+    }
+
+    private Completion sendResponsesRequest(ObjectNode body) {
         HttpRequest request = HttpRequest.newBuilder(URI.create(RESPONSES_ENDPOINT))
                 .timeout(requestTimeout)
                 .header("Authorization", "Bearer " + accessToken())
@@ -254,6 +302,19 @@ public class OpenAiChatGptGateway implements ChatGptGateway {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("ChatGPT Responses API 调用被中断", e);
         }
+    }
+
+    private static boolean isReasoningReject(String msg) {
+        if (msg == null) {
+            return false;
+        }
+        int status = msg.contains("HTTP 400") ? 400 : (msg.contains("HTTP 422") ? 422 : 0);
+        if (status == 0) {
+            return false;
+        }
+        int sep = msg.indexOf('：');
+        String body = sep >= 0 && sep + 1 < msg.length() ? msg.substring(sep + 1) : msg;
+        return cn.novel.yonren.infrastructure.gateway.ResponsesApiChatModel.isReasoningRejection(status, body);
     }
 
     private String accessToken() {

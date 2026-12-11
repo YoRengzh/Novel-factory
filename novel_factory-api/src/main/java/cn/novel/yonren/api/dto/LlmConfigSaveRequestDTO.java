@@ -79,6 +79,8 @@ public class LlmConfigSaveRequestDTO {
         private Long maxTokens;
         /** 场景采样温度覆盖；null=清除该字段覆盖 */
         private Double temperature;
+        /** 场景思考开关覆盖；null=跟随静态/默认 */
+        private Boolean enableThinking;
         /** 场景级中转站引用（推荐）：该站的地址/密钥/协议接管本场景；null/空=不引用 */
         private String providerId;
         /** 场景级接口地址覆盖（高级逃生口）；null/空=清除该字段覆盖（回退场景 yml / 全局地址） */
@@ -87,7 +89,7 @@ public class LlmConfigSaveRequestDTO {
         private String apiKey;
 
         public boolean isEmpty() {
-            return model == null && maxTokens == null && temperature == null
+            return model == null && maxTokens == null && temperature == null && enableThinking == null
                     && providerId == null && baseUrl == null && apiKey == null;
         }
     }

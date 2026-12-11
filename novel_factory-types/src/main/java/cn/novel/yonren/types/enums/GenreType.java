@@ -50,14 +50,91 @@ public enum GenreType {
         return matching(theme, style).stream().findFirst().orElse(DEFAULT);
     }
 
-    /** 只读取全书题材和风格。章内一句「打游戏」不能把作品改成网游小说。 */
+    /** 只读取全书题材和风格；存在显式多标签分隔时按主标签分段顺序优先，无分隔符时同生活题材层按首现位置优先。 */
     public static List<GenreType> matching(String theme, String style) {
         String bookTheme = theme == null ? "" : theme.strip().toLowerCase(Locale.ROOT);
         String bookStyle = style == null ? "" : style.strip().toLowerCase(Locale.ROOT);
-        String text = bookTheme + "\n" + bookStyle;
+        List<String> themeSegments = splitSegments(bookTheme);
+        List<String> styleSegments = splitSegments(bookStyle);
+        if (themeSegments.size() <= 1 && styleSegments.size() <= 1) {
+            String combined = (bookTheme + " " + bookStyle).strip();
+            List<GenreType> matched = Arrays.stream(values())
+                    .filter(genre -> matchesWhole(genre, bookTheme, bookStyle, combined))
+                    .toList();
+            if (matched.size() <= 1 || bookTheme.isEmpty()) {
+                return matched;
+            }
+            // 超能/架空/悬疑等特种题材维持既定枚举优先级；其余日常/现实生活题材按 theme 中先出现词优先（如"都市校园"→URBAN）
+            return matched.stream()
+                    .sorted((a, b) -> {
+                        boolean aSpec = a.ordinal() < SPORTS.ordinal();
+                        boolean bSpec = b.ordinal() < SPORTS.ordinal();
+                        if (aSpec != bSpec) {
+                            return Boolean.compare(!aSpec, !bSpec);
+                        }
+                        if (!aSpec) {
+                            int posA = earliestKeywordIndex(a, bookTheme);
+                            int posB = earliestKeywordIndex(b, bookTheme);
+                            if (posA != posB) {
+                                return Integer.compare(posA, posB);
+                            }
+                        }
+                        return Integer.compare(a.ordinal(), b.ordinal());
+                    })
+                    .toList();
+        }
+        List<String> segments = new java.util.ArrayList<>(themeSegments.size() + styleSegments.size());
+        segments.addAll(themeSegments);
+        segments.addAll(styleSegments);
+        record Hit(GenreType genre, int segmentIndex) {}
         return Arrays.stream(values())
-                .filter(genre -> genre == SHORT_LABELS.get(bookTheme) || genre == SHORT_LABELS.get(bookStyle)
-                        || genre.keywords.stream().anyMatch(text::contains))
+                .map(genre -> {
+                    int idx = earliestSegmentIndex(genre, segments);
+                    return idx >= 0 ? new Hit(genre, idx) : null;
+                })
+                .filter(java.util.Objects::nonNull)
+                .sorted(java.util.Comparator.comparingInt(Hit::segmentIndex)
+                        .thenComparingInt(hit -> hit.genre().ordinal()))
+                .map(Hit::genre)
                 .toList();
+    }
+
+    private static int earliestKeywordIndex(GenreType genre, String text) {
+        int best = Integer.MAX_VALUE;
+        for (String kw : genre.keywords) {
+            int idx = text.indexOf(kw);
+            if (idx >= 0 && idx < best) {
+                best = idx;
+            }
+        }
+        return best;
+    }
+
+    private static List<String> splitSegments(String text) {
+        if (text.isEmpty()) return List.of();
+        List<String> result = new java.util.ArrayList<>();
+        for (String seg : text.split("[/｜|、,，;；]+")) {
+            String stripped = seg.strip();
+            if (!stripped.isEmpty()) result.add(stripped);
+        }
+        return result;
+    }
+
+    private static boolean matchesWhole(GenreType genre, String bookTheme, String bookStyle, String combined) {
+        return genre == SHORT_LABELS.get(bookTheme)
+                || genre == SHORT_LABELS.get(bookStyle)
+                || genre.keywords.stream().anyMatch(combined::contains);
+    }
+
+    private static int earliestSegmentIndex(GenreType genre, List<String> segments) {
+        int best = Integer.MAX_VALUE;
+        for (int i = 0; i < segments.size(); i++) {
+            String seg = segments.get(i);
+            if (genre == SHORT_LABELS.get(seg) || genre.keywords.stream().anyMatch(seg::contains)) {
+                best = i;
+                break;
+            }
+        }
+        return best == Integer.MAX_VALUE ? -1 : best;
     }
 }

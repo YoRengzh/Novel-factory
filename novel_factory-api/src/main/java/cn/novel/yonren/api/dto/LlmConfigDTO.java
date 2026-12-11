@@ -179,12 +179,16 @@ public class LlmConfigDTO {
         private Long staticMaxTokens;
         /** 静态生效采样温度（回落规则同 staticModel） */
         private Double staticTemperature;
+        /** 静态思考开关（回落规则同 staticModel） */
+        private Boolean staticEnableThinking;
         /** 运行时覆盖（未覆盖字段为 null） */
         private String overrideModel;
         /** 运行时覆盖的最大输出 token（未覆盖为 null） */
         private Long overrideMaxTokens;
         /** 运行时覆盖的采样温度（未覆盖为 null） */
         private Double overrideTemperature;
+        /** 运行时覆盖的思考开关（未覆盖为 null） */
+        private Boolean overrideEnableThinking;
         /** 运行时覆盖的场景级中转站引用（未覆盖为 null）：前端据此回显选中的站 */
         private String overrideProviderId;
         /** 运行时覆盖的场景级接口地址（未覆盖为 null；密钥类字段只回掩码） */

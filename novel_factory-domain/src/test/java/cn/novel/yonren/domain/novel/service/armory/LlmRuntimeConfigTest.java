@@ -11,10 +11,12 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -807,5 +809,145 @@ class LlmRuntimeConfigTest {
             assertEquals(Double.valueOf(ok), config.applyModel(ModelScene.CHAPTER_PLAN,
                     staticModule().getChatModel()).getTemperature());
         }
+    }
+
+    @Test
+    void sceneEnableThinkingOverrideAppliesToModelAndViewAndIgnoresLegacyToggle() throws Exception {
+        Path file = tmp.resolve("override-thinking.json");
+        Files.writeString(file, "{\"toggles\":{\"paragraphAudit\":false}}");
+        LlmRuntimeConfig config = new LlmRuntimeConfig(file);
+        StoryProperties props = new StoryProperties();
+        FeatureToggles toggles = new FeatureToggles(
+                props,
+                new cn.novel.yonren.domain.novel.config.ReferenceSelectorProperties(),
+                new cn.novel.yonren.domain.novel.config.StoryMemoryProperties(),
+                new cn.novel.yonren.domain.novel.config.QualityReviewProperties());
+        toggles.snapshot();
+        config.setFeatureToggles(toggles);
+        assertFalse(toggles.isOverridden("paragraphAudit"), "已下线的旧开关 key 应被兼容忽略");
+
+        LlmConfigSaveRequestDTO req = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.SceneOverride so = new LlmConfigSaveRequestDTO.SceneOverride();
+        so.setEnableThinking(Boolean.FALSE);
+        req.setScenes(Map.of("stage-blueprint", so));
+        config.save(req);
+
+        StoryVO.Module.ChatModel bpStatic = new StoryVO.Module.ChatModel();
+        bpStatic.setModel("deepseek-v4-pro");
+        bpStatic.setEnableThinking(Boolean.TRUE);
+        StoryVO.Module.ChatModel effective = config.applyModel(ModelScene.STAGE_BLUEPRINT, bpStatic);
+        assertEquals(Boolean.FALSE, effective.getEnableThinking(), "场景级 enableThinking 覆盖应穿透生效");
+
+        StoryVO.Module mod = staticModule();
+        mod.setSceneModels(Map.of("stage-blueprint", bpStatic));
+        props.setModule(mod);
+        LlmConfigDTO dto = config.view(props, "llm");
+        var row = dto.getScenes().stream()
+                .filter(r -> "stage-blueprint".equals(r.getKey())).findFirst().orElseThrow();
+        assertEquals(Boolean.TRUE, row.getStaticEnableThinking());
+        assertEquals(Boolean.FALSE, row.getOverrideEnableThinking());
+    }
+
+    @Test
+    void dedicatedRouteMergesRuntimeEnableThinkingAndDeleteProviderPreservesThinkingOverride() throws Exception {
+        Path file = tmp.resolve("dedicated-provider.json");
+        LlmRuntimeConfig config = new LlmRuntimeConfig(file);
+
+        LlmConfigSaveRequestDTO setup = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.ProviderSave p = new LlmConfigSaveRequestDTO.ProviderSave();
+        p.setName("主站");
+        p.setBaseUrl("https://relay.example.com/v1");
+        p.setApiKey("sk-relay");
+        setup.setProviders(Map.of("p-1", p));
+
+        LlmConfigSaveRequestDTO.SceneOverride dedicatedSo = new LlmConfigSaveRequestDTO.SceneOverride();
+        dedicatedSo.setProviderId("p-1");
+        dedicatedSo.setModel("deepseek-v4-pro");
+        dedicatedSo.setMaxTokens(4096L);
+        dedicatedSo.setEnableThinking(Boolean.FALSE);
+
+        LlmConfigSaveRequestDTO.SceneOverride fb = new LlmConfigSaveRequestDTO.SceneOverride();
+        fb.setProviderId("p-1");
+        fb.setModel("qwen3.8-flash");
+        fb.setEnableThinking(Boolean.TRUE);
+        setup.setScenes(Map.of("foreshadow-adjudicate", dedicatedSo));
+        setup.setFallback(fb);
+        config.save(setup);
+
+        StoryVO.Module mod = staticModule();
+        mod.setUnifiedModelEnabled(false);
+        StoryVO.Module.ChatModel staticDedicated = new StoryVO.Module.ChatModel();
+        staticDedicated.setModel("deepseek-v4-pro");
+        staticDedicated.setMaxTokens(4096L);
+        staticDedicated.setTemperature(0.1);
+        staticDedicated.setEnableThinking(Boolean.TRUE);
+        mod.setSceneModels(Map.of("foreshadow-adjudicate", staticDedicated));
+
+        var route = config.resolveDedicatedRoute(mod, ModelScene.FORESHADOW_ADJUDICATE);
+        assertNotNull(route);
+        assertEquals(Boolean.FALSE, route.model().getEnableThinking(), "独立路由必须合入运行时 enableThinking=false");
+
+        var withFallback = config.applyFallback(mod);
+        assertEquals(Boolean.TRUE, withFallback.getFallbackModel().getEnableThinking(), "兜底覆盖应合入三态 enableThinking");
+
+        // 删除站点 p-1 后重读：解绑重构条目必须保留 enableThinking 覆盖
+        LlmConfigSaveRequestDTO detach = new LlmConfigSaveRequestDTO();
+        detach.setResetProviders(true);
+        detach.setDetachProviderId("p-1");
+        config.save(detach);
+        LlmRuntimeConfig reloaded = new LlmRuntimeConfig(file);
+        var routeAfterDelete = reloaded.resolveDedicatedRoute(mod, ModelScene.FORESHADOW_ADJUDICATE);
+        assertNotNull(routeAfterDelete);
+        assertEquals(Boolean.FALSE, routeAfterDelete.model().getEnableThinking(), "删除站点后场景 enableThinking 不得丢失");
+        assertEquals(Boolean.TRUE, reloaded.applyFallback(mod).getFallbackModel().getEnableThinking(),
+                "删除站点后兜底 enableThinking 不得丢失");
+    }
+
+    @Test
+    void cacheProviderModelsPreservesFallbackThinkingAndChangingEndpointClearsCachedModels() {
+        Path file = tmp.resolve("cache-refresh.json");
+        LlmRuntimeConfig config = new LlmRuntimeConfig(file);
+
+        LlmConfigSaveRequestDTO setup = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.ProviderSave p = new LlmConfigSaveRequestDTO.ProviderSave();
+        p.setName("旧站点");
+        p.setBaseUrl("https://old.example.com/v1");
+        p.setProtocol("openai");
+        p.setApiKey("sk-old");
+        setup.setProviders(Map.of("p1", p));
+
+        LlmConfigSaveRequestDTO.SceneOverride fb = new LlmConfigSaveRequestDTO.SceneOverride();
+        fb.setModel("qwen3.8-flash");
+        fb.setEnableThinking(Boolean.FALSE);
+        setup.setFallback(fb);
+        config.save(setup);
+
+        // 1. 刷新中转站模型目录并重读磁盘：兜底 enableThinking=false 不得丢失
+        config.cacheProviderModels("p1", List.of("old-m1", "old-m2"));
+        LlmRuntimeConfig reloadedAfterCache = new LlmRuntimeConfig(file);
+        StoryVO.Module mod = staticModule();
+        assertEquals(Boolean.FALSE, reloadedAfterCache.applyFallback(mod).getFallbackModel().getEnableThinking(),
+                "刷新模型目录落盘后，兜底 enableThinking=false 必须保留");
+        assertEquals(List.of("old-m1", "old-m2"), reloadedAfterCache.providerOf("p1").getModels());
+
+        // 2. 仅修改站点显示名（地址/协议不变）：保留旧模型列表
+        LlmConfigSaveRequestDTO renameOnly = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.ProviderSave pRename = new LlmConfigSaveRequestDTO.ProviderSave();
+        pRename.setName("重命名站点");
+        pRename.setBaseUrl("https://old.example.com/v1");
+        pRename.setProtocol("openai");
+        renameOnly.setProviders(Map.of("p1", pRename));
+        reloadedAfterCache.save(renameOnly);
+        assertEquals(List.of("old-m1", "old-m2"), reloadedAfterCache.providerOf("p1").getModels());
+
+        // 3. 更换同站 Base URL 后：旧模型列表必须被清空
+        LlmConfigSaveRequestDTO changeUrl = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.ProviderSave pNewUrl = new LlmConfigSaveRequestDTO.ProviderSave();
+        pNewUrl.setName("重命名站点");
+        pNewUrl.setBaseUrl("https://new.example.com/v1");
+        pNewUrl.setProtocol("openai");
+        changeUrl.setProviders(Map.of("p1", pNewUrl));
+        reloadedAfterCache.save(changeUrl);
+        assertNull(reloadedAfterCache.providerOf("p1").getModels(), "同站更换地址后必须清空旧模型缓存");
     }
 }

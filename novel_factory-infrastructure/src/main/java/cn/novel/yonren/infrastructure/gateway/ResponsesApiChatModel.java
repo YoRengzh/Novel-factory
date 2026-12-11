@@ -25,6 +25,9 @@ import org.springframework.web.client.RestClient;
 
 import java.net.URI;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * OpenAI Responses 协议（POST /v1/responses）的 API Key 通道实现，网关按 protocol=responses 分派到此类。
@@ -42,7 +45,7 @@ import java.util.List;
  *       OAuth 通道的 SSE 是 ChatGPT 后端的要求，API Key 通道无此约束）。
  *
  */
-final class ResponsesApiChatModel implements ChatModel {
+public final class ResponsesApiChatModel implements ChatModel {
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Logger log = LoggerFactory.getLogger(ResponsesApiChatModel.class);
@@ -53,19 +56,39 @@ final class ResponsesApiChatModel implements ChatModel {
     private final String model;
     private final Integer maxTokens;
     private final Double temperature;
+    private final Boolean enableThinking;
     private final RetryTemplate retryTemplate;
+    private final boolean singleAttempt;
 
     ResponsesApiChatModel(StoryVO.Module.AiApi api, StoryVO.Module.ChatModel selected,
                           ClientHttpRequestFactory requestFactory, RetryTemplate retryTemplate) {
+        this(api, selected, requestFactory, retryTemplate, false);
+    }
+
+    ResponsesApiChatModel(StoryVO.Module.AiApi api, StoryVO.Module.ChatModel selected,
+                          ClientHttpRequestFactory requestFactory, RetryTemplate retryTemplate,
+                          boolean singleAttempt) {
+        this(api, selected, RestClient.builder().requestFactory(requestFactory).build(), retryTemplate, singleAttempt);
+    }
+
+    ResponsesApiChatModel(StoryVO.Module.AiApi api, StoryVO.Module.ChatModel selected,
+                          RestClient restClient, RetryTemplate retryTemplate) {
+        this(api, selected, restClient, retryTemplate, false);
+    }
+
+    ResponsesApiChatModel(StoryVO.Module.AiApi api, StoryVO.Module.ChatModel selected,
+                          RestClient restClient, RetryTemplate retryTemplate, boolean singleAttempt) {
         this.endpoint = responsesEndpoint(api.getBaseUrl(), api.getCompletionsPath());
         this.apiKey = api.getApiKey();
         this.model = selected.getModel();
         this.maxTokens = selected.getMaxTokens() == null ? null : selected.getMaxTokens().intValue();
         this.temperature = selected.getTemperature();
+        this.enableThinking = selected.getEnableThinking();
         this.retryTemplate = retryTemplate;
+        this.singleAttempt = singleAttempt;
         // 超时与错误形态与 OpenAI 路径同源：RestClient + ClientHttpRequestFactory（HttpTimeouts 注入），
         // 4xx/5xx 抛 RestClientResponseException，网关的 responseBodyOf/LlmErrorClassifier 原样可用
-        this.restClient = RestClient.builder().requestFactory(requestFactory).build();
+        this.restClient = restClient;
     }
 
     /**
@@ -147,7 +170,46 @@ final class ResponsesApiChatModel implements ChatModel {
         body.put("store", false);
         body.put("stream", false);
 
-        String responseJson = restClient.post()
+        if (enableThinking == null) {
+            return parseResponse(postBody(body), model);
+        }
+        if (Boolean.TRUE.equals(enableThinking)) {
+            body.putObject("reasoning").put("effort", "medium");
+            try {
+                return parseResponse(postBody(body), model);
+            } catch (org.springframework.web.client.RestClientResponseException ex) {
+                if (singleAttempt || !isReasoningRejection(ex)) {
+                    throw ex;
+                }
+                log.warn("Responses API 拒绝 reasoning.effort=medium，去除 reasoning 重试：{}", ex.getResponseBodyAsString());
+                body.remove("reasoning");
+                return parseResponse(postBody(body), model);
+            }
+        }
+        body.putObject("reasoning").put("effort", "none");
+        try {
+            return parseResponse(postBody(body), model);
+        } catch (org.springframework.web.client.RestClientResponseException ex) {
+            if (singleAttempt || !isReasoningRejection(ex)) {
+                throw ex;
+            }
+            log.warn("Responses API 拒绝 reasoning.effort=none，降级 minimal 重试：{}", ex.getResponseBodyAsString());
+            body.putObject("reasoning").put("effort", "minimal");
+            try {
+                return parseResponse(postBody(body), model);
+            } catch (org.springframework.web.client.RestClientResponseException ex2) {
+                if (singleAttempt || !isReasoningRejection(ex2)) {
+                    throw ex2;
+                }
+                log.warn("Responses API 拒绝 reasoning.effort=minimal，去除 reasoning 重试：{}", ex2.getResponseBodyAsString());
+                body.remove("reasoning");
+                return parseResponse(postBody(body), model);
+            }
+        }
+    }
+
+    private String postBody(ObjectNode body) {
+        return restClient.post()
                 .uri(URI.create(endpoint))
                 .header("Authorization", "Bearer " + StringUtils.defaultString(apiKey))
                 .contentType(MediaType.APPLICATION_JSON)
@@ -155,7 +217,91 @@ final class ResponsesApiChatModel implements ChatModel {
                 .body(body.toString())
                 .retrieve()
                 .body(String.class);
-        return parseResponse(responseJson, model);
+    }
+
+    private static final Set<String> PARAMETER_REJECTION_CODES = Set.of(
+            "unknown_parameter", "unrecognized_parameter", "unsupported_parameter", "invalid_parameter",
+            "invalidparameter", "unexpected_parameter", "invalid_value", "unsupported_value",
+            "extra_forbidden", "value_error", "value_error.extra");
+    private static final String REASONING_FIELD = "(?:reasoning|effort|reasoning_effort)(?:\\.[\\w-]+)*";
+    private static final Pattern REASONING_PARAM = Pattern.compile(
+            "^(?:body\\.)?" + REASONING_FIELD + "$", Pattern.CASE_INSENSITIVE);
+    private static final String REJECT_REASON = "(?:not (?:supported|allowed|permitted|accepted|recognized|valid)"
+            + "|does not support|cannot be disabled|must be enabled|unsupported|unrecognized|unknown|invalid|unexpected"
+            + "|extra (?:inputs?|fields?)(?: are)? not permitted)";
+    private static final Pattern REASONING_REJECT_TERM = Pattern.compile(
+            "\\b" + REJECT_REASON + "\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern EXPLICIT_REASONING_REJECTION = Pattern.compile(
+            "\\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)\\s+"
+                    + "(?:(?:request|input)\\s+)?(?:parameters?|fields?|arguments?|keys?|properties|values?(?:\\s+for)?)"
+                    + "(?:\\s+supplied)?\\s*[:=]?\\s*['\"`]?(?<![\\w.-])" + REASONING_FIELD + "(?![\\w-]|\\.[\\w-])['\"`]?"
+                    + "|['\"`]?(?<![\\w.-])" + REASONING_FIELD + "(?![\\w-]|\\.[\\w-])['\"`]?"
+                    + "(?:\\s*[:=]?\\s*['\"`]?(?:false|true|disabled|none|minimal|medium|high)['\"`]?)?"
+                    + "(?:\\s+(?:is|are|was|value|parameter|field)\\b){0,3}"
+                    + "(?:\\s+|\\s*:\\s*)" + REJECT_REASON + "\\b",
+            Pattern.CASE_INSENSITIVE);
+
+    private static boolean isReasoningRejection(org.springframework.web.client.RestClientResponseException ex) {
+        return isReasoningRejection(ex.getStatusCode().value(), ex.getResponseBodyAsString());
+    }
+
+    /** 结构化错误参数字段（param/parameter/field/loc）优先于错误文本关键词，避免误把温度等参数报错当成拒绝 reasoning。 */
+    public static boolean isReasoningRejection(int status, String responseBody) {
+        if (status != 400 && status != 422) {
+            return false;
+        }
+        String body = StringUtils.defaultString(responseBody);
+        if (StringUtils.isBlank(body)) {
+            return false;
+        }
+        try {
+            return rejectsReasoningNode(JSON.readTree(body));
+        } catch (Exception ignored) {
+            return EXPLICIT_REASONING_REJECTION.matcher(body).find();
+        }
+    }
+
+    private static boolean rejectsReasoningNode(JsonNode error) {
+        if (error == null) {
+            return false;
+        }
+        if (error.isTextual()) {
+            return EXPLICIT_REASONING_REJECTION.matcher(error.asText()).find();
+        }
+        if (error.isArray()) {
+            for (JsonNode item : error) {
+                if (rejectsReasoningNode(item)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (!error.isObject()) {
+            return false;
+        }
+        String parameter = StringUtils.firstNonBlank(error.path("param").asText(null),
+                error.path("parameter").asText(null), error.path("field").asText(null));
+        JsonNode loc = error.path("loc");
+        if (parameter == null && loc.isArray() && loc.size() >= 2 && "body".equals(loc.path(0).asText())) {
+            List<String> parts = new java.util.ArrayList<>();
+            for (int i = 1; i < loc.size(); i++) {
+                String seg = loc.path(i).asText(null);
+                if (StringUtils.isNotBlank(seg)) parts.add(seg);
+            }
+            if (!parts.isEmpty()) {
+                parameter = String.join(".", parts);
+            }
+        }
+        if (parameter != null) {
+            return REASONING_PARAM.matcher(parameter).matches()
+                    && (PARAMETER_REJECTION_CODES.contains(error.path("code").asText("").toLowerCase(Locale.ROOT))
+                        || PARAMETER_REJECTION_CODES.contains(error.path("type").asText("").toLowerCase(Locale.ROOT))
+                        || REASONING_REJECT_TERM.matcher(error.path("message").asText("")).find()
+                        || REASONING_REJECT_TERM.matcher(error.path("msg").asText("")).find());
+        }
+        return rejectsReasoningNode(error.get("error"))
+                || rejectsReasoningNode(error.get("detail"))
+                || rejectsReasoningNode(error.get("message"));
     }
 
     /** 解析 Responses 响应为 ChatResponse；思考用量写入线程级捕获槽（同 OpenAI 拦截器的口径） */

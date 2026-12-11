@@ -26,7 +26,8 @@ public class StoryProperties {
     // 候选选优（低置信通过时第二模型族重写 + 异模型评审二选一）
     private CandidateProperties candidate = new CandidateProperties();
 
-    /** 段落信息增量审校（默认关闭：新链路先观察再启用） */
+    /** 兼容历史 yml 键绑定保留（业务已由 {@link #proseScalpel} 替代）。 */
+    @Deprecated
     private ParagraphAuditProperties paragraphAudit = new ParagraphAuditProperties();
     // 预算熔断（按作业累计 token 超阈值停机）
     private BudgetProperties budget = new BudgetProperties();
@@ -34,6 +35,8 @@ public class StoryProperties {
     private PlanProperties plan = new PlanProperties();
     // 账本挂起事实裁决（L1 兜底：LLM 判定 + 引文回检）
     private LedgerAdjudicateProperties ledgerAdjudicate = new LedgerAdjudicateProperties();
+    // 章内伏笔灰区裁决：独立开关和预算，不复用账本裁决配置。
+    private ForeshadowAdjudicateProperties foreshadowAdjudicate = new ForeshadowAdjudicateProperties();
     // 无人值守续写计划（自续批；默认关闭，开启后作业会自动连续花 token）
     private RunPlanProperties runPlan = new RunPlanProperties();
     // 场景因果核验：planMode 检查计划前提，auditMode 验收正文交付；各自默认 OFF
@@ -144,18 +147,12 @@ public class StoryProperties {
         private Long rewriteMaxTokens = 16384L;
     }
 
-    /**
-     * 段落信息增量审校，对应防注水的信息增量约束。
-     *
-     * 正文生成后追加一次**章内**审校：找出"只重复已知状态、原地循环同一种情绪"的段落，
-     * 产出**局部改写补丁**（anchor + replacement），而不是整章重写——删除是不可逆的，
-     * 改写才可以回退。它不需要跨章记忆，所以是低成本的一条链路。
-     */
+    /** 已废弃：保留仅兼容历史 yml 绑定，不参与运行时调用。 */
+    @Deprecated
     @Data
     public static class ParagraphAuditProperties {
-        /** 是否开启：默认 false，新链路先观察再启用 */
+        /** 是否开启：默认 false */
         private boolean enabled = false;
-        /** 单章最多接受几条补丁（防止一处判错就把整章拆了） */
         private int maxPatches = 3;
     }
 
@@ -187,6 +184,20 @@ public class StoryProperties {
         private boolean enabled = true;
         /** 单章单次裁决的挂起项上限：超出部分本章不裁（防 prompt/输出去膨胀），仍保留在挂起层 */
         private int maxItems = 12;
+    }
+
+    /** 伏笔灰区裁决：只约束本场景的调用，不启用或改变其他核验。 */
+    @Data
+    public static class ForeshadowAdjudicateProperties {
+        public static final int DEFAULT_TIMEOUT_SECONDS = 60;
+
+        private boolean enabled = false;
+        /** 单章最多送裁的灰区项数。 */
+        private int maxItems = 6;
+        /** 单章参与核验的摘要候选池上限。 */
+        private int candidateLimit = 20;
+        /** 单次模型请求超时；输出上限见对应 scene-models 条目。 */
+        private int timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
     }
 
     /**
@@ -259,14 +270,14 @@ public class StoryProperties {
         private int maxProposals = 1;
     }
 
-    /** 只删不扩的去解释精修刀：仅刮除“不是A而是B”、事后复盘与静态介绍，绝不改写文风或扩写。 */
+    /** 主编轻精修（刮油刀）：按信号门控剥离解释腔、上帝旁白与机械套路。 */
     @Data
     public static class ProseScalpelProperties {
-        /** 总开关；默认关闭以兼容旧单测，yml 中开启 */
+        /** 总开关；Java 默认关闭以兼容旧单测，yml 中开启 */
         private boolean enabled = false;
-        /** 单章最多套用的删减补丁数 */
-        private int maxPatches = 8;
-        /** 仅在初稿命中机械风格超标或典型 AI 解释腔信号时才触发刮油（Java 默认 false 兼容单测，yml 开启） */
+        /** 单章最多套用的精修补丁数 */
+        private int maxPatches = 6;
+        /** 仅在初稿命中机械风格或 AI 味信号时才触发（Java 默认 false 兼容单测，yml 开启） */
         private boolean gateBySignals = false;
     }
 

@@ -54,6 +54,69 @@ class LlmRuntimeConfigProviderTest {
     }
 
     @Test
+    void dedicatedModelIgnoresGlobalModelAndHonorsOnlySceneOverride() {
+        LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("override.json"));
+        StoryVO.Module module = moduleWithAdjudicator();
+        var scene = ModelScene.FORESHADOW_ADJUDICATE;
+        var request = new LlmConfigSaveRequestDTO();
+        request.setModel("global-runtime-model");
+        request.setMaxTokens(65536L);
+        config.save(request);
+
+        var defaultRoute = config.resolveDedicatedRoute(module, scene);
+        assertEquals("configured-adjudicator", defaultRoute.model().getModel());
+        assertEquals(4096L, defaultRoute.model().getMaxTokens());
+        assertEquals(module.getAiApi().getBaseUrl(), defaultRoute.api().getBaseUrl(),
+                "未指定独立端点时允许使用配置的公共 API，但不得使用公共模型");
+        assertEquals("global-runtime-model", config.applyModel(module.getChatModel()).getModel());
+
+        var override = new LlmConfigSaveRequestDTO.SceneOverride();
+        override.setModel("runtime-adjudicator");
+        override.setMaxTokens(2048L);
+        request.setScenes(Map.of(scene.getConfigKey(), override));
+        config.save(request);
+        var explicitRoute = config.resolveDedicatedRoute(module, scene);
+        assertEquals("runtime-adjudicator", explicitRoute.model().getModel());
+        assertEquals(2048L, explicitRoute.model().getMaxTokens());
+    }
+
+    @Test
+    void dedicatedProviderRequiresItsOwnCredentialsAndDoesNotFallBackWhenSceneApiIsOff() {
+        LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("override.json"));
+        StoryVO.Module module = moduleWithAdjudicator();
+        var scene = ModelScene.FORESHADOW_ADJUDICATE;
+        var relay = provider("https://adjudicator.example.com", null);
+        var request = saveWith(Map.of("adjudicator", relay), null);
+        var override = new LlmConfigSaveRequestDTO.SceneOverride();
+        override.setProviderId("adjudicator");
+        request.setScenes(Map.of(scene.getConfigKey(), override));
+        config.save(request);
+        assertNull(config.resolveDedicatedRoute(module, scene), "不能借用全局 API 密钥访问独立供应商");
+
+        relay.setApiKey("test-adjudicator-key");
+        relay.setProtocol("anthropic");
+        config.save(request);
+        var route = config.resolveDedicatedRoute(module, scene);
+        assertEquals(relay.getBaseUrl(), route.api().getBaseUrl());
+        assertEquals(relay.getApiKey(), route.api().getApiKey());
+        assertEquals("anthropic", route.api().getProtocol());
+
+        request.setSceneApiEnabled(false);
+        config.save(request);
+        assertNull(config.resolveDedicatedRoute(module, scene), "关闭独立 API 后不能悄悄改走公共端点");
+    }
+
+    private StoryVO.Module moduleWithAdjudicator() {
+        var module = staticModule();
+        module.setUnifiedModelEnabled(false);
+        var model = new StoryVO.Module.ChatModel();
+        model.setModel("configured-adjudicator");
+        model.setMaxTokens(4096L);
+        module.setSceneModels(Map.of(ModelScene.FORESHADOW_ADJUDICATE.getConfigKey(), model));
+        return module;
+    }
+
+    @Test
     void merge_providers_fullReplace_andApiKeyKeptOnNull() {
         LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("override.json"));
         Map<String, LlmConfigSaveRequestDTO.ProviderSave> first = new LinkedHashMap<>();
@@ -185,20 +248,26 @@ class LlmRuntimeConfigProviderTest {
         assertEquals(java.util.List.of("glm-5.2", "qwen3.8-max"),
                 config.view().getProviders().get(0).getModels(), "拉取后缓存立即可见");
 
-        // 再保存注册表（前端不带 models）：模型缓存必须保留，否则标注与重启下拉都丢
+        // 再保存注册表（同址改密钥，前端不带 models）：模型缓存必须保留，否则标注与重启下拉都丢
         Map<String, LlmConfigSaveRequestDTO.ProviderSave> again = new LinkedHashMap<>();
-        LlmConfigSaveRequestDTO.ProviderSave updated = provider("https://relay2.example.com", "sk-new");
+        LlmConfigSaveRequestDTO.ProviderSave updated = provider("https://relay.example.com", "sk-new");
         again.put("relay-a", updated);
         LlmConfigDTO view = config.save(saveWith(again, null));
 
-        assertEquals("https://relay2.example.com", view.getProviders().get(0).getBaseUrl());
+        assertEquals("https://relay.example.com", view.getProviders().get(0).getBaseUrl());
         assertEquals(java.util.List.of("glm-5.2", "qwen3.8-max"),
-                view.getProviders().get(0).getModels(), "保存注册表不得清掉模型缓存");
+                view.getProviders().get(0).getModels(), "同站地址未变时保存注册表不得清掉模型缓存");
 
         // 重建实例（模拟重启）：缓存从磁盘恢复
         LlmRuntimeConfig reloaded = new LlmRuntimeConfig(tmp.resolve("override.json"));
         assertEquals(java.util.List.of("glm-5.2", "qwen3.8-max"),
                 reloaded.view().getProviders().get(0).getModels(), "模型缓存随覆盖文件持久化");
+
+        // 同站更换 Base URL 后：旧模型列表已属过期站点，必须清空
+        Map<String, LlmConfigSaveRequestDTO.ProviderSave> moved = new LinkedHashMap<>();
+        moved.put("relay-a", provider("https://relay2.example.com", "sk-new"));
+        LlmConfigDTO movedView = reloaded.save(saveWith(moved, null));
+        assertTrue(movedView.getProviders().get(0).getModels().isEmpty(), "同站换地址后必须清空旧模型缓存");
 
         // 未知 id 静默忽略（防御：不得注册出幽灵条目）
         config.cacheProviderModels("ghost", java.util.List.of("m"));

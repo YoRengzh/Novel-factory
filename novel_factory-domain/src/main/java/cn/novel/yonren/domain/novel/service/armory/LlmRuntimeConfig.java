@@ -16,6 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -143,6 +144,7 @@ public class LlmRuntimeConfig {
         private String model;
         private Long maxTokens;
         private Double temperature;
+        private Boolean enableThinking;
         /**
          * 场景级中转站引用（推荐配法）：指向 providers 里的 id。生效时该站的
          * baseUrl/apiKey/protocol 一并接管本场景——场景要指向异族评审模型只需选站，
@@ -156,6 +158,7 @@ public class LlmRuntimeConfig {
 
         public boolean isEmpty() {
             return StringUtils.isBlank(model) && maxTokens == null && temperature == null
+                    && enableThinking == null
                     && StringUtils.isBlank(providerId)
                     && StringUtils.isBlank(baseUrl) && StringUtils.isBlank(apiKey);
         }
@@ -417,6 +420,7 @@ public class LlmRuntimeConfig {
         next.setMaxTokens(in.getMaxTokens());
         next.setTemperature(in.getTemperature() == null ? null
                 : validTemperature("fallback", in.getTemperature()));
+        next.setEnableThinking(in.getEnableThinking());
         String providerId = StringUtils.trimToNull(in.getProviderId());
         next.setProviderId(providerId);
         next.setBaseUrl(StringUtils.trimToNull(in.getBaseUrl()));
@@ -454,6 +458,7 @@ public class LlmRuntimeConfig {
                     detached.setModel(so.getModel());
                     detached.setMaxTokens(so.getMaxTokens());
                     detached.setTemperature(so.getTemperature());
+                    detached.setEnableThinking(so.getEnableThinking());
                     // providerId/baseUrl/apiKey 全部清除：解除后必须回退全局，
                     // 而不是让旧的场景级手动地址突然重新生效
                     if (!detached.isEmpty()) {
@@ -471,6 +476,7 @@ public class LlmRuntimeConfig {
             detached.setModel(fallback.getModel());
             detached.setMaxTokens(fallback.getMaxTokens());
             detached.setTemperature(fallback.getTemperature());
+            detached.setEnableThinking(fallback.getEnableThinking());
             next.setFallback(detached.isEmpty() ? null : detached);
         }
     }
@@ -550,9 +556,12 @@ public class LlmRuntimeConfig {
             po.setApiKey(in.getApiKey() == null
                     ? (prev == null ? null : prev.getApiKey())
                     : StringUtils.trimToNull(in.getApiKey()));
-            // 模型缓存与密钥同款保留语义：前端提交不带 models，丢掉会让场景矩阵的
-            // 「站名·模型」标注与下拉选项在每次保存注册表后消失，还得重新获取
-            po.setModels(prev == null ? null : prev.getModels());
+            // 模型缓存与密钥同款保留语义：前端提交不带 models，仅在同一站点且 Base URL 与协议未变更时沿用；
+            // 换地址或换协议后旧模型列表必然失效，必须清空以免残留过期列表。
+            boolean sameEndpoint = prev != null
+                    && java.util.Objects.equals(StringUtils.trimToNull(prev.getBaseUrl()), po.getBaseUrl())
+                    && java.util.Objects.equals(StringUtils.trimToNull(prev.getProtocol()), po.getProtocol());
+            po.setModels(sameEndpoint ? prev.getModels() : null);
             merged.put(id, po);
         }
         return merged.isEmpty() ? null : merged;
@@ -589,7 +598,10 @@ public class LlmRuntimeConfig {
      * 密钥仅在进程内传递，绝不进日志与任何 DTO
      */
     public ProviderOverlay providerOf(String id) {
-        Overlay o = overlay;
+        return providerOf(overlay, id);
+    }
+
+    private static ProviderOverlay providerOf(Overlay o, String id) {
         if (o == null || o.getProviders() == null || StringUtils.isBlank(id)) {
             return null;
         }
@@ -629,19 +641,15 @@ public class LlmRuntimeConfig {
         copy.setEmbedDimensions(source.getEmbedDimensions());
         copy.setReferenceMode(source.getReferenceMode());
         copy.setToggles(source.getToggles() == null ? null : new LinkedHashMap<>(source.getToggles()));
-        copy.setScenes(source.getScenes() == null ? null
-                : source.getScenes().entrySet().stream()
-                        .collect(java.util.stream.Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue,
-                                (a, b) -> a, LinkedHashMap::new)));
+        if (source.getScenes() != null) {
+            Map<String, SceneOverlay> scenesCopy = new LinkedHashMap<>();
+            for (Map.Entry<String, SceneOverlay> e : source.getScenes().entrySet()) {
+                scenesCopy.put(e.getKey(), copySceneOverlay(e.getValue()));
+            }
+            copy.setScenes(scenesCopy);
+        }
         if (source.getFallback() != null) {
-            SceneOverlay fb = new SceneOverlay();
-            fb.setModel(source.getFallback().getModel());
-            fb.setMaxTokens(source.getFallback().getMaxTokens());
-            fb.setTemperature(source.getFallback().getTemperature());
-            fb.setProviderId(source.getFallback().getProviderId());
-            fb.setBaseUrl(source.getFallback().getBaseUrl());
-            fb.setApiKey(source.getFallback().getApiKey());
-            copy.setFallback(fb);
+            copy.setFallback(copySceneOverlay(source.getFallback()));
         }
         if (source.getProviders() != null) {
             Map<String, ProviderOverlay> providers = new LinkedHashMap<>();
@@ -660,6 +668,21 @@ public class LlmRuntimeConfig {
         }
         copy.setProviderId(source.getProviderId());
         return copy;
+    }
+
+    private static SceneOverlay copySceneOverlay(SceneOverlay src) {
+        if (src == null) {
+            return null;
+        }
+        SceneOverlay dst = new SceneOverlay();
+        dst.setModel(src.getModel());
+        dst.setMaxTokens(src.getMaxTokens());
+        dst.setTemperature(src.getTemperature());
+        dst.setEnableThinking(src.getEnableThinking());
+        dst.setProviderId(src.getProviderId());
+        dst.setBaseUrl(src.getBaseUrl());
+        dst.setApiKey(src.getApiKey());
+        return dst;
     }
 
     /**
@@ -694,6 +717,7 @@ public class LlmRuntimeConfig {
             so.setModel(StringUtils.trimToNull(in.getModel()));
             so.setMaxTokens(in.getMaxTokens());
             so.setTemperature(validTemperature(entry.getKey(), in.getTemperature()));
+            so.setEnableThinking(in.getEnableThinking());
             String providerId = StringUtils.trimToNull(in.getProviderId());
             so.setProviderId(providerId);
             // baseUrl 与 apiKey 同款"null=保留"语义：旧版前端只提交 model 时，
@@ -714,6 +738,7 @@ public class LlmRuntimeConfig {
             // 显式清除（apiKey 空串）后可能整条变空壳：不丢弃会留下一个全 null 的占位条目，
             // 表现在矩阵上就是“已覆盖”徽标常亮但什么都不生效
             if (so.getModel() == null && so.getMaxTokens() == null && so.getTemperature() == null
+                    && so.getEnableThinking() == null
                     && so.getProviderId() == null
                     && so.getBaseUrl() == null && so.getApiKey() == null) {
                 continue;
@@ -735,6 +760,7 @@ public class LlmRuntimeConfig {
                 }
                 boolean onlyInvisibleKey = StringUtils.isBlank(prev.getModel())
                         && prev.getMaxTokens() == null && prev.getTemperature() == null
+                        && prev.getEnableThinking() == null
                         && StringUtils.isBlank(prev.getBaseUrl());
                 if (onlyInvisibleKey && StringUtils.isNotBlank(prev.getApiKey())) {
                     merged.put(entry.getKey(), prev);
@@ -790,8 +816,11 @@ public class LlmRuntimeConfig {
      * 选中中转站后地址密钥协议立即跟着走；手动字段保留为"中转站没配某字段时的补位"高级逃生口
      */
     public StoryVO.Module applyApi(StoryVO.Module module) {
-        Overlay o = overlay;
-        ProviderOverlay provider = providerOf(o == null ? null : o.getProviderId());
+        return applyApi(module, overlay);
+    }
+
+    private StoryVO.Module applyApi(StoryVO.Module module, Overlay o) {
+        ProviderOverlay provider = providerOf(o, o == null ? null : o.getProviderId());
         boolean providerHasApi = provider != null
                 && (StringUtils.isNotBlank(provider.getBaseUrl()) || StringUtils.isNotBlank(provider.getApiKey()));
         if (module == null || o == null
@@ -920,7 +949,8 @@ public class LlmRuntimeConfig {
                 : staticFallback == null ? null : staticFallback.getMaxTokens());
         merged.setTemperature(fb.getTemperature() != null ? fb.getTemperature()
                 : staticFallback == null ? null : staticFallback.getTemperature());
-        merged.setEnableThinking(staticFallback == null ? null : staticFallback.getEnableThinking());
+        merged.setEnableThinking(fb.getEnableThinking() != null ? fb.getEnableThinking()
+                : staticFallback == null ? null : staticFallback.getEnableThinking());
         // 兜底选中转站：该站地址密钥优先于手动字段（兜底的意义就是换供应商，
         // 而"换供应商"现在只需选站，不必再手抄地址与密钥）
         ProviderOverlay fbProvider = providerOf(fb.getProviderId());
@@ -946,6 +976,96 @@ public class LlmRuntimeConfig {
         return copy;
     }
 
+    /** 独立场景的具体端点和模型；不含通用模型或备用链。 */
+    public record DedicatedRoute(StoryVO.Module.AiApi api, StoryVO.Module.ChatModel model) { }
+
+    /** 只读取本地路由配置。无法确定独立模型与可用端点时返回 null，不尝试其他模型或站点。 */
+    public DedicatedRoute resolveDedicatedRoute(StoryVO.Module module, ModelScene scene) {
+        Overlay current = overlay;
+        if (module == null || scene == null || !scene.requiresDedicatedRoute()
+                || !Boolean.FALSE.equals(module.getUnifiedModelEnabled())
+                || (current != null && AUTH_CHATGPT.equals(current.getAuthMode()))) {
+            return null;
+        }
+        StoryVO.Module.ChatModel configured = module.getSceneModels() == null
+                ? null : module.getSceneModels().get(scene.getConfigKey());
+        if (configured == null) {
+            configured = new StoryVO.Module.ChatModel();
+        }
+        SceneOverlay override = sceneOverlay(current, scene);
+        if (override == null) {
+            override = new SceneOverlay();
+        }
+        String modelName = StringUtils.trimToNull(firstNonBlank(override.getModel(), configured.getModel()));
+        Long maxTokens = override.getMaxTokens() != null ? override.getMaxTokens() : configured.getMaxTokens();
+        if (modelName == null || maxTokens == null || maxTokens <= 0 || maxTokens > Integer.MAX_VALUE) {
+            return null;
+        }
+        StoryVO.Module.AiApi api = dedicatedApi(module, configured, override, current);
+        if (!validDedicatedApi(api)) {
+            return null;
+        }
+        StoryVO.Module.ChatModel model = new StoryVO.Module.ChatModel();
+        model.setModel(modelName);
+        model.setMaxTokens(maxTokens);
+        model.setTemperature(override.getTemperature() != null ? override.getTemperature() : configured.getTemperature());
+        model.setEnableThinking(override.getEnableThinking() != null
+                ? override.getEnableThinking() : configured.getEnableThinking());
+        return new DedicatedRoute(api, model);
+    }
+
+    private StoryVO.Module.AiApi dedicatedApi(StoryVO.Module module, StoryVO.Module.ChatModel configured,
+                                              SceneOverlay override, Overlay current) {
+        String sceneBase = firstNonBlank(override.getBaseUrl(), configured.getBaseUrl());
+        String sceneKey = firstNonBlank(override.getApiKey(), configured.getApiKey());
+        boolean manualSceneApi = StringUtils.isNotBlank(sceneBase) || StringUtils.isNotBlank(sceneKey)
+                || StringUtils.isNotBlank(configured.getProtocol()) || StringUtils.isNotBlank(configured.getCompletionsPath());
+        boolean sceneProvider = StringUtils.isNotBlank(override.getProviderId());
+        if ((manualSceneApi || sceneProvider) && current != null && !current.sceneApiOn()) {
+            return null; // 已指定场景端点但开关禁止使用，不能静默改走公共端点。
+        }
+        if (!sceneProvider && !manualSceneApi
+                && (current == null || StringUtils.isBlank(current.getProviderId()))) {
+            return applyApi(module, current).getAiApi(); // 场景无自有端点时，显式沿用配置的公共 API；模型仍独立。
+        }
+        StoryVO.Module.AiApi api = new StoryVO.Module.AiApi();
+        if (module.getAiApi() != null) {
+            api.setZeroDataRetention(module.getAiApi().getZeroDataRetention());
+        }
+        if (sceneProvider || !manualSceneApi) {
+            ProviderOverlay provider = providerOf(current, sceneProvider ? override.getProviderId() : current.getProviderId());
+            if (provider == null) {
+                return null;
+            }
+            api.setBaseUrl(provider.getBaseUrl());
+            api.setApiKey(provider.getApiKey());
+            api.setProtocol(provider.getProtocol());
+        } else {
+            boolean changedAddress = StringUtils.isNotBlank(override.getBaseUrl())
+                    && !StringUtils.equals(override.getBaseUrl(), configured.getBaseUrl());
+            api.setBaseUrl(sceneBase);
+            // 不能把另一个端点的密钥或协议发送给改址后的供应商。
+            api.setApiKey(changedAddress ? override.getApiKey() : sceneKey);
+            api.setProtocol(changedAddress ? null : configured.getProtocol());
+            api.setCompletionsPath(changedAddress ? null : configured.getCompletionsPath());
+        }
+        return api;
+    }
+
+    private static boolean validDedicatedApi(StoryVO.Module.AiApi api) {
+        if (api == null || StringUtils.isBlank(api.getBaseUrl()) || StringUtils.isBlank(api.getApiKey())
+                || LlmProtocol.parseOrNull(api.getProtocol()) == null) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(api.getBaseUrl());
+            return uri.getHost() != null && ("http".equalsIgnoreCase(uri.getScheme())
+                    || "https".equalsIgnoreCase(uri.getScheme()));
+        } catch (IllegalArgumentException invalidUrl) {
+            return false;
+        }
+    }
+
     /**
      * 场景感知的模型覆盖：先按全局覆盖合成（applyModel(selected)），再叠加该场景的覆盖条目——
      * 按字段优先级 场景覆盖 > 全局覆盖 > 静态。场景未配置覆盖时与全局路径完全一致。
@@ -963,6 +1083,7 @@ public class LlmRuntimeConfig {
             result.setModel(StringUtils.isNotBlank(so.getModel()) ? so.getModel() : merged.getModel());
             result.setMaxTokens(so.getMaxTokens() != null ? so.getMaxTokens() : merged.getMaxTokens());
             result.setTemperature(so.getTemperature() != null ? so.getTemperature() : merged.getTemperature());
+            result.setEnableThinking(so.getEnableThinking() != null ? so.getEnableThinking() : merged.getEnableThinking());
             // 场景选中转站：该站地址密钥接管本场景（优先级高于场景手动字段）。
             // 这是"场景指向异族评审模型"的主路径——选站即可，协议也随之切换，
             // 避免上一版"场景独立 API 只能沿用全局协议"导致跨协议供应商必然 401
@@ -1024,7 +1145,10 @@ public class LlmRuntimeConfig {
 
     /** 该场景的运行时覆盖条目；场景为 null 或未覆盖时返回 null */
     private SceneOverlay sceneOverlay(ModelScene scene) {
-        Overlay o = overlay;
+        return sceneOverlay(overlay, scene);
+    }
+
+    private static SceneOverlay sceneOverlay(Overlay o, ModelScene scene) {
         if (scene == null || o == null || o.getScenes() == null) {
             return null;
         }
@@ -1129,11 +1253,13 @@ public class LlmRuntimeConfig {
             row.setIndependentApi(staticScene != null
                     && (StringUtils.isNotBlank(staticScene.getBaseUrl())
                         || StringUtils.isNotBlank(staticScene.getApiKey())));
-            StoryVO.Module.ChatModel staticBase = staticScene != null ? staticScene : module.getChatModel();
+            StoryVO.Module.ChatModel staticBase = staticScene != null || scene.requiresDedicatedRoute()
+                    ? staticScene : module.getChatModel();
             if (staticBase != null) {
                 row.setStaticModel(staticBase.getModel());
                 row.setStaticMaxTokens(staticBase.getMaxTokens());
                 row.setStaticTemperature(staticBase.getTemperature());
+                row.setStaticEnableThinking(staticBase.getEnableThinking());
             }
             SceneOverlay so = sceneOverlay(scene);
             if (so != null) {
@@ -1141,6 +1267,7 @@ public class LlmRuntimeConfig {
                 row.setOverrideModel(so.getModel());
                 row.setOverrideMaxTokens(so.getMaxTokens());
                 row.setOverrideTemperature(so.getTemperature());
+                row.setOverrideEnableThinking(so.getEnableThinking());
                 row.setOverrideProviderId(StringUtils.trimToNull(so.getProviderId()));
                 row.setOverrideBaseUrl(StringUtils.isNotBlank(so.getBaseUrl()) ? so.getBaseUrl() : null);
                 if (StringUtils.isNotBlank(so.getApiKey())) {

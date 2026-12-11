@@ -167,14 +167,14 @@ DEGRADED 进度对齐        7段（目标 ≤1 段） ｜ 第 65 章按大纲�
 
 | 场景 | 默认模型 | 温度 |
 |---|---|---|
-| 阶段蓝图 `stage-blueprint` | DeepSeek-V4-Pro | 0.7 |
-| 章节计划 `chapter-plan` | qwen3.8-max | 1.0 |
-| 章节写作计划 `chapter-beats` | deepseek-v4.1-flash | 0.3 |
-| 章节正文 `chapter-content` | glm-5.2 | 0.5 |
+| 阶段蓝图 `stage-blueprint` | deepseek-v4-pro | 0.7 |
+| 章节计划 `chapter-plan` | qwen3.8-max | 0.5 |
+| 章节写作计划 `chapter-beats` | qwen3.8-flash | 0.3 |
+| 章节正文 `chapter-content` | glm-5.2 | 0.8 |
 | 章节审校 `audit` | qwen3.7-plus | 0.1 |
-| 段落密度审校 `paragraph-audit` | deepseek-v4-flash | 0.1 |
+| 主编轻精修（刮油刀）`paragraph-audit` | qwen3.8-flash | 0.1 |
 | 章节修订 `revise` | qwen3.7-plus | 0.4 |
-| 章节重写 `chapter-rewrite` / 评审 `chapter-judge` | qwen3.8-max / deepseek-v4.1-flash | — |
+| 章节重写 `chapter-rewrite` / 评审 `chapter-judge` | qwen3.7-plus / qwen3.8-flash | — |
 
 调参细节、降级链与避坑清单见 [模型与成本](models-and-costs.md)。
 

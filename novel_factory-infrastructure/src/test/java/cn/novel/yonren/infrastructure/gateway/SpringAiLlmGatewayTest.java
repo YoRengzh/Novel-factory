@@ -1,15 +1,22 @@
 package cn.novel.yonren.infrastructure.gateway;
 
+import cn.novel.yonren.api.dto.LlmConfigSaveRequestDTO;
 import cn.novel.yonren.domain.novel.adapter.llm.ChatGptGateway;
+import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.LlmRuntimeConfig;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.domain.novel.service.job.JobRegistry;
 import cn.novel.yonren.domain.novel.service.job.LlmBudgetFuse;
+import cn.novel.yonren.types.enums.ModelScene;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
@@ -21,18 +28,24 @@ import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.http.client.ClientHttpResponse;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -69,12 +82,215 @@ class SpringAiLlmGatewayTest {
         // mock 默认返回 null 会把 module 变成空设置（生产实现无覆盖时原样返回）
         when(runtime.applyFallback(any())).thenAnswer(inv -> inv.getArgument(0));
         when(runtime.applyModel(null, model)).thenReturn(model);
+        when(chatGpt.complete("gpt-6.1-sol", "system", "user", false))
+                .thenReturn(new ChatGptGateway.Completion("{\"ok\":true}", 10, 5, 15));
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600, runtime, budget, chatGpt);
+
+        assertEquals("{\"ok\":true}", gateway.complete(module, call));
+        verify(chatGpt).complete("gpt-6.1-sol", "system", "user", false);
+    }
+
+    @Test
+    void complete_routesChatGptModeToThreeArgWhenEnableThinkingUnset() {
+        LlmRuntimeConfig runtime = mock(LlmRuntimeConfig.class);
+        LlmBudgetFuse budget = mock(LlmBudgetFuse.class);
+        ChatGptGateway chatGpt = mock(ChatGptGateway.class);
+        StoryVO.Module module = new StoryVO.Module();
+        module.setAiApi(api());
+        StoryVO.Module.ChatModel model = chatModel("gpt-6.1-sol", 16384L, 0.2);
+        model.setEnableThinking(null);
+        module.setChatModel(model);
+        LlmCall call = LlmCall.builder().systemPrompt("system").userPrompt("user").build();
+        when(runtime.usesChatGptAuth()).thenReturn(true);
+        when(runtime.applyApi(module)).thenReturn(module);
+        when(runtime.applyFallback(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(runtime.applyModel(null, model)).thenReturn(model);
         when(chatGpt.complete("gpt-6.1-sol", "system", "user"))
                 .thenReturn(new ChatGptGateway.Completion("{\"ok\":true}", 10, 5, 15));
         SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600, runtime, budget, chatGpt);
 
         assertEquals("{\"ok\":true}", gateway.complete(module, call));
         verify(chatGpt).complete("gpt-6.1-sol", "system", "user");
+    }
+
+    @Test
+    void dedicatedSceneFailsClosedForLegacyGatewayMissingRouteUnifiedModelAndOAuth(@TempDir Path tmp) {
+        var runtime = new LlmRuntimeConfig(tmp.resolve("override.json"));
+        var oauth = mock(ChatGptGateway.class);
+        var gateway = new SpringAiLlmGateway(1, 1, 1, runtime, mock(LlmBudgetFuse.class), oauth);
+        var module = adjudicateModule("http://127.0.0.1:1/v1");
+        var call = adjudicateCall();
+        LlmGateway legacyGateway = (ignoredModule, ignoredCall) -> "";
+        assertFalse(legacyGateway.supportsDedicatedScene(module, call.getScene()));
+        assertTrue(gateway.supportsDedicatedScene(module, call.getScene()));
+        assertFalse(gateway.supportsDedicatedScene(module, ModelScene.CHAPTER_SUMMARY));
+
+        var configuredScenes = module.getSceneModels();
+        module.setSceneModels(Map.of("summary", chatModel("summary-only", 4096L, 0.1)));
+        assertFalse(gateway.supportsDedicatedScene(module, call.getScene()));
+        assertThrows(IllegalStateException.class, () -> gateway.complete(module, call));
+
+        module.setSceneModels(configuredScenes);
+        module.setUnifiedModelEnabled(true);
+        assertFalse(gateway.supportsDedicatedScene(module, call.getScene()));
+        assertThrows(IllegalStateException.class, () -> gateway.complete(module, call));
+
+        module.setUnifiedModelEnabled(false);
+        var overlay = new LlmConfigSaveRequestDTO();
+        overlay.setAuthMode(LlmRuntimeConfig.AUTH_CHATGPT);
+        runtime.save(overlay);
+        assertFalse(gateway.supportsDedicatedScene(module, call.getScene()));
+        assertThrows(IllegalStateException.class, () -> gateway.complete(module, call));
+        org.mockito.Mockito.verifyNoInteractions(oauth);
+    }
+
+    @Test
+    void dedicatedSceneUsesItsOwnEndpointCredentialsAndOutputBudget(@TempDir Path tmp) throws Exception {
+        var input = new AtomicReference<JsonNode>();
+        var endpoint = new AtomicReference<String>();
+        var authorization = new AtomicReference<String>();
+        var hits = new AtomicInteger();
+        var mapper = new ObjectMapper();
+        var server = localChatServer(exchange -> {
+            hits.incrementAndGet();
+            endpoint.set(exchange.getRequestURI().getPath());
+            authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            input.set(mapper.readTree(exchange.getRequestBody()));
+            reply(exchange, 200, ADJUDICATE_RESPONSE);
+        });
+        try {
+            var module = adjudicateModule(localBase(server) + "/common/v1");
+            var call = adjudicateCall();
+            var model = module.getSceneModels().get(call.getScene().getConfigKey());
+            model.setBaseUrl(localBase(server) + "/dedicated/v1");
+            model.setApiKey("dedicated-test-key");
+            var runtime = new LlmRuntimeConfig(tmp.resolve("override.json"));
+            var gateway = new SpringAiLlmGateway(1, 2, 5, runtime, mock(LlmBudgetFuse.class));
+
+            assertTrue(gateway.supportsDedicatedScene(module, call.getScene()));
+            assertEquals("{\"ok\":true}", gateway.complete(module, call));
+            assertEquals("/dedicated/v1/chat/completions", endpoint.get());
+            assertEquals("Bearer dedicated-test-key", authorization.get());
+            assertEquals("adjudicator", input.get().path("model").asText());
+            assertEquals(4096, input.get().path("max_tokens").asInt());
+            assertEquals(1, hits.get());
+
+            call.setMaxTokens(4097);
+            assertThrows(IllegalArgumentException.class, () -> gateway.complete(module, call));
+            assertEquals(1, hits.get(), "单次调用不能突破该场景的输出预算");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 503})
+    void dedicatedSceneDoesNotRetryOrFallBackAfterProviderRefusal(int status, @TempDir Path tmp) throws Exception {
+        var hits = new AtomicInteger();
+        var server = localChatServer(exchange -> {
+            hits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            reply(exchange, status, status == 400 ? UNSUPPORTED_ENABLE_THINKING : "{\"error\":\"unavailable\"}");
+        });
+        try {
+            var module = adjudicateModule(localBase(server) + "/v1");
+            var gateway = new SpringAiLlmGateway(3, 2, 5,
+                    new LlmRuntimeConfig(tmp.resolve("override.json")), mock(LlmBudgetFuse.class));
+            assertTrue(gateway.supportsDedicatedScene(module, ModelScene.FORESHADOW_ADJUDICATE));
+            assertThrows(RuntimeException.class, () -> gateway.complete(module, adjudicateCall()));
+            assertEquals(1, hits.get(), "不做参数重试、传输重试或全局降级");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void dedicatedTimeoutAppliesToResponseBodyWithoutReusingTheGeneralClient(@TempDir Path tmp) throws Exception {
+        var hits = new AtomicInteger();
+        var releaseBody = new CountDownLatch(1);
+        byte[] body = ADJUDICATE_RESPONSE.getBytes(StandardCharsets.UTF_8);
+        var server = localChatServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            if (hits.incrementAndGet() == 1) {
+                reply(exchange, 200, ADJUDICATE_RESPONSE);
+                return;
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body, 0, 1);
+            exchange.getResponseBody().flush();
+            try {
+                releaseBody.await(8, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            var module = adjudicateModule(localBase(server) + "/v1");
+            module.setChatModel(module.getSceneModels().get(ModelScene.FORESHADOW_ADJUDICATE.getConfigKey()));
+            var gateway = new SpringAiLlmGateway(3, 2, 10, false,
+                    new LlmRuntimeConfig(tmp.resolve("override.json")), mock(LlmBudgetFuse.class),
+                    mock(ChatGptGateway.class), new JobRegistry(), 1);
+            var summary = LlmCall.builder().scene(ModelScene.CHAPTER_SUMMARY).userPrompt("summary").build();
+            assertEquals("{\"ok\":true}", gateway.complete(module, summary));
+
+            var failure = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThrows(RuntimeException.class, () -> gateway.complete(module, adjudicateCall())));
+            assertFalse(failure instanceof CancellationException, "供应商超时不是作业取消信号");
+            assertEquals(2, hits.get());
+        } finally {
+            releaseBody.countDown();
+            server.stop(0);
+        }
+    }
+
+    private static final String ADJUDICATE_RESPONSE = """
+            {"id":"local","object":"chat.completion","model":"adjudicator",
+             "choices":[{"index":0,"message":{"role":"assistant","content":"{\\"ok\\":true}"},"finish_reason":"stop"}],
+             "usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}}
+            """;
+
+    private StoryVO.Module adjudicateModule(String baseUrl) {
+        var module = new StoryVO.Module();
+        var shared = new StoryVO.Module.AiApi();
+        shared.setBaseUrl(baseUrl);
+        shared.setApiKey("shared-test-key");
+        module.setAiApi(shared);
+        module.setChatModel(chatModel("general", 8192L, 0.1));
+        module.setFallbackModel(chatModel("fallback", 8192L, 0.1));
+        module.setSceneModels(Map.of(ModelScene.FORESHADOW_ADJUDICATE.getConfigKey(),
+                chatModel("adjudicator", 4096L, 0.1)));
+        module.setUnifiedModelEnabled(false);
+        return module;
+    }
+
+    private static LlmCall adjudicateCall() {
+        return LlmCall.builder().scene(ModelScene.FORESHADOW_ADJUDICATE)
+                .userPrompt("adjudicate as JSON").label("foreshadow-adjudicate-test").build();
+    }
+
+    private static HttpServer localChatServer(HttpHandler handler) throws IOException {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try {
+                handler.handle(exchange);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static String localBase(HttpServer server) {
+        return "http://127.0.0.1:" + server.getAddress().getPort();
+    }
+
+    private static void reply(HttpExchange exchange, int status, String content) throws IOException {
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        exchange.getResponseBody().write(bytes);
     }
 
     @Test
@@ -178,6 +394,32 @@ class SpringAiLlmGatewayTest {
         assertTrue(e.getMessage().contains("glm-5.3"));
         assertTrue(e.getMessage().contains("32000/16384"));
         assertTrue(e.getMessage().contains("resume"), "必须提示已落盘章节可续写");
+    }
+
+    @Test
+    void isBudgetBurned_keepsCompleteStopResponseEvenWhenReasoningDominates() {
+        var dominantReasoning = new SpringAiLlmGateway.ReasoningCapture.Snapshot(12000L, 16271L, 0L, 0L);
+        String completeJson = "{\"results\":[{\"met\":true}]}";
+
+        assertTrue(SpringAiLlmGateway.isReasoningDominant(dominantReasoning, 16384L));
+        assertFalse(SpringAiLlmGateway.isBudgetBurned(
+                completeJson, 16880L, 16384L, dominantReasoning, "STOP", true),
+                "STOP 且 JSON 完整时不得误判烧穿");
+        assertFalse(SpringAiLlmGateway.isBudgetBurned(
+                completeJson, 16880L, 16384L, dominantReasoning, "end_turn", true),
+                "Anthropic END_TURN 且 JSON 完整时不得误判烧穿");
+        assertTrue(SpringAiLlmGateway.isBudgetBurned(
+                completeJson, 16880L, 16384L, dominantReasoning, "LENGTH", true),
+                "LENGTH 非正常结束时即使占比高仍判烧穿");
+        assertTrue(SpringAiLlmGateway.isBudgetBurned(
+                "{\"results\":[{\"met\":", 16880L, 16384L, dominantReasoning, "STOP", true),
+                "STOP 但 JSON 截断时仍判烧穿");
+        assertFalse(SpringAiLlmGateway.isBudgetBurned(
+                "天色渐晚，他收好票据走出铺子。", 15000L, 16384L, dominantReasoning, "STOP", false),
+                "纯文本场景 STOP 且正文完整时不得因 looksTruncatedJson 误判烧穿");
+        assertTrue(SpringAiLlmGateway.isBudgetBurned(
+                "天色渐晚，他刚跨出门槛……", 15000L, 16384L, dominantReasoning, "LENGTH", false),
+                "纯文本场景撞上限并 LENGTH 截断时应判烧穿");
     }
 
     // ===== Anthropic 每调用级 options：思考/温度按本次生效上限整体裁决 =====
@@ -807,6 +1049,120 @@ class SpringAiLlmGatewayTest {
             assertEquals(128L, snap.cacheCreationTokens());
         } finally {
             SpringAiLlmGateway.ReasoningCapture.clearAll();
+        }
+    }
+
+    @Test
+    void sceneFallsBackPerFieldToUnifiedModelAndProtectsExplicitFalseThinkingAndGlobalMaxTokens() throws Exception {
+        LlmRuntimeConfig runtime = new LlmRuntimeConfig(java.nio.file.Files.createTempFile("scene-fallback", ".json"));
+        LlmConfigSaveRequestDTO req = new LlmConfigSaveRequestDTO();
+        req.setMaxTokens(4096L); // 全局覆盖上限，不应错误篡改已继承统一上限的场景模型
+        runtime.save(req);
+
+        List<StoryVO.Module.ChatModel> observedModels = new ArrayList<>();
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600, runtime, mock(LlmBudgetFuse.class)) {
+            @Override
+            org.springframework.ai.chat.model.ChatResponse callOnce(
+                    StoryVO.Module effective, StoryVO.Module.ChatModel selected, LlmCall call) {
+                observedModels.add(selected);
+                return new org.springframework.ai.chat.model.ChatResponse(List.of(
+                        new org.springframework.ai.chat.model.Generation(
+                                new org.springframework.ai.chat.messages.AssistantMessage("{\"ok\":true}"))));
+            }
+        };
+
+        StoryVO.Module module = new StoryVO.Module();
+        module.setAiApi(api());
+        StoryVO.Module.ChatModel unified = chatModel("unified-base", 16384L, 0.7);
+        unified.setEnableThinking(Boolean.TRUE);
+        module.setChatModel(unified);
+        module.setUnifiedModelEnabled(false);
+
+        // 仅配 model 的场景：应继承统一模型的 maxTokens(16384)、temperature(0.7)、enableThinking(true)
+        StoryVO.Module.ChatModel onlyModel = new StoryVO.Module.ChatModel();
+        onlyModel.setModel("scene-only-model");
+        // 显式 false 思考的场景：不得被统一模型的 true 覆盖
+        StoryVO.Module.ChatModel explicitFalse = new StoryVO.Module.ChatModel();
+        explicitFalse.setModel("scene-no-thinking");
+        explicitFalse.setEnableThinking(Boolean.FALSE);
+        module.setSceneModels(java.util.Map.of("summary", onlyModel, "audit", explicitFalse));
+
+        gateway.complete(module, LlmCall.builder().scene(cn.novel.yonren.types.enums.ModelScene.CHAPTER_SUMMARY)
+                .userPrompt("summarize").build());
+        gateway.complete(module, LlmCall.builder().scene(cn.novel.yonren.types.enums.ModelScene.CHAPTER_AUDIT)
+                .userPrompt("audit").build());
+
+        assertEquals(2, observedModels.size());
+        assertEquals("scene-only-model", observedModels.get(0).getModel());
+        assertEquals(Long.valueOf(16384L), observedModels.get(0).getMaxTokens(),
+                "场景空 maxTokens 应先回落统一模型 16384，不得被全局覆盖 4096 越级覆写");
+        assertEquals(Double.valueOf(0.7), observedModels.get(0).getTemperature());
+        assertEquals(Boolean.TRUE, observedModels.get(0).getEnableThinking());
+
+        assertEquals("scene-no-thinking", observedModels.get(1).getModel());
+        assertEquals(Boolean.FALSE, observedModels.get(1).getEnableThinking(),
+                "显式 false 不得与未设置混淆而被统一模型 true 覆盖");
+    }
+
+    @Test
+    void openAiTriStateThinkingInjectsOnTrueDropsOnRejectionAndSkipsOnNull() throws Exception {
+        SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600,
+                new LlmRuntimeConfig(), mock(LlmBudgetFuse.class));
+        byte[] rawBody = "{\"model\":\"qwen3.8-max\",\"messages\":[]}".getBytes(StandardCharsets.UTF_8);
+        ObjectMapper mapper = new ObjectMapper();
+
+        // 1) enableThinking=null：不注入思考字段
+        List<JsonNode> nullBodies = new ArrayList<>();
+        ClientHttpRequestInterceptor nullInterceptor = gateway.chatInterceptor(api(), (Boolean) null);
+        try (ClientHttpResponse resp = nullInterceptor.intercept(stubRequest(CHAT_URL), rawBody, (req, b) -> {
+            nullBodies.add(mapper.readTree(b));
+            return jsonResponse(200, CHAT_RESPONSE);
+        })) {
+            assertEquals(200, resp.getStatusCode().value());
+        }
+        assertFalse(nullBodies.get(0).has("enable_thinking"));
+        assertFalse(nullBodies.get(0).has("thinking"));
+
+        // 2) enableThinking=true：注入 enable_thinking=true；422 拒绝时移除后重试并记住策略
+        List<JsonNode> trueBodies = new ArrayList<>();
+        AtomicInteger seq = new AtomicInteger();
+        ClientHttpRequestInterceptor trueInterceptor = gateway.chatInterceptor(api(), Boolean.TRUE);
+        try (ClientHttpResponse resp = trueInterceptor.intercept(stubRequest(CHAT_URL), rawBody, (req, b) -> {
+            trueBodies.add(mapper.readTree(b));
+            if (seq.getAndIncrement() == 0) {
+                return jsonResponse(422, "{\"error\":{\"param\":\"enable_thinking\",\"code\":\"unsupported_parameter\",\"message\":\"unsupported\"}}");
+            }
+            return jsonResponse(200, CHAT_RESPONSE);
+        })) {
+            assertEquals(200, resp.getStatusCode().value());
+        }
+        assertEquals(2, trueBodies.size());
+        assertTrue(trueBodies.get(0).get("enable_thinking").asBoolean());
+        assertFalse(trueBodies.get(1).has("enable_thinking"));
+    }
+
+    @Test
+    void dedicatedSceneViaResponsesMakesExactlyOneHttpRequestOnReasoningRejection(@TempDir Path tmp) throws Exception {
+        var hits = new AtomicInteger();
+        var server = localChatServer(exchange -> {
+            hits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            reply(exchange, 400, "{\"error\":{\"param\":\"reasoning.effort\",\"message\":\"reasoning.effort 'none' is unsupported\"}}");
+        });
+        try {
+            var module = adjudicateModule(localBase(server) + "/v1");
+            var dedicatedModel = module.getSceneModels().get(ModelScene.FORESHADOW_ADJUDICATE.getConfigKey());
+            dedicatedModel.setBaseUrl(localBase(server) + "/v1");
+            dedicatedModel.setApiKey("dedicated-test-key");
+            dedicatedModel.setProtocol("responses");
+            dedicatedModel.setEnableThinking(Boolean.FALSE);
+            var gateway = new SpringAiLlmGateway(3, 2, 5,
+                    new LlmRuntimeConfig(tmp.resolve("override.json")), mock(LlmBudgetFuse.class));
+
+            assertThrows(RuntimeException.class, () -> gateway.complete(module, adjudicateCall()));
+            assertEquals(1, hits.get(), "独立裁决走 Responses 协议时至多发出 1 次请求，绝不内部 none→minimal→移除重试 3 次");
+        } finally {
+            server.stop(0);
         }
     }
 

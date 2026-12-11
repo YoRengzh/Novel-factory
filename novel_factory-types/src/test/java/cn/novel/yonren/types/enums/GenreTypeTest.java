@@ -78,6 +78,15 @@ class GenreTypeTest {
         assertEquals(GenreType.INFINITE_FLOW, GenreType.match("副本", null));
         assertEquals(GenreType.GAMING, GenreType.match("网游副本", null));
         assertEquals(List.of(GenreType.SCIFI, GenreType.APOCALYPSE), GenreType.matching("科幻末世", null));
+        assertEquals(GenreType.URBAN, GenreType.match(
+                "都市重生/年代烟火日常/早慧学霸与量化AI创业/鲜活群像与多女主",
+                "慢节奏、高密度的年代生活细节"));
+        List<GenreType> multi = GenreType.matching(
+                "都市重生/年代烟火日常/早慧学霸与量化AI创业/鲜活群像与多女主",
+                "慢节奏、高密度的年代生活细节");
+        assertEquals(GenreType.URBAN, multi.get(0));
+        assertEquals(GenreType.SCHOOL, multi.get(1));
+        assertEquals(GenreType.SCHOOL, GenreType.match("校园/都市日常", null));
     }
 
     @Test
@@ -91,6 +100,16 @@ class GenreTypeTest {
         assertEquals("infinite-flow", GenreType.INFINITE_FLOW.getCode());
         assertEquals("urban", GenreType.URBAN.getCode());
         assertEquals("default", GenreType.DEFAULT.getCode());
+    }
+
+    @Test
+    void matching_doesNotLetSingleShortStyleLabelOverrideMainTheme() {
+        assertEquals(GenreType.URBAN, GenreType.match("都市/校园", "觉醒"));
+        assertEquals(List.of(GenreType.URBAN, GenreType.SCHOOL, GenreType.ABILITY),
+                GenreType.matching("都市/校园", "觉醒"));
+        assertEquals(GenreType.ABILITY, GenreType.match("觉醒", "都市/校园"));
+        assertEquals(GenreType.URBAN, GenreType.match("都市校园年代", null),
+                "无分隔符生活题材组合应按theme首现词优先，不被排在前面的SCHOOL抢占");
     }
 
 }

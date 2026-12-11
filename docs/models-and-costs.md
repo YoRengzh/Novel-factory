@@ -25,24 +25,26 @@
 
 | 场景 | 模型 | max-tokens | 温度 | 思考 |
 |---|---|---|---|---|
-| `stage-blueprint` 阶段蓝图 | DeepSeek-V4-Pro | 16384 | 0.7 | 关 |
-| `chapter-plan` 章节计划 | **qwen3.8-max** | 32768 | **1.0** | 开 |
-| `chapter-beats` 章节写作计划 | deepseek-v4.1-flash | 2048 | 0.3 | 关 |
-| `chapter-content` 章节正文 | glm-5.2 | 16384 | 0.5 | 关 |
-| `chapter-rewrite` 候选重写 | qwen3.8-max | 16384 | 0.7 | 关 |
-| `chapter-judge` 候选评审 | deepseek-v4.1-flash | 1024 | 0.2 | 关 |
-| `audit` 章节审校 | **qwen3.7-plus** | 16384 | 0.1 | 关 |
-| `paragraph-audit` 段落密度审校 | deepseek-v4-flash | 4096 | 0.1 | 关 |
-| `revise` 章节修订 | qwen3.7-plus | 16384 | 0.4 | 关 |
-| `summary` 摘要 | deepseek-v4-flash | 16384 | 0.2 | 关 |
-| `ledger-adjudicate` 账本裁决 | deepseek-v4-flash | 4096 | 0.1 | 关 |
-| `foreshadow-settlement` 伏笔结算 | deepseek-v4.1-flash | 16384 | 0.1 | 关 |
+| `stage-blueprint` 阶段蓝图 | deepseek-v4-pro | 65536 | 0.7 | 关 |
+| `chapter-plan` 章节计划 | **qwen3.8-max** | 6144 | 0.5 | 关 |
+| `chapter-beats` 章节写作计划 | qwen3.8-flash | 16384 | 0.3 | 关 |
+| `chapter-content` 章节正文 | glm-5.2 | 12288 | 0.8 | 关 |
+| `chapter-rewrite` 候选重写 | qwen3.7-plus | 16384 | 0.7 | 关 |
+| `chapter-judge` 候选评审 | qwen3.8-flash | 1024 | 0.2 | 关 |
+| `audit` 章节审校 | **qwen3.7-plus** | 6144 | 0.1 | 关 |
+| `paragraph-audit` 主编轻精修（刮油刀） | qwen3.8-flash | 4096 | 0.1 | 关 |
+| `revise` 章节修订 | qwen3.7-plus | 8192 | 0.4 | 关 |
+| `summary` 摘要 | qwen3.8-flash | 4096 | 0.2 | 关 |
+| `ledger-adjudicate` 账本裁决 | qwen3.8-flash | 4096 | 0.1 | 关 |
+| `foreshadow-adjudicate` 伏笔灰区裁决 | deepseek-v4-pro | 4096 | 0.1 | 关（场景默认未启用） |
+| `foreshadow-settlement` 伏笔结算 | qwen3.8-flash | 16384 | 0.1 | 关 |
 | `exit-review` 阶段出口评审 | deepseek-v4-pro | 16384 | 0.1 | 关 |
 | `finale-review` 完本评审 | deepseek-v4-pro | 16384 | 0.1 | 关 |
-| `ref-select` 资料选择 | deepseek-v4-flash | 2048 | 0.1 | 关 |
-| `quality-review` 全书质量评分 | DeepSeek-V4-Pro | 4096 | 0.1 | 关 |
+| `ref-select` 资料选择 | qwen3.8-flash | 2048 | 0.1 | 关 |
+| `quality-review` 全书质量评分 | deepseek-v4-pro | 4096 | 0.1 | 关 |
+| `chapter-rebase` 观察式 Rebase 候选 | kimi-k3 | 24000 | 1.0 | 开（`rebase.mode=OFF` 时不调用） |
 
-温度不是随手填的：**计划场景必须 1.0**（要让方向分支真正产生差异，见 [§5](#5-坑清单)）；审校类压到 0.1 是为了复现性。
+结构化章节计划已默认关闭思考并把温度压低至 0.5（仅需保持场景与结构输出稳定），审校类压到 0.1 以保证复现性；`chapter-content` 温度为 0.8 以保留直写模式张力。
 
 ## 2. 选型原则与降级链
 
@@ -75,7 +77,9 @@ model-fallbacks:
 
 备选模型会继承主模型的全部参数（max-tokens / 温度 / 思考开关 / base-url / api-key / completions-path），只替换模型名。
 
-**唯一不降级的情况是 `CONTENT_POLICY`**：内容策略拒绝与换哪个模型无关，换模型重试只是白烧一次调用。
+`CONTENT_POLICY` 不换模型：内容策略拒绝与换哪个模型无关，换模型重试只是白烧一次调用。
+
+**伏笔灰区使用独立路由。** 在本地覆盖配置中设 `story.foreshadow-adjudicate.enabled: true` 后，仅在有待核验项时调用 `foreshadow-adjudicate`。默认一章最多送裁一次，每次核验最多 6 项，每类候选最多 20 条，超时 60 秒。独立场景未配置、服务异常或触发预算限制时保留「未核验」，不换到通用、摘要或全局备选模型；确定性核验始终可用。
 
 ## 3. 成本结构与预算熔断
 
@@ -84,10 +88,10 @@ model-fallbacks:
 **实测每章 8–25 万 token**（视质量档位）。这是"全链路"的定价——一章正文不止一次调用：
 
 ```
-章节计划 → 写作计划 → 正文生成（含重试）→ 段落密度审校 → 审校 → 修订 → 复审 → 候选重写/评审（低置信时）
+章节计划 →（可选）写作计划 → 正文生成（含重试）→ 主编轻精修（信号门控刮油刀）→ 审校 → 修订 → 复审 → 候选重写/评审（低置信时）
 ```
 
-预算敏感时，**先调低候选触发**（`candidate.trigger-on-*`），它是最贵且最可省的一环；其次是段落密度审校。
+预算敏感时，**先调低候选触发**（`candidate.trigger-on-*`），它是最贵且最可省的一环；原逐段并行审校已移除，改由 `story.prose-scalpel` 按机械信号按需触发单次轻精修。
 
 ### 3.2 成本结构：输入远大于输出
 
@@ -141,10 +145,10 @@ story:
 这些都是实际撞过、已在配置里写死规避的：
 
 **1. 强制思考模型不能用于每批必调的路径。**
-`kimi-k3` 是强制思考模型且**不支持 `thinking_budget`**——与早前 `glm-5.3` 事件同型。放在章节计划这种每批必调的位置，会在不需要深思的批上白白烧掉思考预算。计划路径因此用 qwen3.8-max + `enable-thinking: true`（可控）。
+`kimi-k3` 是强制思考模型且**不支持 `thinking_budget`**——与早前 `glm-5.3` 事件同型。放在章节计划这种每批必调的位置，会在不需要深思的批上白白烧掉思考预算。因此章节计划现已默认关闭思考并配低延时预算（qwen3.8-max + `enable-thinking: false`）。
 
-**2. 计划场景温度必须 1.0。**
-规划需要产生方向差异，温度低了会退化成同一套方案；但普通对话场景用 0.7 就够。
+**2. 计划与正文的采样温度按结构/文风区分。**
+观察式重基候选（`chapter-rebase`，默认关闭）需要方向差异保留 1.0；日常 `chapter-plan` 仅生成既定蓝图下的场景计划，使用 0.5 稳定结构输出；正文直写采用 0.8。
 
 **3. 上游 500 / engine abort 换模型比原样重试有效。**
 实测某模型跑 **795 秒**后被上游 abort。这类错误被单独归为 `UPSTREAM_INTERNAL`，语义是"换模型"，而不是"重试"——原样重试大概率再等 795 秒再挂一次。
@@ -181,4 +185,4 @@ Spring 的 `${VAR:default}` 只在变量**不存在**时用默认值，存在但
 - **遍历 cause 链**：HTTP 状态码常常埋在内层 cause 里，所以要拼接整条 cause 链的 message 再匹配，深度上限 8 防止自引用循环。
 - **异常类型优先于 message 关键词**：`HttpTimeoutException` / `CancellationException` 直接判 `TRANSIENT`，不受 message 里恰好出现的其他关键词影响。
 
-传输层重试已从 Spring AI 的默认 10 次**调低到 3 次**（`spring.ai.retry.max-attempts`，含首次）——注意 5xx/瞬时网络异常时传输层仍会自动重试（重发已计费请求），"换模型"的重试收归业务层降级链；业务层再按上表决定"重试"还是"换模型"。要彻底关闭传输层重试，把该值改为 1。
+传输层重试已从 Spring AI 的默认 10 次**关闭为 1 次**（`spring.ai.retry.max-attempts: 1`，即含首次共 1 次，无盲目传输重发），"换模型"的重试与错误重发完全收归业务层降级链与网关统一管控；只有在需要底层瞬时重试时才需在本地配置调高该值。

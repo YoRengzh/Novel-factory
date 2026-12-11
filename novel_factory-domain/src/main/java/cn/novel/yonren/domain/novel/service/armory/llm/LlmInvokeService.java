@@ -116,9 +116,17 @@ public class LlmInvokeService {
 
         String staticUserPrefix = "";
         if (!userTail.isBlank()) {
-            String banner = PromptContext.isDirectWriter(scene, ctx) && skipDynamic
-                    ? "【语感与对白节奏示范（只吸收话赶话的活人劲儿与潜台词留白，绝不照搬人名、设定或桥段）】\n"
-                    : "==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
+            String banner;
+            if (PromptContext.isDirectWriter(scene, ctx) && skipDynamic) {
+                boolean nonSceneOpening = ctx.getOpeningMove() != null
+                        && ctx.getOpeningMove()
+                        != cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.OpeningMove.SCENE_ATMOSPHERE;
+                banner = nonSceneOpening
+                        ? "【语感与对白节奏示范（只借鉴话赶话的活人劲儿与自然留白，绝不照搬人名或具体桥段；本章已指定非环境起手，严禁模仿示范首句的景物开场）】\n"
+                        : "【语感与对白节奏示范（只借鉴话赶话的活人劲儿与自然留白，绝不照搬人名或具体桥段）】\n";
+            } else {
+                banner = "==== 交付与事实约束优先；技法、风格和参考资料按场景取用，不新增剧情任务或数量配额 ====\n";
+            }
             staticUserPrefix = banner + userTail + "\n\n";
         }
         String finalUserPrompt = staticUserPrefix.isEmpty() ? userPrompt : staticUserPrefix + userPrompt;

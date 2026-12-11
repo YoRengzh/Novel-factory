@@ -32,7 +32,7 @@ public final class ModelFallbackChain {
      * 构建降级链。主模型为 null（无可用配置）时返回空表——调用方据此直接失败，不做无谓尝试。
      *
      * @param module   请求级模型配置（读 fallbackModel）
-     * @param scene    本次调用的场景（仅用于日志与签名兼容；单兜底不再按场景区分）
+     * @param scene    本次调用的场景（必须独立的场景禁止添加全局兜底）
      * @param primary  该场景已解析出的主模型配置（已应用运行时覆盖）
      */
     public static List<StoryVO.Module.ChatModel> build(StoryVO.Module module, ModelScene scene,
@@ -42,6 +42,9 @@ public final class ModelFallbackChain {
             return chain;
         }
         chain.add(primary);
+        if (scene != null && scene.requiresDedicatedRoute()) {
+            return chain;
+        }
         StoryVO.Module.ChatModel fallback = fallbackOf(module);
         if (fallback == null || StringUtils.isBlank(fallback.getModel())) {
             return chain;

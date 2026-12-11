@@ -21,6 +21,10 @@ public interface ChatGptGateway {
 
     Completion complete(String model, String instructions, String input);
 
+    default Completion complete(String model, String instructions, String input, Boolean enableThinking) {
+        return complete(model, instructions, input);
+    }
+
     record AuthStatus(boolean authorized, String email, Instant expiresAt) { }
 
     record Authorization(String url) { }

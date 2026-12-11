@@ -87,6 +87,31 @@ class StoryPropertiesBindingTest {
     }
 
     @Test
+    void foreshadowAdjudicateUsesItsOwnDisabledByDefaultSettingsAndModel() throws Exception {
+        assertFalse(new StoryProperties().getForeshadowAdjudicate().isEnabled());
+        YamlPropertySourceLoader loader = new YamlPropertySourceLoader();
+        Binder binder = new Binder(ConfigurationPropertySources.from(loader.load("novel-gen",
+                new FileSystemResource("../novel_factory-app/src/main/resources/novel-generation.yml"))));
+        StoryProperties properties = binder.bind("story", StoryProperties.class)
+                .orElseThrow(() -> new AssertionError("story 配置绑定失败"));
+
+        var adjudicate = properties.getForeshadowAdjudicate();
+        assertFalse(adjudicate.isEnabled());
+        assertEquals(6, adjudicate.getMaxItems());
+        assertEquals(20, adjudicate.getCandidateLimit());
+        assertEquals(60, adjudicate.getTimeoutSeconds());
+        assertTrue(properties.getLedgerAdjudicate().isEnabled());
+        assertEquals(12, properties.getLedgerAdjudicate().getMaxItems());
+
+        var models = properties.getModule().getSceneModels();
+        var dedicated = models.get(ModelScene.FORESHADOW_ADJUDICATE.getConfigKey());
+        assertNotNull(dedicated);
+        assertTrue(ModelScene.FORESHADOW_ADJUDICATE.requiresDedicatedRoute());
+        assertEquals(models.get(ModelScene.STAGE_EXIT_REVIEW.getConfigKey()).getModel(), dedicated.getModel());
+        assertEquals(4096L, dedicated.getMaxTokens());
+    }
+
+    @Test
     void bindsSceneModelsFromRealYaml() throws Exception {
         YamlPropertySourceLoader loader = new YamlPropertySourceLoader();
         List<PropertySource<?>> sources = loader.load("novel-gen",
@@ -102,7 +127,7 @@ class StoryPropertiesBindingTest {
         // scene-models 应绑定成功
         Map<String, StoryVO.Module.ChatModel> sceneModels = module.getSceneModels();
         assertNotNull(sceneModels, "scene-models 不应为 null");
-        assertEquals(17, sceneModels.size());
+        assertEquals(ModelScene.values().length, sceneModels.size());
         assertFalse(sceneModels.containsKey("setting-draft"), "设定集应使用全局聊天模型");
 
         // 结构校验：每个场景模型名必须落在可调用模型集合内，提前拦截拼错调用名导致的运行期 404。
@@ -182,7 +207,12 @@ class StoryPropertiesBindingTest {
         for (ModelScene scene : ModelScene.values()) {
             var primary = sceneModels.get(scene.getConfigKey());
             assertNotNull(primary, "场景未绑定：" + scene.getConfigKey());
-            assertFallbackChain(module, scene, primary);
+            if (scene.requiresDedicatedRoute()) {
+                assertEquals(List.of(primary), ModelFallbackChain.build(module, scene, primary),
+                        "独立场景不应添加全局兜底");
+            } else {
+                assertFallbackChain(module, scene, primary);
+            }
         }
         assertNotNull(module.getChatModel(), "全局聊天模型应绑定成功");
         assertTrue(callable.contains(module.getChatModel().getModel()), "全局聊天模型名必须在可调用名单内");
@@ -212,6 +242,16 @@ class StoryPropertiesBindingTest {
         assertFalse(properties.getParagraphAudit().isEnabled());
         assertTrue(properties.getPlan().isRollingSingleChapter());
         assertTrue(properties.getProseScalpel().isEnabled());
-        assertEquals(8, properties.getProseScalpel().getMaxPatches());
+        assertTrue(properties.getProseScalpel().isGateBySignals());
+        assertEquals(6, properties.getProseScalpel().getMaxPatches());
+
+        var planModel = properties.getModule().getSceneModels().get(ModelScene.CHAPTER_PLAN.getConfigKey());
+        assertEquals(Boolean.FALSE, planModel.getEnableThinking());
+        assertEquals(6144L, planModel.getMaxTokens());
+        assertEquals(0.5, planModel.getTemperature(), 0.001);
+        assertEquals(4096L, properties.getModule().getSceneModels().get(ModelScene.CHAPTER_SUMMARY.getConfigKey()).getMaxTokens());
+        assertEquals(6144L, properties.getModule().getSceneModels().get(ModelScene.CHAPTER_AUDIT.getConfigKey()).getMaxTokens());
+        Integer planPrefixChars = binder.bind("story.prompt.budget.plan-prefix-chars", Integer.class).orElse(null);
+        assertEquals(8000, planPrefixChars);
     }
 }
