@@ -8,12 +8,18 @@ public final class WriterCharacterContext {
     private WriterCharacterContext() {
     }
 
-    /** 后果观察只保留人物选择及其结果，不带章节号和来源哈希。 */
+    /** 后果观察只保留人物选择及其结果，去掉内层重复【】标题和章节号，直接并入开场状态。 */
     public static String renderFeedback(String observation) {
         if (observation == null || observation.isBlank()) {
             return "";
         }
-        return "【人物此前选择及后果】只作为当前行动的参照，不要求重复相同选择。\n"
-                + observation.strip().replaceAll("第\\d+章人物选择观察：", "") + "\n";
+        String cleaned = observation.strip()
+                .replaceAll("【人物后果观察[^】]*】\\s*", "")
+                .replaceAll("第\\d+章人物选择观察：", "")
+                .strip();
+        if (cleaned.isEmpty()) {
+            return "";
+        }
+        return "- 此前选择参考：" + cleaned + "\n";
     }
 }

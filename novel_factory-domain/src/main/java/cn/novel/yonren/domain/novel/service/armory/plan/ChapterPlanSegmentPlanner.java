@@ -10,17 +10,17 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowLedgerPressurePolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.types.enums.PromptScene;
 import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
-import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
@@ -174,9 +174,11 @@ public class ChapterPlanSegmentPlanner {
                 label, expected, ChapterPlanChecks.DIALOGUE_SCENES_MIN,
                 ChapterPlanChecks.DIALOGUE_SCENES_MIN_TRANSITION,
                 rosterNames == null ? 0 : rosterNames.size());
-        List<String> openThreads = openThreadsOf(summariesForPressure, startChapter);
+        int asOfChapter = startChapter - 1;
+        var foreshadows = ForeshadowReplay.through(summariesForPressure, settlementsForPressure, asOfChapter);
+        List<String> openThreads = openThreadsOf(foreshadows);
         GateIssues firstIssues = evaluateGates(parsed.plan().getChapters(), blueprint, summariesForPressure,
-                mainLine, suspenseLadder, rosterNames, settlementsForPressure, openThreads,
+                mainLine, suspenseLadder, rosterNames, foreshadows, asOfChapter, openThreads,
                 jumpRequired, pacingBudgetYear);
         if (firstIssues.netGrowthIssue() != null) {
             log.warn("{}伏笔净增闸门未通过（高压期）：{}", label, firstIssues.netGrowthIssue());
@@ -198,7 +200,7 @@ public class ChapterPlanSegmentPlanner {
                 prompt + feedback, label, expected, usedPromptMap, false, job);
         prepareSegment(retry.plan(), expected, startChapter);
         GateIssues retryIssues = evaluateGates(retry.plan().getChapters(), blueprint, summariesForPressure,
-                mainLine, suspenseLadder, rosterNames, settlementsForPressure, openThreads,
+                mainLine, suspenseLadder, rosterNames, foreshadows, asOfChapter, openThreads,
                 jumpRequired, pacingBudgetYear);
         if (jumpRequired && (retryIssues.timeOrderIssue() != null || retryIssues.pacingIssue() != null)) {
             throw new AppException(ResponseCode.UN_ERROR.getCode(),
@@ -220,7 +222,7 @@ public class ChapterPlanSegmentPlanner {
 
     private record GateIssues(String ladderIssue, String mainLineIssue, String timeOrderIssue,
                               String pacingIssue, String sceneReplayIssue, String dialogueIssue,
-                              String netGrowthIssue, String jumpSwallowIssue) {
+                              String netGrowthIssue, String jumpSwallowIssue, String continuityIssue) {
         boolean hasAny() {
             return hasAnyNonPacing() || pacingIssue != null;
         }
@@ -228,14 +230,15 @@ public class ChapterPlanSegmentPlanner {
         boolean hasAnyNonPacing() {
             return ladderIssue != null || mainLineIssue != null || timeOrderIssue != null
                     || sceneReplayIssue != null || dialogueIssue != null
-                    || netGrowthIssue != null || jumpSwallowIssue != null;
+                    || netGrowthIssue != null || jumpSwallowIssue != null
+                    || continuityIssue != null;
         }
 
         String summary() {
             return String.join("｜",
                     orDash(ladderIssue), orDash(mainLineIssue), orDash(timeOrderIssue),
                     orDash(pacingIssue), orDash(sceneReplayIssue), orDash(dialogueIssue),
-                    orDash(netGrowthIssue), orDash(jumpSwallowIssue));
+                    orDash(netGrowthIssue), orDash(jumpSwallowIssue), orDash(continuityIssue));
         }
 
         private static String orDash(String s) {
@@ -249,7 +252,8 @@ public class ChapterPlanSegmentPlanner {
                                             List<StageBlueprintEntity.MainLineBeat> mainLine,
                                             List<String> suspenseLadder,
                                             List<String> rosterNames,
-                                            List<ForeshadowSettlementEntity> settlementsForPressure,
+                                            ForeshadowReplay.Projection foreshadows,
+                                            int asOfChapter,
                                             List<String> openThreads,
                                             boolean jumpRequired,
                                             Integer pacingBudgetYear) {
@@ -258,11 +262,11 @@ public class ChapterPlanSegmentPlanner {
                 ChapterPlanChecks.validateMainLineAdvance(chapters, mainLine),
                 TimeAdvanceChecks.validateMonotonic(chapters),
                 jumpRequired ? ChapterPlanChecks.validateTimeAdvancePacing(chapters, pacingBudgetYear) : null,
-                ChapterPlanChecks.validateSceneReplay(chapters, suspenseLadder),
+                ChapterPlanChecks.validateSceneReplay(chapters, suspenseLadder, summariesForPressure),
                 ChapterPlanChecks.validateDialogueCarriage(chapters, rosterNames),
-                ForeshadowLedgerPressurePolicy.validatePlanNetGrowth(
-                        chapters, summariesForPressure, ForeshadowLedgerPressurePolicy.voidedOf(settlementsForPressure)),
-                ChapterPlanChecks.validateJumpDoesNotSwallowThreads(chapters, openThreads));
+                ForeshadowLedgerPressurePolicy.validatePlanNetGrowth(chapters, foreshadows, asOfChapter),
+                ChapterPlanChecks.validateJumpDoesNotSwallowThreads(chapters, openThreads),
+                ContinuityRhythmPolicy.validate(chapters, summariesForPressure, jumpRequired));
     }
 
     private static StringBuilder buildGateFeedback(GateIssues issues, Integer pacingBudgetYear) {
@@ -290,6 +294,9 @@ public class ChapterPlanSegmentPlanner {
         }
         if (issues.jumpSwallowIssue() != null) {
             feedback.append(ChapterPlanChecks.jumpSwallowFeedback(issues.jumpSwallowIssue()));
+        }
+        if (issues.continuityIssue() != null) {
+            feedback.append(ContinuityRhythmPolicy.feedback(issues.continuityIssue()));
         }
         return feedback;
     }
@@ -460,50 +467,14 @@ public class ChapterPlanSegmentPlanner {
     /**
      * **上一段遗留的待收线索**：截止 {@code beforeChapter} 之前已埋、尚未回收的伏笔内容。
      *
-     * 供"跳月不得吞线"闸门使用——跳月章必须交代的正是这些线。
-     * 只取最近 {@value #OPEN_THREADS_LOOKBACK} 条（按埋设章倒序）：更早的线要么已进长线在养、
-     * 要么已在阶段出口被裁决，不该由一次跳月负责交代；不设上限会让跳月章被要求交代几十条，
-     * 闸门变成"永远过不了"。
+     * 供跳月闸门使用，按埋设章倒序取最近 {@value #OPEN_THREADS_LOOKBACK} 项；
+     * 不把已经出账的线或开始章之后的结果带进来。
      */
-    private static List<String> openThreadsOf(List<ChapterSummaryEntity> summaries, int beforeChapter) {
-        if (summaries == null || summaries.isEmpty()) {
-            return List.of();
-        }
-        java.util.Set<String> resolved = new java.util.HashSet<>();
-        for (ChapterSummaryEntity s : summaries) {
-            if (s == null || s.getForeshadowingResolved() == null) {
-                continue;
-            }
-            for (String r : s.getForeshadowingResolved()) {
-                if (StringUtils.isNotBlank(r)) {
-                    resolved.add(r.trim());
-                }
-            }
-        }
-        List<String> threads = new ArrayList<>();
-        // 从新到旧遍历，只收本段开始前埋下的
-        for (int i = summaries.size() - 1; i >= 0 && threads.size() < OPEN_THREADS_LOOKBACK; i--) {
-            ChapterSummaryEntity s = summaries.get(i);
-            if (s == null || s.getChapterNo() == null || s.getChapterNo() >= beforeChapter
-                    || s.getForeshadowingNew() == null) {
-                continue;
-            }
-            for (String item : s.getForeshadowingNew()) {
-                if (StringUtils.isBlank(item)) {
-                    continue;
-                }
-                String content = item.trim();
-                boolean alreadyResolved = resolved.stream()
-                        .anyMatch(r -> r.equals(content) || r.contains(content) || content.contains(r));
-                if (!alreadyResolved && !threads.contains(content)) {
-                    threads.add(content);
-                    if (threads.size() >= OPEN_THREADS_LOOKBACK) {
-                        break;
-                    }
-                }
-            }
-        }
-        return threads;
+    static List<String> openThreadsOf(ForeshadowReplay.Projection projection) {
+        return projection.lines().stream().filter(ForeshadowReplay.Line::open)
+                .sorted(Comparator.comparingInt((ForeshadowReplay.Line line) -> line.planting().chapterNo())
+                        .reversed())
+                .map(line -> line.planting().content()).distinct().limit(OPEN_THREADS_LOOKBACK).toList();
     }
 
     /** 跳月闸门考察的待收线索条数上限：太多会让闸门永远过不了 */

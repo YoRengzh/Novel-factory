@@ -77,6 +77,8 @@ class PersistChapterPlanNodeTest {
         // 兜底路径：检查点未执行时树尾创建 run 目录并落盘
         verify(storyRepository).createRunDirectory(STORY_DIR, null);
         verify(storyRepository).writeChapterPlan(RUN_DIR, ctx.getChapterPlanAggregate());
+        verify(storyRepository).writeChapters(eq(STORY_DIR), any());
+        verify(storyRepository).writeChapterSummaries(eq(STORY_DIR), any());
     }
 
     private ArmoryCommandEntity command() {

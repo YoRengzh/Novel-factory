@@ -19,6 +19,7 @@ import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityServ
 import cn.novel.yonren.domain.novel.service.armory.memory.RollingOutlineService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.types.enums.ChapterType;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -36,6 +37,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -119,92 +121,39 @@ class ChapterPlanPromptServiceTest {
     }
 
     @Test
-    void buildPlanPrompt_suppliesCompleteReferencesFromAvailableEarlierManuscripts() throws Exception {
+    void buildPlanPrompt_suppliesConciseLastChapterEndingAndStateWithoutHashNoise() throws Exception {
         ReflectionTestUtils.setField(service, "chapterMemoryService",
                 new ChapterMemoryService(new ForeshadowPriorityService()));
-        Path storyDir = Path.of("test-story");
-        var chapter = ChapterContentEntity.builder().chapterNo(1).title("浅采")
-                .content("苏尘收起浅采牌。牌背刻着“只许在后山外围采药”。").build();
-        var reference = new FactReference("ITEM", 1, ChapterManuscript.of(chapter).hash(),
-                "浅采牌", "持有，仅限外围", "牌背刻着“只许在后山外围采药”");
-        var selectedSummary = ChapterSummaryEntity.builder().chapterNo(1).title(chapter.getTitle())
-                .summary("苏尘领到浅采牌。").manuscriptHash(reference.manuscriptHash())
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry(
-                        reference.subject(), reference.status(), reference.evidence()))).build();
-        var unreadable = ChapterSummaryEntity.builder().chapterNo(2).manuscriptHash("a".repeat(64))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧信", "封存", "原文"))).build();
-        var future = ChapterSummaryEntity.builder().chapterNo(3).manuscriptHash("b".repeat(64))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("钥匙", "取得", "原文"))).build();
-        when(storyRepository.readChapter(storyDir, 1)).thenReturn(chapter);
-        when(storyRepository.readChapter(storyDir, 2)).thenThrow(new IOException("来源不可读"));
-        var context = DefaultArmoryFactory.DynamicContext.builder().storyContext("苏尘继续采药。")
-                .chapterOffset(2).storyDir(storyDir).chapterSummaries(List.of(selectedSummary, unreadable, future))
+        var selectedSummary = ChapterSummaryEntity.builder().chapterNo(1).title("浅采")
+                .summary("苏尘领到浅采牌。")
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("浅采牌", "持有，仅限外围", "牌背刻着“只许在后山外围采药”")))
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("苏尘", "已回到外门东厢", "苏尘推门回了东厢")))
                 .build();
-
-        String prompt = service.buildPlanPrompt(context);
-
-        assertTrue(prompt.contains("【前章剧情摘要】"));
-        String referencesJson = prompt.lines()
-                .dropWhile(line -> !line.startsWith("【可引用的正式事实】"))
-                .skip(1).findFirst().orElseThrow();
-        ObjectMapper mapper = new ObjectMapper();
-        assertEquals(mapper.valueToTree(List.of(reference)), mapper.readTree(referencesJson));
-        verify(storyRepository, never()).readChapter(storyDir, 3);
-
-        budgetProperties.setPlanPrefixChars(180);
-        String smallPrompt = service.buildPlanPrompt(context);
-        assertFalse(smallPrompt.contains("【可引用的正式事实】"));
-        assertFalse(smallPrompt.contains(reference.manuscriptHash()));
-        assertTrue(smallPrompt.contains("没有完整可核验来源时 entryStates=[]、constraints=[]"));
-    }
-
-    @Test
-    void buildPlanPrompt_exposesOnlyVisibleConfirmedCharacterIdsFromBoundHistory() {
-        ReflectionTestUtils.setField(service, "chapterMemoryService",
-                new ChapterMemoryService(new ForeshadowPriorityService()));
-        var permit = knowledge("浅采牌限制", "浅采牌只许在后山外围采药", "苏尘知道浅采牌只许在后山外围采药。");
-        var westGate = knowledge("药库入口", "药库入口在西门", "苏尘知道药库入口在西门。");
-        var first = bindHistory(1, permit.evidence() + "\n" + westGate.evidence(), List.of(permit, westGate), List.of());
-        var eastGate = knowledge("药库入口", "药库入口在东门", "苏尘知道药库入口在东门。");
-        var second = bindHistory(2, "苏尘把木牌塞回衣襟。", List.of(eastGate), List.of(first));
-        var watch = knowledge("换班时辰", "看守在正午换班", "苏尘知道看守在正午换班。");
-        var future = bindHistory(3, watch.evidence(), List.of(watch), List.of(first, second));
-        assertEquals(2, first.getCharacterEffects().size(), "夹具中的历史事实必须由真实正文绑定");
-        assertEquals(1, future.getCharacterEffects().size(), "对照编号来自同一套绑定机制");
-        String permitId = first.getCharacterEffects().get(0).factId();
-        String unresolvedId = first.getCharacterEffects().get(1).factId();
-        String futureId = future.getCharacterEffects().get(0).factId();
-        assertEquals(List.of(eastGate), second.getPendingCharacterEffects(), "缺少正文引文的候选必须待核");
         var context = DefaultArmoryFactory.DynamicContext.builder().storyContext("苏尘继续采药。")
-                .chapterOffset(2).chapterSummaries(List.of(first, second, future)).build();
+                .chapterOffset(1).prevChapterTail("前文铺垫。".repeat(200) + "苏尘把浅采牌贴身收好。")
+                .chapterSummaries(List.of(selectedSummary)).build();
 
-        String prompt = service.buildPlanPrompt(context, 3, 3, null, false, null, null);
+        String prompt = service.buildPlanPrompt(context, 2, 2, null, false, null, null);
 
-        assertTrue(prompt.contains("【人物状态】只代表该人物已确认的状态"), prompt);
-        assertTrue(prompt.contains(permitId + "｜苏尘｜KNOWLEDGE/ESTABLISHED｜浅采牌限制：浅采牌只许在后山外围采药"), prompt);
-        assertTrue(prompt.contains("仅填本次输入【人物状态】中实际列出的 character-fact- 编号"), prompt);
-        assertFalse(prompt.contains(unresolvedId), prompt);
-        assertFalse(prompt.contains(futureId), prompt);
-
-        budgetProperties.setPlanPrefixChars(80);
-        String tightPrompt = service.buildPlanPrompt(context, 3, 3, null, false, null, null);
-        assertFalse(tightPrompt.contains("【人物状态】"), tightPrompt);
-        assertFalse(tightPrompt.contains("character-fact-"), tightPrompt);
-        assertTrue(tightPrompt.contains("knowledgeRefs 与 steps.requires 如需填写，一律填 []"), tightPrompt);
+        assertTrue(prompt.contains("【上一章实际落点】"));
+        assertTrue(prompt.contains("章末物品状态：浅采牌｜持有，仅限外围"));
+        assertTrue(prompt.contains("章末人物状态：苏尘｜已回到外门东厢"));
+        assertTrue(prompt.contains("苏尘把浅采牌贴身收好。"));
+        assertFalse(prompt.contains("【可引用的正式事实】"), "不再向规划灌入 64 位 SHA-256 JSON 垃圾块");
+        assertFalse(prompt.contains("【人物状态】"), "不再向规划重复注入 4k 人物事实表");
+        assertFalse(prompt.contains("character-fact-"));
     }
 
     @Test
-    void buildPlanPrompt_tinyBudgetDoesNotExposeAForcedTruncatedCharacterFactBlock() {
-        var permit = knowledge("浅采牌限制", "浅采牌只许在后山外围采药", "苏尘知道浅采牌只许在后山外围采药。");
-        var source = bindHistory(1, permit.evidence(), List.of(permit), List.of());
-        assertEquals(1, source.getCharacterEffects().size(), "确保窄预算确实在尝试装配一个已确认编号");
+    void buildPlanPrompt_tinyBudgetStillKeepsCompactPlanContract() {
+        var source = ChapterSummaryEntity.builder().chapterNo(1).summary("苏尘得到浅采牌。").build();
         var context = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(1)
                 .chapterSummaries(List.of(source)).build();
         budgetProperties.setPlanPrefixChars(95);
 
         String prompt = service.buildPlanPrompt(context);
 
-        assertTrue(prompt.startsWith("\n\n请先规划完整章节计划"), prompt);
+        assertTrue(prompt.contains("请先规划完整章节计划"));
         assertFalse(prompt.contains("【人物状态】"), prompt);
         assertFalse(prompt.contains("character-fact-"), prompt);
     }
@@ -311,7 +260,7 @@ class ChapterPlanPromptServiceTest {
     }
 
     @Test
-    void buildPlanPrompt_spellsOutFactReferenceShape() throws Exception {
+    void buildPlanPrompt_forbidsMicromanagingDialogueAndTicsInSlimContract() {
         when(chapterMemoryService.buildMemoryBlocks(any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(List.of(new PromptBudgetGuard.Block("近章摘要", 2, true, "【前情记忆标记】")));
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
@@ -320,31 +269,12 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        assertTrue(prompt.contains("每个元素都必须是 FactReference 对象"));
-        assertTrue(prompt.contains("完整六字段 ledger/chapterNo/manuscriptHash/subject/status/evidence"));
-        assertTrue(prompt.contains("从本次输入提供的真实来源逐字段原样复制"));
-        assertTrue(prompt.contains("没有完整可核验来源时 entryStates=[]、constraints=[]"));
-        assertTrue(prompt.contains("禁止写成裸字符串"));
-        assertTrue(prompt.contains("禁止为凑字段编造章号、manuscriptHash、状态或正文引文"));
-        assertTrue(prompt.contains("拟发生的场景结果不能充当历史来源"));
-        assertTrue(prompt.contains("占位文字不是事实，不能作为引用"));
-        assertTrue(prompt.contains("chapterNo 实际应复制来源中的整数章号"));
-
-        // 单列形状是合法 JSON，占位值不可当作历史事实。
-        int shapeMarker = prompt.indexOf("【FactReference 元素形状】");
-        int schemaMarker = prompt.indexOf(ChapterPlanPromptService.PLAN_SCHEMA_MARKER);
-        assertTrue(shapeMarker >= 0 && shapeMarker < schemaMarker);
-        int shapeStart = prompt.indexOf("\n{", shapeMarker);
-        assertTrue(shapeStart > shapeMarker && shapeStart < schemaMarker);
-        JsonNode shape = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .readTree(prompt.substring(shapeStart, schemaMarker).trim());
-        assertTrue(shape.isObject());
-        assertEquals(6, shape.size());
-        for (String field : List.of("ledger", "chapterNo", "manuscriptHash", "subject", "status", "evidence")) {
-            assertTrue(shape.has(field), field);
-            assertTrue(shape.get(field).isTextual(), "形状示例使用明确占位文字：" + field);
-            assertTrue(shape.get(field).asText().contains("来源"), field);
-        }
+        assertTrue(prompt.contains("禁止替写手预写比喻台词、固定小动作")
+                || prompt.contains("禁止替写手预写具体比喻台词、固定小动作")
+                || prompt.contains("严禁替写手预写比喻台词、固定小动作"));
+        assertFalse(prompt.contains("【FactReference 元素形状】"));
+        assertFalse(prompt.contains("【VerificationObligation 元素形状】"));
+        assertFalse(prompt.contains("\"voiceAndTics\""));
     }
 
     @Test
@@ -375,9 +305,7 @@ class ChapterPlanPromptServiceTest {
             for (JsonNode scene : chapter.path("scenes")) {
                 assertTrue(scene.path("entryStates").isArray());
                 assertTrue(scene.path("entryStates").isEmpty(), "无完整来源时不得示范历史事实");
-                JsonNode constraints = scene.path("causality").path("constraints");
-                assertTrue(constraints.isArray());
-                assertTrue(constraints.isEmpty(), "总体示例不得用占位来源填充 constraints");
+                assertFalse(scene.path("causality").has("actors"), "精简示例不再强迫填充 actors 微操槽位");
             }
         }
     }
@@ -987,6 +915,33 @@ class ChapterPlanPromptServiceTest {
      * 同一条线跨阶段重复保存时，注入前按身份去重并保留最后一条，避免重复占用名额。
      */
     @Test
+    void scheduleBlockDoesNotReopenVoidedFOrDropItsSameNamedSibling() {
+        String intent = "主角无意识写出未来年份的日期";
+        var firstSeed = new ChapterSummaryEntity.SeedEntry(intent, null, 3);
+        firstSeed.setForeshadowId("F5-1");
+        var secondSeed = new ChapterSummaryEntity.SeedEntry(intent, null, 3);
+        secondSeed.setForeshadowId("F6-1");
+        var first = ChapterSummaryEntity.builder().chapterNo(5).foreshadowingNew(List.of(intent))
+                .foreshadowSeeds(List.of(firstSeed)).build();
+        var second = ChapterSummaryEntity.builder().chapterNo(6).foreshadowingNew(List.of(intent))
+                .foreshadowSeeds(List.of(secondSeed)).build();
+        var end = ChapterSummaryEntity.builder().chapterNo(20).foreshadowClosures(List.of(
+                ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(5).foreshadowId("F5-1")
+                        .content(intent).decision(ForeshadowSettlementEntity.DECISION_VOID).build())).build();
+        var a = sched(intent, 5, 18, ForeshadowScheduleEntity.STATUS_PLANTED);
+        a.setForeshadowId("F5-1");
+        var b = sched(intent, 6, 19, ForeshadowScheduleEntity.STATUS_PLANTED);
+        b.setForeshadowId("F6-1");
+        var sb = new StringBuilder();
+
+        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(b, a), 21, 25, Set.of(),
+                ForeshadowReplay.replay(List.of(first, second, end)), Set.of());
+
+        assertTrue(sb.toString().contains("原计划第19章收"), sb.toString());
+        assertFalse(sb.toString().contains("第18章"), sb.toString());
+    }
+
+    @Test
     void scheduleBlock_dedupesSameIntentAcrossBlocks() {
         List<ForeshadowScheduleEntity> twoBlocks = List.of(
                 ForeshadowScheduleEntity.builder().stageNo(1).items(new ArrayList<>(List.of(
@@ -1131,28 +1086,20 @@ class ChapterPlanPromptServiceTest {
     }
 
     @Test
-    void optionalVerificationShapeBindsOriginalSubjectAndDoesNotTurnOrdinaryExampleIntoATask() throws Exception {
+    void slimSchemaOmitsActorsMicromanagementAndVerificationBoilerplate() throws Exception {
         var context = DefaultArmoryFactory.DynamicContext.builder().storyContext("本书设定").build();
         String prompt = service.buildPlanPrompt(context);
-        for (String required : List.of("核验必须绑定原主体、项目与标准", "查出对手的问题不能代替证明主角达标",
-                "没有授权就省略", "不能临时新增", "核验失败、待验或暂缓也可作为合法落点",
-                "非核验场景省略整个字段，不为填表新增任务")) {
-            assertTrue(prompt.contains(required), required);
-        }
-        int marker = prompt.indexOf("【VerificationObligation 元素形状】");
-        int next = prompt.indexOf("【FactReference 元素形状】");
-        int start = prompt.indexOf("\n{", marker);
-        var mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-        JsonNode shape = mapper.readTree(prompt.substring(start, next).trim());
-        assertEquals(mapper.readTree("""
-                {"verifier":"在场核验者","subject":"在场被验主体","item":"被验项目",
-                 "criterion":"原定判定标准","resultUse":"结果如何影响本场决定",
-                 "allowedAlternative":"仅填写已授权的替代和适用条件"}
-                """), shape);
+        assertFalse(prompt.contains("【VerificationObligation 元素形状】"));
+        assertFalse(prompt.contains("【FactReference 元素形状】"));
         String schemaPrefix = ChapterPlanPromptService.PLAN_SCHEMA_MARKER + ":";
+        var mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         JsonNode example = mapper.readTree(prompt.substring(prompt.indexOf(schemaPrefix) + schemaPrefix.length()).trim());
-        assertFalse(example.path("chapters").get(0).path("scenes").get(0).path("causality")
-                .has("verificationObligations"), "普通场景总体示例不强制核验");
+        JsonNode causality = example.path("chapters").get(0).path("scenes").get(0).path("causality");
+        assertFalse(causality.has("verificationObligations"));
+        assertFalse(causality.has("actors"));
+        assertTrue(causality.path("steps").isArray());
+        assertFalse(causality.path("steps").get(0).has("because"));
+        assertFalse(causality.path("steps").get(0).has("requires"));
     }
 
     // ==================== 对白坍缩反馈块 ====================
@@ -1211,7 +1158,7 @@ class ChapterPlanPromptServiceTest {
         String prompt = service.buildPlanPrompt(ctx, 16, 20, blueprint, false, null, null);
 
         assertFalse(prompt.contains("多数场景应由人物当面的对话/冲突/协作承载"), prompt);
-        assertTrue(prompt.contains("按场景的重要性展开起因、行动、回应和结果"), prompt);
+        assertTrue(prompt.contains("按场景重要性展开起因、行动、回应和结果"), prompt);
         assertTrue(prompt.contains("不为场景数量、轮次或通用字数目标制造内容"), prompt);
         // 输出示例必须以场景为权威来源，并带上 schemaVersion=2。
         assertTrue(prompt.contains("\"schemaVersion\":2"), "输出示例必须声明 v2 场景契约：" + prompt);
@@ -1222,24 +1169,12 @@ class ChapterPlanPromptServiceTest {
 
         String singlePrompt = service.buildPlanPrompt(ctx, 16, 16, blueprint, false, null, null);
         assertTrue(singlePrompt.contains("【逐章人物驱动推演】"));
-        assertTrue(singlePrompt.contains("谁眼下最急、想保护什么"));
-        assertTrue(singlePrompt.contains("哪项条件或关系因此变化"));
-        assertTrue(singlePrompt.contains("严禁把上章刚做完的操作换个物品名再演一遍"));
-        assertTrue(singlePrompt.contains("若本书格调明确强调爽文"));
+        assertTrue(singlePrompt.contains("先确定谁眼下最急、凭已知信息先做哪一步"));
+        assertTrue(singlePrompt.contains("必须推动实质性局面变化"));
         for (String planPrompt : List.of(prompt, singlePrompt)) {
-            assertTrue(planPrompt.contains("区分开价、成交、交付三个阶段"));
-            assertTrue(planPrompt.contains("延续旧约时按双方最后确认的条件"));
-            assertTrue(planPrompt.contains("knowledgeRefs 与 steps.requires 如需填写，一律填 []"));
             assertFalse(planPrompt.contains("【人物状态】"));
-            assertTrue(planPrompt.contains("禁止填裸人名、物品名或正式事实的对象/键"));
-            assertTrue(planPrompt.contains("正式事实引用放在 entryStates 或 constraints"));
-            assertFalse(planPrompt.contains("或下方正式事实来源中的引用对象/键"));
-            assertTrue(planPrompt.contains("voiceAndTics 与 tactic 均可省略"));
-            assertTrue(planPrompt.contains("不写成需要每次出场都重复的固定动作"));
-            assertTrue(planPrompt.contains("禁止给同一人物跨场/跨章反复贴同一个机械小动作标签"));
-            assertTrue(planPrompt.contains("本场说话腔调与态度变化（选填，不填重复动作癖）"));
-            assertTrue(planPrompt.contains("禁止写成“说话短/短句/少话/惜字如金/动作短促”这类压缩句长或压低对白的指令"));
-            assertTrue(planPrompt.contains("坦白、认错、直接请求和迂回试探都可以"));
+            assertTrue(planPrompt.contains("禁止替写手预写比喻台词、固定小动作"));
+            assertFalse(planPrompt.contains("voiceAndTics 与 tactic 均可省略"));
             assertFalse(planPrompt.contains("绝不把真实目的直白当台词念出来"));
         }
     }

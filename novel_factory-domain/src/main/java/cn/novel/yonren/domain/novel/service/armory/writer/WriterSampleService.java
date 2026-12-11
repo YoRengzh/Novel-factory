@@ -5,7 +5,6 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
-import cn.novel.yonren.domain.novel.service.armory.audit.ParagraphDensityAuditService.Suggestion;
 import com.alibaba.fastjson2.JSON;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -27,12 +26,6 @@ public class WriterSampleService {
 
     public void recordDraft(Path storyDir, Path runDir, ChapterManuscript draft) {
         recordDraftReview(storyDir, runDir, draft, "draft", draft);
-    }
-
-    public void recordSuggestions(Path storyDir, Path runDir, ChapterManuscript draft, List<Suggestion> suggestions) {
-        if (suggestions != null && !suggestions.isEmpty()) {
-            recordDraftReview(storyDir, runDir, draft, "suggestions", suggestions);
-        }
     }
 
     private void recordDraftReview(Path storyDir, Path runDir, ChapterManuscript draft, String type, Object data) {

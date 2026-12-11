@@ -2,6 +2,7 @@ package cn.novel.yonren.domain.novel.service.armory.writer;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import org.apache.commons.lang3.StringUtils;
@@ -18,12 +19,15 @@ import java.util.regex.Pattern;
 /** DIRECT 路径的按需装配：不建立全量规划前缀，只准备正文会实际消费的语义材料。 */
 public final class WriterContextSupport {
 
-    private static final int INITIAL_SETTING_CLIP_CHARS = 260;
-    private static final int DIRECT_MEMORY_RECALL_CHARS = 1000;
+    private static final int INITIAL_SETTING_CLIP_CHARS = 180;
+    private static final int DIRECT_MEMORY_RECALL_CHARS = 350;
     private static final int DIRECT_RECENT_SYNOPSIS_CHARS = 700;
     private static final int DIRECT_RECENT_SYNOPSIS_ITEM_CHARS = 220;
     private static final int DIRECT_RECENT_SYNOPSIS_CHAPTERS = 3;
-    private static final int CONTINUITY_LIMIT = 4;
+    private static final int DIRECT_COMPACT_LAST_CHAPTER_CHARS = 140;
+    private static final int DIRECT_COMPACT_EARLIER_CHARS = 100;
+    private static final int DIRECT_COMPACT_TOTAL_CHARS = 400;
+    private static final int CONTINUITY_LIMIT = 3;
     private static final Pattern MATCH_DELIMITERS = Pattern.compile("[\\s，。；：、“”‘’（）()《》]");
     private static final Pattern WORD_BOUNDARY = Pattern.compile("[^\\p{IsHan}A-Za-z0-9]+");
     private static final String RECENT_SYNOPSIS_HEADER =
@@ -33,10 +37,49 @@ public final class WriterContextSupport {
     }
 
     public static String edgeState(ChapterMemoryService memory, List<ChapterSummaryEntity> summaries) {
-        String facts = memory.renderLedgerEdgeFacts(summaries);
+        return edgeState(memory.renderLedgerEdgeFacts(summaries));
+    }
+
+    public static String edgeState(String facts) {
         return StringUtils.isBlank(facts) ? "" :
-                "【截至上一章末的核心状态】关键物品、伤势、修为须保持连续；常规地点切换可利落剪接转场，不必逐帧描写走路或开关门。\n"
+                "【截至上一章末的核心状态】关键物品、伤势与核心能力状态须保持连续；常规地点切换可利落剪接转场，不必逐帧描写走路或开关门。\n"
                         + facts;
+    }
+
+    /**
+     * DIRECT 写手统一合并版开场状态：合并上章核心物态（自动剥离与【世界与时间基准】重复的时间线）+ 在场人物状态 + 此前选择观察，
+     * 把原来相互重叠的四张状态表收敛成一张干净的【本章开场状态】。
+     */
+    public static String mergedOpeningState(String edgeFacts, String castStatesText, String feedbackText) {
+        List<String> lines = new ArrayList<>();
+        if (StringUtils.isNotBlank(edgeFacts)) {
+            for (String line : edgeFacts.lines().toList()) {
+                String trimmed = line.strip();
+                if (!trimmed.isEmpty() && !trimmed.startsWith("- 时间与地点：")) {
+                    lines.add(trimmed);
+                }
+            }
+        }
+        if (StringUtils.isNotBlank(castStatesText)) {
+            for (String line : castStatesText.lines().toList()) {
+                String trimmed = line.strip();
+                if (!trimmed.isEmpty() && !trimmed.startsWith("【")) {
+                    lines.add(trimmed);
+                }
+            }
+        }
+        if (StringUtils.isNotBlank(feedbackText)) {
+            for (String line : feedbackText.lines().toList()) {
+                String trimmed = line.strip();
+                if (!trimmed.isEmpty() && !trimmed.startsWith("【")) {
+                    lines.add(trimmed);
+                }
+            }
+        }
+        if (lines.isEmpty()) {
+            return "";
+        }
+        return "【本章开场状态】仅作入场基准，以场内实际变化为准，切勿生硬复读。\n" + String.join("\n", lines);
     }
 
     /** 伏笔只保留与本章计划有文本关联的条目；无关联时不用全量账本占据正文注意力。 */
@@ -90,6 +133,11 @@ public final class WriterContextSupport {
                                     List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity> summaries,
                                     ChapterPlanItemEntity item) {
         if (item == null) return "";
+        return castStates(memory.buildCharacterLedger(summaries), item);
+    }
+
+    public static String castStates(List<LedgerEntry> characters, ChapterPlanItemEntity item) {
+        if (item == null || characters == null || characters.isEmpty()) return "";
         Set<String> cast = new LinkedHashSet<>();
         if (item.getCharacters() != null) {
             item.getCharacters().stream().filter(StringUtils::isNotBlank).forEach(cast::add);
@@ -98,7 +146,7 @@ public final class WriterContextSupport {
             item.getScenes().stream().filter(Objects::nonNull)
                     .forEach(scene -> scene.characters().stream().filter(StringUtils::isNotBlank).forEach(cast::add));
         }
-        List<String> states = memory.buildCharacterLedger(summaries).stream()
+        List<String> states = characters.stream()
                 .filter(entry -> cast.contains(entry.getName()))
                 .filter(entry -> StringUtils.isNotBlank(entry.getStatus()))
                 .limit(8)
@@ -137,6 +185,72 @@ public final class WriterContextSupport {
         return RECENT_SYNOPSIS_HEADER + "\n" + String.join("\n", lines);
     }
 
+    /**
+     * DIRECT 写手紧凑前情：恢复首尾双端摘录，保留第 N-1 章核心概要（≤140字）
+     * 以及第 N-2、N-3 章各 ≤100字概要，既控预算又避免中后段关键交割与承诺因单向截断丢失。
+     */
+    public static String recentCompactSynopsis(List<ChapterSummaryEntity> summaries, int currentChapterNo) {
+        if (summaries == null || summaries.isEmpty() || currentChapterNo <= 1) {
+            return "";
+        }
+        List<ChapterSummaryEntity> recent = summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null
+                        && s.getChapterNo() < currentChapterNo && StringUtils.isNotBlank(s.getSummary()))
+                .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
+                .toList();
+        if (recent.isEmpty()) {
+            return "";
+        }
+        int start = Math.max(0, recent.size() - DIRECT_RECENT_SYNOPSIS_CHAPTERS);
+        List<String> lines = new ArrayList<>();
+        for (int i = start; i < recent.size(); i++) {
+            ChapterSummaryEntity item = recent.get(i);
+            boolean isPrev = Integer.valueOf(currentChapterNo - 1).equals(item.getChapterNo());
+            int cap = isPrev ? DIRECT_COMPACT_LAST_CHAPTER_CHARS : DIRECT_COMPACT_EARLIER_CHARS;
+            String clipped = clipDualEnds(item.getSummary().strip(), cap);
+            lines.add("- 第" + item.getChapterNo() + "章：" + clipped);
+        }
+        while (lines.size() > 1 && String.join("\n", lines).length() > DIRECT_COMPACT_TOTAL_CHARS) {
+            lines.remove(0);
+        }
+        return "【近章前情】仅作衔接参考，写手各人物只能使用自己已获知的信息。\n" + String.join("\n", lines);
+    }
+
+    private static String clipDualEnds(String raw, int cap) {
+        if (StringUtils.isBlank(raw) || cap <= 0) {
+            return "";
+        }
+        String text = raw.strip();
+        if (text.length() <= cap) {
+            return text;
+        }
+        String sep = "……";
+        if (cap <= sep.length() + 8) {
+            return clipAtBoundary(text, cap);
+        }
+        int headBudget = Math.max(24, (cap - sep.length()) * 2 / 5);
+        String opening = clipAtBoundary(text, headBudget);
+        if (opening.endsWith("…")) {
+            opening = opening.substring(0, opening.length() - 1).stripTrailing();
+        }
+        int tailBudget = cap - opening.length() - sep.length();
+        if (tailBudget <= 8) {
+            return clipAtBoundary(text, cap);
+        }
+        String rawTail = text.substring(Math.max(opening.length(), text.length() - tailBudget)).stripLeading();
+        String alignedTail = rawTail;
+        for (int i = 0; i < rawTail.length() / 2; i++) {
+            if ("。！？；\n".indexOf(rawTail.charAt(i)) >= 0) {
+                String after = rawTail.substring(i + 1).stripLeading();
+                if (after.length() >= Math.max(8, tailBudget / 2)) {
+                    alignedTail = after;
+                }
+                break;
+            }
+        }
+        return opening + sep + alignedTail;
+    }
+
     private static int formattedSynopsisLength(List<String> lines) {
         int linesLength = lines.stream().mapToInt(String::length).sum() + Math.max(0, lines.size() - 1);
         return RECENT_SYNOPSIS_HEADER.length() + 1 + linesLength;
@@ -160,7 +274,7 @@ public final class WriterContextSupport {
         return opening + " … " + tail;
     }
 
-    /** 首章给开篇完整核心设定；第2章及以后仍保留精简常驻核心设定卡（~550字内），防止跨章失忆。 */
+    /** 首章给开篇核心设定；第2章及以后仅保留精简常驻锚点与1行时序基准，杜绝跨章重复唠叨。 */
     public static String initialFacts(cn.novel.yonren.domain.novel.model.entity.StoryContextEntity story,
                                       List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity> summaries) {
         if (story == null) {
@@ -168,27 +282,27 @@ public final class WriterContextSupport {
         }
         boolean continuation = summaries != null && !summaries.isEmpty();
         if (!continuation) {
-            StringBuilder text = new StringBuilder("【开篇必要设定】只使用与本章场景有关的部分，不在开头集中讲解。\n");
+            StringBuilder text = new StringBuilder("【世界与时间基准】仅使用与本章场景有关的部分，不在开头集中科普。\n");
             appendClipped(text, "世界与处境", story.getWorldSetting(), INITIAL_SETTING_CLIP_CHARS);
             appendClipped(text, "主人公", story.getProtagonist(), INITIAL_SETTING_CLIP_CHARS);
-            appendClipped(text, "主要人物", story.getCharacterProfiles(), INITIAL_SETTING_CLIP_CHARS);
+            appendClipped(text, "主要人物", story.getCharacterProfiles(), 150);
             String ageAnchor = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
-                    .renderSettingsAgeAnchor(story.getWorldSetting(), story.getProtagonist(), story.getOutline());
+                    .renderWriterSettingsAgeAnchor(story.getWorldSetting(), story.getProtagonist(), story.getOutline());
             if (StringUtils.isNotBlank(ageAnchor)) {
-                text.append('\n').append(ageAnchor.strip());
+                text.append(ageAnchor.strip()).append('\n');
             }
-            return text.length() > 30 ? text.toString() : "";
+            return text.length() > 30 ? text.toString().trim() : "";
         }
-        StringBuilder compact = new StringBuilder("【常驻核心设定锚·不可违背，严禁在正文中复读】\n");
-        appendClipped(compact, "世界规则与处境", story.getWorldSetting(), 200);
-        appendClipped(compact, "主人公锚点", story.getProtagonist(), 180);
-        appendClipped(compact, "主要人物与代词", story.getCharacterProfiles(), 180);
+        StringBuilder compact = new StringBuilder("【世界与时间基准】不可违背，严禁正文复读。\n");
+        appendClipped(compact, "世界规则", story.getWorldSetting(), 150);
+        appendClipped(compact, "主人公", story.getProtagonist(), 140);
+        appendClipped(compact, "主要人物", story.getCharacterProfiles(), 130);
         String timeAnchor = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
-                .renderTimeAnchor(summaries);
+                .renderWriterTimeAnchor(summaries);
         if (StringUtils.isNotBlank(timeAnchor)) {
-            compact.append('\n').append(timeAnchor.strip());
+            compact.append(timeAnchor.strip()).append('\n');
         }
-        return compact.length() > 32 ? compact.toString() : "";
+        return compact.length() > 26 ? compact.toString().trim() : "";
     }
 
     public static String memories(List<StoryMemoryService.RecallHit> hits) {

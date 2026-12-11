@@ -16,7 +16,7 @@ import java.nio.file.Path;
 import cn.novel.yonren.types.utils.SnowflakeIdWorker;
 
 /**
- * 持久化节点：通过仓储端口把章节计划 + 每章正文写到磁盘
+ * 保存批次最终计划和生成记录，补写逐章事务未保存的状态。
  */
 @Service
 @Slf4j
@@ -44,7 +44,7 @@ public class PersistChapterPlanNode extends AbstractArmorySupport {
 
     @Override
     protected StoryGenerateResultAggregate doApply(ArmoryCommandEntity requestParameter, DefaultArmoryFactory.DynamicContext dynamicContext) throws Exception {
-        log.info("装配 PersistChapterPlanNode - 持久化章节计划与正文");
+        log.info("装配 PersistChapterPlanNode - 保存批次计划、生成记录及待写状态");
 
         ChapterPlanAggregate chapterPlanAggregate = dynamicContext.getChapterPlanAggregate();
         ensureStoryId(chapterPlanAggregate);
@@ -70,17 +70,19 @@ public class PersistChapterPlanNode extends AbstractArmorySupport {
             dynamicContext.getJob().setRunDirName(runDir.getFileName().toString());
         }
         storyRepository.writeChapterPlan(runDir, chapterPlanAggregate);
-        storyRepository.writeChapters(storyDir, dynamicContext.getChapterContents());
-        storyRepository.writeChapterSummaries(storyDir, dynamicContext.getChapterSummaries());
-        storyRepository.writeStageBlueprints(storyDir, dynamicContext.getStageBlueprints());
-        storyRepository.writeVolumes(storyDir, dynamicContext.getVolumes());
-        storyRepository.writeQualityDebts(storyDir, dynamicContext.getQualityDebts());
-        storyRepository.writeStyleStat(storyDir, dynamicContext.getStyleStat());
-        storyRepository.writeStyleFingerprints(storyDir, dynamicContext.getStyleFingerprints());
-        storyRepository.writeConsistencyIndex(storyDir, dynamicContext.getConsistencyIndex());
-        // 伏笔排期表终态兜底：stamp() 的状态推进只改内存，蓝图节点仅在补采时写一次，
-        // 逐章检查点负责每章同步——这里是批次结束时的最终兜底，三者缺一状态就会回退
-        storyRepository.writeForeshadowSchedule(storyDir, dynamicContext.getForeshadowSchedules());
+        if (!dynamicContext.isChapterStateCommitted()) {
+            storyRepository.writeChapters(storyDir, dynamicContext.getChapterContents());
+            storyRepository.writeChapterSummaries(storyDir, dynamicContext.getChapterSummaries());
+            storyRepository.writeVolumes(storyDir, dynamicContext.getVolumes());
+            storyRepository.writeQualityDebts(storyDir, dynamicContext.getQualityDebts());
+            storyRepository.writeStyleStat(storyDir, dynamicContext.getStyleStat());
+            storyRepository.writeStyleFingerprints(storyDir, dynamicContext.getStyleFingerprints());
+            storyRepository.writeConsistencyIndex(storyDir, dynamicContext.getConsistencyIndex());
+            storyRepository.writeForeshadowSchedule(storyDir, dynamicContext.getForeshadowSchedules());
+        }
+        if (!dynamicContext.isChapterStateCommitted() || dynamicContext.isStageBlueprintsChangedAfterCommit()) {
+            storyRepository.writeStageBlueprints(storyDir, dynamicContext.getStageBlueprints());
+        }
         storyRepository.writeGenerationRecord(runDir, requestParameter, dynamicContext);
 
         log.info("持久化完成，storyId: {}, path: {}", chapterPlanAggregate.getStoryId(), storyDir.toAbsolutePath());

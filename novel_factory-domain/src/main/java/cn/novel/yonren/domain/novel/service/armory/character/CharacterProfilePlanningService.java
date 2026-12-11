@@ -75,8 +75,9 @@ public class CharacterProfilePlanningService {
     }
 
     private static final Set<String> NON_NAMES = Set.of("主角", "主人公", "男主", "女主", "男主角", "女主角",
-            "姓名", "名字", "身份", "能力", "性格", "年龄", "背景", "职业", "设定", "人物", "事实", "宗门", "修为",
-            "外门弟子", "普通弟子", "普通人", "年轻人", "一个人", "某人", "未知", "未定", "待定", "暂无", "无", "没有",
+            "姓名", "名字", "身份", "能力", "性格", "年龄", "背景", "职业", "设定", "人物", "事实", "组织", "势力",
+            "宗门", "修为", "能力等级", "外门弟子", "普通弟子", "普通职员", "普通人", "年轻人", "同伴", "对手", "导师",
+            "反派", "配角", "路人", "学生", "职员", "一个人", "某人", "未知", "未定", "待定", "暂无", "无", "没有",
             "name", "identity", "role", "age", "personality", "ability", "background", "occupation", "protagonist", "null");
     private static final Pattern NAME_LABEL = Pattern.compile("^(?:姓名|名字|主人公|主角|男主角|女主角|男主|女主|(?i:name|protagonist|main\\s+character|hero|heroine))\\s*[：:]\\s*(.*)$");
     private static final String PROTAGONIST_ROLE = "(?>主人公|[男女]主角|主角|[男女]主)";

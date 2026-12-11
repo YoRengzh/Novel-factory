@@ -90,4 +90,47 @@ class FactReferenceSourceTest {
                 "最新账本版本仍待核验，不能回退到已过时的状态");
         verifyNoInteractions(repository);
     }
+
+    @Test
+    void hydrateForWritingCompletesShortRefsAndAutoBindsCastWithoutMutatingOriginalPlan() throws Exception {
+        var repository = mock(IStoryRepository.class);
+        var chapter = ChapterContentEntity.builder().chapterNo(1).title("信件").content("甲收到旧信。甲攥着木牌。").build();
+        var hash = ChapterManuscript.of(chapter).hash();
+        when(repository.readChapter(story, 1)).thenReturn(chapter);
+
+        var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash)
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("甲", "已收信", "甲收到旧信")))
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧木牌", "在甲手中", "甲攥着木牌")))
+                .build();
+        // 简写引用（仅填 ledger/subject/status，无 hash/evidence）+ 伪造状态引用
+        FactReference shortValidItem = new FactReference("ITEM", null, null, "旧木牌", "在甲手中", null);
+        FactReference inventedItem = new FactReference("ITEM", null, null, "旧木牌", "已烧毁", null);
+        var sceneWithShortConstraint = new ScenePlan("s-1", List.of("甲"), "检查木牌", null, List.of(),
+                "核对无误", "检查", null, null, null,
+                new SceneCausality(null, null, null, List.of(shortValidItem, inventedItem)));
+        var plan = ChapterPlanItemEntity.builder().chapterNo(2).schemaVersion(2)
+                .scenes(List.of(sceneWithShortConstraint)).build();
+
+        var hydrated = FactReferenceSource.hydrateForWriting(plan, List.of(summary1), 2, repository, story);
+
+        // 原始 plan 保持不变，不破坏 planHash
+        assertTrue(plan.getScenes().get(0).entryStates().isEmpty(), "原计划 entryStates 不得被原地修改");
+        assertEquals(2, plan.getScenes().get(0).causality().constraints().size());
+
+        // 简写有效引用被确定性补全 6 字段，伪造状态被剔除，且在场人物“甲”自动绑定进 entryStates
+        var resolvedScene = hydrated.resolvedItem().getScenes().get(0);
+        assertEquals(1, resolvedScene.entryStates().size());
+        assertEquals("甲", resolvedScene.entryStates().get(0).subject());
+        assertEquals(hash, resolvedScene.entryStates().get(0).manuscriptHash());
+        assertEquals(1, resolvedScene.causality().constraints().size());
+        assertEquals("旧木牌", resolvedScene.causality().constraints().get(0).subject());
+        assertEquals(hash, resolvedScene.causality().constraints().get(0).manuscriptHash());
+        assertEquals(2, hydrated.verifiedReferences().size());
+
+        String catalog = FactReferenceSource.renderCompactCatalog(
+                FactReferenceSource.select(List.of(summary1), 2, repository, story, 10), 10);
+        assertTrue(catalog.contains("【可引用事实目录】"));
+        assertTrue(catalog.contains("[CHARACTER] 甲：已收信（第1章）"));
+        assertFalse(catalog.contains(hash), "紧凑目录不应泄露完整 hash");
+    }
 }

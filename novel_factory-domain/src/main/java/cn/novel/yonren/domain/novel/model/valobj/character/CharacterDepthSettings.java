@@ -1,15 +1,18 @@
 package cn.novel.yonren.domain.novel.model.valobj.character;
 
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.Locale;
 
 /** 人物模式/预算在工作启动时冻结；OFF缺席不改变旧JSON或依据。 */
 @JsonInclude(JsonInclude.Include.NON_NULL)
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record CharacterDepthSettings(String mode, int contextMaxChars, int feedbackMaxChars,
                                      int maxNewProfilesPerPass, String policyVersion) {
     public static final String POLICY_VERSION = "character-depth-v1";
     public static final int DEFAULT_CONTEXT_CHARS = 4800;
+    public static final int DIRECT_WRITER_CONTEXT_CHARS = 600;
     public static final int DEFAULT_FEEDBACK_CHARS = 600;
     public static final int DEFAULT_MAX_NEW_PROFILES = 4;
     public CharacterDepthSettings {

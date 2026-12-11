@@ -21,10 +21,11 @@ public class CharacterDecisionDesignService {
 
     public Result design(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext context, List<String> names) {
         if (names.isEmpty()) return new Result(List.of(), "NO_KNOWN_CORE");
-        String prompt = "为明确人物生成决策设计，不能改写设定或把设计当成已发生事实。只输出JSON："
-                + "{\"profiles\":[{\"displayName\":\"名单中的原名\",\"want\":\"欲望\",\"need\":\"内在需要\","
-                + "\"fearAndDefense\":\"恐惧与防御\",\"valuePriorities\":\"价值排序\",\"boundaries\":\"行为底线\","
-                + "\"independentConcerns\":\"独立牵挂\",\"decisionPattern\":\"如何选择\"}]}。"
+        String prompt = "只针对人物在开篇与当前阶段的性格底色、私心与眼下处境生成精简决策卡（每字段限 1 句、总计不超过 50 字），"
+                + "严禁写入中后期尚未发生的跨年履历、远期成就或终局身份，不能改写设定或把设计当成已发生事实。只输出JSON："
+                + "{\"profiles\":[{\"displayName\":\"名单中的原名\",\"want\":\"当前阶段直接诉求\",\"need\":\"内在需要\","
+                + "\"fearAndDefense\":\"忌惮与软肋\",\"valuePriorities\":\"价值排序\",\"boundaries\":\"行为底线\","
+                + "\"independentConcerns\":\"眼下牵挂\",\"decisionPattern\":\"当下行事习惯\"}]}。"
                 + "不强制全员成长、代价、秘密或人际冲突。姓名名单：" + JSON.toJSONString(names)
                 + "\n故事设定：" + context.getStoryContext();
         for (int attempt = 0; attempt < 2; attempt++) {

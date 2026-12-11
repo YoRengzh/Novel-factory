@@ -1065,4 +1065,39 @@ class PlanCausalityReviewServiceTest {
         config.setModule(module);
         return config;
     }
+
+    @Test
+    void planReviewWithStoryDirHydratesValidShortRefStripsStaleRefAndPreservesRawPlanHash(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tmp) throws Exception {
+        properties.getCausality().setPlanMode(Mode.ENFORCE);
+        var repo = mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "storyRepository", repo);
+        cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity ch1 =
+                cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity.builder()
+                        .chapterNo(1).title("前夜").content("江燃在书房收好铁盒。").build();
+        String ch1Hash = ChapterManuscript.of(ch1).hash();
+        when(repo.readChapter(tmp, 1)).thenReturn(ch1);
+
+        ChapterSummaryEntity s1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(ch1Hash)
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("铁盒", "在江燃书房", "江燃在书房收好铁盒。")))
+                .build();
+        FactReference shortValid = new FactReference("ITEM", null, null, "铁盒", "在江燃书房", null);
+        FactReference staleRef = new FactReference("ITEM", 1, "expired-hash", "过期银票", "已烧毁", "假引文");
+        ScenePlan candidateScene = new ScenePlan("s-hydrate", List.of("江燃"), "检查铁盒", null,
+                List.of(shortValid, staleRef), "铁盒仍完好", "消化", List.of(), "书房", "当晚");
+        ChapterPlanAggregate rawPlan = plan(candidateScene);
+        String expectedPlanHash = ChapterManuscript.digest(JSON.toJSONString(rawPlan));
+
+        when(gateway.complete(any(), any())).thenReturn(response(pass("s-hydrate", "检查铁盒")));
+        Map<String, String> reviewRecord = new HashMap<>();
+        PlanValidationResult result = service.check(config, rawPlan, null, List.of(s1), 2, 2, job, reviewRecord, tmp);
+
+        assertTrue(result.acceptable());
+        ArgumentCaptor<LlmCall> call = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), call.capture());
+        String sentPrompt = call.getValue().getUserPrompt();
+        assertTrue(sentPrompt.contains("江燃在书房收好铁盒。"), "规划核验送审提示应补全有效简写引用来源：" + sentPrompt);
+        assertFalse(sentPrompt.contains("过期银票"), "规划核验送审候选应剔除过期无依据引用：" + sentPrompt);
+        assertTrue(reviewRecord.values().contains(expectedPlanHash), "planHash 必须仍绑定原始候选计划");
+        assertEquals(2, rawPlan.getChapters().get(0).getScenes().get(0).entryStates().size(), "原始计划对象不得被原地修改");
+    }
 }

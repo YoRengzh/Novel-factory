@@ -205,9 +205,10 @@ class WriterContextAssemblerTest {
     }
 
     @Test
-    void omitsPlanningStepRationaleAndChoiceWorkOrderFieldsWhileKeepingActorsAndObligations() {
+    void omitsActorMicromanagementAndChoiceFieldsWhileKeepingCoreStepsAndObligations() {
         var actor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "苏尘", "保住大考资格", "被刘全刁难", List.of(), List.of("废苗簿"), "以为这是普通青穗草");
+                "苏尘", "保住大考资格", "被刘全刁难", List.of(), List.of("废苗簿"), "以为这是普通青穗草",
+                null, "搓手低头说", "用蛀牙比喻绕着讲");
         var choice = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.Choice(
                 "保名声 vs 保资格", "当众动手", "结下私怨", "刘全怀恨在心");
         var step = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
@@ -221,12 +222,18 @@ class WriterContextAssemblerTest {
 
         String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
 
-        assertTrue(text.contains("苏尘想达到：保住大考资格"));
-        assertTrue(text.contains("苏尘承受的压力：被刘全刁难"));
-        assertTrue(text.contains("苏尘此刻以为：以为这是普通青穗草"));
-        assertTrue(text.contains("关键动作：苏尘：将病苗登记废苗簿"));
-        assertTrue(text.contains("对方反应：刘全：脸色铁青收手"));
+        assertTrue(text.contains("局面与意图：交差"));
+        assertTrue(text.contains("核心阻碍：刘全发难"));
+        assertTrue(text.contains("关键推进：苏尘：将病苗登记废苗簿 → 刘全：脸色铁青收手"));
+        assertTrue(text.contains("本场落点：刘全收手"));
         assertTrue(text.contains("求证对象：苏尘"));
+        assertFalse(text.contains("苏尘想达到"));
+        assertFalse(text.contains("苏尘承受的压力"));
+        assertFalse(text.contains("苏尘此刻以为"));
+        assertFalse(text.contains("本场腔调或小动作"));
+        assertFalse(text.contains("当场说话或应对方式"));
+        assertFalse(text.contains("搓手低头说"));
+        assertFalse(text.contains("用蛀牙比喻绕着讲"));
         assertFalse(text.contains("行动依据"));
         assertFalse(text.contains("价值冲突"));
         assertFalse(text.contains("放弃的做法"));
@@ -242,7 +249,7 @@ class WriterContextAssemblerTest {
 
         String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
 
-        assertTrue(text.contains("这一场结束时的落点：发现石殿入口"));
+        assertTrue(text.contains("本场落点：发现石殿入口"));
         assertFalse(text.contains("节奏与余味"));
     }
 
@@ -262,57 +269,33 @@ class WriterContextAssemblerTest {
     }
 
     @Test
-    void masksSupportingActorPressureAndBeliefWhenPovCharacterIsSet() {
+    void stripsAllActorMicromanagementAndWithheldSecretsFromWriterMaterial() {
         var povActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "苏尘", "保住考核资格", "随时可能被贬", List.of(), List.of("短刀"), "管事暂未起疑",
-                null, "直接承认漏登账册，当面请管事给一次补登机会");
+                "黎恩", "包扎后尽快出门", "伤势不好解释", List.of(), List.of("旧滤芯"),
+                "以为对方没起疑", null, "听到药签时转去问价", "暗匣里是抵押凭证", "他已抵押老宅");
         var sideActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "周贵", "摸清苏尘来历", "在药园资历浅怕担责", List.of(), List.of("值夜册子"), "草药来历可疑",
-                "说话慢半拍爱敲案边，公事口吻藏私心", "假借核查药畦损耗顺路试探，绝不直说想压价");
+                "周贵", "摸清黎恩来历", "在药园资历浅怕担责", List.of(), List.of("值夜册子"), "草药来历可疑",
+                (cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ProfileRef) null,
+                "说话慢半拍爱敲案边", "假借核查顺路试探", "她偷换药材");
         var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
-                List.of(povActor, sideActor), List.of(), null, List.of(), List.of());
-        var scene = new ScenePlan("s-1", List.of("苏尘", "周贵"), "交药盘问", "气氛僵硬",
+                List.of(povActor, sideActor),
+                List.of(new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
+                        "周贵", "把药签推过柜台", "黎恩", "接过药签直接核对数目", null, null)),
+                null, List.of(), List.of());
+        var scene = new ScenePlan("s-1", List.of("黎恩", "周贵"), "核对药签", "气氛僵硬",
                 List.of(), "暂压不上报", "对峙", List.of(), "值房", null, causality);
-        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "", "苏尘");
+        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "",
+                "黎恩", List.of("抵押凭证"));
 
-        String text = WriterContextAssembler.assemble(item(scene), List.of(), context, 6000)
-                .sections().get(0).render();
+        String text = WriterContextAssembler.assemble(item(scene), List.of(), context, 6000).sections().get(0).render();
 
-        assertTrue(text.contains("苏尘承受的压力：随时可能被贬"));
-        assertTrue(text.contains("苏尘此刻以为：管事暂未起疑"));
-        assertFalse(text.contains("周贵承受的压力"));
-        assertFalse(text.contains("周贵此刻以为"));
-        assertTrue(text.contains("周贵外在意图（借动作、眼神与话锋体现）：摸清苏尘来历"));
-        assertTrue(text.contains("周贵顾忌与底牌（限知视角下通过动作、神态或言行自然流露，不必刻意阴阳怪气；不写成全知内心独白或静态简历）：压力：在药园资历浅怕担责；此刻以为：草药来历可疑"));
-        assertTrue(text.contains("周贵本场腔调或小动作（写作参考）：说话慢半拍爱敲案边，公事口吻藏私心"));
-        assertTrue(text.contains("周贵当场说话或应对方式（写作参考）：假借核查药畦损耗顺路试探，绝不直说想压价"));
-        assertTrue(text.contains("苏尘当场说话或应对方式（写作参考）：直接承认漏登账册，当面请管事给一次补登机会"));
-        assertTrue(text.contains("周贵可用资源：值夜册子"));
-    }
-
-    @Test
-    void filtersOutTerseSentenceDirectivesFromVoiceAndTicsWhileKeepingTone() {
-        var actorMixed = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "黎恩", "换滤芯", "时间紧", List.of(), List.of("雾核"), "以为能换到",
-                "说话短，先算数量，不露急", "先问价");
-        var actorOnlyTerse = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "私兵", "封路", "命令", List.of(), List.of("锁链"), "目标可疑",
-                "短句，动作短促，惜字如金", "合围");
-        var actorReportVoice = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "阿娅", "追问", "封闸", List.of(), List.of("旧滤芯"), "隐瞒伤势",
-                "压低声音，只说关键处", "盯着铜扣问");
-        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
-                List.of(actorMixed, actorOnlyTerse, actorReportVoice), List.of(), null, List.of(), List.of());
-        var scene = new ScenePlan("s-1", List.of("黎恩", "私兵", "阿娅"), "试探", "封路",
-                List.of(), "被拦", "交锋", List.of(), "裂口", null, causality);
-
-        String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
-
-        assertTrue(text.contains("黎恩本场腔调或小动作（写作参考）：先算数量，不露急"));
-        assertFalse(text.contains("说话短"));
-        assertFalse(text.contains("私兵本场腔调或小动作"));
-        assertTrue(text.contains("阿娅本场腔调或小动作（写作参考）：压低声音"));
-        assertFalse(text.contains("只说关键处"));
+        assertTrue(text.contains("周贵：把药签推过柜台 → 黎恩：接过药签直接核对数目"));
+        assertFalse(text.contains("说话慢半拍爱敲案边"));
+        assertFalse(text.contains("假借核查顺路试探"));
+        assertFalse(text.contains("顾忌与底牌"));
+        assertFalse(text.contains("抵押凭证"));
+        assertFalse(text.contains("抵押老宅"));
+        assertFalse(text.contains("偷换药材"));
     }
 
     @Test
@@ -330,49 +313,34 @@ class WriterContextAssemblerTest {
     }
 
     @Test
-    void recognizesProtagonistAsPovEvenWhenPovNameCarriesRolePrefix() {
-        var povActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "黎恩", "换取净化药剂", "晶纹逼近心口", List.of(), List.of("源晶"), "药师可谈价");
-        var sideActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "周药师", "压价免惹麻烦", "怕内层追查", List.of(), List.of("旧滤芯"), "源晶来路可疑");
-        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
-                List.of(povActor, sideActor), List.of(), null, List.of(), List.of());
-        var scene = new ScenePlan("s-1", List.of("黎恩", "周药师"), "换药谈价", "怕暴露来源",
-                List.of(), "换得三支短效药", "谈判", List.of(), "临时诊所", null, causality);
-        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "", "主角黎恩");
+    void hydratedCastAndShortFactsRenderIntoWriterPromptWhenPlanLacksHashes() throws Exception {
+        var repo = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        var storyDir = java.nio.file.Path.of("hydrated-story");
+        var chapter1 = ChapterContentEntity.builder().chapterNo(1).title("对账")
+                .content("沈砚右腕带伤仍拎着铁箱。").build();
+        var hash1 = ChapterManuscript.of(chapter1).hash();
+        org.mockito.Mockito.when(repo.readChapter(storyDir, 1)).thenReturn(chapter1);
+        var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("沈砚", "右腕带伤", "沈砚右腕带伤")))
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("铁箱", "在沈砚手中", "拎着铁箱")))
+                .build();
+        var shortConstraint = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
+                "ITEM", null, null, "铁箱", "在沈砚手中", null);
+        var scene = new ScenePlan("s-1", List.of("沈砚"), "验看铁箱", "柜房人多",
+                List.of(), "确认锁扣完好", "对质", List.of(), "药铺", null,
+                new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                        null, null, null, List.of(shortConstraint)));
+        var rawPlan = item(scene);
 
-        String text = WriterContextAssembler.assemble(item(scene), List.of(), context, 6000)
+        var hydrated = cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource.hydrateForWriting(
+                rawPlan, List.of(summary1), 2, repo, storyDir);
+        var context = new WriterChapterContext(hydrated.verifiedReferences(), "", "", "", "", "", "", "", "", "",
+                "沈砚", List.of());
+
+        String text = WriterContextAssembler.assemble(hydrated.resolvedItem(), List.of(summary1), context, 0)
                 .sections().get(0).render();
-
-        assertTrue(text.contains("黎恩想达到：换取净化药剂"));
-        assertTrue(text.contains("黎恩承受的压力：晶纹逼近心口"));
-        assertTrue(text.contains("黎恩此刻以为：药师可谈价"));
-        assertFalse(text.contains("黎恩外在意图"));
-        assertTrue(text.contains("周药师外在意图（借动作、眼神与话锋体现）：压价免惹麻烦"));
-        assertFalse(text.contains("此刻憋着没说破"));
-    }
-
-    @Test
-    void projectsOnlyObservableSubtextCuesToDirectWriter() {
-        var povActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "黎恩", "包扎后尽快出门", "伤势不好解释", List.of(), List.of("旧滤芯"),
-                null, null, "听到药签时转去问价", "暗匣里是抵押凭证", "他已抵押老宅");
-        var sideActor = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                "小满", null, null, List.of(), List.of(), null, null, "避开黎恩的视线",
-                "假装没听见她偷换药材这件事", "她偷换药材");
-        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
-                List.of(povActor, sideActor), List.of(), null, List.of(), List.of());
-        var scene = new ScenePlan("s-1", List.of("黎恩", "小满"), "夜回安置区", "腕骨纹路遮不住",
-                List.of(), "各自藏住焦虑", "缓冲", List.of(), "安置区小屋", null, causality);
-        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "",
-                "黎恩", List.of("抵押凭证"));
-
-        String text = WriterContextAssembler.assemble(item(scene), List.of(), context, 6000).sections().get(0).render();
-
-        assertTrue(text.contains("听到药签时转去问价"));
-        assertTrue(text.contains("避开黎恩的视线"));
-        assertFalse(text.contains("抵押凭证"));
-        assertFalse(text.contains("抵押老宅"));
-        assertFalse(text.contains("偷换药材"));
+        assertTrue(text.contains("已核实入场事实：沈砚：右腕带伤"), text);
+        assertTrue(text.contains("已核实的行动限制：铁箱：在沈砚手中"), text);
+        assertFalse(text.contains(hash1), "渲染进写手的正文材料不应带 hash");
     }
 }

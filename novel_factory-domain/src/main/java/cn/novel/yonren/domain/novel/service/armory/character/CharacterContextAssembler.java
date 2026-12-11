@@ -54,14 +54,16 @@ public class CharacterContextAssembler {
         if (profiles == null || profiles.profiles().isEmpty()) return new Assembly("", List.of(), List.of("NO_PROFILES"));
         CharacterDecisionProfileService.validatePersisted(profiles);
         if (profiles.effectiveFromChapter() > chapterNo) return new Assembly("", List.of(), List.of("NOT_YET_EFFECTIVE"));
-        return assemble(story, characters, "", CharacterDepthSettings.contextLimit(story), true, compact);
+        int rawLimit = CharacterDepthSettings.contextLimit(story);
+        int limit = compact ? Math.min(rawLimit, CharacterDepthSettings.DIRECT_WRITER_CONTEXT_CHARS) : rawLimit;
+        return assemble(story, characters, "", limit, true, compact);
     }
 
     private Assembly assemble(StoryContextEntity story, Collection<String> characters,
                               String guidance, int limit, boolean writerView, boolean compact) {
         var profiles = story.getCharacterDecisionProfiles();
         StringBuilder content = new StringBuilder(compact
-                ? "\n\n【出场人物底色】仅用于拿捏人物脾气、私心与底线，不覆盖当下处境与情绪反应。"
+                ? "\n\n【出场人物底色】仅拿捏当前阶段脾气与当下牵挂，不覆盖即时反应。"
                 : "\n\n【人物决策卡·设计依据而非已发生事实】");
         if (!writerView) {
             content.append("档案版本：").append(profiles.revision()).append(" · hash：").append(profiles.hash());

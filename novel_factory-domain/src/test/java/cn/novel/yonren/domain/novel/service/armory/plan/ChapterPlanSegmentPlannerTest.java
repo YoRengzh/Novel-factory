@@ -1,11 +1,15 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
 import cn.novel.yonren.domain.novel.service.armory.llm.PlanBranchService;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.types.exception.AppException;
 import com.alibaba.fastjson2.JSON;
@@ -62,6 +66,34 @@ class ChapterPlanSegmentPlannerTest {
         MockitoAnnotations.openMocks(this);
         planner = new ChapterPlanSegmentPlanner(llmInvokeService, planBranchService);
         when(planBranchService.enabled()).thenReturn(false);
+    }
+
+    @Test
+    void openThreadsUseAsOfLedgerAndDoNotTrustVersionedRawOrFutureClosures() {
+        String content = "调查借阅名单";
+        var voidSeed = new ChapterSummaryEntity.SeedEntry(content, null, 3);
+        voidSeed.setForeshadowId("F1-1");
+        var openSeed = new ChapterSummaryEntity.SeedEntry(content, null, 3);
+        openSeed.setForeshadowId("F2-1");
+        var a = ChapterSummaryEntity.builder().chapterNo(1).foreshadowingNew(List.of(content))
+                .foreshadowSeeds(List.of(voidSeed)).build();
+        var b = ChapterSummaryEntity.builder().chapterNo(2).foreshadowingNew(List.of(content))
+                .foreshadowSeeds(List.of(openSeed)).build();
+        var end = ChapterSummaryEntity.builder().chapterNo(3).manuscriptHash("v1")
+                .foreshadowingResolved(List.of(content, "F2-1"))
+                .foreshadowResult(new ForeshadowChapterResult(ForeshadowChapterResult.CURRENT_VERSION,
+                        "v1", List.of(), List.of())).build();
+        var future = ChapterSummaryEntity.builder().chapterNo(4).foreshadowingResolved(List.of("F2-1")).build();
+        var decision = ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(1).content(content)
+                .foreshadowId("F1-1").decision(ForeshadowSettlementEntity.DECISION_VOID).build();
+        var settlements = List.of(ForeshadowSettlementEntity.builder().stageEndChapter(3)
+                .decisions(List.of(decision)).build());
+        var history = List.of(future, a, b, end);
+
+        assertEquals(List.of(content), ChapterPlanSegmentPlanner.openThreadsOf(
+                ForeshadowReplay.through(history, settlements, 3)));
+        assertEquals(List.of(), ChapterPlanSegmentPlanner.openThreadsOf(
+                ForeshadowReplay.through(history, settlements, 4)));
     }
 
     @Test
@@ -560,5 +592,44 @@ class ChapterPlanSegmentPlannerTest {
         String retryPrompt = promptCaptor.getAllValues().get(1);
         org.junit.jupiter.api.Assertions.assertFalse(retryPrompt.contains("-1 章"), "JSON 解析失败重试不得注入 '只有 -1 章'");
         org.junit.jupiter.api.Assertions.assertTrue(retryPrompt.contains("未能解析为合法 JSON"));
+    }
+
+    @Test
+    void planSegment_continuityViolationTriggersReplanAndPassesOnceFixed() {
+        var prevSummary = ChapterSummaryEntity.builder()
+                .chapterNo(1)
+                .summary("林玄与周执事约定立刻对账。")
+                .placePoint("外门丹房")
+                .storyClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                        .elapsedDays(0)
+                        .dayPhase(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.DayPhase.MORNING)
+                        .climateOrSeason("深秋山寒")
+                        .build())
+                .continuityMode(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.SAME_DAY)
+                .closingMove(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ClosingMove.CLIFFHANGER_ACTION)
+                .build();
+
+        String badPlan = "{\"chapters\":[{"
+                + "\"chapterNo\":2,\"schemaVersion\":2,\"title\":\"再探丹房\",\"goal\":\"核对账册\","
+                + "\"scenes\":[{\"id\":\"ch-2-s1\",\"characters\":[\"林玄\",\"周执事\"],\"intention\":\"对账\",\"resistance\":\"遮掩\",\"entryStates\":[],\"outcome\":\"拿到缺页\",\"function\":\"推进\"}],"
+                + "\"continuity\":{\"mode\":\"TIME_SKIP\",\"deltaDays\":1,\"startPhase\":\"DAWN\",\"endPhase\":\"MORNING\",\"climateOrSeason\":\"深秋山寒\",\"displayTime\":\"次日清晨\",\"carryoverAnchor\":\"林玄与周执事在丹房对账\",\"openingMove\":\"TIME_BRIDGE\",\"closingMove\":\"CONCRETE_DECISION\"},"
+                + "\"endingHook\":\"门外脚步声\",\"chapterType\":\"normal\",\"dialogueScenes\":[\"对账\"]}]}";
+
+        String fixedPlan = "{\"chapters\":[{"
+                + "\"chapterNo\":2,\"schemaVersion\":2,\"title\":\"再探丹房\",\"goal\":\"核对账册\","
+                + "\"scenes\":[{\"id\":\"ch-2-s1\",\"characters\":[\"林玄\",\"周执事\"],\"intention\":\"对账\",\"resistance\":\"遮掩\",\"entryStates\":[],\"outcome\":\"拿到缺页\",\"function\":\"推进\"}],"
+                + "\"continuity\":{\"mode\":\"IMMEDIATE\",\"deltaDays\":0,\"startPhase\":\"MORNING\",\"endPhase\":\"NOON\",\"climateOrSeason\":\"深秋山寒\",\"displayTime\":\"同日上午\",\"carryoverAnchor\":\"林玄与周执事在丹房立刻对账\",\"openingMove\":\"ACTION_IN_PROGRESS\",\"closingMove\":\"CONCRETE_DECISION\"},"
+                + "\"endingHook\":\"门外脚步声\",\"chapterType\":\"normal\",\"dialogueScenes\":[\"对账\"]}]}";
+
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(badPlan, fixedPlan);
+
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        var planned = planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
+                2, 2, null, List.of("林玄", "周执事"), usedPromptMap, List.of(prevSummary), List.of(), null, null);
+
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), promptCaptor.capture(), any());
+        assertTrue(promptCaptor.getAllValues().get(1).contains("【章间连续性与开尾节奏纠偏】"));
+        assertEquals(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.IMMEDIATE,
+                planned.plan().getChapters().get(0).getContinuity().getMode());
     }
 }

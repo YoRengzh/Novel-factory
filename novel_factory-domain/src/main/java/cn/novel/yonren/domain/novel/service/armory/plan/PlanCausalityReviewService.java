@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.service.armory.plan;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
+import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
@@ -59,7 +60,7 @@ public class PlanCausalityReviewService {
                 CharacterFactReferences.from(history, start));
     }
 
-    /** 新正式入口：人物投影与规划 prompt 的正文核验引用合并，不以候选 entryStates 自证。 */
+    /** 新正式入口：人物投影与规划 prompt 的正文核验引用合并，并对候选计划引用执行同源核验，不以候选 entryStates 自证。 */
     public PlanValidationResult check(StoryVO config, ChapterPlanAggregate plan, StageBlueprintEntity stage,
                                       List<ChapterSummaryEntity> history, int start, int end,
                                       GenerationJob job, Map<String, String> record, Path storyDir) {
@@ -69,19 +70,49 @@ public class PlanCausalityReviewService {
         CharacterFactReferences.from(history, start).forEach(fact -> selected.put(CharacterFactReferences.identity(fact), fact));
         FactReferenceSource.select(history, start, storyRepository, storyDir, FACT_REFERENCE_LIMIT)
                 .forEach(fact -> selected.put(CharacterFactReferences.identity(fact), fact));
-        return check(config, plan, stage, history, start, end, job, record, List.copyOf(selected.values()));
+        ChapterPlanAggregate hydratedPlan = plan;
+        if (storyRepository != null && storyDir != null && plan != null && plan.getChapters() != null) {
+            List<ChapterPlanItemEntity> resolvedChapters = new ArrayList<>(plan.getChapters().size());
+            boolean modified = false;
+            for (ChapterPlanItemEntity chapter : plan.getChapters()) {
+                var hydrated = FactReferenceSource.hydrateForPlanReview(chapter, history, start, storyRepository, storyDir);
+                for (FactReference ref : hydrated.verifiedReferences()) {
+                    selected.put(CharacterFactReferences.identity(ref), ref);
+                }
+                if (hydrated.resolvedItem() != chapter) {
+                    modified = true;
+                }
+                resolvedChapters.add(hydrated.resolvedItem());
+            }
+            if (modified) {
+                hydratedPlan = ChapterPlanAggregate.builder()
+                        .storyId(plan.getStoryId())
+                        .chapters(resolvedChapters)
+                        .risks(plan.getRisks())
+                        .build();
+            }
+        }
+        return checkInternal(config, plan, hydratedPlan, stage, history, start, end, job, record, List.copyOf(selected.values()));
     }
 
     public PlanValidationResult check(StoryVO config, ChapterPlanAggregate plan, StageBlueprintEntity stage,
                                       List<ChapterSummaryEntity> history, int start, int end,
                                       GenerationJob job, Map<String, String> record, List<FactReference> facts) {
+        return checkInternal(config, plan, plan, stage, history, start, end, job, record, facts);
+    }
+
+    private PlanValidationResult checkInternal(StoryVO config, ChapterPlanAggregate rawPlan, ChapterPlanAggregate hydratedPlan,
+                                               StageBlueprintEntity stage, List<ChapterSummaryEntity> history,
+                                               int start, int end, GenerationJob job, Map<String, String> record,
+                                               List<FactReference> facts) {
         Mode mode = getMode();
         if (mode == Mode.OFF) return new PlanValidationResult(List.of(), List.of());
         checkPlanningActive(job);
         if (config == null || config.getModule() == null || start < 1 || end < start) {
             return unavailable(mode, "CAUSALITY_PLAN_INPUT");
         }
-        String planText = JSON.toJSONString(plan);
+        String planText = JSON.toJSONString(rawPlan);
+        String candidatePlanText = hydratedPlan == null || hydratedPlan == rawPlan ? planText : JSON.toJSONString(hydratedPlan);
         List<FactReference> factList = facts == null ? List.of() : facts.stream().filter(Objects::nonNull)
                 .filter(fact -> fact.chapterNo() != null && fact.chapterNo() > 0 && fact.chapterNo() < start)
                 .toList();
@@ -111,14 +142,14 @@ public class PlanCausalityReviewService {
         JsonNode candidateForReview;
         Map<String, List<EvidenceField>> scenes;
         try {
-            candidateForReview = withoutWriterHints(MAPPER.readTree(planText));
+            candidateForReview = withoutWriterHints(MAPPER.readTree(candidatePlanText));
             scenes = sceneEvidence(candidateForReview);
             if (scenes.isEmpty()) return unavailable(mode, "CAUSALITY_PLAN_INPUT");
         } catch (Exception invalid) {
             return unavailable(mode, "CAUSALITY_PLAN_INPUT");
         }
         String key = "causality-plan:" + start + "-" + end + ":" + ChapterManuscript.digest(
-                planText + "\n" + baseline + "\n" + factText);
+                planText + "\n" + baseline + "\n" + factText + "\n" + ChapterManuscript.digest(candidatePlanText));
         // 无运行身份或观测 map 时不缓存，避免匿名同步请求或恢复的 input 跨运行复用。
         boolean cacheable = record != null && job != null && job.getJobId() != null && !job.getJobId().isBlank();
         String fingerprint = ChapterManuscript.digest(REVIEW_VERSION + "\n" + key + "\n"

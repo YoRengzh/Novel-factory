@@ -25,7 +25,7 @@ import java.util.regex.Pattern;
  */
 public final class WriterContextAssembler {
 
-    private static final int SECTION_STATE_CHARS = 1600;
+    private static final int SECTION_STATE_CHARS = 450;
     public static final int DEFAULT_SECTION_CHARS = 6000;
     private static final Pattern TERSE_VOICE_DIRECTIVE = Pattern.compile(
             "说话短|短句|少说话|少话|惜字如金|动作短促|短促命令|短促下令|极简短句|少言寡语|咬牙不出声|尽量少说");
@@ -143,6 +143,7 @@ public final class WriterContextAssembler {
         if (index == 1) {
             appendBlock(text, context.initialStoryFacts());
             appendBlock(text, context.edgeState());
+            appendBlock(text, renderContinuityContract(item));
             appendBlock(text, context.continuityGuidance());
             appendBlock(text, context.characterGuidance());
             appendBlock(text, context.characterFeedback());
@@ -168,6 +169,45 @@ public final class WriterContextAssembler {
             appendLine(text, "本章结尾备选落点（仅交付作者视角允许呈现的部分）", item.getEndingHook());
         }
         return text.toString();
+    }
+
+    private static String renderContinuityContract(ChapterPlanItemEntity item) {
+        if (item == null || item.getContinuity() == null) {
+            return "";
+        }
+        var c = item.getContinuity();
+        StringBuilder sb = new StringBuilder("【本章衔接与节奏契约】");
+        if (c.getMode() != null) {
+            sb.append("\n- 承接方式：").append(c.getMode().name());
+            if (c.getMode() == cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.IMMEDIATE) {
+                sb.append("（正文第一句必须直接紧接上章最后一刻，严禁另起晨光/次日/换场空镜）");
+            } else if (c.getMode() == cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.SAME_DAY) {
+                sb.append("（同日顺延，严禁写成次日重启）");
+            } else if (c.getDeltaDays() != null && c.getDeltaDays() > 0) {
+                sb.append("（跨 ").append(c.getDeltaDays()).append(" 天）");
+            }
+        }
+        if (c.getStartPhase() != null && c.getStartPhase().isSpecified()) {
+            sb.append("\n- 时段推进：").append(c.getStartPhase().label());
+            if (c.getEndPhase() != null && c.getEndPhase().isSpecified()) {
+                sb.append(" → ").append(c.getEndPhase().label());
+            }
+        }
+        if (StringUtils.isNotBlank(c.getClimateOrSeason()) || StringUtils.isNotBlank(c.getDisplayTime())) {
+            sb.append("\n- 气候与时间基准：")
+                    .append(StringUtils.defaultIfBlank(c.getClimateOrSeason(), "沿用上章"))
+                    .append(StringUtils.isBlank(c.getDisplayTime()) ? "" : "｜" + c.getDisplayTime().trim());
+        }
+        if (StringUtils.isNotBlank(c.getCarryoverAnchor())) {
+            sb.append("\n- 开篇必咬合锚：").append(c.getCarryoverAnchor().trim());
+        }
+        if (c.getOpeningMove() != null) {
+            sb.append("\n- 开篇手法：").append(c.getOpeningMove().name());
+        }
+        if (c.getClosingMove() != null) {
+            sb.append("｜收尾手法：").append(c.getClosingMove().name());
+        }
+        return sb.toString();
     }
 
     private static java.util.Map<String, List<String>> requiredReferences(List<ScenePlan> scenes) {
@@ -201,11 +241,11 @@ public final class WriterContextAssembler {
             text.append(StringUtils.join(new String[]{when, where}, " · ")).append("　");
         }
         text.append("在场：").append(String.join("、", scene.characters())).append('\n');
-        appendLine(text, "人物想做什么", scene.intention());
-        appendLine(text, "眼前的阻碍", scene.resistance());
-        appendLine(text, "这一场结束时的落点", StringUtils.defaultIfBlank(scene.outcome(), scene.function()));
-        appendFacts(text, "已核实的入场事实", scene.entryStates(), context.verifiedReferences());
-        appendCausality(text, scene, context.verifiedReferences(), context.povCharacter(), context.unrevealedKeywords());
+        appendLine(text, "局面与意图", scene.intention());
+        appendLine(text, "核心阻碍", scene.resistance());
+        appendFacts(text, "已核实入场事实", scene.entryStates(), context.verifiedReferences());
+        appendCausality(text, scene, context.verifiedReferences());
+        appendLine(text, "本场落点", StringUtils.defaultIfBlank(scene.outcome(), scene.function()));
     }
 
     /** 只投影已回查正式正文的事实；未核验引用和 hash/evidence 不进写手材料。 */
@@ -220,72 +260,28 @@ public final class WriterContextAssembler {
         appendLine(text, label, facts);
     }
 
-    private static void appendCausality(StringBuilder text, ScenePlan scene, Set<FactReference> verified,
-                                        String povCharacter, List<String> unrevealedKeywords) {
+    /**
+     * 写手剧本骨架仅投影事件因果（关键推进、约定条件、待证实要点与行动限制），
+     * 彻底剥离 ActorInput 微操字段（腔调小动作/说话方式/人物主观臆测等），把表演还给写手。
+     */
+    private static void appendCausality(StringBuilder text, ScenePlan scene, Set<FactReference> verified) {
         SceneCausality causality = scene.causality();
         if (causality == null) {
             return;
         }
-        if (causality.actors() != null) {
-            boolean limitToPov = StringUtils.isNotBlank(povCharacter);
-            String normalizedPov = limitToPov
-                    ? cn.novel.yonren.domain.novel.service.armory.character.CharacterProfilePlanningService
-                    .stripProtagonistPrefix(povCharacter)
-                    : null;
-            for (var actor : causality.actors()) {
-                if (actor == null) continue;
-                String name = StringUtils.defaultIfBlank(actor.character(), "人物");
-                String normalizedActor = cn.novel.yonren.domain.novel.service.armory.character
-                        .CharacterProfilePlanningService.stripProtagonistPrefix(name);
-                boolean isPov = !limitToPov || Objects.equals(normalizedActor, normalizedPov);
-                if (isPov) {
-                    appendIfAddsDetail(text, name + "想达到", actor.want(), scene.intention());
-                    appendIfAddsDetail(text, name + "承受的压力", actor.pressure(), scene.resistance());
-                    appendLine(text, name + "可用资源", actor.resources() == null || actor.resources().isEmpty()
-                            ? null : String.join("、", actor.resources()));
-                    appendLine(text, name + "此刻以为", actor.belief());
-                } else {
-                    appendLine(text, name + "外在意图（借动作、眼神与话锋体现）",
-                            ScenePlanPolicy.permittedWriterCue(actor.want(), actor.withheld(), unrevealedKeywords));
-                    appendLine(text, name + "可用资源", actor.resources() == null || actor.resources().isEmpty()
-                            ? null : String.join("、", actor.resources()));
-                    List<String> subtextParts = new ArrayList<>(2);
-                    String pressure = ScenePlanPolicy.permittedWriterCue(actor.pressure(), actor.withheld(), unrevealedKeywords);
-                    if (StringUtils.isNotBlank(pressure)) {
-                        subtextParts.add("压力：" + pressure.trim());
-                    }
-                    String belief = ScenePlanPolicy.permittedWriterCue(actor.belief(), actor.withheld(), unrevealedKeywords);
-                    if (StringUtils.isNotBlank(belief)) {
-                        subtextParts.add("此刻以为：" + belief.trim());
-                    }
-                    if (!subtextParts.isEmpty()) {
-                        appendLine(text, name + "顾忌与底牌（限知视角下通过动作、神态或言行自然流露，不必刻意阴阳怪气；不写成全知内心独白或静态简历）",
-                                String.join("；", subtextParts));
-                    }
+        if (causality.steps() != null) {
+            for (var step : causality.steps()) {
+                if (step == null || StringUtils.isBlank(step.action())) continue;
+                String actor = StringUtils.defaultIfBlank(step.actor(), "人物");
+                StringBuilder line = new StringBuilder(actor).append("：").append(step.action().trim());
+                if (StringUtils.isNotBlank(step.response())) {
+                    String responder = StringUtils.defaultIfBlank(step.responder(), "对方");
+                    line.append(" → ").append(responder).append("：").append(step.response().trim());
                 }
-                String voice = sanitizeVoiceAndTics(ScenePlanPolicy.permittedWriterCue(
-                        actor.voiceAndTics(), actor.withheld(), unrevealedKeywords));
-                if (StringUtils.isNotBlank(voice)) {
-                    appendLine(text, name + "本场腔调或小动作（写作参考）", voice);
-                }
-                appendLine(text, name + "当场说话或应对方式（写作参考）",
-                        ScenePlanPolicy.permittedWriterCue(actor.tactic(), actor.withheld(), unrevealedKeywords));
+                appendLine(text, "关键推进", line.toString());
             }
         }
         var terms = causality.terms();
-        if (causality.steps() != null) {
-            for (var step : causality.steps()) {
-                if (step == null) continue;
-                String actor = StringUtils.defaultIfBlank(step.actor(), "人物");
-                if (StringUtils.isNotBlank(step.action())) {
-                    appendLine(text, "关键动作", actor + "：" + step.action().trim());
-                }
-                if (StringUtils.isNotBlank(step.response())) {
-                    String responder = StringUtils.defaultIfBlank(step.responder(), "对方");
-                    appendLine(text, "对方反应", responder + "：" + step.response().trim());
-                }
-            }
-        }
         if (terms != null) {
             appendLine(text, "【约定条件】" + StringUtils.trimToEmpty(terms.offerer()) + "向"
                     + StringUtils.trimToEmpty(terms.receiver()) + "提供", terms.consideration());

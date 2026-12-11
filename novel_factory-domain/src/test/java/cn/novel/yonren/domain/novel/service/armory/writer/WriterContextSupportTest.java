@@ -14,6 +14,11 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WriterContextSupportTest {
+
+    @Test
+    void nullCastListRendersNoCastStates() {
+        assertEquals("", WriterContextSupport.castStates(null, ChapterPlanItemEntity.builder().build()));
+    }
     @Test
     void edgeStateUsesDirectGuidanceWithTheSameLedgerFacts() {
         var memory = new ChapterMemoryService(new ForeshadowPriorityService());
@@ -27,7 +32,7 @@ class WriterContextSupportTest {
         String ledger = memory.renderLedgerEdgeState(summaries);
 
         assertTrue(direct.startsWith("【截至上一章末的核心状态】"));
-        assertTrue(direct.contains("关键物品、伤势、修为须保持连续"));
+        assertTrue(direct.contains("关键物品、伤势与核心能力状态须保持连续"));
         assertTrue(direct.contains("常规地点切换可利落剪接转场"));
         assertFalse(direct.contains("账本末态红线"));
         assertTrue(ledger.startsWith("==== 以下为账本末态红线"));
@@ -41,9 +46,9 @@ class WriterContextSupportTest {
         var memory = new ChapterMemoryService(new ForeshadowPriorityService());
         var summaries = List.of(ChapterSummaryEntity.builder().chapterNo(1).summary("无可提取事实").build());
 
-        assertEquals("", WriterContextSupport.edgeState(memory, summaries));
+        assertEquals("", WriterContextSupport.edgeState(memory.renderLedgerEdgeFacts(summaries, memory.ledgerBefore(summaries, 3))));
         assertEquals("", memory.renderLedgerEdgeState(summaries));
-        assertEquals("", WriterContextSupport.edgeState(memory, List.of()));
+        assertEquals("", WriterContextSupport.edgeState(""));
     }
     @Test
     void suspiciousResurrectionIsNotAnEstablishedOpeningFact() {
@@ -83,24 +88,49 @@ class WriterContextSupportTest {
                 .build();
 
         String ch1 = WriterContextSupport.initialFacts(story, List.of());
-        assertTrue(ch1.contains("【开篇必要设定】"));
+        assertTrue(ch1.contains("【世界与时间基准】"));
         assertTrue(ch1.length() < longWorld.length(), "超长开篇设定应做温和裁剪，避免首章注意力分散");
         assertTrue(ch1.contains("世界与处境：修真界灵气渐枯，各大宗门争夺残存灵脉。"));
         assertTrue(ch1.contains("主人公：苏尘是个外门杂役。"));
 
         String ch2 = WriterContextSupport.initialFacts(story, List.of(
                 cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(1).summary("已写").build()));
-        assertTrue(ch2.contains("【常驻核心设定锚"));
-        assertTrue(ch2.contains("主人公锚点：苏尘是个外门杂役。"));
-        assertTrue(ch2.length() < 620, "第2章起常驻设定卡必须精简控制体积");
+        assertTrue(ch2.contains("【世界与时间基准】"));
+        assertTrue(ch2.contains("主人公：苏尘是个外门杂役。"));
+        assertTrue(ch2.length() < 500, "第2章起常驻设定卡必须精简控制体积");
 
         var childStory = cn.novel.yonren.domain.novel.model.entity.StoryContextEntity.builder()
                 .worldSetting("主角在2002年以4岁幼童的身份苏醒。")
                 .protagonist("陆瑾瑜，灵魂是前世创始人。")
                 .build();
         String childCh1 = WriterContextSupport.initialFacts(childStory, List.of());
-        assertTrue(childCh1.contains("起始年龄：4岁"));
-        assertTrue(childCh1.contains("本书已经确立的年龄、能力、身份和处境"));
+        assertTrue(childCh1.contains("起始年龄=4岁"));
+        assertTrue(childCh1.contains("体能言行贴合该年龄边界"));
+    }
+
+    @Test
+    void mergedOpeningStateAndEarlierSynopsisDeduplicatePreviousChapter() {
+        String merged = WriterContextSupport.mergedOpeningState(
+                "- 时间与地点：2002年3月2日傍晚\n- 持有关键物：铁盒",
+                "【本章开场前的在场人物状态】说明\n- 陆瑾瑜：手里攥着糖纸",
+                "- 此前选择参考：把钱存进铁盒");
+        assertTrue(merged.contains("【本章开场状态】"));
+        assertFalse(merged.contains("- 时间与地点："), "时间与地点已在【世界与时间基准】提供，不得在开场状态重复");
+        assertTrue(merged.contains("- 持有关键物：铁盒"));
+        assertTrue(merged.contains("- 陆瑾瑜：手里攥着糖纸"));
+        assertTrue(merged.contains("- 此前选择参考：把钱存进铁盒"));
+
+        var summaries = List.of(
+                cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(1).summary("第1章要点。").build(),
+                cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(2).summary("第2章要点。").build(),
+                cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(3).summary("第3章要点。").build()
+        );
+        String ch2Compact = WriterContextSupport.recentCompactSynopsis(summaries, 2);
+        assertTrue(ch2Compact.contains("第1章要点"), "第N-1章前半段要点必须保留，不得与结尾原文产生断层");
+        String ch4Compact = WriterContextSupport.recentCompactSynopsis(summaries, 4);
+        assertTrue(ch4Compact.contains("第2章要点"));
+        assertTrue(ch4Compact.contains("第3章要点"));
+        assertTrue(ch4Compact.length() <= 460);
     }
 
     @Test
@@ -218,8 +248,28 @@ class WriterContextSupportTest {
         String text = WriterContextSupport.relevantContinuity(memory, List.of(oldSummary, newSummary), item);
 
         List<String> lines = text.lines().skip(1).toList();
-        assertEquals(4, lines.size());
+        assertEquals(3, lines.size());
         assertEquals("- 湖西乱石滩", lines.get(0));
+        assertFalse(text.contains("旧井里传出钟声"), text);
         assertFalse(text.contains("货栈里的铜镜落了灰"), text);
+    }
+
+    @Test
+    void recentCompactSynopsisUsesDualEndsToPreserveMidToLateHandover() {
+        String longPrev = "清晨赵明先去东市巡查铺面，途中核对了上旬进货单据并盘点库房存货，确认账实相符没有短少。"
+                + "午后他在巷口茶棚坐了半个时辰，顺便打听北街铺面租赁行情与往来货车动向，其间遇上老张寒暄了几句陈年往事，随后又到街尾米铺买了两斤绿豆。"
+                + "临近傍晚时分，钱掌柜突然登门与赵明完成密约交割：正式签下北仓半数货权契书，并当场交付铜钥匙、承诺三日后亥时在南码头接应。";
+        var summaries = List.of(
+                cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                        .chapterNo(2).summary("第2章开局铺垫。").build(),
+                cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                        .chapterNo(3).summary(longPrev).build()
+        );
+
+        String compact = WriterContextSupport.recentCompactSynopsis(summaries, 4);
+        assertTrue(compact.contains("清晨赵明先去东市巡查铺面"), "前情开头事件应保留：" + compact);
+        assertTrue(compact.contains("交付铜钥匙") || compact.contains("南码头接应"),
+                "中后段重要交割与承诺不能被单向截断丢弃：" + compact);
+        assertTrue(compact.contains("……"), "双端摘录应保留衔接省略号：" + compact);
     }
 }

@@ -1,9 +1,11 @@
 package cn.novel.yonren.domain.novel.model.valobj.character;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 /** 决策设计不是历史事实；身份、来源和采纳状态由服务端绑定。 */
 @JsonInclude(JsonInclude.Include.NON_NULL)
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record CharacterDecisionProfile(String characterId, String displayName, Boolean locked,
                                        String want, String need, String fearAndDefense,
                                        String valuePriorities, String boundaries, String independentConcerns,

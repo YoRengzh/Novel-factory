@@ -886,20 +886,16 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         dynamicContext.setForeshadowSettlements(settlements);
         // 回写排期表：判 DONE 的线必须真的关账（置 PAID）、判 PARKED 的线要记长线在养——
         // 否则下一段仍会以「逾期补收」再下一次令
-        int paid = foreshadowScheduleService.applySettlementOutcomes(
+        int updated = foreshadowScheduleService.applySettlementOutcomes(
                 dynamicContext.getForeshadowSchedules(), decisions,
                 previous.getEndChapter() == null ? 0 : previous.getEndChapter());
-        boolean resolvedSynced = cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker
-                .syncResolvedForeshadows(decisions, dynamicContext.getChapterSummaries(), previous.getEndChapter());
         Path storyDir = dynamicContext.getStoryDir();
         if (storyDir != null) {
             try {
+                // 结算文件是恢复依据；排期写入失败时，续写按同一批裁决重放。
                 storyRepository.writeForeshadowSettlements(storyDir, settlements);
-                if (paid > 0) {
+                if (updated > 0) {
                     storyRepository.writeForeshadowSchedule(storyDir, dynamicContext.getForeshadowSchedules());
-                }
-                if (resolvedSynced && dynamicContext.getChapterSummaries() != null) {
-                    storyRepository.writeChapterSummaries(storyDir, dynamicContext.getChapterSummaries());
                 }
             } catch (Exception e) {
                 log.error("阶段出口清账补办结算落盘失败，本轮仅内存生效", e);
@@ -1105,8 +1101,8 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
             topics.add(m.group());
         }
         // 去掉冻结约束自身的高频通用词，剩下的才是"线名"
-        topics.removeIf(t -> List.of("静默期", "严禁", "禁止", "不得", "实物", "追查", "动作",
-                "下一段", "出现", "状态", "余波", "转移", "宣言", "相关", "必须", "允许").contains(t));
+        topics.removeIf(t -> List.of("严禁", "禁止", "不得", "必须", "允许", "应当", "避免",
+                "不可", "不要", "相关", "状态", "动作", "出现", "继续", "下一段", "本阶段").contains(t));
         return topics.stream().anyMatch(candidate::contains);
     }
 
