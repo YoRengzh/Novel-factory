@@ -54,6 +54,9 @@ public class AntiAiToneStrategy implements PromptRuleStrategy, CriticalPromptRul
         if (scene == PromptScene.CHAPTER_PLAN) {
             content += "\n" + PLAN_SCOPE_NOTE;
         }
-        return List.of(new PromptRule("anti-ai-tone", content, PromptRule.InjectPosition.SYSTEM));
+        String ruleName = (scene == PromptScene.CHAPTER_CONTENT || scene == PromptScene.CHAPTER_REVISE)
+                ? "writer-prose-guide"
+                : "anti-ai-tone";
+        return List.of(new PromptRule(ruleName, content, PromptRule.InjectPosition.SYSTEM));
     }
 }

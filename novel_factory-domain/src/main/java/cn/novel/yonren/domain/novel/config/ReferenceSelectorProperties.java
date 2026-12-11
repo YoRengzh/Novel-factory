@@ -33,6 +33,9 @@ public class ReferenceSelectorProperties {
     /** 正文场景的字符预算（写正文时模型需要的是本章计划而非教材，预算收紧防注意力稀释） */
     private int contentSceneRecallChars = 4000;
 
+    /** 章节规划场景的字符预算（防止 12k 整篇教材在每次滚动规划时糊脸挤压上下文） */
+    private int planSceneRecallChars = 1500;
+
     /**
      * 选择模式：llm = LLM 读索引选择；vector = 向量语义检索。
      *

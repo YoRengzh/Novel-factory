@@ -3,8 +3,25 @@ package cn.novel.yonren.domain.novel.service.armory.prompt;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.types.enums.GenreType;
 
+import java.util.regex.Pattern;
+
 /** 正文、审校与修订共用的作者契约，不由辅助环节追加创作任务。 */
 public final class WritingContractPolicy {
+
+    /** 权威视角分类：写手、视角渲染与审校共享同一口径。 */
+    public enum PerspectiveMode {
+        FIRST_PERSON,
+        FIXED_LIMITED,
+        MULTI_POV,
+        FLEXIBLE_THIRD
+    }
+
+    private static final String NON_FIXED_POV = "(?:全知(?:视角)?|上帝视角|多视[角点]|群像(?:视角)?|双视角|(?:切换|转换)(?:叙述)?视角|穿插[^，。；]{0,20}视角)";
+    private static final Pattern NON_FIXED_POV_PATTERN = Pattern.compile(NON_FIXED_POV);
+    private static final Pattern NEGATED_NON_FIXED_PATTERN = Pattern.compile(
+            "(?<!不)(?:严禁|禁止|禁用|不得|不能|不可|避免|不要|不许|不|非)\\s*"
+                    + "(?:(?:允许|采用|使用|切换到|切换为|改用|随意|是)\\s*)*" + NON_FIXED_POV
+                    + "(?:\\s*(?:或|、|和|及|与)\\s*" + NON_FIXED_POV + ")*");
 
     public static final String PERSPECTIVE_RULE = "按作者指定的叙述视角写作与编辑。"
             + "只有作者明确允许视角轮换，或在本场明确指定另一位视角人物，才可在独立场景切换。"
@@ -14,6 +31,44 @@ public final class WritingContractPolicy {
             + "也不要临时安排回头或偷听，让他提前获知。";
 
     private WritingContractPolicy() { }
+
+    public static PerspectiveMode resolvePerspectiveMode(String rawPerspective) {
+        if (rawPerspective == null || rawPerspective.isBlank()) {
+            return PerspectiveMode.FLEXIBLE_THIRD;
+        }
+        String text = rawPerspective.strip();
+        if (text.contains("第一人称")) {
+            return PerspectiveMode.FIRST_PERSON;
+        }
+        var negated = NEGATED_NON_FIXED_PATTERN.matcher(text);
+        boolean prohibitsSwitching = negated.results().anyMatch(m ->
+                m.group().contains("多视") || m.group().contains("切换") || m.group().contains("转换"));
+        String cleaned = negated.reset().replaceAll("");
+        if (NON_FIXED_POV_PATTERN.matcher(cleaned).find()) {
+            return PerspectiveMode.MULTI_POV;
+        }
+        if (prohibitsSwitching
+                || cleaned.contains("限知")
+                || cleaned.contains("单视角")
+                || cleaned.contains("单一视角")
+                || cleaned.contains("主角视角")
+                || cleaned.contains("主跟")
+                || cleaned.contains("紧密视角")) {
+            return PerspectiveMode.FIXED_LIMITED;
+        }
+        return PerspectiveMode.FLEXIBLE_THIRD;
+    }
+
+    /** 提炼 ≤ 70 字的一句清晰视角要求给写手，避免将跨卷长篇宣传文案塞进每章提示。 */
+    public static String renderCompactPerspective(String rawPerspective) {
+        PerspectiveMode mode = resolvePerspectiveMode(rawPerspective);
+        return switch (mode) {
+            case FIRST_PERSON -> "严守第一人称“我”的所见所感，只写当前经历而不越界写旁人私下内心。";
+            case FIXED_LIMITED -> "严守单一主角限知视角，贴合主角情绪与感知写，旁人打算借言行流露。";
+            case MULTI_POV -> "采用第三人称多视点：每场主视角清晰集中，转入他人视角时自然过渡，不写成零散流水账。";
+            case FLEXIBLE_THIRD -> "采用自然流畅的第三人称叙事，场景焦点集中，不生硬跳跃全知点评。";
+        };
+    }
 
     public static String renderRegister(StoryContextEntity context) {
         GenreType genre = GenreType.match(context == null ? null : context.getTheme(),
@@ -30,6 +85,10 @@ public final class WritingContractPolicy {
         if (genre == GenreType.FANTASY) {
             rule.append("玄幻/仙侠题材优先使用设定内已有词汇（如灵气、阵纹、符箓、灵脉、宗门、长老、法宝）；")
                     .append("保持世界观语汇纯粹，严禁混入现代计算机网络、工程调度或工业技术术语充当客观世界名词，")
+                    .append("除非本书设定明确支持；角色的现代类比也须符合已知经历与作者语域。");
+        } else if (genre == GenreType.WUXIA || genre == GenreType.HISTORY || genre == GenreType.MAGIC) {
+            rule.append("非现代/架空题材须保持世界观语汇纯粹，优先使用当前题材与时代设定的自有词汇，")
+                    .append("严禁混入现代计算机网络、工程调度或工业技术术语充当客观世界名词，")
                     .append("除非本书设定明确支持；角色的现代类比也须符合已知经历与作者语域。");
         }
         return rule.toString();

@@ -132,9 +132,8 @@ public class DynamicReferenceService {
         } else {
             selected = llmReferenceSelector.select(module, scene, ctx, sceneIndex);
         }
-        // 正文场景用收紧预算：写正文时模型需要的是本章计划而非教材，整篇资料会稀释注意力
-        int recallChars = scene == PromptScene.CHAPTER_CONTENT
-                ? config.getContentSceneRecallChars() : config.getMaxRecallChars();
+        // 正文与单章规划场景收紧预算：避免 12k 整篇通用教程挤占核心局面与前后文记忆
+        int recallChars = sceneRecallChars(config, scene);
         Set<String> eligibleFiles = sceneIndex.stream().map(ReferenceIndexEntry::getFileName)
                 .collect(Collectors.toUnmodifiableSet());
         List<PromptRule> rules = loadRules(selected, config.getMaxSelected(), recallChars, scene, ctx, eligibleFiles);
@@ -232,14 +231,18 @@ public class DynamicReferenceService {
                 log.warn("资料块检索跳过：场景 {} 没有合格原子", scene);
                 return List.of();
             }
-            int maxDocs = blocks.getMaxDocs() == null ? selectorProperties.getMaxSelected() : blocks.getMaxDocs();
+            int maxDocs = blocks.getMaxDocs() == null ? selectorProperties.getMaxSelected()
+                    : Math.min(blocks.getMaxDocs(), selectorProperties.getMaxSelected());
+            int sceneBudget = sceneRecallChars(selectorProperties, scene);
+            int maxChars = Math.min(blocks.getMaxChars(), sceneBudget);
+            int perDocMaxChars = Math.min(blocks.getPerDocMaxChars(), maxChars);
             double minScore = blocks.getMinScore() == null ? selectorProperties.getMinScore() : blocks.getMinScore();
             String query = ReferenceQueryBuilder.build(scene, ctx);
             ReferenceBlockRetriever.Retrieval retrieval = blockRetriever.retrieve(prepared, query, allowed,
                     eligible, Math.max(1, blocks.getCandidateTopK()), minScore);
             ReferenceBlockPackager.Result packed = ReferenceBlockPackager.pack(retrieval.hits(), retrieval.snapshot(),
                     allowed, eligible, Math.max(0, maxDocs), Math.max(0, blocks.getMaxBlocks()),
-                    Math.max(0, blocks.getMaxChars()), Math.max(0, blocks.getPerDocMaxChars()));
+                    Math.max(0, maxChars), Math.max(0, perDocMaxChars));
             log.info("资料块装配完成，场景: {}，命中 {} 块，注入 {} 块，{} 字符，跳过 {}",
                     scene, retrieval.hits().size(), packed.blockCount(), packed.usedChars(), packed.skipped().size());
             return packed.rules();
@@ -247,6 +250,14 @@ public class DynamicReferenceService {
             throw new AppException(ResponseCode.UN_ERROR.getCode(),
                     "动态资料块检索失败，不降级文件级路径，作业终止：" + e.getMessage(), e);
         }
+    }
+
+    private static int sceneRecallChars(ReferenceSelectorProperties config, PromptScene scene) {
+        return switch (scene) {
+            case CHAPTER_CONTENT -> Math.min(config.getMaxRecallChars(), config.getContentSceneRecallChars());
+            case CHAPTER_PLAN -> Math.min(config.getMaxRecallChars(), config.getPlanSceneRecallChars());
+            default -> config.getMaxRecallChars();
+        };
     }
 
     /** 用途资格裁剪：未登记或与本场景/目标字段不匹配的来源不进入候选。 */

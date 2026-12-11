@@ -62,13 +62,15 @@ class AntiAiToneStrategyTest {
     }
 
     @Test
-    @DisplayName("注入位置为 SYSTEM，规则名稳定（供复盘定位）")
+    @DisplayName("注入位置为 SYSTEM，规则名按正文/审校清晰区分")
     void injectsAsSystemRule() {
-        PromptRule rule = strategy.load(PromptScene.CHAPTER_CONTENT, ctx()).get(0);
+        PromptRule contentRule = strategy.load(PromptScene.CHAPTER_CONTENT, ctx()).get(0);
+        PromptRule auditRule = strategy.load(PromptScene.CHAPTER_AUDIT, ctx()).get(0);
 
-        assertEquals("anti-ai-tone", rule.getName());
-        assertEquals(PromptRule.InjectPosition.SYSTEM, rule.getInjectPosition());
-        assertNotNull(rule.getContent());
+        assertEquals("writer-prose-guide", contentRule.getName());
+        assertEquals("anti-ai-tone", auditRule.getName());
+        assertEquals(PromptRule.InjectPosition.SYSTEM, contentRule.getInjectPosition());
+        assertNotNull(contentRule.getContent());
     }
 
     @Test

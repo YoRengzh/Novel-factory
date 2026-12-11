@@ -471,6 +471,63 @@ class DynamicReferenceServiceTest {
     }
 
     @Test
+    void blockModeRespectsGlobalMaxSelectedAndSceneRecallCharCaps() {
+        var realFileLoader = new PromptRuleFileLoader();
+        var realIndexLoader = new ReferenceIndexLoader();
+        realIndexLoader.overrideUserReferencesDirForTest(temp.resolve("user-refs-cap"));
+        realIndexLoader.setSourcePolicy(new ReferenceSourcePolicy(temp.resolve("disabled-cap.json")));
+        var realUsagePolicy = new ReferenceUsagePolicy();
+        var realIndexer = new ReferenceBlockIndexer(
+                realIndexLoader, realFileLoader, new ReferenceAtomBuilder(), new ReferenceChunker(),
+                mock(cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway.class),
+                mock(cn.novel.yonren.domain.novel.adapter.repository.VectorStore.class));
+        var session = mock(cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway.EmbeddingSession.class);
+        when(session.signature()).thenReturn("sig-cap");
+        when(session.dimensions()).thenReturn(1024);
+        ReferenceBlockSnapshot snapshot = realIndexer.loadSnapshot(session);
+
+        var blockRetriever = mock(ReferenceBlockRetriever.class);
+        var prepared = mock(ReferenceBlockRetriever.Prepared.class);
+        when(prepared.snapshot()).thenReturn(snapshot);
+        when(prepared.versionKey()).thenReturn(snapshot.version());
+        when(blockRetriever.prepare(any())).thenReturn(prepared);
+        when(blockRetriever.retrieve(eq(prepared), anyString(), any(), any(), eq(12), eq(0.0)))
+                .thenAnswer(inv -> {
+                    @SuppressWarnings("unchecked")
+                    Set<String> eligibleIds = (Set<String>) inv.getArgument(3);
+                    List<ReferenceHit> hits = snapshot.atoms().stream()
+                            .filter(atom -> atom.standalone() && eligibleIds.contains(atom.atomId()))
+                            .limit(10)
+                            .map(atom -> new ReferenceHit(atom, 0.9))
+                            .toList();
+                    return new ReferenceBlockRetriever.Retrieval(snapshot, hits);
+                });
+
+        properties.setMode("vector");
+        properties.setMaxSelected(1);
+        properties.setMaxRecallChars(900);
+        properties.setContentSceneRecallChars(400);
+        properties.setPlanSceneRecallChars(500);
+        properties.getContentBlocks().setEnabled(true);
+        properties.getContentBlocks().setMaxDocs(5);
+        properties.getContentBlocks().setMaxChars(6000);
+        properties.getContentBlocks().setPerDocMaxChars(3000);
+
+        var capService = new DynamicReferenceService(realIndexLoader, selector, retriever, realFileLoader,
+                properties, llmRuntimeConfig, null, realUsagePolicy, blockRetriever);
+
+        List<PromptRule> contentRules = capService.selectAsRules(null, PromptScene.CHAPTER_CONTENT, contentCtx(ChapterType.NORMAL));
+        assertFalse(contentRules.isEmpty());
+        assertEquals(1, contentRules.stream().map(PromptRule::getName).distinct().count(), "块模式必须受全局 maxSelected 约束");
+        int contentChars = contentRules.stream().mapToInt(r -> r.getContent().length()).sum();
+        assertTrue(contentChars <= 400, "正文块级注入总字数必须受 contentSceneRecallChars(400) 上限约束，实际=" + contentChars);
+
+        List<PromptRule> planRules = capService.selectAsRules(null, PromptScene.CHAPTER_PLAN, planCtx());
+        int planChars = planRules.stream().mapToInt(r -> r.getContent().length()).sum();
+        assertTrue(planChars <= 500, "计划块级注入总字数必须受 planSceneRecallChars(500) 上限约束，实际=" + planChars);
+    }
+
+    @Test
     void publicInvalidateForcesSelectionAgainWithoutChangingCorpus() {
         when(selector.select(any(), any(), any(), anyList())).thenReturn(List.of("dialogue-writing"));
         service.selectAsRules(null, PromptScene.CHAPTER_CONTENT, contentCtx(ChapterType.NORMAL));
