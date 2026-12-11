@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.model.valobj.plan;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.ArrayList;
@@ -14,6 +15,7 @@ import java.util.List;
  * profileRef 只引用作者人物档案的指定版本/字段，不证明人物已经知道、承诺或完成任何事。
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
                              Terms terms, List<FactReference> constraints,
                              List<VerificationObligation> verificationObligations) {
@@ -37,6 +39,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
      * withheld 供规划和审校理解隐情。写手只在 voiceAndTics 或 tactic 接收本场可见的表现。
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record ActorInput(String character, String want, String pressure,
                              List<String> knowledgeRefs, List<String> resources, String belief,
                              ProfileRef profileRef, String voiceAndTics, String tactic, String withheld) {
@@ -76,6 +79,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
 
     /** 作者档案引用；revision/contentHash 固定版本，fields 只指向该版本里明确使用的字段。 */
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record ProfileRef(String characterId, String revision, String contentHash, List<String> fields) {
         public ProfileRef {
             fields = optionalList(fields);
@@ -84,6 +88,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
 
     /** 可只有一个人的行动；回应、原因与前置条件均不构成填写配额。 */
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record CausalStep(String actor, String action, String responder, String response,
                              String because, List<String> requires, Choice choice) {
         public CausalStep(String actor, String action, String responder, String response,
@@ -98,6 +103,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
 
     /** 可选的选择语境；已选行动仍在 action，理由仍在 because，不强制冲突、放弃项或代价。 */
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record Choice(String valueConflict, String foregoneOption, String cost,
                          String expectedRelationshipImpact) {
     }
@@ -107,6 +113,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
      * verificationBy 是核验主体/方式说明，deadline/onFailure 可不适用，不要求即时交易填写。
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record Terms(String offerer, String receiver, String consideration, String payment,
                         String verificationBy, String deadline, String onFailure) {
     }
@@ -118,6 +125,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
      * 此项不是历史事实引用，也不要求交易；允许自验，不要求每场增加核验。
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public record VerificationObligation(String verifier, String subject, String item, String criterion,
                                          String resultUse, String allowedAlternative) {
     }

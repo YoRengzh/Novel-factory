@@ -88,4 +88,11 @@ public class ChapterPlanItemEntity {
      * <p>旧计划该字段为 null，读取与执行沿用原事件清单语义。
      */
     private List<cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan> scenes;
+
+    /**
+     * 章间承接与开尾姿态契约（全题材通用）。
+     * 旧计划为 null 时安全回退原有 {@link #timeAdvance} 逻辑。
+     */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity continuity;
 }

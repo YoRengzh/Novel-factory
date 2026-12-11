@@ -22,6 +22,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 
 public final class ChapterPlanChecks {
@@ -625,61 +627,242 @@ public final class ChapterPlanChecks {
     /**
      * **跨章场景重演校验**：段内任意两章（**不限于相邻**）的关键事件若共享一段较长的连续文本，
      * 判为同一场景/同一动作被安排了两遍；悬念档位与章级推进字段之间同样比对。
-     *
-     * 为什么必须新增：现有去重只看**相邻**两章——{@code duplicateBeatViolations}
-     * 与 {@link #validateMainLineAdvance} 都只比对"当前 vs 上一章"，且都要求**逐字相同**。
-     * 因而需覆盖两种逃逸：①非相邻章节复用同一场景；②在共用原文后追加本章子项，
-     * 使整体不再逐字相同，但仍重复了相同推进。附加说明不能替代对共享片段的检查。
-     *
-     * 为什么用归一化 LCS 而不是相似度：抽象套路在换词后可能保持结构却失去词面相似度，
-     * 结构化标签适合识别模式复用，归一化 LCS 适合识别较长的连续文本复用。
-     *
-     * 软闸门：与其它推进校验同款——带反馈重规划一次，二次仍不过则告警放行
-     * （只有追进度跳接是 fail-closed，理由不适用这里）。
+     * 同时在传入近章历史摘要时，对单章滚动规划（{@code chapters.size() == 1}）也做跨历史近章重演
+     * 与静态道具反复收放/涂写循环检测。
      */
     public static String validateSceneReplay(List<ChapterPlanItemEntity> chapters) {
-        return validateSceneReplay(chapters, null);
+        return validateSceneReplay(chapters, null, null);
     }
 
     /** 带档位表的重载：调用方持有蓝图时传入，消除"同档位+各自独有推进"的误报 */
     public static String validateSceneReplay(List<ChapterPlanItemEntity> chapters, List<String> suspenseLadder) {
-        if (chapters == null || chapters.size() < 2) {
+        return validateSceneReplay(chapters, suspenseLadder, null);
+    }
+
+    /** 完整重载：同步校验段内重演与相对近期历史摘要的跨章场景/道具动作重演。 */
+    public static String validateSceneReplay(List<ChapterPlanItemEntity> chapters,
+                                             List<String> suspenseLadder,
+                                             List<ChapterSummaryEntity> recentSummaries) {
+        if (chapters == null || chapters.isEmpty()) {
             return null;
         }
-        // 推进指纹按章只算一次：剥离已命中的档位原文后，两两比对"独有推进"
-        List<String> advances = new ArrayList<>(chapters.size());
-        for (ChapterPlanItemEntity chapter : chapters) {
-            advances.add(advanceFingerprint(chapter, suspenseLadder));
-        }
         List<String> issues = new ArrayList<>();
-        for (int i = 0; i < chapters.size(); i++) {
-            ChapterPlanItemEntity a = chapters.get(i);
-            if (a == null) {
-                continue;
+        if (chapters.size() >= 2) {
+            // 推进指纹按章只算一次：剥离已命中的档位原文后，两两比对"独有推进"
+            List<String> advances = new ArrayList<>(chapters.size());
+            for (ChapterPlanItemEntity chapter : chapters) {
+                advances.add(advanceFingerprint(chapter, suspenseLadder));
             }
-            for (int j = i + 1; j < chapters.size(); j++) {
-                ChapterPlanItemEntity b = chapters.get(j);
-                if (b == null) {
+            for (int i = 0; i < chapters.size(); i++) {
+                ChapterPlanItemEntity a = chapters.get(i);
+                if (a == null) {
                     continue;
                 }
-                // 同一对章至多报一条：先报事件重演（更常见、更好改），命中就不再报推进重合
-                String sharedEvents = sharedSpan(sceneFingerprint(a), sceneFingerprint(b));
-                if (sharedEvents != null) {
-                    issues.add("第 " + a.getChapterNo() + " 与第 " + b.getChapterNo()
-                            + " 章的关键事件高度重合（共享「" + sharedEvents + "」）——同一场景/同一动作"
-                            + "不得在段内两章重演，请合并到一章，或改写其中一章的事件与推进");
+                for (int j = i + 1; j < chapters.size(); j++) {
+                    ChapterPlanItemEntity b = chapters.get(j);
+                    if (b == null) {
+                        continue;
+                    }
+                    // 同一对章至多报一条：先报事件重演（更常见、更好改），命中就不再报推进重合
+                    String sharedEvents = sharedSpan(sceneFingerprint(a), sceneFingerprint(b));
+                    if (sharedEvents != null) {
+                        issues.add("第 " + a.getChapterNo() + " 与第 " + b.getChapterNo()
+                                + " 章的关键事件高度重合（共享「" + sharedEvents + "」）——同一场景/同一动作"
+                                + "不得在段内两章重演，请合并到一章，或改写其中一章的事件与推进");
+                        continue;
+                    }
+                    String sharedAdvance = sharedSpan(advances.get(i), advances.get(j));
+                    if (sharedAdvance != null) {
+                        issues.add("第 " + a.getChapterNo() + " 与第 " + b.getChapterNo()
+                                + " 章的悬念档位/主线推进描述重合（共享「" + brief(sharedAdvance) + "」）——"
+                                + "同一件事被排给了两章：请让其中一章改为推进别的事，"
+                                + "或把两章合成一章（在共用原文后追加一句话不算换了一件事）");
+                    }
+                }
+            }
+        }
+        if (recentSummaries != null && !recentSummaries.isEmpty()) {
+            for (ChapterPlanItemEntity chapter : chapters) {
+                if (chapter == null || chapter.getChapterNo() == null) {
                     continue;
                 }
-                String sharedAdvance = sharedSpan(advances.get(i), advances.get(j));
-                if (sharedAdvance != null) {
-                    issues.add("第 " + a.getChapterNo() + " 与第 " + b.getChapterNo()
-                            + " 章的悬念档位/主线推进描述重合（共享「" + brief(sharedAdvance) + "」）——"
-                            + "同一件事被排给了两章：请让其中一章改为推进别的事，"
-                            + "或把两章合成一章（在共用原文后追加一句话不算换了一件事）");
-                }
+                checkAgainstRecentSummaries(chapter, recentSummaries, issues);
             }
         }
         return issues.isEmpty() ? null : String.join("；", issues);
+    }
+
+    private static final int HISTORY_REPLAY_LOOKBACK = 3;
+    private static final int HISTORY_PROP_LOOKBACK = 2;
+    private static final Pattern STATIC_PROP_ACTION_PATTERN = Pattern.compile(
+            "折好|夹进|夹在|压在|压回|压到|塞进|塞回|收进|收入|放回|放到|画圈|画了个圈|描了一笔|摊平|抽出");
+    private static final Pattern PROP_BEFORE_ACTION_PATTERN = Pattern.compile(
+            "(?:把|将|拿出|取出|抽出|打开|翻开|拿着)(?:那[张只本块枚封页条]|[这该])?([\\p{IsHan}]{2,6}?)(?:折好|夹进|夹在|压在|压回|压到|塞进|塞回|收进|收入|放回|放到|摊平|抽出|上画|外画)");
+    private static final Set<String> GENERIC_PROP_STOPWORDS = Set.of(
+            "东西", "物件", "纸", "钱", "水", "门", "桌", "衣", "手", "书", "本", "袋", "盒",
+            "桌面", "手心", "手里", "兜里", "抽屉", "房间", "自己", "对方", "孩子", "父母");
+
+    private static void checkAgainstRecentSummaries(ChapterPlanItemEntity chapter,
+                                                    List<ChapterSummaryEntity> recentSummaries,
+                                                    List<String> issues) {
+        int currentNo = chapter.getChapterNo();
+        String chapterNorm = stripNamesFromNormalized(sceneAndHookFingerprint(chapter), chapter.getCharacters(), null);
+        String hookText = StringUtils.defaultString(chapter.getEndingHook());
+        List<String> eventList = chapter.getKeyEvents() == null ? List.of() : chapter.getKeyEvents();
+        String allChapterActionText = hookText + "\n" + String.join("\n", eventList);
+        boolean hasStaticPropAction = STATIC_PROP_ACTION_PATTERN.matcher(allChapterActionText).find();
+
+        boolean reportedEventReplay = false;
+        boolean reportedPropLoop = false;
+        for (int i = recentSummaries.size() - 1; i >= 0; i--) {
+            ChapterSummaryEntity summary = recentSummaries.get(i);
+            if (summary == null || summary.getChapterNo() == null) {
+                continue;
+            }
+            int diff = currentNo - summary.getChapterNo();
+            if (diff <= 0 || diff > HISTORY_REPLAY_LOOKBACK) {
+                continue;
+            }
+            String historyRaw = buildHistoryActionText(summary);
+            if (!reportedEventReplay && !chapterNorm.isEmpty() && !historyRaw.isEmpty()) {
+                String historyNorm = stripNamesFromNormalized(
+                        normalizeAdvance(historyRaw), chapter.getCharacters(), summary);
+                String span = sharedSpan(chapterNorm, historyNorm);
+                if (span != null) {
+                    issues.add("第 " + currentNo + " 章与前序第 " + summary.getChapterNo()
+                            + " 章的事件/动作高度重合（共享「" + span + "」）——"
+                            + "已在前章演过的场景或动作不得跨章重演，请直接从既成结果推进新剧情");
+                    reportedEventReplay = true;
+                }
+            }
+            if (!reportedPropLoop && hasStaticPropAction && diff <= HISTORY_PROP_LOOKBACK
+                    && STATIC_PROP_ACTION_PATTERN.matcher(historyRaw).find()) {
+                List<String> props = extractPropCandidates(summary, historyRaw, chapter.getCharacters());
+                for (String prop : props) {
+                    boolean hookHits = hookText.contains(prop)
+                            && STATIC_PROP_ACTION_PATTERN.matcher(hookText).find();
+                    int keyEventHits = 0;
+                    for (String ev : eventList) {
+                        if (StringUtils.isNotBlank(ev) && ev.contains(prop)
+                                && STATIC_PROP_ACTION_PATTERN.matcher(ev).find()) {
+                            keyEventHits++;
+                        }
+                    }
+                    if (hookHits || keyEventHits >= 2) {
+                        issues.add("第 " + currentNo + " 章与第 " + summary.getChapterNo()
+                                + " 章重复同一道具「" + prop + "」的静态收放/涂写动作——"
+                                + "前章已收好或标记的物件不得跨章反复折/夹/压/画圈，请直接从既成状态推进新冲突");
+                        reportedPropLoop = true;
+                        break;
+                    }
+                }
+            }
+            if (reportedEventReplay && reportedPropLoop) {
+                break;
+            }
+        }
+    }
+
+    private static String sceneAndHookFingerprint(ChapterPlanItemEntity item) {
+        StringBuilder sb = new StringBuilder(sceneFingerprint(item));
+        if (StringUtils.isNotBlank(item.getEndingHook())) {
+            sb.append(normalizeAdvance(item.getEndingHook()));
+        }
+        return sb.toString();
+    }
+
+    private static String buildHistoryActionText(ChapterSummaryEntity summary) {
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.isNotBlank(summary.getSummary())) {
+            sb.append(summary.getSummary()).append('\n');
+        }
+        if (summary.getItemStates() != null) {
+            for (ChapterSummaryEntity.StateEntry entry : summary.getItemStates()) {
+                if (entry == null) {
+                    continue;
+                }
+                if (StringUtils.isNotBlank(entry.getName())) {
+                    sb.append(entry.getName());
+                }
+                if (StringUtils.isNotBlank(entry.getStatus())) {
+                    sb.append(entry.getStatus());
+                }
+                sb.append('\n');
+            }
+        }
+        if (summary.getCharacterBeats() != null) {
+            for (ChapterSummaryEntity.CharacterBeat beat : summary.getCharacterBeats()) {
+                if (beat == null) {
+                    continue;
+                }
+                if (StringUtils.isNotBlank(beat.getDecision())) {
+                    sb.append(beat.getDecision());
+                }
+                if (StringUtils.isNotBlank(beat.getConsequence())) {
+                    sb.append(beat.getConsequence());
+                }
+                sb.append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String stripNamesFromNormalized(String normalized,
+                                                   List<String> chapterCharacters,
+                                                   ChapterSummaryEntity summary) {
+        if (StringUtils.isBlank(normalized)) {
+            return "";
+        }
+        String result = normalized;
+        Set<String> names = new LinkedHashSet<>();
+        appendNames(names, chapterCharacters);
+        if (summary != null && summary.getCharacterStates() != null) {
+            for (ChapterSummaryEntity.StateEntry s : summary.getCharacterStates()) {
+                if (s != null && StringUtils.isNotBlank(s.getName())) {
+                    names.add(normalizeAdvance(s.getName()));
+                }
+            }
+        }
+        for (String name : names) {
+            if (name.length() >= 2) {
+                result = result.replace(name, "");
+            }
+        }
+        return result;
+    }
+
+    private static List<String> extractPropCandidates(ChapterSummaryEntity summary,
+                                                      String historyRaw,
+                                                      List<String> characters) {
+        Set<String> charNames = new HashSet<>();
+        if (characters != null) {
+            characters.stream().filter(StringUtils::isNotBlank).map(String::trim).forEach(charNames::add);
+        }
+        LinkedHashSet<String> props = new LinkedHashSet<>();
+        if (summary.getItemStates() != null) {
+            for (ChapterSummaryEntity.StateEntry item : summary.getItemStates()) {
+                if (item != null && StringUtils.isNotBlank(item.getName())) {
+                    String name = item.getName().trim();
+                    if (isValidPropCandidate(name, charNames)) {
+                        props.add(name);
+                    }
+                }
+            }
+        }
+        Matcher matcher = PROP_BEFORE_ACTION_PATTERN.matcher(historyRaw);
+        while (matcher.find()) {
+            String candidate = matcher.group(1).trim();
+            if (isValidPropCandidate(candidate, charNames)) {
+                props.add(candidate);
+            }
+        }
+        return List.copyOf(props);
+    }
+
+    private static boolean isValidPropCandidate(String name, Set<String> charNames) {
+        return name.length() >= 2 && name.length() <= 8
+                && !GENERIC_PROP_STOPWORDS.contains(name)
+                && !charNames.contains(name);
     }
 
     /**
@@ -755,9 +938,9 @@ public final class ChapterPlanChecks {
     public static String sceneReplayFeedback(String issue) {
         return "\n\n【上一版计划的跨章场景重演被机械驳回】以下问题必须修正：\n- " + issue
                 + "\n\n修正要求（逐条执行，**不得只换措辞**）："
-                + "\n1. 同一场景或同一物理动作（取信/折信/塞信/收进本子这类流程）只允许占用段内**一章**："
-                + "已在前章做过的动作，在后章不得再完整做一遍——要么合并到前章，要么让后章从"
-                + "「动作已经完成」的状态直接进戏；"
+                + "\n1. 同一场景、同一物理动作或同一道具的静态收放/折叠/画圈/压藏流程只允许占用段内**一章**（含单章滚动规划相对前序近章，总计一次）："
+                + "已在前章做过的动作或已收好、已标记的物件，在后章不得再完整做一遍或用作章末重复落点——"
+                + "要么合并到前章，要么让后章直接从「已完成收放/确认」的状态向前推进新冲突与新局面；"
                 + "\n2. 把重复的动作或结果改在 scenes 内，不另写 keyEvents；" + MAIN_LINE_SCENE_GUIDANCE
                 + "\n3. 在档位原文之后**追加一句话**并不能让两章变成不同的推进——"
                 + "suspenseBeat 可在细推进通过核验后复用粗档原文；mainLineAdvance 仍逐字取自蓝图，"
@@ -902,8 +1085,8 @@ public final class ChapterPlanChecks {
                 + "\n\n修正要求（逐条执行，**不得只换措辞**）："
                 + "\n1. mainLineAdvance **照旧逐字取自蓝图**——蓝图定的主线里程碑是本章的**落点**，"
                 + "不是**事件本体**：里程碑不许改，但必须由 ≥2 场双人对峙/盘问/合作/拒绝承载"
-                + "（如「把发现记录在蓝皮本」应演成「被同伴撞见锁抽屉，两人就『你还在查什么』对峙，"
-                + "他在拒答中完成记录」——同一信息落点，戏是补出来的，不是改蓝图）；"
+                + "（如「把关键信息暗中留存」应演成「被同伴撞见临时锁屉，两人就『你在隐瞒什么』对峙，"
+                + "他在周旋中完成记录」——同一信息落点，戏是补出来的，不是改蓝图）；"
                 + "\n2. 每条对话承载事件写明**谁对谁、围绕什么分歧**，人物一律用**全名**（代词不计入校验）；"
                 + "\n3. 把这 ≥2 条事件（transition 章 ≥1 条）**逐字复制**进对应章的 dialogueScenes 字段；"
                 + "\n4. 非 transition 章单人事件不得过半——主角需要「想明白一件事」时，让它在对话中发生；"

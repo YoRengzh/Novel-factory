@@ -182,7 +182,7 @@ class StoryPacingTest {
 
     @Test
     void isAgeSubject_rejectsNarrativeWithSui() {
-        // 实测反例：叙述"六年前四岁时涂的记号纸"——含"岁"但不是在陈述当前年龄
+        // 实测反例：叙述"六年前四岁时涂的旧本"——含"岁"但不是在陈述当前年龄
         assertFalse(StoryPacing.isAgeSubject("某角色幼时写下成年年份"));
         assertFalse(StoryPacing.isAgeSubject("四岁那年搬家"));
         assertFalse(StoryPacing.isAgeSubject("角色丙四岁"));

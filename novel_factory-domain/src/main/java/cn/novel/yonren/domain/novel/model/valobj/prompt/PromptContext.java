@@ -47,6 +47,9 @@ public class PromptContext {
     @Builder.Default
     private boolean skipDynamicReferences = false;
 
+    /** 本章计划指定的开篇手法（供 DIRECT 模式调节语感示范引导，避免环境起手偏置）。 */
+    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.OpeningMove openingMove;
+
     public static boolean isDirectWriter(PromptScene scene, PromptContext ctx) {
         return scene == PromptScene.CHAPTER_CONTENT && ctx != null && ctx.isDirectWriterMode();
     }

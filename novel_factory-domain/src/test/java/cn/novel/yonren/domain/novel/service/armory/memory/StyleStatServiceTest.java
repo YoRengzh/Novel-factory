@@ -308,4 +308,62 @@ class StyleStatServiceTest {
                 "清晨街口的早点摊已经支起来了。",
                 "深夜码头的货轮拉响了低沉汽笛。"));
     }
+
+    @Test
+    @DisplayName("首尾摘录窗口：最多保留 6 章且 renderBoundaryAvoidance 只提示最近 2 章")
+    void merge_capsBoundaryExcerptsToWindowAndRendersAvoidance() {
+        for (int i = 1; i <= StyleStatService.MAX_BOUNDARY_WINDOW + 2; i++) {
+            String prose = "第" + i + "章开头第一段写的是不同的场景切入方式与动作展开。\n\n"
+                    + "中间发生了一段新的推进。\n\n"
+                    + "第" + i + "章结尾最后一段落下明确的决断与行动结果。";
+            service.merge(stat, prose);
+        }
+
+        assertEquals(StyleStatService.MAX_BOUNDARY_WINDOW, stat.getRecentOpenings().size());
+        assertEquals(StyleStatService.MAX_BOUNDARY_WINDOW, stat.getRecentClosings().size());
+        assertFalse(stat.getRecentOpenings().get(0).contains("第1章开头"), "最旧章首应被淘汰");
+        assertTrue(stat.getRecentClosings().get(StyleStatService.MAX_BOUNDARY_WINDOW - 1).contains("第8章结尾"));
+
+        String avoidance = service.renderBoundaryAvoidance(stat);
+        assertTrue(avoidance.contains("【近章首尾避让·禁写同构】"));
+        assertTrue(avoidance.contains("第7章开头"));
+        assertTrue(avoidance.contains("第8章开头"));
+        assertFalse(avoidance.contains("第6章开头"));
+    }
+
+    @Test
+    @DisplayName("首尾窗口校准：旧书无缓存与改稿后哈希过期时从近章正式稿重建")
+    void syncBoundaryWindow_rebuildsWhenMissingOrHashStale(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tmp) throws Exception {
+        var repo = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        var ch1 = new cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity(
+                1, "第一章", "“这笔账明天一早算清。”林玄合上玉匣。\n\n账房外雨停了。\n\n苏星河接过玉牌转身离开。");
+        var ch2 = new cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity(
+                2, "第二章", "他刚推开药铺后门，掌柜便压低声音递来信封。\n\n两人商议完毕。\n\n门外马车缓缓驶远。");
+
+        org.mockito.Mockito.when(repo.readChapterNumbers(tmp)).thenReturn(List.of(1, 2));
+        org.mockito.Mockito.when(repo.readChapter(tmp, 1)).thenReturn(ch1);
+        org.mockito.Mockito.when(repo.readChapter(tmp, 2)).thenReturn(ch2);
+
+        // 1. 旧书续写：boundaryWindow 为空时自动重建
+        StyleStatEntity legacy = service.empty();
+        boolean rebuiltFromEmpty = StyleStatService.syncBoundaryWindow(legacy, repo, tmp, List.of(), null);
+        assertTrue(rebuiltFromEmpty);
+        assertEquals(2, legacy.getBoundaryWindow().size());
+        assertEquals(2, legacy.getRecentOpenings().size());
+        assertEquals(cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(ch1).hash(),
+                legacy.getBoundaryWindow().get(0).getManuscriptHash());
+
+        // 2. 无变更时不再重复重建
+        assertFalse(StyleStatService.syncBoundaryWindow(legacy, repo, tmp, List.of(), null));
+
+        // 3. 人工改稿后：第 2 章被改成新开头（删掉旧“药铺后门”并改为“晨光透过窗棂”）
+        var editedCh2 = new cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity(
+                2, "第二章", "晨光透过糊着旧报纸的木格窗棂，空气里浮动着煤球炉的硫磺味。\n\n父亲出门。\n\n收音机放起歌声。");
+        org.mockito.Mockito.when(repo.readChapter(tmp, 2)).thenReturn(editedCh2);
+
+        boolean rebuiltAfterEdit = StyleStatService.syncBoundaryWindow(legacy, repo, tmp, List.of(), 3);
+        assertTrue(rebuiltAfterEdit, "第 2 章正文哈希变化后必须重建首尾窗口");
+        assertTrue(legacy.getBoundaryWindow().get(1).getOpening().contains("晨光透过糊着旧报纸的木格窗棂"));
+        assertFalse(legacy.getRecentOpenings().get(1).contains("药铺后门"), "已删除的旧开头必须从窗口清除");
+    }
 }

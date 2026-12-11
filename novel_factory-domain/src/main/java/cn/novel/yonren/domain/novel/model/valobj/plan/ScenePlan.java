@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.model.valobj.plan;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.ArrayList;
@@ -11,6 +12,7 @@ import java.util.List;
  * resistance 可声明外部阻力、内在犹疑或认知不确定性；function 可用过渡/消化/余韵等前缀带说明。
  * causality 是可选补充，不提升 v2 版本，也不把角色相信的内容当作世界事实。
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public record ScenePlan(String id, List<String> characters, String intention, String resistance,
                         List<FactReference> entryStates, String outcome, String function,
                         List<String> milestoneRefs, String location, String time,

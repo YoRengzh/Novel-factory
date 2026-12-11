@@ -183,7 +183,7 @@ public final class StoryPacing {
      * 年龄类事实的 subject 识别词（与 {@code ConsistencyIndexService.AGE_SUBJECT_KEYWORDS} 同源）。
      *
      * 刻意不含裸"岁"字：subject 是模型自由写的短串，含"岁"不等于在陈述当前年龄——
-     * 实测反例：「主角甲四岁涂2026」（叙述"六年前四岁时涂的格子纸"）也含"岁"，
+     * 实测反例：「角色甲幼时留下的旧物」（叙述"六年前九岁时涂过的旧纸"）也含"岁"，
      * 被误当作当前年龄读成 4 岁，直接让体检报出"年龄滞后 7 岁"的假 CRITICAL。
      * 只有"年龄/月龄/岁数"这类**状态词**才代表当前状态。
      */
@@ -211,10 +211,10 @@ public final class StoryPacing {
 
     /**
      * 从年龄值串里解析岁数（全书唯一的年龄取数口径）：
-     * 兼容阿拉伯（"9岁" "11 岁" "14"）与中文数字（"四岁" "十一岁" "十一"）；其余返回 null。
+     * 兼容阿拉伯（"9岁" "11 岁" "14"）与中文数字（"九岁" "十一岁" "十一"）；其余返回 null。
      *
      * 整体匹配而非全文搜索：只有"整串就是年龄"才算数。一旦改成在长串里找数字，
-     * "六年前四岁"这类叙述也会被读出 4 岁——这正是体检误报"年龄滞后 7 岁"的成因之一。
+     * "六年前九岁"这类叙述也会被读出 9 岁——这正是体检误报年龄滞后的成因之一。
      * 月龄写法（"十一个月"）同样返回 null：它是月不是岁，当 11 岁用会把婴儿读成少年；
      * 调用方拿到 null 即豁免该维度，不臆造。
      */
@@ -232,7 +232,7 @@ public final class StoryPacing {
         if (arabic.matches()) {
             return Integer.parseInt(arabic.group(1));
         }
-        // 中文数字 + 岁（"四岁" "十一岁"）——整串匹配
+        // 中文数字 + 岁（"九岁" "十一岁"）——整串匹配
         Matcher cn = CN_AGE.matcher(trimmed);
         if (cn.matches()) {
             return OutlineSegmentParser.chineseNumeral(cn.group(1));

@@ -28,7 +28,7 @@ public final class StoryDate implements Comparable<StoryDate> {
      * **必须排除"第N天/第三天"**——那是序数指示（"事情发生后的第三天"），
      */
     private static final Pattern ADVANCE = Pattern.compile(
-            "(?<!第)(\\d{1,4}|[一二三四五六七八九十]{1,3})\\s*(天|日|周|个?月)(?!后\\s*[上下]旬)");
+            "(?<!第)(\\d{1,4}|[一二两三四五六七八九十]{1,3})\\s*(天|日|周|个?月)(?!后\\s*[上下]旬)");
     /** 相对表述：次日 / 第二天 / 当晚 / 同日 / 当日 / 隔日 / 翌日 */
     private static final Pattern REL_NEXT_DAY = Pattern.compile("(次日|第二天|隔日|翌日|转天)");
     private static final Pattern REL_SAME_DAY = Pattern.compile("(同日|当日|当晚|当天|是日)");
@@ -169,7 +169,7 @@ public final class StoryDate implements Comparable<StoryDate> {
     }
 
     /** 相对表述 → 基于上一章日期推算；无法判定返回 null（不猜）。模糊表述（"某日""次年"）同样拒绝 */
-    static StoryDate advanceFromRelative(String text, StoryDate base) {
+    public static StoryDate advanceFromRelative(String text, StoryDate base) {
         if (StringUtils.isBlank(text) || base == null || FUZZY_DATE.matcher(text).find()) {
             return null;
         }
@@ -211,10 +211,13 @@ public final class StoryDate implements Comparable<StoryDate> {
         return cnNumber(s);
     }
 
-    /** 中文数字 → int（一~九十九）；无法解析返回 0 */
+    /** 中文数字 → int（一~九十九，支持“两”）；无法解析返回 0 */
     private static int cnNumber(String cn) {
         if (StringUtils.isBlank(cn)) {
             return 0;
+        }
+        if ("两".equals(cn)) {
+            return 2;
         }
         String digits = "〇一二三四五六七八九";
         if (cn.length() == 1) {

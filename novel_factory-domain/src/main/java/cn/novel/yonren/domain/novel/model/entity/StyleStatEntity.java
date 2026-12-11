@@ -54,4 +54,25 @@ public class StyleStatEntity {
      */
     private Map<String, Integer> imageryWords;
 
+    /** 最近若干章的章首摘录（跳过标题后的前 2 段，用于首段防同构查重）；老数据为 null。 */
+    private List<String> recentOpenings;
+
+    /** 最近若干章的章尾摘录（末 2 段，用于尾段防同构查重）；老数据为 null。 */
+    private List<String> recentClosings;
+
+    /** 按章号与正文版本绑定的首尾摘录滚动窗口（支持旧书续写与改稿后按哈希自动校准）；老数据为 null。 */
+    private List<BoundaryEntry> boundaryWindow;
+
+    /** 版本化首尾摘录条目：绑定章节号与正式稿 SHA-256 哈希，确保改稿或续写时不留过期快照。 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class BoundaryEntry {
+        private Integer chapterNo;
+        private String manuscriptHash;
+        private String opening;
+        private String closing;
+    }
+
 }

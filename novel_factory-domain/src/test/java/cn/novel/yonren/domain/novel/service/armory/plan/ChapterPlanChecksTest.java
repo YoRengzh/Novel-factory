@@ -900,7 +900,7 @@ class ChapterPlanChecksTest {
                         "角色甲在日历背面补写第五道短杠",
                         "角色庚在老槐树下说「谁问我都说不知道」"),
                 planWithEvents(98,
-                        "角色乙把记号纸收入旧本外层",
+                        "角色乙把旧信封收入旧本外层",
                         "角色甲看见门缝与白纸边，选择不追问"),
                 planWithEvents(99,
                         "班主任在材料复核时再次翻到某角色习题册最后一页，指尖停在日期栏，"
@@ -920,7 +920,7 @@ class ChapterPlanChecksTest {
         String rung = "角色乙向角色甲说出'那串数字我记着，等他自己开口'，将异常明确搁置；"
                 + "家庭成员之间完成一次不点破但彼此知情的共识。";
         List<ChapterPlanItemEntity> chapters = List.of(
-                planWithAdvance(98, rung, "角色乙把记号纸与字条收入旧本外层"),
+                planWithAdvance(98, rung, "角色乙把旧信封与字条收入旧本外层"),
                 planWithAdvance(99,
                         rung + "班主任在材料复核中再次确认控分痕迹，未将异常上升为超常认知。",
                         "角色丙向角色丁完成贴邮票投递"));
@@ -942,7 +942,7 @@ class ChapterPlanChecksTest {
                         "角色甲在日历背面补写第五道短杠",
                         "角色庚在老槐树下重申守密承诺"),
                 planWithEvents(98,
-                        "角色乙把记号纸收入旧本外层",
+                        "角色乙把旧信封收入旧本外层",
                         "晚饭时提到竞赛奖金余额「先放着择校用」"));
 
         assertNull(ChapterPlanChecks.validateSceneReplay(chapters), "不同章节不得误报");
@@ -1319,5 +1319,44 @@ class ChapterPlanChecksTest {
         c.setTimeAdvance(advance);
         c.setKeyEvents(List.of(events));
         return c;
+    }
+
+    @Test
+    void validateSceneReplay_singleChapterRollingDetectsReplayAgainstRecentSummaries() {
+        ChapterSummaryEntity prev = ChapterSummaryEntity.builder()
+                .chapterNo(2)
+                .summary("唐明借着老周核对供货单时翻出问题箱底的残次零件，又把带红印的旧账单折好压在账簿底下。")
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧账单", "已折好压在账簿底下", "原文")))
+                .build();
+
+        // 1. 仅单章滚动规划（size == 1）：关键事件与前章摘要共享长连续片段 -> 驳回
+        ChapterPlanItemEntity lcsReplay = new ChapterPlanItemEntity();
+        lcsReplay.setChapterNo(3);
+        lcsReplay.setCharacters(List.of("唐明", "老周"));
+        lcsReplay.setKeyEvents(List.of("唐明和老周在柜台翻出问题箱底的残次零件，要求重新过磅验收"));
+        lcsReplay.setEndingHook("唐明收起工具准备离开。");
+        String lcsIssue = ChapterPlanChecks.validateSceneReplay(List.of(lcsReplay), null, List.of(prev));
+        assertNotNull(lcsIssue, "单章滚动规划复用前章动作长片段必须被拦截");
+        assertTrue(lcsIssue.contains("第 3 章与前序第 2 章"));
+
+        // 2. 换措辞躲过 10 字 LCS，但在结尾继续重复同一道具的静态收放/涂写循环 -> 驳回
+        ChapterPlanItemEntity propLoop = new ChapterPlanItemEntity();
+        propLoop.setChapterNo(3);
+        propLoop.setCharacters(List.of("唐明", "老周"));
+        propLoop.setKeyEvents(List.of("唐明当面拒绝折价方案并要求明天开箱复秤"));
+        propLoop.setEndingHook("两人核对完时间，又把那张旧账单折好压回账簿最底层。");
+        String propIssue = ChapterPlanChecks.validateSceneReplay(List.of(propLoop), null, List.of(prev));
+        assertNotNull(propIssue, "跨章对同一道具重复静态收放/压藏循环必须被拦截");
+        assertTrue(propIssue.contains("旧账单"));
+        assertTrue(propIssue.contains("静态收放/涂写动作"));
+
+        // 3. 正向推进：直接基于既成状态开启新冲突，不复用动作也不反复折/压旧道具 -> 放行
+        ChapterPlanItemEntity forward = new ChapterPlanItemEntity();
+        forward.setChapterNo(3);
+        forward.setCharacters(List.of("唐明", "老周"));
+        forward.setKeyEvents(List.of("唐明带着车间老师傅提前堵在仓库门口开箱复秤"));
+        forward.setEndingHook("物流送货车准时进院，当众核对封箱编号。");
+        assertNull(ChapterPlanChecks.validateSceneReplay(List.of(forward), null, List.of(prev)),
+                "合法推进新冲突不得误报");
     }
 }

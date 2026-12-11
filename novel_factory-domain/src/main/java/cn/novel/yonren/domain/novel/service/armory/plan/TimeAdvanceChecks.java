@@ -39,28 +39,44 @@ public final class TimeAdvanceChecks {
      */
     public static final int TOLERANCE_DAYS = 3;
 
-    private static final Pattern TARGET_DATE = Pattern.compile(
-            "(?:至|到)\\s*(\\d{4})\\s*年\\s*(\\d{1,2})\\s*月\\s*(\\d{1,2})?");
+    private static final Pattern TARGET_SEGMENT = Pattern.compile("(?:至|到)\\s*([^，,。；;]+)");
+    private static final Pattern START_DATE_PREFIX = Pattern.compile(
+            "(?:从|自|由)\\s*((?:\\d{4}\\s*年\\s*)?\\d{1,2}\\s*月(?:\\s*\\d{1,2}\\s*[日号]?)?)(.*)$");
 
     private TimeAdvanceChecks() {
     }
 
     /**
      * 解析计划 {@code timeAdvance} 声明的**目标日期**。
-     * 优先取"至/到 X年Y月Z日"，其次取文本内任一绝对日期（{@link StoryDate#parseAbsolute}）。
+     * 优先级：
+     * 1) 明确目标日期标记（"至/到 X年Y月Z日" 或 "至/到 X月Y日"）；
+     * 2) 明确起点 + 相对推进（"从 X月Y日 推进 N 天/周/月" → 在起点上推算，避免把起点误当目标）；
+     * 3) 文本内独立绝对日期（{@link StoryDate#parseAbsolute}）；
+     * 4) 基于上章基准的相对推进（{@link StoryDate#advanceFromRelative}）。
      */
     public static StoryDate planTarget(String timeAdvance, StoryDate base) {
         if (StringUtils.isBlank(timeAdvance)) {
             return null;
         }
-        Matcher m = TARGET_DATE.matcher(timeAdvance);
-        if (m.find()) {
-            int year = Integer.parseInt(m.group(1));
-            int month = Integer.parseInt(m.group(2));
-            int day = m.group(3) == null ? 1 : Integer.parseInt(m.group(3));
-            return StoryDate.of(year, month, day);
+        Matcher targetMatcher = TARGET_SEGMENT.matcher(timeAdvance);
+        while (targetMatcher.find()) {
+            StoryDate target = StoryDate.parseAbsolute(targetMatcher.group(1), base);
+            if (target != null) {
+                return target;
+            }
         }
-        return StoryDate.parseAbsolute(timeAdvance, base);
+        Matcher startMatcher = START_DATE_PREFIX.matcher(timeAdvance);
+        if (startMatcher.find()) {
+            StoryDate start = StoryDate.parseAbsolute(startMatcher.group(1), base);
+            if (start != null) {
+                return StoryDate.advanceFromRelative(startMatcher.group(2), start);
+            }
+        }
+        StoryDate absolute = StoryDate.parseAbsolute(timeAdvance, base);
+        if (absolute != null) {
+            return absolute;
+        }
+        return StoryDate.advanceFromRelative(timeAdvance, base);
     }
 
     /**
@@ -99,17 +115,33 @@ public final class TimeAdvanceChecks {
         }
 
         List<Arrears> result = new ArrayList<>();
+        StoryDate runningBase = base;
         for (ChapterPlanItemEntity chapter : chapters) {
             if (chapter == null || chapter.getChapterNo() == null) {
                 continue;
             }
-            StoryDate target = planTarget(chapter.getTimeAdvance(), base);
+            StoryDate prevBase = actualByChapter.get(chapter.getChapterNo() - 1);
+            if (prevBase == null) {
+                prevBase = runningBase;
+            }
+            StoryDate target = planTarget(chapter.getTimeAdvance(), prevBase);
             StoryDate actual = actualByChapter.get(chapter.getChapterNo());
+            if (actual != null) {
+                runningBase = actual;
+            }
             if (target == null || actual == null) {
                 continue; // 任一侧无法定位 → 跳过，不臆造违规
             }
             int behind = actual.daysUntil(target);
-            if (behind > TOLERANCE_DAYS) {
+            int tolerance = TOLERANCE_DAYS;
+            if (prevBase != null) {
+                int declaredAdvance = prevBase.daysUntil(target);
+                if (declaredAdvance <= 0) {
+                    continue;
+                }
+                tolerance = Math.min(TOLERANCE_DAYS, declaredAdvance / 2);
+            }
+            if (behind > tolerance) {
                 result.add(new Arrears(chapter.getChapterNo(), target, actual, behind,
                         StringUtils.defaultString(chapter.getTimeAdvance())));
             }

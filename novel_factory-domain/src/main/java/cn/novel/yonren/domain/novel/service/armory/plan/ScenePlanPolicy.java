@@ -57,6 +57,13 @@ public final class ScenePlanPolicy {
         item.setKeyEvents(events);
         // ScenePlan 没有对白事实字段；不可凭空推断对白或设置配额。
         item.setDialogueScenes(List.of());
+        if (item.getContinuity() != null && StringUtils.isBlank(item.getTimeAdvance())) {
+            var continuity = item.getContinuity();
+            if (continuity.getMode() == cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.TIME_SKIP
+                    && StringUtils.isNotBlank(continuity.getDisplayTime())) {
+                item.setTimeAdvance(continuity.getDisplayTime().trim());
+            }
+        }
     }
 
     /** 验证当前计划内 ID 唯一；跨章重复 ID 由批次审批/执行入口结合其他计划校验。 */
@@ -236,6 +243,97 @@ public final class ScenePlanPolicy {
 
     public static String renderForWritingPreparation(List<ScenePlan> scenes, List<String> unrevealedKeywords) {
         return render(scenes, unrevealedKeywords == null ? List.of() : unrevealedKeywords);
+    }
+
+    /**
+     * 审校与复核专用的紧凑可读场景契约：保留时间/地点/在场/意图/阻碍/关键步骤/落点与约束语义，
+     * 剥离 ActorInput 微操字段、冗余 64 位 manuscriptHash 与整段字段说明书，每章可省 3k~5k 字。
+     */
+    public static String renderCompact(List<ScenePlan> scenes) {
+        return renderCompact(scenes, null);
+    }
+
+    /**
+     * 带已核验引用过滤的场景契约渲染；{@code verifiedReferences} 非空时仅渲染通过核验的
+     * {@code entryStates} 与 {@code constraints}（与写作期保持同源一致，不把已剔除的过期前提呈现给审校）。
+     */
+    public static String renderCompact(List<ScenePlan> scenes, Set<FactReference> verifiedReferences) {
+        if (scenes == null || scenes.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("\n\n【权威场景契约】场景最终交付以意图、行动回应与 outcome/function 为准。\n");
+        int index = 1;
+        for (ScenePlan scene : scenes) {
+            if (scene == null) {
+                sb.append("场景 ").append(index++).append("：（无效空场景）\n");
+                continue;
+            }
+            sb.append("场景 ").append(index++).append("｜id：").append(text(scene.id()))
+                    .append("（").append(text(scene.time())).append(" · ").append(text(scene.location()))
+                    .append("｜在场：").append(scene.characters()).append("）\n")
+                    .append("  意图：").append(text(scene.intention()))
+                    .append("｜阻碍：").append(text(scene.resistance())).append('\n')
+                    .append("  最终结果(outcome)：").append(text(scene.outcome()));
+            if (StringUtils.isNotBlank(scene.function())) {
+                sb.append("｜作用：").append(scene.function().trim());
+            }
+            sb.append('\n');
+            List<FactReference> visibleEntryStates = verifiedReferences == null
+                    ? scene.entryStates()
+                    : scene.entryStates().stream().filter(f -> f != null && verifiedReferences.contains(f)).toList();
+            if (!visibleEntryStates.isEmpty()) {
+                sb.append("  入场前提：");
+                for (int i = 0; i < visibleEntryStates.size(); i++) {
+                    FactReference fact = visibleEntryStates.get(i);
+                    if (i > 0) sb.append("；");
+                    sb.append(fact == null ? "空引用"
+                            : text(fact.subject()) + "：" + text(fact.status())
+                                    + (StringUtils.isNotBlank(fact.evidence()) ? "（" + fact.evidence().trim() + "）" : ""));
+                }
+                sb.append('\n');
+            }
+            if (scene.causality() != null) {
+                SceneCausality causality = scene.causality();
+                if (causality.steps() != null && !causality.steps().isEmpty()) {
+                    for (var step : causality.steps()) {
+                        if (step == null || StringUtils.isBlank(step.action())) continue;
+                        sb.append("  步骤：").append(text(step.actor())).append(" → ").append(step.action().trim());
+                        if (StringUtils.isNotBlank(step.response())) {
+                            sb.append("｜").append(text(step.responder())).append(" 回应：").append(step.response().trim());
+                        }
+                        sb.append('\n');
+                    }
+                }
+                if (causality.terms() != null) {
+                    var t = causality.terms();
+                    sb.append("  约定：").append(text(t.offerer())).append("→").append(text(t.receiver()))
+                            .append(" 提供[").append(text(t.consideration())).append("] 回报[")
+                            .append(text(t.payment())).append("] 核验[").append(text(t.verificationBy())).append("]\n");
+                }
+                if (causality.verificationObligations() != null && !causality.verificationObligations().isEmpty()) {
+                    for (var v : causality.verificationObligations()) {
+                        if (v == null) continue;
+                        sb.append("  待证实：").append(text(v.verifier())).append(" 核验 ").append(text(v.subject()))
+                                .append("[").append(text(v.item())).append("] 标准[").append(text(v.criterion()))
+                                .append("] 影响[").append(text(v.resultUse())).append("]\n");
+                    }
+                }
+                List<FactReference> rawConstraints = causality.constraints() == null ? List.of() : causality.constraints();
+                List<FactReference> visibleConstraints = verifiedReferences == null
+                        ? rawConstraints
+                        : rawConstraints.stream().filter(f -> f != null && verifiedReferences.contains(f)).toList();
+                if (!visibleConstraints.isEmpty()) {
+                    sb.append("  限制：");
+                    for (int i = 0; i < visibleConstraints.size(); i++) {
+                        FactReference c = visibleConstraints.get(i);
+                        if (i > 0) sb.append("；");
+                        sb.append(c == null ? "空引用" : text(c.subject()) + "：" + text(c.status()));
+                    }
+                    sb.append('\n');
+                }
+            }
+        }
+        return sb.toString();
     }
 
     private static String render(List<ScenePlan> scenes, List<String> unrevealedKeywords) {

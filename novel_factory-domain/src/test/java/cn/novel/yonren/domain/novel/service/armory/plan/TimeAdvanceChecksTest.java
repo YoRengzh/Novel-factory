@@ -205,16 +205,50 @@ class TimeAdvanceChecksTest {
 
         List<TimeAdvanceChecks.Arrears> arrears = TimeAdvanceChecks.findArrears(plan, summaries);
 
-        // 238：计划 7/7、实际 7/4 → 欠 3 天，恰在容差边界内（不大于 3 天）→ 不报
-        assertEquals(4, arrears.size(), "238 欠 3 天在容差内，其余四章均超容差");
-        assertEquals(239, arrears.get(0).chapterNo());
-        assertEquals(9, arrears.get(0).behindDays());
-        assertEquals(240, arrears.get(1).chapterNo());
-        assertEquals(5, arrears.get(1).behindDays());
-        assertEquals(241, arrears.get(2).chapterNo());
-        assertEquals(29, arrears.get(2).behindDays(), "第241章计划推进24天、实际0天（7/15 → 8/13 共 29 天）");
-        assertEquals(242, arrears.get(3).chapterNo());
-        assertEquals(46, arrears.get(3).behindDays(), "7/16 → 8/31 共 46 天");
+        // 238：计划从 7/3 推进 4 天（tolerance=min(3, 4/2)=2），实际只到 7/4 欠 3 天 > 2 天 → 同样检出
+        assertEquals(5, arrears.size(), "五章均超过各自收敛容差（min(3, declared/2)）");
+        assertEquals(238, arrears.get(0).chapterNo());
+        assertEquals(3, arrears.get(0).behindDays());
+        assertEquals(239, arrears.get(1).chapterNo());
+        assertEquals(9, arrears.get(1).behindDays());
+        assertEquals(240, arrears.get(2).chapterNo());
+        assertEquals(5, arrears.get(2).behindDays());
+        assertEquals(241, arrears.get(3).chapterNo());
+        assertEquals(29, arrears.get(3).behindDays(), "第241章计划推进24天、实际0天（7/15 → 8/13 共 29 天）");
+        assertEquals(242, arrears.get(4).chapterNo());
+        assertEquals(46, arrears.get(4).behindDays(), "7/16 → 8/31 共 46 天");
+    }
+
+    /** 声明推进量较小时容差随之收敛：推进4天实过1天(欠3天)必报，实过3天(欠1天)不报。 */
+    @Test
+    void findArrears_scalesToleranceAndResolvesRelativeMonthAdvance() {
+        List<ChapterSummaryEntity> shortGapFail = List.of(
+                summary(1, "2012年7月3日"),
+                summary(2, "2012年7月4日"));
+        List<TimeAdvanceChecks.Arrears> gapArrears = TimeAdvanceChecks.findArrears(
+                List.of(plan(2, "推进4天")), shortGapFail);
+        assertEquals(1, gapArrears.size(), "声明推进4天实际只过1天（欠3天 > tolerance 2）必须记账");
+        assertEquals(3, gapArrears.get(0).behindDays());
+
+        List<ChapterSummaryEntity> shortGapOk = List.of(
+                summary(1, "2012年7月3日"),
+                summary(2, "2012年7月6日"));
+        assertTrue(TimeAdvanceChecks.findArrears(List.of(plan(2, "推进4天")), shortGapOk).isEmpty(),
+                "声明推进4天实际过3天（欠1天 <= tolerance 2）不误报");
+
+        List<ChapterSummaryEntity> monthShortfall = List.of(
+                summary(1, "2012年7月1日"),
+                summary(2, "2012年7月6日"));
+        List<TimeAdvanceChecks.Arrears> monthArrears = TimeAdvanceChecks.findArrears(
+                List.of(plan(2, "推进一个月")), monthShortfall);
+        assertEquals(1, monthArrears.size(), "无绝对日期的“推进一个月”必须按上章基准解析出欠账");
+        assertEquals(26, monthArrears.get(0).behindDays());
+
+        List<ChapterSummaryEntity> monthOk = List.of(
+                summary(1, "2012年7月1日"),
+                summary(2, "2012年7月30日"));
+        assertTrue(TimeAdvanceChecks.findArrears(List.of(plan(2, "推进一个月")), monthOk).isEmpty(),
+                "推进一个月实际推进29天（差2天 <= 容差3天）不误报");
     }
 
     /** 欠账在容差内不报：正常创作波动（一两天）不该回灌 */
@@ -314,5 +348,21 @@ class TimeAdvanceChecksTest {
     void arrearsNotice_returnsNullForEmpty() {
         assertNull(TimeAdvanceChecks.arrearsNotice(List.of()));
         assertNull(TimeAdvanceChecks.arrearsNotice(null));
+    }
+
+    @Test
+    void planTarget_resolvesFromStartDateWithRelativeAdvanceAndSupportsShortTargetDate() {
+        StoryDate base = StoryDate.of(2012, 7, 1);
+
+        assertEquals(StoryDate.of(2012, 7, 7),
+                TimeAdvanceChecks.planTarget("从 7 月 3 日推进 4 天", base),
+                "必须以起点 7 月 3 日推进 4 天得出 7 月 7 日，不得把起点误当目标");
+        assertEquals(StoryDate.of(2012, 8, 3),
+                TimeAdvanceChecks.planTarget("从2012年7月3日推进1个月", base));
+        assertEquals(StoryDate.of(2012, 7, 9),
+                TimeAdvanceChecks.planTarget("从7月3日至7月9日", base),
+                "含明确目标日至7月9日时应优先取目标日");
+        assertNull(TimeAdvanceChecks.planTarget("从7月3日起", base),
+                "仅有起点标记且无目标或推进增量时返回 null，不能把起点当目标");
     }
 }

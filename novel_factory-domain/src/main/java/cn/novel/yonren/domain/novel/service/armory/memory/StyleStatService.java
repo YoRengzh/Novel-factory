@@ -1,11 +1,18 @@
 package cn.novel.yonren.domain.novel.service.armory.memory;
 
+import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StyleStatEntity;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.service.armory.quality.ChapterBoundaryPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.DialogueRatioPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.RepetitionWatchlistCatalog;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -14,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -21,6 +29,7 @@ import java.util.stream.Collectors;
 /**
  * 风格统计服务：跨章逐字/近重复句查重、疲劳词与意象计数、文风指纹与章内重复句机械检测。
  */
+@Slf4j
 @Service
 public class StyleStatService {
 
@@ -45,6 +54,7 @@ public class StyleStatService {
     public static final int FINGERPRINT_MAX_LENGTH = 60;
     public static final int FINGERPRINT_PER_CHAPTER = 2;
     public static final int MAX_FINGERPRINTS = 50;
+    public static final int MAX_BOUNDARY_WINDOW = 6;
 
     public StyleStatEntity empty() {
         return StyleStatEntity.builder()
@@ -53,14 +63,22 @@ public class StyleStatService {
                 .fatigueWords(new LinkedHashMap<>())
                 .usedDialogueLines(new ArrayList<>())
                 .imageryWords(new LinkedHashMap<>())
+                .recentOpenings(new ArrayList<>())
+                .recentClosings(new ArrayList<>())
+                .boundaryWindow(new ArrayList<>())
                 .build();
     }
 
     public void merge(StyleStatEntity stat, String content) {
-        merge(stat, content, null);
+        merge(stat, 0, null, content, null);
     }
 
     public void merge(StyleStatEntity stat, String content, String genreCode) {
+        merge(stat, 0, null, content, genreCode);
+    }
+
+    /** 合并本章正文的风格统计，并在 chapterNo > 0 时按章号与正文哈希更新首尾查重窗口。 */
+    public void merge(StyleStatEntity stat, int chapterNo, String manuscriptHash, String content, String genreCode) {
         if (stat == null || StringUtils.isBlank(content)) {
             return;
         }
@@ -150,6 +168,255 @@ public class StyleStatService {
             }
         }
         mergeImagery(stat, normalized, genreCode);
+        mergeBoundaryExcerpts(stat, chapterNo, manuscriptHash, normalized);
+    }
+
+    private void mergeBoundaryExcerpts(StyleStatEntity stat, int chapterNo, String manuscriptHash, String normalized) {
+        String opening = ChapterBoundaryPolicy.extractOpeningExcerpt(normalized);
+        String closing = ChapterBoundaryPolicy.extractClosingExcerpt(normalized);
+        if (chapterNo > 0) {
+            if (stat.getBoundaryWindow() == null) {
+                stat.setBoundaryWindow(new ArrayList<>());
+            }
+            List<StyleStatEntity.BoundaryEntry> window = stat.getBoundaryWindow();
+            window.removeIf(e -> e == null || Objects.equals(e.getChapterNo(), chapterNo));
+            if (StringUtils.isNotBlank(opening) || StringUtils.isNotBlank(closing)) {
+                window.add(StyleStatEntity.BoundaryEntry.builder()
+                        .chapterNo(chapterNo)
+                        .manuscriptHash(manuscriptHash)
+                        .opening(opening)
+                        .closing(closing)
+                        .build());
+            }
+            window.sort(Comparator.comparingInt(e -> e.getChapterNo() == null ? 0 : e.getChapterNo()));
+            while (window.size() > MAX_BOUNDARY_WINDOW) {
+                window.remove(0);
+            }
+            syncLegacyBoundaryLists(stat);
+            return;
+        }
+        if (StringUtils.isNotBlank(opening)) {
+            if (stat.getRecentOpenings() == null) {
+                stat.setRecentOpenings(new ArrayList<>());
+            }
+            stat.getRecentOpenings().add(opening);
+            while (stat.getRecentOpenings().size() > MAX_BOUNDARY_WINDOW) {
+                stat.getRecentOpenings().remove(0);
+            }
+        }
+        if (StringUtils.isNotBlank(closing)) {
+            if (stat.getRecentClosings() == null) {
+                stat.setRecentClosings(new ArrayList<>());
+            }
+            stat.getRecentClosings().add(closing);
+            while (stat.getRecentClosings().size() > MAX_BOUNDARY_WINDOW) {
+                stat.getRecentClosings().remove(0);
+            }
+        }
+    }
+
+    /**
+     * 按章号与正式稿哈希校验首尾查重窗口；缺失或过期时从近章正式稿确定性重建。
+     *
+     * @return true 表示内存中的窗口发生了重建或清理（调用方可据此回写磁盘）
+     */
+    public static boolean syncBoundaryWindow(StyleStatEntity stat,
+                                             IStoryRepository repository,
+                                             Path storyDir,
+                                             List<ChapterSummaryEntity> history,
+                                             Integer beforeChapterNo) {
+        if (stat == null || repository == null || storyDir == null) {
+            return false;
+        }
+        List<Integer> targetChapters = resolveTargetWindowChapters(repository, storyDir, history, beforeChapterNo);
+        if (targetChapters.isEmpty()) {
+            if (stat.getBoundaryWindow() != null && !stat.getBoundaryWindow().isEmpty()) {
+                stat.setBoundaryWindow(new ArrayList<>());
+                syncLegacyBoundaryLists(stat);
+                return true;
+            }
+            return false;
+        }
+
+        List<StyleStatEntity.BoundaryEntry> rebuilt = new ArrayList<>(targetChapters.size());
+        for (Integer chapterNo : targetChapters) {
+            ChapterContentEntity chapter;
+            try {
+                chapter = repository.readChapter(storyDir, chapterNo);
+            } catch (Exception e) {
+                log.warn("核验首尾窗口读取第 {} 章正式稿失败，跳过窗口重建：{}", chapterNo, e.getMessage());
+                return false;
+            }
+            if (chapter == null || StringUtils.isBlank(chapter.getContent())) {
+                continue;
+            }
+            ChapterManuscript manuscript = ChapterManuscript.of(chapter);
+            String opening = ChapterBoundaryPolicy.extractOpeningExcerpt(manuscript.content());
+            String closing = ChapterBoundaryPolicy.extractClosingExcerpt(manuscript.content());
+            if (StringUtils.isBlank(opening) && StringUtils.isBlank(closing)) {
+                continue;
+            }
+            rebuilt.add(StyleStatEntity.BoundaryEntry.builder()
+                    .chapterNo(chapterNo)
+                    .manuscriptHash(manuscript.hash())
+                    .opening(opening)
+                    .closing(closing)
+                    .build());
+        }
+
+        // 若目标章节均无法读出正式正文（如部分 mock 测试环境），保留内存既有夹具不误清空
+        if (rebuilt.isEmpty()) {
+            return false;
+        }
+
+        if (matchesWindow(stat.getBoundaryWindow(), rebuilt)) {
+            syncLegacyBoundaryLists(stat);
+            return false;
+        }
+
+        stat.setBoundaryWindow(rebuilt);
+        syncLegacyBoundaryLists(stat);
+        log.info("首尾查重窗口已按近 {} 章正式稿校准（章号={}）",
+                rebuilt.size(), rebuilt.stream().map(StyleStatEntity.BoundaryEntry::getChapterNo).toList());
+        return true;
+    }
+
+    private static List<Integer> resolveTargetWindowChapters(IStoryRepository repository,
+                                                             Path storyDir,
+                                                             List<ChapterSummaryEntity> history,
+                                                             Integer beforeChapterNo) {
+        List<Integer> candidates = new ArrayList<>();
+        if (history != null && !history.isEmpty()) {
+            Set<Integer> seen = new LinkedHashSet<>();
+            history.stream()
+                    .filter(Objects::nonNull)
+                    .map(ChapterSummaryEntity::getChapterNo)
+                    .filter(no -> no != null && no > 0)
+                    .filter(no -> beforeChapterNo == null || no < beforeChapterNo)
+                    .sorted()
+                    .forEach(no -> {
+                        if (seen.add(no)) {
+                            candidates.add(no);
+                        }
+                    });
+        }
+        if (candidates.isEmpty()) {
+            try {
+                List<Integer> diskNos = repository.readChapterNumbers(storyDir);
+                if (diskNos != null) {
+                    diskNos.stream()
+                            .filter(no -> no != null && no > 0)
+                            .filter(no -> beforeChapterNo == null || no < beforeChapterNo)
+                            .sorted()
+                            .distinct()
+                            .forEach(candidates::add);
+                }
+            } catch (Exception e) {
+                log.warn("读取章节号清单失败，跳过首尾窗口校验：{}", e.getMessage());
+                return List.of();
+            }
+        }
+        if (candidates.size() <= MAX_BOUNDARY_WINDOW) {
+            return candidates;
+        }
+        return new ArrayList<>(candidates.subList(candidates.size() - MAX_BOUNDARY_WINDOW, candidates.size()));
+    }
+
+    private static boolean matchesWindow(List<StyleStatEntity.BoundaryEntry> cached,
+                                         List<StyleStatEntity.BoundaryEntry> expected) {
+        if (cached == null || cached.size() != expected.size()) {
+            return false;
+        }
+        for (int i = 0; i < expected.size(); i++) {
+            StyleStatEntity.BoundaryEntry c = cached.get(i);
+            StyleStatEntity.BoundaryEntry e = expected.get(i);
+            if (c == null || !Objects.equals(c.getChapterNo(), e.getChapterNo())
+                    || StringUtils.isBlank(c.getManuscriptHash())
+                    || !Objects.equals(c.getManuscriptHash(), e.getManuscriptHash())
+                    || StringUtils.isBlank(c.getOpening())
+                    || StringUtils.isBlank(c.getClosing())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void syncLegacyBoundaryLists(StyleStatEntity stat) {
+        List<StyleStatEntity.BoundaryEntry> window = stat.getBoundaryWindow();
+        if (window == null) {
+            return;
+        }
+        List<String> openings = new ArrayList<>(window.size());
+        List<String> closings = new ArrayList<>(window.size());
+        for (StyleStatEntity.BoundaryEntry entry : window) {
+            if (entry == null) {
+                continue;
+            }
+            if (StringUtils.isNotBlank(entry.getOpening())) {
+                openings.add(entry.getOpening());
+            }
+            if (StringUtils.isNotBlank(entry.getClosing())) {
+                closings.add(entry.getClosing());
+            }
+        }
+        stat.setRecentOpenings(openings);
+        stat.setRecentClosings(closings);
+    }
+
+    /** 渲染最近 2 章的章首/章尾摘要，供写手在开尾段避开同构套路（无数据时返回空串）。 */
+    public String renderBoundaryAvoidance(StyleStatEntity stat) {
+        if (stat == null) {
+            return "";
+        }
+        List<StyleStatEntity.BoundaryEntry> window = stat.getBoundaryWindow();
+        if (window != null && !window.isEmpty()) {
+            StringBuilder sb = new StringBuilder("【近章首尾避让·禁写同构】以下最近章节的起手与收束方式已用过，本章必须换用不同切入视角/动作/对白或事件落点：");
+            int from = Math.max(0, window.size() - 2);
+            boolean appended = false;
+            for (int i = from; i < window.size(); i++) {
+                StyleStatEntity.BoundaryEntry entry = window.get(i);
+                if (entry == null) {
+                    continue;
+                }
+                String tag = entry.getChapterNo() == null ? "" : "（第" + entry.getChapterNo() + "章）";
+                if (StringUtils.isNotBlank(entry.getOpening())) {
+                    String snippet = entry.getOpening().replaceAll("\\s+", " ").trim();
+                    sb.append("\n- 近期章首").append(tag).append("：").append(StringUtils.left(snippet, 48));
+                    appended = true;
+                }
+                if (StringUtils.isNotBlank(entry.getClosing())) {
+                    String snippet = entry.getClosing().replaceAll("\\s+", " ").trim();
+                    String tail = snippet.length() <= 48 ? snippet : snippet.substring(snippet.length() - 48);
+                    sb.append("\n- 近期章尾").append(tag).append("：").append(tail);
+                    appended = true;
+                }
+            }
+            return appended ? sb.toString() : "";
+        }
+        List<String> openings = stat.getRecentOpenings();
+        List<String> closings = stat.getRecentClosings();
+        boolean hasOpen = openings != null && !openings.isEmpty();
+        boolean hasClose = closings != null && !closings.isEmpty();
+        if (!hasOpen && !hasClose) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("【近章首尾避让·禁写同构】以下最近章节的起手与收束方式已用过，本章必须换用不同切入视角/动作/对白或事件落点：");
+        if (hasOpen) {
+            int from = Math.max(0, openings.size() - 2);
+            for (int i = from; i < openings.size(); i++) {
+                String snippet = openings.get(i).replaceAll("\\s+", " ").trim();
+                sb.append("\n- 近期章首：").append(StringUtils.left(snippet, 48));
+            }
+        }
+        if (hasClose) {
+            int from = Math.max(0, closings.size() - 2);
+            for (int i = from; i < closings.size(); i++) {
+                String snippet = closings.get(i).replaceAll("\\s+", " ").trim();
+                String tail = snippet.length() <= 48 ? snippet : snippet.substring(snippet.length() - 48);
+                sb.append("\n- 近期章尾：").append(tail);
+            }
+        }
+        return sb.toString();
     }
 
     private void mergeImagery(StyleStatEntity stat, String normalized, String genreCode) {
@@ -333,7 +600,7 @@ public class StyleStatService {
             return null;
         }
         StringBuilder sb = new StringBuilder("【重复意象警示】以下意象在全书已反复出现，");
-        sb.append("本章**不得再用它们承担抒情或前世/记忆锚点功能**：");
+        sb.append("本章**不得再用它们承担强行抒情或回忆锚点功能**：");
         sb.append(String.join("、", overused));
         sb.append("\n替换方向：换成**别的具体载体**——一件当时在场的普通物件、一句没说完的话、");
         sb.append("一个具体的人或一次没赴的约；关键是让读者感到「这一次不一样」，");
