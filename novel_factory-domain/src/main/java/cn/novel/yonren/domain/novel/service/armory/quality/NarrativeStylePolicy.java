@@ -71,8 +71,50 @@ public final class NarrativeStylePolicy {
                     + "|前者[^。！？；;]{1,50}?后者|归根结底|总而言之"
                     + "|[两二三四五几][样件条](?:东西|线索|证物)[，,]一[根条]线"
                     + "|这意味着|真正的问题(?:在于|是)");
+    private static final Pattern ACTION_LEAD_DIALOGUE_LINE = Pattern.compile(
+            "^[^“”「」\"\\r\\n]{2,36}[：:,，]\\h*(?:“[^”\\r\\n]{1,40}”|「[^」\\r\\n]{1,40}」|\"[^\"\\r\\n]{1,40}\")[。！？!?]?$");
+    private static final Pattern INLINE_ASIDE_DASH = Pattern.compile("——[^—\\r\\n]{4,}——");
 
     private NarrativeStylePolicy() { }
+
+    /** 检测连续出现“短动作/神态 + 冒号/逗号 + 短引号台词”的机械交替最长连击段数。 */
+    public static int countActionLeadDialogueStreak(String content) {
+        if (content == null || content.isBlank()) {
+            return 0;
+        }
+        int current = 0;
+        int longest = 0;
+        for (String line : content.split("\\R")) {
+            String trimmed = line.strip();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (ACTION_LEAD_DIALOGUE_LINE.matcher(trimmed).matches()) {
+                current++;
+                if (current > longest) {
+                    longest = current;
+                }
+            } else {
+                current = 0;
+            }
+        }
+        return longest;
+    }
+
+    /** 检测非对白叙述中双破折号旁白解释段出现次数。 */
+    public static int countInlineAsideDashes(String content) {
+        if (content == null || content.isBlank()) {
+            return 0;
+        }
+        int count = 0;
+        for (Span span : narrationSpans(content)) {
+            Matcher matcher = INLINE_ASIDE_DASH.matcher(span.text());
+            while (matcher.find()) {
+                count++;
+            }
+        }
+        return count;
+    }
 
     /** 少量近期叙述原句里的表达，只用于提醒写手。对白和有意呼应不受限制。 */
     public static String recentExpressionWarning(String latest, String older) {
@@ -88,9 +130,21 @@ public final class NarrativeStylePolicy {
                 if (span.text().contains(phrase)) matches.add(phrase);
             }
         }
+        List<String> notes = new ArrayList<>();
         List<String> phrases = matches.stream().limit(4).toList();
-        return phrases.isEmpty() ? "" : "【近期写法参考】前两章叙述用过“"
-                + String.join("”“", phrases) + "”。同类情境可换落笔处，保留有意呼应、伏笔和人物口头禅。";
+        if (!phrases.isEmpty()) {
+            notes.add("前两章叙述用过“" + String.join("”“", phrases) + "”，同类情境可换落笔处，保留有意呼应、伏笔和人物口头禅");
+        }
+        // 以下两条仅在上一章实测命中高频机械痕迹时条件注入纠偏提示，严禁平时作为静态写法条文下发。
+        if (countActionLeadDialogueStreak(latest) >= 3) {
+            notes.add("上章对话段落连续多处以动作引导短句起手，本章可变换说话起手与行文节奏，让对白顺着情绪和语境自然展开");
+        }
+        int dashes = countInlineAsideDashes(latest);
+        int latestChars = ChapterLengthPolicy.effectiveCharacterCount(latest);
+        if (dashes >= 4 && (latestChars <= 0 || dashes * 1000.0 / latestChars >= 2.5)) {
+            notes.add("减少双破折号插入的旁白说明，改由现场动作或对白自然带出");
+        }
+        return notes.isEmpty() ? "" : "【近期写法参考】" + String.join("；", notes) + "。";
     }
 
     public record Observations(List<String> negativeTurns, List<String> similes,
@@ -315,14 +369,19 @@ public final class NarrativeStylePolicy {
 
     /** 仅在改稿新增同类表达且已经密集时返回原句；旧稿已有的用法不阻碍事实修复。 */
     public static String regressionReason(String before, String after) {
-        var beforeObservations = inspect(before);
-        var afterObservations = inspect(after);
+        return regressionReason(before, after, new ChapterTextMetrics());
+    }
+
+    public static String regressionReason(String before, String after, ChapterTextMetrics sharedMetrics) {
+        ChapterTextMetrics metrics = sharedMetrics == null ? new ChapterTextMetrics() : sharedMetrics;
+        var beforeObservations = metrics.narrative(before);
+        var afterObservations = metrics.narrative(after);
         var cluster = afterObservations.closestSimiles();
         if (cluster.size() >= 3 && cluster.size() > beforeObservations.closestSimiles().size()) {
             return "邻近 " + SIMILE_WINDOW_CHARS + " 字内明喻候选增至 " + cluster.size() + " 处。原句：" + cluster.get(1);
         }
-        List<Family> original = beforeObservations.families(ChapterLengthPolicy.effectiveCharacterCount(before));
-        List<Family> revised = afterObservations.families(ChapterLengthPolicy.effectiveCharacterCount(after));
+        List<Family> original = beforeObservations.families(metrics.effectiveChars(before));
+        List<Family> revised = afterObservations.families(metrics.effectiveChars(after));
         for (int i = 0; i < revised.size(); i++) {
             Family family = revised.get(i);
             if (!family.checkCountOnRevision()) continue;

@@ -6,6 +6,8 @@ import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.StyleStatEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
@@ -13,6 +15,8 @@ import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowScheduleService;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.types.exception.AppException;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +25,9 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import org.mockito.Spy;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -54,6 +61,9 @@ class StoryGenerateServiceTest {
 
     @Mock
     private ChapterMemoryService chapterMemoryService;
+
+    @Spy
+    private ForeshadowScheduleService foreshadowScheduleService = new ForeshadowScheduleService();
 
     /**
      * 新增：此前该依赖未被 mock，测试里恒为 null，于是
@@ -127,6 +137,49 @@ class StoryGenerateServiceTest {
 
         verify(chapterEditService).reflowPending(storyDir, pending, oldHistory, storyVO, null);
         assertEquals(newHistory, context.getChapterSummaries());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void generate_projectsLegacyPaidAndUnappliedStageFileWithoutWriting(boolean stagePending) throws Exception {
+        String dirName = "20260831-story-0031";
+        Path storyDir = Path.of(dirName);
+        String seed = "被藏起来的铜钥匙";
+        var command = ArmoryCommandEntity.builder().resumeStoryDir(dirName).build();
+        var entry = new ChapterSummaryEntity.SeedEntry();
+        entry.setContent(seed);
+        entry.setForeshadowId("F1-1");
+        entry.setScheduleId("S1-1");
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).foreshadowingNew(List.of(seed))
+                        .foreshadowSeeds(List.of(entry)).build(),
+                ChapterSummaryEntity.builder().chapterNo(2).build());
+        var item = ForeshadowScheduleEntity.ScheduleItem.builder().scheduleId("S1-1").foreshadowId("F1-1")
+                .intent(seed).plantChapter(1).payoffChapter(2).actualPlantChapter(1)
+                .status(stagePending ? ForeshadowScheduleEntity.STATUS_PLANTED : ForeshadowScheduleEntity.STATUS_PAID)
+                .actualPayoffChapter(stagePending ? null : 2).build();
+        when(storyRepository.resolveStoryDirectory(dirName)).thenReturn(storyDir);
+        when(storyRepository.readChapterNumbers(storyDir)).thenReturn(List.of(1, 2));
+        when(storyRepository.readChapterSummaries(storyDir)).thenReturn(history);
+        when(storyRepository.readForeshadowSchedule(storyDir)).thenReturn(List.of(
+                ForeshadowScheduleEntity.builder().stageNo(1).items(List.of(item)).build()));
+        if (stagePending) {
+            var stageDecision = ForeshadowSettlementEntity.SettlementDecision.builder().foreshadowId("F1-1")
+                    .chapterNo(1).content(seed).decision(ForeshadowSettlementEntity.DECISION_DONE).actualPayoffChapter(2).build();
+            when(storyRepository.readForeshadowSettlements(storyDir)).thenReturn(List.of(ForeshadowSettlementEntity.builder()
+                    .stageEndChapter(2).decisions(List.of(stageDecision)).build()));
+        }
+        stubStrategyReturn();
+        var context = storyGenerateService.newDynamicContext(null);
+
+        storyGenerateService.generate(command, null, context);
+
+        assertEquals(ForeshadowScheduleEntity.STATUS_PAID, context.getForeshadowSchedules().get(0).getItems().get(0).getStatus());
+        var payoff = context.getChapterSummaries().get(1);
+        assertNull(payoff.getForeshadowResult());
+        assertNull(payoff.getForeshadowingResolved());
+        assertEquals(ForeshadowReplay.State.DONE, ForeshadowReplay.replay(context.getChapterSummaries()).find("F1-1", 1, seed).state());
+        verify(storyRepository, never()).writeForeshadowSchedule(any(), any());
+        verify(storyRepository, never()).writeChapterSummaries(any(), any());
     }
 
     @Test
@@ -429,5 +482,35 @@ class StoryGenerateServiceTest {
         assertTrue(new ConsistencyIndexService().describesMechanism(
                 "回声之钥的原理依靠既有结构传递信号并留下痕迹。" + "装置记录每次启用。".repeat(5),
                 command.getStoryVO()), "含换行的原始说明不能破坏原理检测");
+    }
+
+    @Test
+    void generate_resumeRebuildsMissingOrStaleBoundaryWindowFromOfficialChapters() throws Exception {
+        ArmoryCommandEntity command = ArmoryCommandEntity.builder()
+                .resumeStoryDir("20260831-story-0001")
+                .storyContextEntity(StoryContextEntity.builder().novel_title("甲").build())
+                .storyVO(new StoryVO())
+                .build();
+        Path storyDir = Paths.get("docs/workspace/stories/20260831-story-0001");
+        var ch1 = new cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity(
+                1, "第一章", "“把灵石收好。”林玄合上玉匣。\n\n掌柜退下。\n\n外门夜色深沉。");
+        var ch2 = new cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity(
+                2, "第二章", "他直接翻窗跃出客栈后院。\n\n穿过长街。\n\n城门钟声敲响。");
+        stubResumePreload(storyDir, 50);
+        when(storyRepository.readChapter(storyDir, 1)).thenReturn(ch1);
+        when(storyRepository.readChapter(storyDir, 2)).thenReturn(ch2);
+        stubStrategyReturn();
+
+        storyGenerateService.generate(command);
+
+        ArgumentCaptor<DefaultArmoryFactory.DynamicContext> captor =
+                ArgumentCaptor.forClass(DefaultArmoryFactory.DynamicContext.class);
+        verify(armoryFactory.armoryStrategyHandler()).apply(eq(command), captor.capture());
+        StyleStatEntity preloaded = captor.getValue().getStyleStat();
+        assertNotNull(preloaded);
+        assertEquals(2, preloaded.getBoundaryWindow().size());
+        assertEquals(cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(ch2).hash(),
+                preloaded.getBoundaryWindow().get(1).getManuscriptHash());
+        verify(storyRepository).writeStyleStat(storyDir, preloaded);
     }
 }

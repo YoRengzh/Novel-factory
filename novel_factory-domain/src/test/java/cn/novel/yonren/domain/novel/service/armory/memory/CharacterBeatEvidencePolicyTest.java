@@ -302,4 +302,27 @@ class CharacterBeatEvidencePolicyTest {
         assertTrue(lines.get(0).startsWith("- 第5章 苏青"));
         assertTrue(lines.get(11).startsWith("- 第16章 苏青"));
     }
+
+    @Test
+    void locateMatchesStraightQuotesAgainstCurvedManuscriptQuotesAndBackfillsOriginal() {
+        String text = "苏青低声道：“今晚不走，明日一早再动身。”说罢把钥匙揣回袖里。";
+        var manuscript = new ChapterManuscript(13, "暂留", text);
+        var beat = beat("苏青", null, null);
+        beat.setNextIntent("暂留一晚，次日清晨动身");
+        beat.setSupport(Map.of(BeatField.nextIntent, new BeatFieldSupport(
+                BeatAttribution.DIRECT_STATEMENT,
+                "\"今晚不走，明日一早再动身。\"",
+                "苏青低声道：\"今晚不走，明日一早再动身。\"",
+                null)));
+        var summary = summary(manuscript, beat);
+
+        prepareAndBind(summary, manuscript);
+
+        BeatFieldSupport bound = beat.getSupport().get(BeatField.nextIntent);
+        assertEquals("暂留一晚，次日清晨动身", beat.getNextIntent());
+        assertEquals(CharacterBeatEvidencePolicy.LOCATED, bound.verification());
+        assertEquals("“今晚不走，明日一早再动身。”", bound.quote());
+        assertEquals("苏青低声道：“今晚不走，明日一早再动身。”", bound.context());
+        assertEquals("“今晚不走，明日一早再动身。”", text.substring(bound.quoteStart(), bound.quoteEnd()));
+    }
 }

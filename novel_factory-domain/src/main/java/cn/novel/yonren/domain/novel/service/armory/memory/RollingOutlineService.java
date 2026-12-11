@@ -538,6 +538,9 @@ public class RollingOutlineService {
             if (patch == null || patch.foreshadowSchedule() == null || patch.foreshadowSchedule().isEmpty()) {
                 return null;
             }
+            int stageNo = blueprint == null || blueprint.getStageNo() == null || blueprint.getStageNo() <= 0
+                    ? 1 : blueprint.getStageNo();
+            int seq = 0;
             List<ForeshadowScheduleEntity.ScheduleItem> valid = new ArrayList<>();
             for (ForeshadowScheduleEntity.ScheduleItem item : patch.foreshadowSchedule()) {
                 if (item == null || StringUtils.isBlank(item.getIntent())
@@ -560,6 +563,7 @@ public class RollingOutlineService {
                             item.getPayoffChapter(), hardTotal);
                     return null;
                 }
+                item.setScheduleId("S" + stageNo + "-" + (++seq));
                 item.setSpan(item.getPayoffChapter() - item.getPlantChapter());
                 item.setStatus(ForeshadowScheduleEntity.STATUS_PLANNED);
                 valid.add(item);
@@ -873,7 +877,7 @@ public class RollingOutlineService {
         // 大纲重锚：正文实际时间与大纲预算不一致时，按正文锚点整体平移，
         // 学校线里程碑锚在年龄上，硬追日历等于永远执行"未到期"的路标）——大纲段的时间预算按正文
         // 实际锚点**整体平移**后作为本阶段执行时间线：学校线里程碑保留顺序随实际时间滑动；
-        // 某资产等真实历史事件不随平移（它们锚定真实年份，正文迟早会走到）。同一次生成内所有段
+        // 设定中锚定具体年代的真实历史事件不随平移（它们锚定真实年份，正文迟早会走到）。同一次生成内所有段
         // 共用同一个平移量（从段首所在段计算），段间距不得被压乱。
         if (storyContext != null && StringUtils.isNotBlank(storyContext.getChapterGoal())) {
             OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse(storyContext.getChapterGoal());
@@ -1058,10 +1062,10 @@ public class RollingOutlineService {
                         + "\"揭开古物来历的一半\"\"与某家关系转为敌对\"）。\n")
                 .append("  · 严禁写成活动配额（如\"安排3场战斗\"\"回收5个伏笔\"）。\n")
                 .append("  · ⚠️ **同样严禁写成\"完成某个动作/手续\"**：实测反例——"
-                        + "\"完成贴邮票投递的完整动作\"\"将格子纸与便条收入蓝皮本固定外层\"。"
+                        + "\"完成寄信或归档手续\"\"将凭证按序收进文件夹\"。"
                         + "这类目标无法用场面承载，章节只能被写成流程说明（写手把每个动作拆开逐一描写，"
                         + "全章没有戏）；必须把动作**换成谁因此改变了什么**，"
-                        + "例如\"角色甲把2026搁置下去，夫妻达成『等孩子自己开口』的默契\"。\n")
+                        + "例如\"双方就关键分歧达成新默契，原本的对立或隐瞒发生实质转变\"。\n")
                 .append("  · 取词与题材相称：现实题材不要套用修炼类词（突破/修为/境界），"
                         + "改用认知与关系词（确认/摊牌/放手/默许/被说服/达成默契）。\n")
                 .append("  · 自检：把一条 task 里的动作部分删掉后，若只剩下\"信寄出去了\"这类流程结果，"
@@ -1096,11 +1100,11 @@ public class RollingOutlineService {
                 .append("→ 写「表达出终止追查的明确态度」——同义措辞（如\"到这儿为止\"）同样应判达成；\n")
                 .append("  · **指定精确次数**：「连续三次」「至少两次」「反复不少于 N 回」")
                 .append("→ 写「有过持续观察/多次关注的表现」；次数是执行细节，写死会把\"写了但次数不同\"判失败；\n")
-                .append("  · **指定物件位置/载体**：「铁盒内存在 X」「存放在抽屉最里层」「以某物覆盖」")
+                .append("  · **指定物件位置/载体**：「某容器内存放 X」「存放在抽屉最里层」「以某物覆盖」")
                 .append("→ 写「X 已被妥善收存（位置不限）」，除非该位置本身就是剧情关键；\n")
-                .append("  · **指定场景细枝**：「完成第一顿晚饭」「在某个具体时辰」")
+                .append("  · **指定场景细枝**：「完成一次日常聚餐」「在某个具体时辰」")
                 .append("→ 写该场景要承载的叙事作用（如\"新居生活秩序已建立\"），让正文自选承载方式；\n")
-                .append("  · **指定说话人身份之外的措辞限定**：「由父亲或母亲说出」「用否定句式」→ 只保留\"由谁说出\"。\n")
+                .append("  · **指定说话人身份之外的措辞限定**：「由某位特定人物按固定句式说出」「用否定句式」→ 只保留\"由谁说出\"。\n")
                 .append("  ⇒ 自检标准：把这条条件交给一个**没看过正文**的人，他能仅凭\"叙事状态\"判断达成与否吗？")
                 .append("若他必须逐字比对台词、数字或位置才能判断，就说明写法写死了。\n")
                 .append("7. 上一阶段未达成的退出条件由系统**原样注入**本阶段 exitConditions 并在阶段末重验一次；")
@@ -1108,9 +1112,9 @@ public class RollingOutlineService {
                 .append("也严禁改写其措辞或标为放弃（重验仍不达成的由系统自动出账）；")
                 .append("但本阶段 tasks 必须包含使其达成的路径。\n")
                 .append("8. storyPhase 只能填写 NORMAL/PREPARATION/ESCALATION/WAR/RESOLUTION/EPILOGUE；")
-                .append("当故事仍在终局准备（集结、建堡垒、取证、领悟能力）时不得填写 RESOLUTION 或 EPILOGUE。\n")
+                .append("当故事仍在终局准备（集结、筹备防线、取证、达成关键突破）时不得填写 RESOLUTION 或 EPILOGUE。\n")
                 .append("9. finalVolumeDeclared 只有在主要冲突已经进入收官卷时才可为 true；一旦上一版为 true，必须保持 true，不得回退。\n")
-                .append("10. remainingFinaleBeats 列出尚未完成的决战、真相、重塑天地、善后、尾声等节点；")
+                .append("10. remainingFinaleBeats 列出尚未完成的关键对决/摊牌、核心真相揭晓、终局局势定型、善后与尾声等节点；")
                 .append("节点未清空前不得声称全书完结，也不得新增主要反派或长期支线。\n")
                 .append("11. ⚠️ coreSuspense / suspenseLadder——**主线推进的机械标尺**，必须认真给出：\n")
                 .append("    - coreSuspense：一句话写明**本书的核心悬念**（全书围绕'什么未知'展开），跨阶段保持稳定；\n")
@@ -1135,7 +1139,7 @@ public class RollingOutlineService {
                 .append("    - 本阶段若跨过成长节点（周岁、入园、入学等），必须在 tasks 中显式安排过渡，不得跳级设定。\n")
                 .append("12.1 ⚠️ stageEndYear / stageEndAge（必填）：声明本阶段末的故事时间与主角年龄——")
                 .append("**从上方【进度对齐·大纲路标】的重锚预算取值**（已按正文实际时间平移；")
-                .append("某资产等真实历史事件年份不随平移）。相邻两个阶段的 stageEnd 仍须**单调递增**且不重叠。")
+                .append("设定中锚定具体年代的真实历史事件年份不随平移）。相邻两个阶段的 stageEnd 仍须**单调递增**且不重叠。")
                 .append("13. 不要输出 Markdown，不要输出解释文字。\n");
 
         int exampleEnd = window.adaptive() ? Math.min(window.startChapter() + 44, maxEnd)

@@ -12,11 +12,11 @@ import java.util.regex.Pattern;
 public final class DialogueRatioPolicy {
 
     // ---------- 行级占比（全局线：实测两题材几乎无差异，不为题材感知而硬套） ----------
-    // romance 35 章 均值 0.370／中位 0.375；fantasy 353 章 均值 0.344／中位 0.324——差异不足以分线
+    // 各题材行级对白占比均值差异不显著，采用统一参考线
     private static final double RATIO_OK = 0.28;
     private static final double RATIO_DEGRADED = 0.16;
     // ---------- 轮次密度（每千**有效字**）（题材差异显著，故分线） ----------
-    // 全样本 200 章：均值 15.2／中位 15.0／p10 8.3；恋爱同类 11.5-12.6；被评那本 8.4（离群低）
+    // 常规叙事题材与强对话驱动题材的轮次密度分线
     private static final double DENSITY_OK = 9.0;
     private static final double DENSITY_DEGRADED = 6.0;
     private static final double DENSITY_OK_DIALOGUE_DRIVEN = 11.5;
@@ -113,13 +113,17 @@ public final class DialogueRatioPolicy {
     public static final int FORMAT_COLLAPSE_MIN_CHARS = 800;
 
     public static List<ChapterIssueEntity> checkFormatCollapse(String content, String chapterTypeCode) {
+        return checkFormatCollapse(content, chapterTypeCode, new ChapterTextMetrics());
+    }
+
+    static List<ChapterIssueEntity> checkFormatCollapse(String content, String chapterTypeCode, ChapterTextMetrics metrics) {
         if (StringUtils.isBlank(content) || content.length() < FORMAT_COLLAPSE_MIN_CHARS) {
             return List.of();
         }
         if (chapterTypeCode != null && "transition".equalsIgnoreCase(chapterTypeCode.trim())) {
             return List.of();
         }
-        if (utteranceCount(content) > 0 || ratioOf(content) > 0) {
+        if (metrics.utteranceCount(content) > 0 || metrics.dialogueRatio(content) > 0) {
             return List.of();
         }
         ChapterIssueEntity issue = new ChapterIssueEntity();
@@ -128,7 +132,7 @@ public final class DialogueRatioPolicy {
         issue.setEvidence("全章 " + content.length() + " 字，对白引号出现 0 次（对白轮次=0，行占比=0）");
         issue.setDescription("对白格式坍缩：全章没有任何引号包裹的角色发言，叙述与对白混作一团，"
                 + "读者无法分辨谁在说话——疑似生成时把纯文本禁令误扩展到了对白。");
-        issue.setSuggestion("为全部角色出声发言补中文双引号“”包裹；注意纯文本禁令只约束 "
+        issue.setSuggestion("为全部角色出声发言补全作者约定的成对对白引号（未指定时用中文双引号“”）；注意纯文本禁令只约束 "
                 + "Markdown 标记与章节编号等元信息，对白引号合法且必需。");
         return List.of(issue);
     }
@@ -178,7 +182,7 @@ public final class DialogueRatioPolicy {
         issue.setDescription("角色台词用括号包裹而非引号：括号在中文排版里是旁注/舞台提示，"
                 + "用它当引号会让读者分不清谁在说话；且这类句子不被计入对白统计，"
                 + "会把「对白行占比」「轮次密度」虚报成达标。");
-        issue.setSuggestion("把全部人物台词改成成对的中文双引号“”：括号只留给旁注与说明。"
+        issue.setSuggestion("把全部人物台词改成作者约定的成对对白引号（未指定时用中文双引号“”）：括号只留给旁注与说明。"
                 + "引号内只放实际说出的话，动作与神态放在引号外的叙述里。");
         return List.of(issue);
     }
@@ -190,16 +194,15 @@ public final class DialogueRatioPolicy {
     private static final int QUOTE_STYLE_MIN_CHARS = 800;
     private static final int QUOTE_STYLE_MIN_UTTERANCES = 6;
 
-    /** 直角引号（本书主流）与弯引号（排版漂移）的开引号计数口径 */
+    /** 直角引号与弯引号的开引号计数口径 */
     private static final char CORNER_OPEN = '「';
     private static final char CURLY_OPEN = '\u201C';
 
     /**
-     * 引号风格漂移检测（机械，MINOR）：本章台词几乎全用弯引号 {@code “”}
-     * 而本书主流是直角引号 {@code 「」}。
+     * 引号风格漂移检测（机械，MINOR）：本章台词主流引号风格与本书约定或既有主流不一致。
      *
      * 两种引号均为合法中文排版，格式检测不会拒绝任一写法。
-     * 同书风格漂移独立观测，避免换模型后引号习惯失去统一参照。
+     * 同书风格漂移独立观测，避免换模型或中途偏离后引号习惯失去统一参照。
      *
      * 口径从严（宁漏勿滥）：非 transition 章、篇幅 ≥ {@value #QUOTE_STYLE_MIN_CHARS}、
      * 台词数 ≥ {@value #QUOTE_STYLE_MIN_UTTERANCES}，且弯引号占比 ≥ 80% 才判——

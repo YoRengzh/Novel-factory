@@ -7,9 +7,12 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringContext;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.edit.ChapterEditService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowScheduleService;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
@@ -25,6 +28,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * 故事生成领域服务：装配入参并执行规则树。
@@ -46,6 +50,9 @@ public class StoryGenerateService {
 
     @Resource
     private ChapterEditService chapterEditService;
+
+    @Resource
+    private ForeshadowScheduleService foreshadowScheduleService;
 
     @Resource
     private StoryProperties storyProperties;
@@ -196,7 +203,7 @@ public class StoryGenerateService {
 
         storyRepository.recoverChapterCommit(storyDir);
         storyRepository.recoverStoryAuthoringCommit(storyDir);
-        restoreAuthoring(command, storyDir);
+        StoryAuthoringContext.prepare(command.getStoryContextEntity(), storyRepository, storyDir, null);
         List<ChapterSummaryEntity> history = storyRepository.readChapterSummaries(storyDir);
         validateResumeLockStep(resumeStoryDir, history, storyRepository.readChapterNumbers(storyDir));
         var pending = storyRepository.readPendingChapterEdit(storyDir);
@@ -207,22 +214,39 @@ public class StoryGenerateService {
             history = storyRepository.readChapterSummaries(storyDir);
         }
         dynamicContext.setConsistencyIndex(storyRepository.readConsistencyIndex(storyDir));
-        dynamicContext.setStyleStat(storyRepository.readStyleStat(storyDir));
+        var loadedStyleStat = storyRepository.readStyleStat(storyDir);
+        if (loadedStyleStat == null) {
+            loadedStyleStat = new cn.novel.yonren.domain.novel.model.entity.StyleStatEntity();
+        }
+        if (cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService.syncBoundaryWindow(
+                loadedStyleStat, storyRepository, storyDir, history, null)) {
+            try {
+                storyRepository.writeStyleStat(storyDir, loadedStyleStat);
+            } catch (Exception e) {
+                log.warn("续写重建首尾查重窗口后写回 style-stats 失败（保留内存快照）：{}", e.getMessage());
+            }
+        }
+        dynamicContext.setStyleStat(loadedStyleStat);
         dynamicContext.setQualityDebts(new ArrayList<>(storyRepository.readQualityDebts(storyDir)));
         dynamicContext.setStageBlueprints(new ArrayList<>(storyRepository.readStageBlueprints(storyDir)));
         dynamicContext.setVolumes(new ArrayList<>(storyRepository.readVolumes(storyDir)));
 
-        // 卷末清账结算：预载历史裁决——VOID 条目据此从伏笔账出账（崩溃恢复时 summaries 可能尚未
-        // 随检查点重写，以结算文件对齐），RECOVER 条目由规划 prompt 按段起点注入限期回收
-        List<ForeshadowSettlementEntity> settlements = storyRepository.readForeshadowSettlements(storyDir);
-        if (settlements != null && !settlements.isEmpty()) {
-            chapterMemoryService.stripVoidedForeshadows(history, ForeshadowSettlementEntity.voidedContents(settlements));
-            dynamicContext.setForeshadowSettlements(new ArrayList<>(settlements));
+        var schedules = new ArrayList<>(storyRepository.readForeshadowSchedule(storyDir));
+        // 读取恢复后的正式排期；历史 PAID 由重放视图解释，不回填旧摘要的正文裁决。
+        List<ForeshadowSettlementEntity> settlements = new ArrayList<>(storyRepository.readForeshadowSettlements(storyDir));
+        // 阶段文件可能在上次中断前先于排期落盘，按出口顺序补齐，仅更新本批内存。
+        var stagesByEnd = new TreeMap<Integer, ForeshadowSettlementEntity>();
+        for (var settlement : settlements) {
+            if (settlement.getStageEndChapter() != null && settlement.getStageEndChapter() > 0
+                    && settlement.getStageEndChapter() <= history.size()) {
+                stagesByEnd.put(settlement.getStageEndChapter(), settlement);
+            }
         }
-
-        dynamicContext.setForeshadowSchedules(
-                new ArrayList<>(storyRepository.readForeshadowSchedule(storyDir)));
-
+        stagesByEnd.forEach((no, settlement) -> foreshadowScheduleService.applySettlementOutcomes(
+                schedules, settlement.getDecisions(), no));
+        ForeshadowReplay.restoreClosures(history, schedules, settlements);
+        dynamicContext.setForeshadowSettlements(settlements);
+        dynamicContext.setForeshadowSchedules(schedules);
         dynamicContext.setChapterSummaries(new ArrayList<>(history));
         int chapterOffset = history.stream()
                 .mapToInt(s -> s.getChapterNo() == null ? 0 : s.getChapterNo())
@@ -273,31 +297,6 @@ public class StoryGenerateService {
         // 未写/无法解析时沿用原默认间隔 3
         features.setCheatUsageInterval(settings.cheatUsageInterval() != null ? settings.cheatUsageInterval() : 3);
         command.getStoryVO().setFeatures(features);
-    }
-
-    /**
-     * 续写时恢复书级维护版本（作者纠正与后续意图）。
-     *
-     * <p>维护版本是写作依据的一部分：作者已确认的纠正必须进入后续章节的提示词，
-     * 否则模型会继续沿用错误提取。文件不存在时保持为 null，与引入前一致。
-     * 来源正文已变化时仓储层会拒绝读取，不让过期纠正混进提示词。
-     */
-    private void restoreAuthoring(ArmoryCommandEntity command, java.nio.file.Path storyDir) throws Exception {
-        if (command == null || command.getStoryContextEntity() == null || storyDir == null) {
-            return;
-        }
-        var active = storyRepository.readActiveStoryAuthoring(storyDir);
-        if (active != null) {
-            command.getStoryContextEntity().setStoryAuthoring(active);
-            cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService
-                    .applySettings(command.getStoryContextEntity(), active);
-        }
-        var characterExecution = storyRepository.readActiveCharacterExecution(storyDir);
-        if (characterExecution != null) {
-            command.getStoryContextEntity().setCharacterDepthMode(characterExecution.settings().mode());
-            command.getStoryContextEntity().setCharacterDepthSettings(characterExecution.settings());
-            command.getStoryContextEntity().setCharacterDecisionProfiles(characterExecution.profiles());
-        }
     }
 
     /**

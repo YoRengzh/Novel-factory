@@ -15,6 +15,13 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.BookExport;
 import cn.novel.yonren.domain.novel.model.valobj.BookFormat;
+import cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfileSet;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterExecutionContext;
+import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
+import cn.novel.yonren.domain.novel.service.armory.character.CharacterDecisionProfileService;
 import cn.novel.yonren.domain.novel.service.armory.edit.ChapterEditService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import cn.novel.yonren.domain.novel.service.export.BookExportService;
@@ -31,6 +38,7 @@ import org.mockito.MockitoAnnotations;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -576,6 +584,97 @@ class StoryManageServiceTest {
             "章节数量: 5",
             "章节目标: 让读者体验解谜快感",
             "世界ID: novel-shared-01");
+
+    @Test
+    void resume_reportsActiveCharacterModeSoFormDoesNotFallBackToOff() throws Exception {
+        // 续写表单不提交模式，若这里不回填，下拉会停在第一项 OFF，
+        // 用户会误以为"跑过 APPLY 的书被改成了 OFF 且改不回来"。
+        var settings = CharacterDepthSettings.defaults("APPLY");
+        var profiles = new CharacterDecisionProfileSet(
+                1, "rev-1", "a".repeat(64), 1, List.of());
+        var execution = new CharacterExecutionContext(2, settings, profiles);
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn(RESUME_BIBLE);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1, 2));
+        when(storyRepository.readStoryMeta(STORY_DIR)).thenReturn(null);
+        when(storyRepository.readActiveCharacterExecution(STORY_DIR)).thenReturn(execution);
+
+        StoryResumeDTO dto = service.resume(DIR);
+
+        assertEquals("APPLY", dto.getCharacterDepthMode());
+        assertEquals("rev-1", dto.getCharacterProfilesRevision());
+        // 展示字段绝不进入提交体：模式仍由服务端按书目录决定
+        assertNull(dto.getSetting().getCharacterDepthMode(), "续写请求不能携带模式");
+    }
+
+    @Test
+    void resume_reportsEffectiveOffWhenLegacyAuthoringOnlyHasAnApplyLabel() throws Exception {
+        stubResumeAuthoring(authoringWithCharacterExecution(null));
+
+        StoryResumeDTO dto = service.resume(DIR);
+
+        assertEquals("OFF", dto.getCharacterDepthMode());
+        assertNull(dto.getCharacterProfilesRevision());
+    }
+
+    @Test
+    void resume_reportsProfileRevisionFromEmbeddedExecution() throws Exception {
+        var card = new CharacterDecisionProfile("林安", false, "找到走失的搭档", null, null, null, null, null, null);
+        var profiles = CharacterDecisionProfileService.adoptAuthor(null, List.of(card), 1);
+        var execution = new CharacterExecutionContext(2, CharacterDepthSettings.defaults("APPLY"), profiles);
+        stubResumeAuthoring(authoringWithCharacterExecution(execution));
+
+        StoryResumeDTO dto = service.resume(DIR);
+
+        assertEquals("APPLY", dto.getCharacterDepthMode());
+        assertEquals(profiles.revision(), dto.getCharacterProfilesRevision());
+    }
+
+    private static StoryAuthoringSnapshot authoringWithCharacterExecution(CharacterExecutionContext execution) {
+        int schema = execution == null ? StoryAuthoringSnapshot.LEGACY_SCHEMA_VERSION : StoryAuthoringSnapshot.SCHEMA_VERSION;
+        var unsigned = new StoryAuthoringSnapshot(schema, "00000000-0000-0000-0000-000000000001", null,
+                1, Map.of(), List.of(), "APPLY", execution);
+        return new StoryAuthoringSnapshot(schema, unsigned.revision(), StoryAuthoringService.contentHash(unsigned),
+                1, Map.of(), List.of(), "APPLY", execution);
+    }
+
+    private void stubResumeAuthoring(StoryAuthoringSnapshot authoring) throws Exception {
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn(RESUME_BIBLE);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1));
+        when(storyRepository.readActiveStoryAuthoring(STORY_DIR)).thenReturn(authoring);
+    }
+
+    @Test
+    void resume_leavesCharacterModeNullWhenNothingFrozen() throws Exception {
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn(RESUME_BIBLE);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1));
+        when(storyRepository.readStoryMeta(STORY_DIR)).thenReturn(null);
+        when(storyRepository.readActiveCharacterExecution(STORY_DIR)).thenReturn(null);
+        when(storyRepository.readActiveStoryAuthoring(STORY_DIR)).thenReturn(null);
+
+        StoryResumeDTO dto = service.resume(DIR);
+
+        // 没冻结过就是 null（前端显示"未知"），不能拿 OFF 冒充"已明确关闭"
+        assertNull(dto.getCharacterDepthMode());
+        assertNull(dto.getCharacterProfilesRevision());
+    }
+
+    @Test
+    void resume_characterModeReadFailureDoesNotBreakResume() throws Exception {
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn(RESUME_BIBLE);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1));
+        when(storyRepository.readStoryMeta(STORY_DIR)).thenReturn(null);
+        when(storyRepository.readActiveCharacterExecution(STORY_DIR)).thenThrow(new IllegalStateException("执行引用损坏"));
+
+        StoryResumeDTO dto = service.resume(DIR);
+
+        // 只是展示字段：读坏了也不能把整条续写准备拖垮
+        assertEquals(2, dto.getNextChapterNo());
+        assertNull(dto.getCharacterDepthMode());
+    }
 
     @Test
     void resume_returnsFullSettingAndNextChapter() throws Exception {

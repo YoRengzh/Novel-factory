@@ -1,35 +1,41 @@
 package cn.novel.yonren.domain.novel.service.armory.edit;
 
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
-import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
-import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
-import cn.novel.yonren.types.enums.ResponseCode;
-import cn.novel.yonren.types.exception.AppException;
-import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterSummaryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
+import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowScheduleService;
+import cn.novel.yonren.domain.novel.service.armory.memory.LedgerAdjudicateService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
+import cn.novel.yonren.types.enums.ResponseCode;
+import cn.novel.yonren.types.exception.AppException;
+import cn.novel.yonren.types.utils.StoryBibleParser;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
-/**
- * 章节人工编辑回流：正文被外部修改后，重跑摘要→替换记忆→重嵌入，
- * 保证记忆与正文严格一致。同步执行（单次 LLM 调用秒级），全程 catch 返回 warning 不抛出。
- */
+/** 人工编辑回流：按受影响的正式历史顺序重建，磁盘包可重放，向量另行对账。 */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ChapterEditService {
+
+    private static final String INDEX_WARNING = "摘要和伏笔排期已保存，但向量对账未完成，保留待办供重试";
 
     private final IStoryRepository storyRepository;
     private final ChapterSummaryService chapterSummaryService;
@@ -37,100 +43,193 @@ public class ChapterEditService {
     private final StoryMemoryService storyMemoryService;
     private final StoryProperties storyProperties;
     private final ConsistencyIndexService consistencyIndexService;
+    private final ForeshadowScheduleService foreshadowScheduleService;
+    private final LedgerAdjudicateService ledgerAdjudicateService;
 
-    /** 按章重建受影响区间，全部成功后才清除待回流标记。 */
+    /** 续写前补齐正式记忆。向量故障仅降级召回，磁盘回流故障仍阻止续写。 */
     public void reflowPending(Path storyDir, IStoryRepository.PendingChapterEdit pending,
                               List<ChapterSummaryEntity> summaries, StoryVO storyVO, String worldId) throws Exception {
-        int fromChapter = pending.fromChapter();
-        if (fromChapter < 1 || fromChapter > summaries.size()) {
-            throw new AppException(ResponseCode.UN_ERROR.getCode(), "待回流起始章超出正式历史：" + fromChapter);
+        StoryVO effectiveStory = storyVO == null ? storyProperties.toStoryVO() : storyVO;
+        if (!rebuildRange(storyDir, pending, summaries, effectiveStory, worldId, null)) {
+            log.warn("{}：{}", storyDir.getFileName(), INDEX_WARNING);
         }
-        List<ChapterSummaryEntity> rebuilt = new ArrayList<>(summaries.subList(0, fromChapter - 1));
-        for (int chapterNo = fromChapter; chapterNo <= summaries.size(); chapterNo++) {
-            var chapter = storyRepository.readChapter(storyDir, chapterNo);
-            if (chapter == null || !ChapterLengthPolicy.meetsEditMinimum(chapter.getContent())) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(), "待回流正文缺失或为空：第 " + chapterNo + " 章");
-            }
-            var summary = summarizeEdit(storyDir, chapterNo, chapter.getContent(), storyVO, rebuilt);
-            if (summary.isPartial()) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(), "第 " + chapterNo + " 章回流只生成了残缺摘要，请重试");
-            }
-            var manuscript = ChapterManuscript.of(chapter);
-            summary.setManuscriptHash(manuscript.hash());
-            CharacterStateProjector.bind(summary, manuscript, rebuilt);
-            rebuilt.add(summary);
-        }
-        storyRepository.writeChapterSummaries(storyDir, rebuilt);
-        storyRepository.writeConsistencyIndex(storyDir, consistencyIndexService.rebuild(rebuilt, storyVO));
-        storyMemoryService.rebuildIndex(storyVO.getModule(), storyDir, rebuilt, worldId);
-        storyRepository.writePendingChapterEdit(storyDir, null);
-    }
-
-    private ChapterSummaryEntity summarizeEdit(Path storyDir, int chapterNo, String content, StoryVO storyVO,
-                                               List<ChapterSummaryEntity> history) throws Exception {
-        var plan = storyRepository.readChapterPlanItem(storyDir, chapterNo);
-        if (plan == null) {
-            plan = ChapterPlanItemEntity.builder().chapterNo(chapterNo).title("第" + chapterNo + "章").build();
-        }
-        return chapterSummaryService.summarize(storyVO, plan, content, chapterNo,
-                chapterMemoryService.renderLedgerPrompt(history),
-                chapterMemoryService.buildForeshadowContextListWithIds(history, ChapterMemoryService.FORESHADOW_CONTEXT_LIMIT),
-                history);
     }
 
     public record ReflowResult(boolean summaryUpdated, boolean partial, String warning) {
     }
 
-    /**
-     * 编辑回流：用新正文重跑摘要并更新记忆。
-     *
-     * @param storyDir   已校验的故事目录
-     * @param chapterNo  章节号（1-based）
-     * @param newContent 用户编辑后的正文
-     * @return 回流结果；任何异常转为 warning 字段，不抛出
-     */
+    /** 显式回流始终以正式落盘稿为准；残缺摘要不发布，不清待办。 */
     public ReflowResult reflow(Path storyDir, int chapterNo, String newContent) {
         try {
-            // 先补完可能残留的编辑事务，再读记忆：否则读到的是正文已换、摘要未跟上的中间态。
             storyRepository.recoverChapterCommit(storyDir);
-            List<ChapterSummaryEntity> summaries = new ArrayList<>(storyRepository.readChapterSummaries(storyDir));
+            List<ChapterSummaryEntity> summaries = storyRepository.readChapterSummaries(storyDir);
             if (chapterNo < 1 || chapterNo > summaries.size()) {
                 return new ReflowResult(false, false,
                         "章节号 " + chapterNo + " 越界（共 " + summaries.size() + " 章）");
             }
-            // 与保存路径同口径：非空即可回流。1500 字是生成质量线，人工保存后不该再被它拦一次。
             if (!ChapterLengthPolicy.meetsEditMinimum(newContent)) {
                 return new ReflowResult(false, false, "正文为空，跳过回流");
             }
-
-            StoryVO storyVO = storyProperties.toStoryVO();
-            // 重建中间章只能参考它之前的历史；完整摘要列表会把后续章的状态倒灌进本章。
-            List<ChapterSummaryEntity> history = new ArrayList<>(summaries.subList(0, chapterNo - 1));
-            ChapterSummaryEntity newSummary = summarizeEdit(storyDir, chapterNo, newContent, storyVO, history);
-
-            var chapter = storyRepository.readChapter(storyDir, chapterNo);
-            if (chapter != null) {
-                var manuscript = ChapterManuscript.of(chapter);
-                newSummary.setManuscriptHash(manuscript.hash());
-                CharacterStateProjector.bind(newSummary, manuscript, history);
+            ChapterManuscript manuscript = readManuscript(storyDir, chapterNo);
+            if (!manuscript.equals(new ChapterManuscript(chapterNo, manuscript.title(), newContent))) {
+                return new ReflowResult(false, false, "正文版本已变化，请重新读取后重试");
             }
-            summaries.set(chapterNo - 1, newSummary);
-            storyRepository.writeChapterSummaries(storyDir, summaries);
-            // 摘要已跟上正文：清除待回流标记。若仍有更早章节的待办，保留其起始章。
             IStoryRepository.PendingChapterEdit pending = storyRepository.readPendingChapterEdit(storyDir);
-            storyRepository.writeConsistencyIndex(storyDir, consistencyIndexService.rebuild(summaries, storyVO));
-            String worldId = cn.novel.yonren.types.utils.StoryBibleParser
-                    .parse(storyRepository.readStoryBible(storyDir)).worldId();
-            storyMemoryService.indexChapter(storyVO.getModule(), storyDir, summaries, chapterNo, worldId);
-            if (pending != null && pending.fromChapter() == chapterNo
-                    && chapterNo == summaries.size() && !newSummary.isPartial()) {
-                storyRepository.writePendingChapterEdit(storyDir, null);
+            if (pending == null || pending.fromChapter() > chapterNo) {
+                pending = new IStoryRepository.PendingChapterEdit(chapterNo, false);
+                storyRepository.writePendingChapterEdit(storyDir, pending);
             }
-
-            return new ReflowResult(true, newSummary.isPartial(), null);
+            StoryVO storyVO = storyProperties.toStoryVO();
+            String worldId = StoryBibleParser.parse(storyRepository.readStoryBible(storyDir)).worldId();
+            boolean indexed = rebuildRange(storyDir, pending, summaries, storyVO, worldId, manuscript);
+            return new ReflowResult(true, false, indexed ? null : INDEX_WARNING);
+        } catch (PartialSummary e) {
+            return new ReflowResult(false, true, e.getMessage());
         } catch (Exception e) {
             log.warn("章节编辑回流失败（第{}章）：{}", chapterNo, e.getMessage());
             return new ReflowResult(false, false, "回流失败：" + e.getMessage());
+        }
+    }
+
+    /** 先捕获磁盘依据与逐章稿件，再运行模型；正式提交前仓储重新校验，绝不以新哈希绑定旧稿摘要。 */
+    private boolean rebuildRange(Path storyDir, IStoryRepository.PendingChapterEdit pending,
+                                 List<ChapterSummaryEntity> summaries, StoryVO storyVO, String worldId,
+                                 ChapterManuscript requested) throws Exception {
+        int fromChapter = pending.fromChapter();
+        if (fromChapter < 1 || fromChapter > summaries.size()) {
+            throw new AppException(ResponseCode.UN_ERROR.getCode(), "待回流起始章超出正式历史：" + fromChapter);
+        }
+        String basis = storyRepository.chapterWorkBasis(storyDir);
+        if (!summaries.equals(storyRepository.readChapterSummaries(storyDir))) {
+            throw new IllegalStateException("正式摘要在回流前已变化，请重新读取后重试");
+        }
+        for (int i = 0; i < summaries.size(); i++) {
+            if (!Integer.valueOf(i + 1).equals(summaries.get(i).getChapterNo())) {
+                throw new IllegalStateException("正式摘要编号不连续，无法按章回流");
+            }
+        }
+        Map<Integer, ChapterManuscript> manuscripts = new LinkedHashMap<>();
+        Map<Integer, String> hashes = new LinkedHashMap<>();
+        Set<Integer> changed = new LinkedHashSet<>();
+        for (int no = fromChapter; no <= summaries.size(); no++) {
+            ChapterManuscript manuscript = readManuscript(storyDir, no);
+            if (requested != null && requested.chapterNo() == no && !requested.equals(manuscript)) {
+                throw new IllegalStateException("正式正文在回流前发生变化：第 " + no + " 章");
+            }
+            ChapterSummaryEntity previous = summaries.get(no - 1);
+            String hash = manuscript.hash();
+            if (previous.isPartial() || !hash.equals(previous.getManuscriptHash()) || previous.getForeshadowResult() != null
+                    && !previous.getForeshadowResult().appliesTo(hash)) {
+                changed.add(no);
+            }
+            manuscripts.put(no, manuscript);
+            hashes.put(no, hash);
+        }
+        if (pending.summariesReady() && changed.isEmpty()
+                && summaries.subList(fromChapter - 1, summaries.size()).stream().noneMatch(ChapterSummaryEntity::isPartial)) {
+            refreshStyleStatBoundaryWindow(storyDir, summaries);
+            return finishIndex(storyDir, basis, pending, summaries, storyVO, worldId);
+        }
+
+        var foreshadows = new ChapterEditForeshadowState(foreshadowScheduleService,
+                storyRepository.readForeshadowSchedule(storyDir), storyRepository.readForeshadowSettlements(storyDir), changed);
+        List<ChapterSummaryEntity> rebuilt = new ArrayList<>(summaries.subList(0, fromChapter - 1));
+        var foreshadowConfig = storyProperties.getForeshadowAdjudicate();
+        int candidateLimit = foreshadowConfig == null ? ChapterMemoryService.FORESHADOW_CONTEXT_LIMIT
+                : Math.max(1, foreshadowConfig.getCandidateLimit());
+        for (var manuscript : manuscripts.values()) {
+            int no = manuscript.chapterNo();
+            var previous = summaries.get(no - 1);
+            foreshadows.restoreHistory(rebuilt);
+            var choices = chapterMemoryService.foreshadowContext(rebuilt, candidateLimit);
+            var pendingText = choices.stream().map(ChapterMemoryService::renderWithId).toList();
+            // 对账/后继回流需要看到新前缀；人工请求也只使用这一版已落盘稿。
+            var summary = summarizeEdit(storyDir, manuscript, storyVO, rebuilt, pendingText,
+                    foreshadows, changed.contains(no), candidateLimit);
+            if (summary.isPartial()) {
+                throw new PartialSummary("第 " + no + " 章回流只生成了残缺摘要，原记忆未覆盖，请重试");
+            }
+            summary.setChapterNo(no);
+            summary.setTitle(manuscript.title());
+            summary.setManuscriptHash(hashes.get(no));
+            CharacterStateProjector.bind(summary, manuscript, rebuilt);
+            if (changed.contains(no)) {
+                summary.setForeshadowResult(null);
+                ChapterSummaryService.preserveForeshadowIds(previous, summary);
+                ledgerAdjudicateService.adjudicateForeshadows(storyVO, summary, manuscript,
+                        choices, foreshadows.schedules(), true);
+                if (summary.getForeshadowResult() == null || !summary.getForeshadowResult().appliesTo(hashes.get(no))) {
+                    throw new IllegalStateException("伏笔裁决未绑定正式稿件：第 " + no + " 章");
+                }
+            } else {
+                foreshadows.keepForeshadows(previous, summary, rebuilt);
+            }
+            foreshadows.afterChapter(summary, rebuilt);
+            rebuilt.add(summary);
+        }
+        foreshadows.restoreHistory(rebuilt);
+        var ready = new IStoryRepository.PendingChapterEdit(fromChapter, true);
+        storyRepository.commitChapterReflow(storyDir, basis, pending, new IStoryRepository.ChapterReflowState(
+                ready, hashes, rebuilt, consistencyIndexService.rebuild(rebuilt, storyVO),
+                foreshadows.updatedSchedules(), foreshadows.updatedSettlements()));
+        refreshStyleStatBoundaryWindow(storyDir, rebuilt);
+        return finishIndex(storyDir, storyRepository.chapterWorkBasis(storyDir), ready, rebuilt, storyVO, worldId);
+    }
+
+    /** 改稿摘要回流后按近章正式稿刷新首尾查重窗口，避免旧段落残留误拦新稿或漏检新增重复。 */
+    private void refreshStyleStatBoundaryWindow(Path storyDir, List<ChapterSummaryEntity> summaries) {
+        try {
+            var stat = storyRepository.readStyleStat(storyDir);
+            if (stat == null) {
+                stat = new cn.novel.yonren.domain.novel.model.entity.StyleStatEntity();
+            }
+            if (cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService.syncBoundaryWindow(
+                    stat, storyRepository, storyDir, summaries, null)) {
+                storyRepository.writeStyleStat(storyDir, stat);
+            }
+        } catch (Exception e) {
+            log.warn("摘要回流刷新首尾查重窗口失败（将在下章生成/质检前按正式稿自动重建）：{}", e.getMessage());
+        }
+    }
+
+    private boolean finishIndex(Path storyDir, String basis, IStoryRepository.PendingChapterEdit ready,
+                                List<ChapterSummaryEntity> summaries, StoryVO storyVO, String worldId) throws Exception {
+        if (!storyMemoryService.rebuildIndexForEdit(storyVO.getModule(), storyDir, summaries, worldId)) {
+            return false;
+        }
+        storyRepository.completeChapterReflow(storyDir, basis, ready);
+        return true;
+    }
+
+    private ChapterManuscript readManuscript(Path storyDir, int chapterNo) throws Exception {
+        var chapter = storyRepository.readChapter(storyDir, chapterNo);
+        if (chapter == null || !ChapterLengthPolicy.meetsEditMinimum(chapter.getContent())) {
+            throw new AppException(ResponseCode.UN_ERROR.getCode(), "待回流正文缺失或为空：第 " + chapterNo + " 章");
+        }
+        return ChapterManuscript.of(chapter);
+    }
+
+    private ChapterSummaryEntity summarizeEdit(Path storyDir, ChapterManuscript manuscript, StoryVO storyVO,
+                                               List<ChapterSummaryEntity> history, List<String> pendingForeshadowing,
+                                               ChapterEditForeshadowState foreshadows, boolean checkForeshadows,
+                                               int candidateLimit) throws Exception {
+        int chapterNo = manuscript.chapterNo();
+        var plan = storyRepository.readChapterPlanItem(storyDir, chapterNo);
+        if (plan == null) {
+            plan = ChapterPlanItemEntity.builder().chapterNo(chapterNo).title("第" + chapterNo + "章").build();
+        }
+        String ledger = chapterMemoryService.renderLedgerPrompt(history);
+        if (checkForeshadows) {
+            String planting = foreshadowScheduleService.plantInstructions(foreshadows.schedules(), chapterNo, candidateLimit);
+            if (!planting.isBlank()) ledger = (ledger == null ? "" : ledger) + planting;
+        }
+        return chapterSummaryService.summarize(storyVO, plan, manuscript.content(), chapterNo, ledger,
+                pendingForeshadowing, List.copyOf(history));
+    }
+
+    private static class PartialSummary extends Exception {
+        PartialSummary(String message) {
+            super(message);
         }
     }
 }

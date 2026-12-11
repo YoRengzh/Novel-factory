@@ -462,6 +462,23 @@
     /** 最近一次中断作业的故事目录，"继续生成"按钮据此续写 */
     let interruptedStoryDir = null;
 
+    /**
+     * 用户为新书选择的人物深度模式。
+     *
+     * 为什么单独记一份：续写时下拉框会被置空并显示"本书当前：X"，若不记住用户原来的选择，
+     * 切回"新建故事"就只能落回 OFF——那不是用户选的，是被展示逻辑冲掉的。
+     */
+    let newStoryDepthMode = 'OFF';
+    const depthModeInput = document.getElementById('characterDepthMode');
+    if (depthModeInput) {
+        // 浏览器可能恢复上次的 select 值；以它为准，别让本变量一上来就把它冲掉。
+        if (['OFF', 'OBSERVE', 'APPLY'].indexOf(depthModeInput.value) >= 0) newStoryDepthMode = depthModeInput.value;
+        depthModeInput.addEventListener('change', function () {
+            // 只有用户主动改"新建故事"的下拉才更新；续写期间该控件已 disabled，不会触发。
+            if (!resumeSelect.value) newStoryDepthMode = depthModeInput.value || 'OFF';
+        });
+    }
+
     function renderResumeHint(message, ok) {
         if (!message) {
             resumeHintDiv.classList.add('hidden');
@@ -524,13 +541,14 @@
 
     /** 载入某个故事的设定；resolve(true) 表示可以接着提交 */
     function loadResume(storyDirName) {
-        syncGenerateCharacterMode();
+        syncGenerateCharacterMode(null, true);
         const request = ++resumeRequest;
         const revision = generateFormRevision;
         renderResumeHint('正在读取「' + storyDirName + '」的设定…', null);
         return fetchJson('/api/stories/' + encodeURIComponent(storyDirName) + '/resume')
         .then(function (info) {
             if (request !== resumeRequest || resumeSelect.value !== storyDirName) return false;
+            syncGenerateCharacterMode(info.characterDepthMode);
             if (revision !== generateFormRevision) {
                 renderResumeHint('读取期间表单已修改，未覆盖当前内容。请重新选择此故事读取完整设定后再提交。', false);
                 return false;
@@ -555,6 +573,10 @@
                     ? '已有 ' + info.existingChapterCount + ' 章，将从第 ' + info.nextChapterNo + ' 章接着写'
                     : '该故事还没有落盘章节，将从第 1 章开始')
                     + '；设定已载入 ' + applied + ' 项';
+            if (info.characterDepthMode) {
+                message += '\n人物决策设计：续写沿用本书 ' + info.characterDepthMode
+                        + (info.characterProfilesRevision ? '（档案 ' + info.characterProfilesRevision.slice(0, 8) + '）' : '（无档案）');
+            }
             const missing = info.missingFields || [];
             if (missing.length > 0) {
                 // 入参校验是一条 or 链、不报具体字段，只能在这里点名，
@@ -565,20 +587,34 @@
             return true;
         })
         .catch(function (err) {
+            if (request !== resumeRequest || resumeSelect.value !== storyDirName) return false;
+            syncGenerateCharacterMode();
             renderResumeHint('读取失败：' + err.message, false);
             return false;
         });
     }
 
-    function syncGenerateCharacterMode() {
+    /** 续写时显示书级模式，新建时恢复用户选择。 */
+    function syncGenerateCharacterMode(mode, loading = false) {
         const input = document.getElementById('characterDepthMode');
         const hint = document.getElementById('generate-character-mode-hint');
         if (!input || !hint) return;
         const continuing = !!resumeSelect.value;
         input.disabled = continuing;
-        hint.textContent = continuing
-                ? '续写继承当前书的激活人物模式和档案；此表单不发送模式。需要变更请到书内高级设置预览并保存。'
-                : '新书默认 OFF。APPLY 允许自动建档，可能增加模型调用；因果核验是独立开关。';
+        if (!continuing) {
+            // 新建故事：恢复成普通可编辑下拉。回填用户上次为新书选的值（切去看续写再切回来
+            // 不该把他的选择抹成 OFF），默认 OFF。
+            input.value = newStoryDepthMode;
+            hint.textContent = '新书默认 OFF。APPLY 允许自动建档，可能增加模型调用；因果核验是独立开关。';
+            return;
+        }
+        const known = ['OFF', 'OBSERVE', 'APPLY'].indexOf(mode) >= 0;
+        input.value = known ? mode : '';
+        if (known) {
+            hint.textContent = '续写将沿用本书的 ' + mode + ' 模式。可在书内高级设置中变更。';
+        } else {
+            hint.textContent = loading ? '正在读取本书的人物模式…' : '本书人物模式未知。';
+        }
     }
     resumeSelect.addEventListener('change', function () {
         const storyDirName = resumeSelect.value;
@@ -591,7 +627,6 @@
             syncGenerateCharacterMode();
             return;
         }
-        syncGenerateCharacterMode();
         loadResume(storyDirName);
     });
 
@@ -3321,7 +3356,7 @@
         }
         const header = '<div class="scene-row scene-head">'
             + '<span>场景</span><span>内置默认</span><span>覆盖 · 模型</span>'
-            + '<span>Tokens</span><span>温度</span><span>中转站</span>'
+            + '<span>Tokens</span><span>温度</span><span>思考</span><span>中转站</span>'
             + '<span></span>'
             + '</div>';
         const rows = data.scenes.map(function (s) {
@@ -3332,6 +3367,7 @@
             const staticMeta = [];
             if (s.staticMaxTokens != null) staticMeta.push(String(s.staticMaxTokens) + 'tk');
             if (s.staticTemperature != null) staticMeta.push('t=' + s.staticTemperature);
+            if (s.staticEnableThinking != null) staticMeta.push(s.staticEnableThinking ? '思考:开' : '思考:关');
             const badges = (s.independentApi ? '<span class="scene-badge scene-badge-api">独立API</span>' : '')
                 + (s.sceneConfigured ? '' : '<span class="scene-badge">回落统一</span>')
                 + (s.overridden ? '<span class="scene-badge scene-badge-on">已覆盖</span>' : '');
@@ -3349,6 +3385,11 @@
                 + (thinkingHint ? ' title="' + esc(thinkingHint) + '"' : '') + '>'
                 + '<input type="number" class="scene-input" data-field="maxTokens" min="1" placeholder="留空回退" autocomplete="off">'
                 + '<input type="number" class="scene-input" data-field="temperature" min="0" max="1" step="0.1" placeholder="留空回退" autocomplete="off">'
+                + '<select class="scene-input" data-field="enableThinking">'
+                + '<option value="">默认</option>'
+                + '<option value="true">开</option>'
+                + '<option value="false">关</option>'
+                + '</select>'
                 // 场景级中转站：选站即接管该场景的地址/密钥/协议（替代原先手填 Base URL/API Key）
                 + '<select class="scene-input" data-field="providerId"' + disabledAttr + '>'
                 + '<option value="">跟随全局</option>'
@@ -3368,6 +3409,8 @@
             rowEl.querySelector('[data-field="model"]').value = s.overrideModel || '';
             rowEl.querySelector('[data-field="maxTokens"]').value = s.overrideMaxTokens != null ? s.overrideMaxTokens : '';
             rowEl.querySelector('[data-field="temperature"]').value = s.overrideTemperature != null ? s.overrideTemperature : '';
+            rowEl.querySelector('[data-field="enableThinking"]').value =
+                s.overrideEnableThinking === true ? 'true' : (s.overrideEnableThinking === false ? 'false' : '');
             // 场景级中转站回显：未覆盖=跟随全局
             const providerSelect = rowEl.querySelector('[data-field="providerId"]');
             providerSelect.value = s.overrideProviderId || '';
@@ -3462,10 +3505,11 @@
             const model = rowEl.querySelector('[data-field="model"]').value.trim();
             const maxTokens = rowEl.querySelector('[data-field="maxTokens"]').value.trim();
             const temperature = rowEl.querySelector('[data-field="temperature"]').value.trim();
+            const thinkingRaw = rowEl.querySelector('[data-field="enableThinking"]').value;
             // 中转站：空=跟随全局；__legacy__=保留旧版手动地址覆盖（不提交该字段，后端原样保留）
             const providerRaw = rowEl.querySelector('[data-field="providerId"]').value;
             const providerId = providerRaw === '__legacy__' ? null : providerRaw;
-            if (!model && !maxTokens && !temperature && !providerId) {
+            if (!model && !maxTokens && !temperature && !thinkingRaw && !providerId) {
                 // 整行留空 = 该场景清除覆盖。但旧版密钥不回显：本行若只剩一个看不见的密钥覆盖，
                 // 必须发 apiKey 空串显式清除（后端对"不在表里"的场景另有不可见字段保护，删不掉它）
                 if (sceneKeyClears[key]) scenes[key] = { apiKey: '' };
@@ -3475,6 +3519,9 @@
             if (model) entry.model = model;
             if (maxTokens) entry.maxTokens = parseInt(maxTokens, 10);
             if (temperature !== '') entry.temperature = parseFloat(temperature);
+            if (thinkingRaw === 'true' || thinkingRaw === 'false') {
+                entry.enableThinking = (thinkingRaw === 'true');
+            }
             if (providerId) entry.providerId = providerId;
             scenes[key] = entry;
         });

@@ -400,4 +400,39 @@ class DeliveryReviewPolicyTest {
                 status == CausalVerdict.Status.ISSUE ? "按计划只补齐交接所必需的过程" : null,
                 failureType, null, null, null, null, id, field, planEvidence);
     }
+
+    @Test
+    void coversPlanEvidenceMatchesByTargetAndFieldEvenWhenQuotesDiffer() {
+        ChapterPlanItemEntity eventsItem = legacy("小李把钥匙交给房东", "门房核验登记名册");
+        CausalVerdict coveredFirst = check("event:1", null, CausalVerdict.Status.ISSUE, "",
+                "keyEvents[0]", "小李把钥匙交给房东", CausalVerdict.FailureType.MISSING_DELIVERY);
+        CausalVerdict unknownSecond = check("event:2", null, CausalVerdict.Status.UNKNOWN, "",
+                "keyEvents[1]", "门房核验登记名册", null);
+
+        DeliveryReview allDecided = new DeliveryReview(DeliveryReview.Status.ISSUE, false,
+                DeliveryReview.Scope.EVENTS, "mh", "ph", List.of(coveredFirst,
+                check("event:2", null, CausalVerdict.Status.PASS, "门房核验登记名册", "keyEvents[1]", "门房核验登记名册", null)),
+                List.of());
+        assertTrue(DeliveryReviewPolicy.coversPlanEvidence(eventsItem, allDecided, "把钥匙交给房东"),
+                "同一 keyEvents[0] 截取不同子串必须判定已由 deliveryChecks 覆盖");
+        assertTrue(DeliveryReviewPolicy.coversPlanEvidence(eventsItem, allDecided, "小李……房东"),
+                "同一义务省略号片段也必须判定已覆盖");
+
+        // 若第二项在某非整表 UNKNOWN 场景中未被覆盖（人工构造 checks），引用第二项不得误判为已覆盖
+        DeliveryReview partialChecks = new DeliveryReview(DeliveryReview.Status.ISSUE, false,
+                DeliveryReview.Scope.EVENTS, "mh", "ph", List.of(coveredFirst, unknownSecond), List.of());
+        assertTrue(DeliveryReviewPolicy.coversPlanEvidence(eventsItem, partialChecks, "把钥匙交给房东"));
+        assertFalse(DeliveryReviewPolicy.coversPlanEvidence(eventsItem, partialChecks, "核验登记名册"),
+                "UNKNOWN 目标不得被误判为已覆盖");
+
+        // v2 scene：deliveryChecks 裁决了 scene:counter/outcome，七维引同场的 function 或 step 字段也属于同 target 已覆盖
+        ChapterPlanItemEntity v2Item = scenePlan();
+        DeliveryReview v2Review = new DeliveryReview(DeliveryReview.Status.PASS, false,
+                DeliveryReview.Scope.SCENES, "mh", "ph", List.of(
+                        check("scene:counter", "counter", CausalVerdict.Status.PASS, "拿到回执", "outcome", "拿到回执", null),
+                        check("scene:counter/step:1", "counter", CausalVerdict.Status.PASS, "核对印鉴", "causality.steps[0].action", "核对凭条印鉴", null)),
+                List.of());
+        assertTrue(DeliveryReviewPolicy.coversPlanEvidence(v2Item, v2Review, "交接"),
+                "同一 scene:counter 下的 function 字段应按 target 归属判为已覆盖");
+    }
 }

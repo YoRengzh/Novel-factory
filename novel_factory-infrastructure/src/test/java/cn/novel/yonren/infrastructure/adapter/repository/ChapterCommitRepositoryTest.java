@@ -1,19 +1,60 @@
 package cn.novel.yonren.infrastructure.adapter.repository;
 
+import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
+import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
+import cn.novel.yonren.types.enums.CheckpointType;
+import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterAcceptance;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
+import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
+import cn.novel.yonren.domain.novel.service.armory.node.PersistChapterPlanNode;
+import cn.novel.yonren.domain.novel.service.armory.node.GenerateChapterContentNode;
+import cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker;
+import cn.novel.yonren.domain.novel.service.armory.candidate.ChapterCandidateService;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ChapterSummaryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
+import cn.novel.yonren.domain.novel.service.armory.memory.FinaleReviewService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowScheduleService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowSettlementService;
+import cn.novel.yonren.domain.novel.service.armory.memory.LedgerAdjudicateService;
+import cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService;
+import cn.novel.yonren.domain.novel.service.armory.memory.StageReportService;
+import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService;
+import cn.novel.yonren.domain.novel.service.armory.quality.BatchHealthService;
+import cn.novel.yonren.domain.novel.service.armory.quality.QualityGate;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
+import cn.novel.yonren.domain.novel.service.job.GenerationJob;
+import cn.novel.yonren.types.enums.ChapterType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -22,9 +63,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
- * 章节提交底座的磁盘回归：只验证仓储自身的事务与恢复语义，不经过生成流程。
+ * 逐章提交、恢复与批末补写的磁盘回归。
  *
  * <p>覆盖四类风险：日志残留后的重放、外部改动冲突、依据漂移与人工编辑回流标记。
  */
@@ -70,6 +117,72 @@ class ChapterCommitRepositoryTest {
         assertEquals("正文一", repository.readChapter(storyDir, 1).getContent());
         assertEquals("梗概一", repository.readChapterSummaries(storyDir).get(0).getSummary());
         assertFalse(Files.exists(journal(storyDir)), "重放完成后必须删除日志");
+    }
+
+    @Test
+    void reflowJournal_recoversScheduleAndSummariesBeforeCheckpointWithoutReplacingBody() throws Exception {
+        Path storyDir = storyDir("20260902-story-reflow");
+        var first = chapter(1, "开端", "埋下铜钥匙");
+        var second = chapter(2, "兑现", "钥匙打开了旧仓库");
+        var oldSummaries = List.of(summary(1, "伏笔登记"), summary(2, "钥匙已经兑现"));
+        repository.commitChapter(storyDir, first, oldSummaries.subList(0, 1), null);
+        repository.commitChapter(storyDir, second, oldSummaries, null);
+        var oldSchedule = ForeshadowScheduleEntity.builder().stageNo(1).items(List.of(
+                ForeshadowScheduleEntity.ScheduleItem.builder().scheduleId("S1-1").foreshadowId("F1-1")
+                        .intent("铜钥匙").plantChapter(1).payoffChapter(2).actualPlantChapter(1).actualPayoffChapter(2)
+                        .status(ForeshadowScheduleEntity.STATUS_PAID).build())).build();
+        var oldSettlement = ForeshadowSettlementEntity.builder().stageNo(1).stageEndChapter(2)
+                .decisions(List.of(ForeshadowSettlementEntity.SettlementDecision.builder()
+                        .decision(ForeshadowSettlementEntity.DECISION_DONE).foreshadowId("F1-1").chapterNo(1)
+                        .content("铜钥匙").actualPayoffChapter(2).build())).build();
+        repository.writeForeshadowSchedule(storyDir, List.of(oldSchedule));
+        repository.writeForeshadowSettlements(storyDir, List.of(oldSettlement));
+        String oldCheckpoint = repository.snapshotCheckpoint(storyDir, CheckpointType.MANUAL, "改稿前");
+
+        var pending = new IStoryRepository.PendingChapterEdit(2, false);
+        var ready = new IStoryRepository.PendingChapterEdit(2, true);
+        var edited = chapter(2, "兑现", "锁依旧没打开");
+        repository.saveHumanEdit(storyDir, edited, pending);
+        Path acceptance = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.CHAPTER_ACCEPTANCES_FILE);
+        String beforeAcceptance = Files.readString(acceptance);
+        String hash = ChapterManuscript.of(edited).hash();
+        var rebuilt = summary(2, "重建摘要：门仍上锁");
+        rebuilt.setManuscriptHash(hash);
+        var state = new IStoryRepository.ChapterReflowState(ready, Map.of(2, hash), List.of(oldSummaries.get(0), rebuilt),
+                ConsistencyIndexEntity.builder().build(), List.of(), List.of());
+        var failing = new StoryRepository() {
+            @Override
+            public void writeForeshadowSchedule(Path path, List<ForeshadowScheduleEntity> schedules) throws IOException {
+                throw new IOException("模拟摘要已写、排期未写时中断");
+            }
+        };
+        String basis = repository.chapterWorkBasis(storyDir);
+        assertThrows(IOException.class, () -> failing.commitChapterReflow(storyDir, basis, pending, state));
+        assertTrue(Files.exists(journal(storyDir)));
+        assertEquals("重建摘要：门仍上锁", repository.readChapterSummaries(storyDir).get(1).getSummary());
+        assertEquals(List.of(oldSchedule), repository.readForeshadowSchedule(storyDir));
+        assertEquals(pending, repository.readPendingChapterEdit(storyDir));
+
+        String newCheckpoint = repository.snapshotCheckpoint(storyDir, CheckpointType.MANUAL, "改稿后");
+        assertFalse(Files.exists(journal(storyDir)));
+        assertTrue(repository.readForeshadowSchedule(storyDir).isEmpty());
+        assertTrue(repository.readForeshadowSettlements(storyDir).isEmpty());
+        assertEquals(ready, repository.readPendingChapterEdit(storyDir));
+        assertEquals(beforeAcceptance, Files.readString(acceptance));
+        assertEquals(edited.getContent(), repository.readChapter(storyDir, 2).getContent());
+        repository.completeChapterReflow(storyDir, repository.chapterWorkBasis(storyDir), ready);
+        assertNull(repository.readPendingChapterEdit(storyDir));
+
+        repository.restoreCheckpoint(storyDir, oldCheckpoint);
+        assertEquals(List.of(oldSchedule), repository.readForeshadowSchedule(storyDir));
+        assertEquals(List.of(oldSettlement), repository.readForeshadowSettlements(storyDir));
+        assertEquals(second.getContent(), repository.readChapter(storyDir, 2).getContent());
+        assertEquals("钥匙已经兑现", repository.readChapterSummaries(storyDir).get(1).getSummary());
+        repository.restoreCheckpoint(storyDir, newCheckpoint);
+        assertEquals(ready, repository.readPendingChapterEdit(storyDir));
+        assertTrue(repository.readForeshadowSchedule(storyDir).isEmpty());
+        assertEquals("重建摘要：门仍上锁", repository.readChapterSummaries(storyDir).get(1).getSummary());
+        assertNoTmpResidue(storyDir);
     }
 
     @Test
@@ -135,6 +248,140 @@ class ChapterCommitRepositoryTest {
         assertEquals(1, repository.readStageBlueprints(storyDir).size());
         assertFalse(Files.exists(journal(storyDir)));
         assertEquals(List.of(1), repository.readCommittedChapterNumbers(storyDir));
+    }
+
+    @Test
+    void batchTailPersistsLateFinaleAndLeavesCommittedChapterFilesAlone() throws Exception {
+        Path storyDir = storyDir("20260902-story-batch");
+        Path runDir = repository.createRunDirectory(storyDir, null);
+        var body = chapter(1, "开端", "正文一");
+        var summaries = List.of(summary(1, "梗概一"));
+        var stage = StageBlueprintEntity.builder().stageNo(1).startChapter(1).endChapter(1).build();
+        repository.commitChapter(storyDir, body, new ChapterCommitState(
+                summaries, null, null, null, null, null, null, List.of(stage), null));
+        Path chapterFile = storyDir.resolve(StorageKeys.CHAPTER_DIR).resolve("chapter-0001.txt");
+        Path summaryFile = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.SUMMARIES_FILE);
+        Path blueprintFile = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.ROLLING_OUTLINE_FILE);
+        for (Path path : List.of(chapterFile, summaryFile, blueprintFile)) {
+            Files.setLastModifiedTime(path, FileTime.fromMillis(1_700_000_000_000L));
+        }
+        var chapterTime = Files.getLastModifiedTime(chapterFile);
+        var summaryTime = Files.getLastModifiedTime(summaryFile);
+        var blueprintTime = Files.getLastModifiedTime(blueprintFile);
+        var plan = ChapterPlanAggregate.builder().storyId("story-1234567890")
+                .chapters(List.of(ChapterPlanItemEntity.builder().chapterNo(1).title("开端").build())).build();
+        var story = StoryContextEntity.builder().novel_title("渡口").build();
+        var command = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var context = DefaultArmoryFactory.DynamicContext.builder()
+                .storyDir(storyDir).runDir(runDir).storyContextEntity(story).chapterPlanAggregate(plan)
+                .chapterStateCommitted(true).chapterContents(List.of(body)).chapterSummaries(summaries)
+                .stageBlueprints(List.of(stage)).build();
+        var tail = new PersistChapterPlanNode();
+        ReflectionTestUtils.setField(tail, "storyRepository", repository);
+        tail.apply(command, context);
+        assertEquals(blueprintTime, Files.getLastModifiedTime(blueprintFile));
+
+        stage.setFinaleAudit(FinaleAuditEntity.builder().overallPass(false)
+                .reworkTasks(List.of("交代渡船去向")).build());
+        context.setStageBlueprintsChangedAfterCommit(true);
+        tail.apply(command, context);
+
+        assertEquals(chapterTime, Files.getLastModifiedTime(chapterFile));
+        assertEquals(summaryTime, Files.getLastModifiedTime(summaryFile));
+        var restarted = new StoryRepository();
+        restarted.recoverChapterCommit(storyDir);
+        assertEquals(List.of(1), restarted.readCommittedChapterNumbers(storyDir));
+        assertEquals("正文一", restarted.readChapter(storyDir, 1).getContent());
+        assertEquals("梗概一", restarted.readChapterSummaries(storyDir).get(0).getSummary());
+        assertEquals(List.of("交代渡船去向"), restarted.readStageBlueprints(storyDir).get(0).getFinaleAudit().getReworkTasks());
+    }
+
+    @Test
+    void generationPersistsTheFinaleReworkPlanWhenCancelledAfterFirstCommit() throws Exception {
+        Path storyDir = storyDir("20260902-story-finale-cancel");
+        Path runDir = repository.createRunDirectory(storyDir, null);
+        Path chapterFile = storyDir.resolve(StorageKeys.CHAPTER_DIR).resolve("chapter-0001.txt");
+        FileTime committedTime = FileTime.fromMillis(1_700_000_000_000L);
+        String rework = "交代尚未归港的渡船";
+        var job = new GenerationJob("finale-then-cancel");
+        var finale = mock(FinaleReviewService.class);
+        when(finale.review(any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            assertEquals(List.of(1), repository.readCommittedChapterNumbers(storyDir));
+            Files.setLastModifiedTime(chapterFile, committedTime);
+            job.requestCancel();
+            return FinaleAuditEntity.builder().overallPass(false).reworkTasks(List.of(rework)).build();
+        });
+        var writing = mock(LlmInvokeService.class);
+        when(writing.invokeWriting(any(), any(), any(ChapterWritingPrompt.class), anyMap())).thenReturn(
+                new LlmInvokeService.WritingCompletion(
+                        "{\"chapterNo\":1,\"title\":\"渡口\",\"content\":\"渡船靠岸。\"}", null, null));
+        var llm = mock(LlmGateway.class);
+        when(llm.complete(any(), any())).thenReturn("{\"summary\":\"渡船靠岸。\"}");
+        var gate = mock(QualityGate.class);
+        when(gate.auditAndReviseIfEnabled(any(), any(), any(), any(), any(), anyInt(), any(), any(), any(), any()))
+                .thenReturn(cn.novel.yonren.domain.novel.model.valobj.quality.GateResult.of(List.of(), 0, 0));
+        var candidate = mock(ChapterCandidateService.class);
+        when(candidate.challengeWriting(any(), any(), any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenAnswer(inv -> inv.getArgument(5));
+        var properties = new StoryProperties();
+        properties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        var worker = new ChapterWorker();
+        Map.<String, Object>ofEntries(
+                Map.entry("storyRepository", repository),
+                Map.entry("storyProperties", properties),
+                Map.entry("llmInvokeService", writing),
+                Map.entry("chapterSummaryService", new ChapterSummaryService(llm)),
+                Map.entry("chapterMemoryService", new ChapterMemoryService(new ForeshadowPriorityService())),
+                Map.entry("consistencyIndexService", new ConsistencyIndexService()),
+                Map.entry("styleStatService", new StyleStatService()),
+                Map.entry("batchHealthService", new BatchHealthService()),
+                Map.entry("foreshadowScheduleService", new ForeshadowScheduleService()),
+                Map.entry("stageReportService", new StageReportService()),
+                Map.entry("foreshadowSettlementService", mock(ForeshadowSettlementService.class)),
+                Map.entry("storyMemoryService", mock(StoryMemoryService.class)),
+                Map.entry("qualityReviewService", mock(QualityReviewService.class)),
+                Map.entry("ledgerAdjudicateService", mock(LedgerAdjudicateService.class)),
+                Map.entry("finaleReviewService", finale),
+                Map.entry("qualityGate", gate),
+                Map.entry("chapterCandidateService", candidate)
+        ).forEach((field, value) -> ReflectionTestUtils.setField(worker, field, value));
+        var persist = new PersistChapterPlanNode();
+        ReflectionTestUtils.setField(persist, "storyRepository", repository);
+        var generate = new GenerateChapterContentNode();
+        ReflectionTestUtils.setField(generate, "chapterWorker", worker);
+        ReflectionTestUtils.setField(generate, "persistChapterPlanNode", persist);
+        ReflectionTestUtils.setField(generate, "storyRepository", repository);
+        ReflectionTestUtils.setField(generate, "storyProperties", properties);
+
+        var stage = StageBlueprintEntity.builder().stageNo(1).startChapter(1).endChapter(1)
+                .storyPhase("EPILOGUE").finalVolumeDeclared(true).completedFinaleBeats(List.of("渡船靠岸"))
+                .exitConditions(List.of("渡船靠岸"))
+                .exitResults(List.of(new StageBlueprintEntity.ExitConditionResult("渡船靠岸", true, 1, "渡船靠岸。", null)))
+                .build();
+        var firstChapter = ChapterPlanItemEntity.builder().chapterNo(1).title("渡口").chapterType(ChapterType.FINALE)
+                .goal("交接渡船").keyEvents(List.of("渡船靠岸")).build();
+        var plan = ChapterPlanAggregate.builder().storyId("story-1234567890")
+                .chapters(new ArrayList<>(List.of(firstChapter))).build();
+        var story = StoryContextEntity.builder().novel_title("渡口").theme("悬疑").build();
+        var storyVO = new StoryVO();
+        storyVO.setModule(new StoryVO.Module());
+        var command = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(storyVO).build();
+        var context = DefaultArmoryFactory.DynamicContext.builder().storyDir(storyDir).runDir(runDir)
+                .chapterPlanAggregate(plan).stageBlueprints(new ArrayList<>(List.of(stage)))
+                .maxChapterCount(10).usedPromptMap(new HashMap<>()).job(job).build();
+
+        generate.apply(command, context);
+
+        verify(finale).review(any(), any(), any(), any(), any());
+        assertEquals(committedTime, Files.getLastModifiedTime(chapterFile));
+        var reopened = new StoryRepository();
+        reopened.recoverChapterCommit(storyDir);
+        assertEquals(List.of(1), reopened.readCommittedChapterNumbers(storyDir));
+        assertEquals("渡船靠岸。", reopened.readChapterSummaries(storyDir).get(0).getSummary());
+        var stages = reopened.readStageBlueprints(storyDir);
+        assertEquals(List.of(rework), stages.get(0).getFinaleAudit().getReworkTasks());
+        assertEquals(2, stages.get(1).getStartChapter());
+        assertTrue(Files.readString(runDir.resolve(StorageKeys.CHAPTER_PLAN_FILE)).contains(rework));
     }
 
     @Test

@@ -21,6 +21,7 @@ import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 故事持久化仓储端口
@@ -174,6 +175,19 @@ public interface IStoryRepository {
      */
     void writePendingChapterEdit(Path storyDir, PendingChapterEdit pending) throws Exception;
 
+    /** 回流磁盘包，不包含正文或接受记录。null 排期/结算表示保持原文件。 */
+    record ChapterReflowState(PendingChapterEdit pending, Map<Integer, String> manuscriptHashes,
+                              List<ChapterSummaryEntity> summaries, ConsistencyIndexEntity consistency,
+                              List<ForeshadowScheduleEntity> schedules, List<ForeshadowSettlementEntity> settlements) {
+    }
+
+    /** 校验原依据和正文版本；先写章节恢复日志，再发布回流包与待向量对账的标记。 */
+    void commitChapterReflow(Path storyDir, String expectedBasis, PendingChapterEdit expectedPending,
+                             ChapterReflowState state) throws Exception;
+
+    /** 向量对账完成后，仅当本次重建依据仍有效才清标记。 */
+    void completeChapterReflow(Path storyDir, String expectedBasis, PendingChapterEdit ready) throws Exception;
+
     /**
      * 保存人工编辑的正式章节：正文与接受记录原子落盘，编辑纪元随之推进。
      *
@@ -216,8 +230,8 @@ public interface IStoryRepository {
     void writeForeshadowSettlements(Path storyDir, List<ForeshadowSettlementEntity> settlements) throws Exception;
 
     /**
-     * 写伏笔兑现排期表（P2b，单开文件 {@code memory/foreshadow-schedule.json}）。
-     * 空列表不写（与结算台账一致：避免把已有台账清成空文件）。
+     * 写伏笔兑现排期表（{@code memory/foreshadow-schedule.json}）。
+     * null 不写；空列表清空已有文件，不创建缺失文件。
      */
     void writeForeshadowSchedule(Path storyDir, List<ForeshadowScheduleEntity> schedules) throws Exception;
 

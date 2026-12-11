@@ -455,6 +455,37 @@ public class StoryRepository implements IStoryRepository {
             sb.append("    chapterType: ").append(item.getChapterType() == null ? "normal" : item.getChapterType().getCode()).append(System.lineSeparator());
             // 悬念档位（主线推进标尺）：它直接反映主线有没有在往前走
             sb.append("    suspenseBeat: ").append(quote(item.getSuspenseBeat())).append(System.lineSeparator());
+            if (item.getContinuity() != null) {
+                var c = item.getContinuity();
+                sb.append("    continuity:").append(System.lineSeparator());
+                if (c.getMode() != null) {
+                    sb.append("      mode: ").append(c.getMode().name()).append(System.lineSeparator());
+                }
+                if (c.getDeltaDays() != null) {
+                    sb.append("      deltaDays: ").append(c.getDeltaDays()).append(System.lineSeparator());
+                }
+                if (c.getStartPhase() != null) {
+                    sb.append("      startPhase: ").append(c.getStartPhase().name()).append(System.lineSeparator());
+                }
+                if (c.getEndPhase() != null) {
+                    sb.append("      endPhase: ").append(c.getEndPhase().name()).append(System.lineSeparator());
+                }
+                if (c.getClimateOrSeason() != null) {
+                    sb.append("      climateOrSeason: ").append(quote(c.getClimateOrSeason())).append(System.lineSeparator());
+                }
+                if (c.getDisplayTime() != null) {
+                    sb.append("      displayTime: ").append(quote(c.getDisplayTime())).append(System.lineSeparator());
+                }
+                if (c.getCarryoverAnchor() != null) {
+                    sb.append("      carryoverAnchor: ").append(quote(c.getCarryoverAnchor())).append(System.lineSeparator());
+                }
+                if (c.getOpeningMove() != null) {
+                    sb.append("      openingMove: ").append(c.getOpeningMove().name()).append(System.lineSeparator());
+                }
+                if (c.getClosingMove() != null) {
+                    sb.append("      closingMove: ").append(c.getClosingMove().name()).append(System.lineSeparator());
+                }
+            }
         }
 
         withStoryLock(runDir, () -> writeStringAtomic(runDir.resolve(StorageKeys.CHAPTER_PLAN_FILE), sb.toString()));
@@ -554,19 +585,34 @@ public class StoryRepository implements IStoryRepository {
         if (Files.notExists(journal)) {
             return;
         }
+        JSONObject json;
         ChapterCommit commit;
+        ChapterReflowCommit reflow = null;
         try {
-            JSONObject json = JSON.parseObject(Files.readString(journal, StandardCharsets.UTF_8));
+            json = JSON.parseObject(Files.readString(journal, StandardCharsets.UTF_8));
             if (json == null) {
                 throw new IllegalArgumentException("章节提交日志为空");
             }
             String schema = json.getString("schema");
-            if (schema != null && !"CHAPTER_COMMIT_V1".equals(schema)) {
-                throw new IllegalArgumentException("未知章节日志类型：" + schema);
+            if ("CHAPTER_REFLOW_V1".equals(schema)) {
+                reflow = JSON.parseObject(json.toJSONString(), ChapterReflowCommit.class);
+                if (reflow == null || reflow.state() == null || reflow.sourceHashes() == null) {
+                    throw new IllegalArgumentException("章节回流日志缺少恢复状态");
+                }
+                commit = null;
+            } else {
+                if (schema != null && !"CHAPTER_COMMIT_V1".equals(schema)) {
+                    throw new IllegalArgumentException("未知章节日志类型：" + schema);
+                }
+                commit = JSON.parseObject(json.toJSONString(), ChapterCommit.class);
             }
-            commit = JSON.parseObject(json.toJSONString(), ChapterCommit.class);
         } catch (RuntimeException e) {
             throw new IOException("章节提交日志无法读取：" + journal, e);
+        }
+        if (reflow != null) {
+            validateReflowCommit(storyDir, reflow);
+            applyChapterReflow(storyDir, journal, reflow.state());
+            return;
         }
         if (commit == null || !commit.hasMatchingSummary()) {
             throw new IOException("章节提交日志缺少同章正文或摘要：" + journal);
@@ -917,6 +963,116 @@ public class StoryRepository implements IStoryRepository {
 
     private Path pendingChapterEditFile(Path storyDir) {
         return storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.PENDING_CHAPTER_EDIT_FILE);
+    }
+
+    private record ChapterReflowCommit(ChapterReflowState state, PendingChapterEdit previousPending,
+                                       Map<String, String> sourceHashes) {
+    }
+
+    @Override
+    public void commitChapterReflow(Path storyDir, String expectedBasis, PendingChapterEdit expectedPending,
+                                    ChapterReflowState state) throws IOException {
+        withStoryLock(storyDir, () -> {
+            recoverChapterCommitLocked(storyDir);
+            if (expectedBasis == null || !expectedBasis.equals(chapterWorkBasisLocked(storyDir, readChapterNumbers(storyDir)))
+                    || !Objects.equals(expectedPending, readPendingChapterEditLocked(storyDir))) {
+                throw new IllegalStateException("章节回流依据已变化，请重新读取正文后重试");
+            }
+            if (state == null || state.pending() == null || expectedPending != null
+                    && state.pending().fromChapter() > expectedPending.fromChapter()) {
+                throw new IllegalArgumentException("章节回流不能缩短已有待办范围");
+            }
+            var sources = new ArrayList<>(basisSources(storyDir));
+            sources.add(workFile(storyDir, StorageKeys.CONSISTENCY_INDEX_FILE));
+            Map<String, String> hashes = new LinkedHashMap<>();
+            for (Path source : sources) hashes.put(relativeKey(storyDir, source), reflowFileHash(source));
+            var commit = new ChapterReflowCommit(state, expectedPending, hashes);
+            validateReflowCommit(storyDir, commit);
+            Path journal = storyDir.resolve(StorageKeys.CHAPTER_COMMIT_FILE);
+            JSONObject json = (JSONObject) JSON.toJSON(commit);
+            json.put("schema", "CHAPTER_REFLOW_V1");
+            writeStringAtomic(journal, json.toJSONString());
+            applyChapterReflow(storyDir, journal, state);
+        });
+    }
+
+    @Override
+    public void completeChapterReflow(Path storyDir, String expectedBasis, PendingChapterEdit ready) throws IOException {
+        withStoryLock(storyDir, () -> {
+            recoverChapterCommitLocked(storyDir);
+            if (ready == null || !ready.summariesReady() || !ready.equals(readPendingChapterEditLocked(storyDir))
+                    || expectedBasis == null || !expectedBasis.equals(chapterWorkBasisLocked(storyDir, readChapterNumbers(storyDir)))) {
+                throw new IllegalStateException("向量对账完成前回流依据已变化，保留待回流标记");
+            }
+            for (var summary : readChapterSummaries(storyDir)) {
+                if (summary.getChapterNo() >= ready.fromChapter()) {
+                    verifyReflowManuscript(storyDir, summary.getChapterNo(), summary.getManuscriptHash());
+                }
+            }
+            writePendingChapterEditLocked(storyDir, null);
+        });
+    }
+
+    /** 重放允许目标文件已写或仍为旧值，不覆盖外部改动，不触碰正文。 */
+    private void validateReflowCommit(Path storyDir, ChapterReflowCommit commit) throws IOException {
+        var state = commit.state();
+        var numbers = readChapterNumbers(storyDir);
+        var pending = readPendingChapterEditLocked(storyDir);
+        if (state.pending() == null || state.pending().fromChapter() < 1
+                || state.summaries() == null || state.summaries().size() != numbers.size()
+                || state.pending().fromChapter() > numbers.size() || state.consistency() == null
+                || state.manuscriptHashes() == null || state.manuscriptHashes().isEmpty()
+                || !Objects.equals(pending, commit.previousPending()) && !Objects.equals(pending, state.pending())) {
+            throw new IllegalStateException("章节回流日志与正式历史不一致");
+        }
+        for (int i = 0; i < numbers.size(); i++) {
+            var summary = state.summaries().get(i);
+            int no = i + 1;
+            if (numbers.get(i) != no || summary == null || !Objects.equals(summary.getChapterNo(), no)
+                    || state.pending().summariesReady() && no >= state.pending().fromChapter()
+                    && (summary.isPartial() || summary.getManuscriptHash() == null
+                    || !summary.getManuscriptHash().equals(state.manuscriptHashes().get(no)))) {
+                throw new IllegalStateException("回流摘要与正式章号/正文版本不一致：第 " + no + " 章");
+            }
+        }
+        for (var entry : state.manuscriptHashes().entrySet()) {
+            verifyReflowManuscript(storyDir, entry.getKey(), entry.getValue());
+        }
+        Map<String, String> targets = new HashMap<>();
+        putCommitTarget(targets, StorageKeys.SUMMARIES_FILE, state.summaries());
+        putCommitTarget(targets, StorageKeys.CONSISTENCY_INDEX_FILE, state.consistency());
+        putClearableCommitTarget(targets, storyDir, StorageKeys.FORESHADOW_SCHEDULE_FILE, state.schedules());
+        putClearableCommitTarget(targets, storyDir, StorageKeys.FORESHADOW_SETTLEMENT_FILE, state.settlements());
+        var sources = new ArrayList<>(basisSources(storyDir));
+        sources.add(workFile(storyDir, StorageKeys.CONSISTENCY_INDEX_FILE));
+        for (Path source : sources) {
+            String key = relativeKey(storyDir, source);
+            String before = commit.sourceHashes().get(key);
+            String actual = reflowFileHash(source);
+            if (before == null || !actual.equals(before) && !actual.equals(targets.get(key))) {
+                throw new IllegalStateException("章节回流依据文件已变化，拒绝覆盖：" + key);
+            }
+        }
+    }
+
+    private void verifyReflowManuscript(Path storyDir, int chapterNo, String expected) throws IOException {
+        var chapter = readChapter(storyDir, chapterNo);
+        if (chapter == null || expected == null || !expected.equals(ChapterManuscript.of(chapter).hash())) {
+            throw new IllegalStateException("章节回流时正文已变化，拒绝覆盖记忆：第 " + chapterNo + " 章");
+        }
+    }
+
+    private static String reflowFileHash(Path file) throws IOException {
+        return Files.notExists(file) ? "-" : ChapterManuscript.digest(Files.readString(file, StandardCharsets.UTF_8));
+    }
+
+    private void applyChapterReflow(Path storyDir, Path journal, ChapterReflowState state) throws IOException {
+        writeChapterSummaries(storyDir, state.summaries());
+        writeForeshadowSchedule(storyDir, state.schedules());
+        writeForeshadowSettlements(storyDir, state.settlements());
+        writeConsistencyIndex(storyDir, state.consistency());
+        writePendingChapterEditLocked(storyDir, state.pending());
+        Files.delete(journal);
     }
 
     @Override
@@ -2091,7 +2247,7 @@ public class StoryRepository implements IStoryRepository {
         final String[] idHolder = new String[1];
         final int[] countHolder = new int[1];
         withStoryLock(storyDir, () -> {
-            assertNoPendingCheckpointRestore(storyDir);
+            recoverChapterCommitLocked(storyDir);
             assertNoPendingAuthoringCommit(storyDir);
             List<Integer> chapterNumbers = readChapterNumbers(storyDir);
             int chapterCount = chapterNumbers.isEmpty() ? 0 : chapterNumbers.get(chapterNumbers.size() - 1);

@@ -73,13 +73,13 @@ class StoryCommandAssemblerTest {
     void toCommand_copiesStorySpecificCheatMechanismSettings() {
         StoryGenerateRequestDTO request = new StoryGenerateRequestDTO();
         request.setHasCheatMechanism(true);
-        request.setCheatMechanismName("剑意提取系统");
+        request.setCheatMechanismName("法则解析仪");
         request.setCheatUsageInterval(4);
 
         ArmoryCommandEntity command = StoryCommandAssembler.toCommand(request, properties);
 
         assertTrue(command.getStoryVO().getFeatures().getHasCheatMechanism());
-        assertEquals("剑意提取系统", command.getStoryVO().getFeatures().getCheatMechanismName());
+        assertEquals("法则解析仪", command.getStoryVO().getFeatures().getCheatMechanismName());
         assertEquals(4, command.getStoryVO().getFeatures().getCheatUsageInterval());
     }
 }

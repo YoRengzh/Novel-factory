@@ -18,9 +18,12 @@ import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
+import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.quality.DeliveryReviewPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.QualityGate;
+import cn.novel.yonren.domain.novel.service.armory.quality.ChapterTextMetrics;
+import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService.LedgerSnapshot;
 import cn.novel.yonren.domain.novel.service.armory.quality.StyleViolationPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy;
 import cn.novel.yonren.types.enums.ModelScene;
@@ -126,25 +129,48 @@ public class ChapterCandidateService {
                                 int globalNo,
                                 Path storyDir) {
         return challenge(requestParameter, item, ctx, userPrompt, null, chapterContent, incumbentGate,
-                summaries, styleStat, globalNo, storyDir);
+                summaries, styleStat, globalNo, storyDir, null, null);
     }
 
     public GateResult challengeWriting(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item,
                                        PromptContext ctx, ChapterWritingPrompt prompt, ChapterContentEntity chapterContent,
                                        GateResult incumbentGate, List<ChapterSummaryEntity> summaries,
-                                       StyleStatEntity styleStat, int globalNo, Path storyDir) {
+                                       StyleStatEntity styleStat, int globalNo, Path storyDir, LedgerSnapshot ledger,
+                                       ChapterTextMetrics metrics) {
+        return challengeWriting(requestParameter, item, ctx, prompt, chapterContent, incumbentGate,
+                summaries, styleStat, globalNo, storyDir, ledger, metrics, null);
+    }
+
+    public GateResult challengeWriting(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item,
+                                       PromptContext ctx, ChapterWritingPrompt prompt, ChapterContentEntity chapterContent,
+                                       GateResult incumbentGate, List<ChapterSummaryEntity> summaries,
+                                       StyleStatEntity styleStat, int globalNo, Path storyDir, LedgerSnapshot ledger,
+                                       ChapterTextMetrics metrics,
+                                       cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource.HydratedFacts hydratedFacts) {
         return challenge(requestParameter, item, ctx, prompt.taskAndContext(), prompt, chapterContent, incumbentGate,
-                summaries, styleStat, globalNo, storyDir);
+                summaries, styleStat, globalNo, storyDir, ledger, metrics, hydratedFacts);
     }
 
     private GateResult challenge(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item, PromptContext ctx,
                                  String userPrompt, ChapterWritingPrompt writingPrompt, ChapterContentEntity chapterContent,
                                  GateResult incumbentGate, List<ChapterSummaryEntity> summaries,
-                                 StyleStatEntity styleStat, int globalNo, Path storyDir) {
+                                 StyleStatEntity styleStat, int globalNo, Path storyDir, LedgerSnapshot ledger,
+                                 ChapterTextMetrics chapterMetrics) {
+        return challenge(requestParameter, item, ctx, userPrompt, writingPrompt, chapterContent, incumbentGate,
+                summaries, styleStat, globalNo, storyDir, ledger, chapterMetrics, null);
+    }
+
+    private GateResult challenge(ArmoryCommandEntity requestParameter, ChapterPlanItemEntity item, PromptContext ctx,
+                                 String userPrompt, ChapterWritingPrompt writingPrompt, ChapterContentEntity chapterContent,
+                                 GateResult incumbentGate, List<ChapterSummaryEntity> summaries,
+                                 StyleStatEntity styleStat, int globalNo, Path storyDir, LedgerSnapshot ledger,
+                                 ChapterTextMetrics chapterMetrics,
+                                 cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource.HydratedFacts hydratedFacts) {
         StoryProperties.CandidateProperties props = storyProperties.getCandidate();
         if (props == null || !props.isEnabled() || chapterContent == null || !triggered(incumbentGate, props)) {
             return incumbentGate;
         }
+        ChapterTextMetrics metrics = chapterMetrics == null ? new ChapterTextMetrics() : chapterMetrics;
         checkCancellation();
         // 不重建 GateResult：未采纳时必须保留原稿对应的全部结论、反馈指纹与交付报告。
         ChapterContentEntity incumbentSnapshot = ChapterContentEntity.builder()
@@ -172,7 +198,8 @@ public class ChapterCandidateService {
             // 其中 7 次跌破 0.6 缩水线）——模型把"重写"理解成"精简"。原稿已达标，
             // 挑战者的目标是**在同等篇幅上写得更好**，故给重写追加长度护栏；
             // 正文生成 prompt 本身不动（那段给"从零写"用，加长度禁令会干扰首稿）
-            int incumbentChars = ChapterLengthPolicy.effectiveCharacterCount(chapterContent.getContent());
+            String incumbent = chapterContent.getContent();
+            int incumbentChars = metrics.effectiveChars(incumbent);
             String lengthGuard = StringUtils.isBlank(userPrompt) ? "" : rewriteLengthGuard(incumbentChars);
             String legacyPrompt = writingPrompt == null && !lengthGuard.isEmpty() ? userPrompt + lengthGuard : userPrompt;
             ChapterWritingPrompt challengerPrompt = writingPrompt == null ? null : writingPrompt.withGenerationGuidance(lengthGuard);
@@ -186,7 +213,7 @@ public class ChapterCandidateService {
             }
             // 机械排序：零违规者优先、有效字数次之；带违规的挑战者直接出局（原稿已过机械门禁 = 零违规）。
             // 字数下限在盲评前拦截严重缩水，避免不评长短的排序偏好损害成篇完整性。
-            Challenger selected = mechanicalBest(challengers, chapterContent.getContent());
+            Challenger selected = mechanicalBest(challengers, incumbent, incumbentChars, metrics);
             if (selected == null) {
                 log.info("第 {} 章候选全部命中机械门禁（{} 稿），保留原稿", globalNo, challengers.size());
                 candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
@@ -218,7 +245,8 @@ public class ChapterCandidateService {
                     selected.revisionContext() == null ? userPrompt : selected.revisionContext(),
                     selected.systemPrompt(), ChapterManuscript.of(chapterContent), this::checkCancellation, false);
             GateResult challengerGate = qualityGate.auditAndReviseIfEnabled(
-                    requestParameter, item, chapterContent, summaries, styleStat, globalNo, storyDir, challengerContext);
+                    requestParameter, item, chapterContent, summaries, styleStat, globalNo, storyDir, challengerContext,
+                    ledger, metrics);
             if (!verifiedPass(challengerGate)) {
                 log.warn("第 {} 章挑战者复审未获可信通过（grade={}），回退原稿与原审校结论；"
                                 + "废弃候选的结论不记为原稿质量债",
@@ -243,6 +271,13 @@ public class ChapterCandidateService {
                 }
                 challengerGate = challengerGate.withDeliveryReview(challengerReview);
             }
+            if (!preservesVerifiedMechanismUsage(incumbentGate, incumbentSnapshot, challengerGate, chapterContent)) {
+                log.warn("第 {} 章挑战者能力核验未保留原稿已确认结论，回退原稿与原审校结论", globalNo);
+                candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
+                        "challenger-mechanism-reverted", incumbentSnapshot, best,
+                        "challenger", verdict.reason(), null);
+                return incumbentGate;
+            }
             log.info("第 {} 章挑战者胜出并复审通过（grade {}），采纳候选稿。评审理由：{}",
                     globalNo, challengerGate.grade(), verdict.reason());
             candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
@@ -262,6 +297,26 @@ public class ChapterCandidateService {
                 chapterContent.setContent(incumbentSnapshot.getContent());
             }
         }
+    }
+
+    private static boolean preservesVerifiedMechanismUsage(GateResult incumbentGate,
+                                                         ChapterContentEntity incumbent,
+                                                         GateResult challengerGate,
+                                                         ChapterContentEntity challenger) {
+        if (incumbentGate == null || incumbentGate.mechanismUsageReview() == null) {
+            return true;
+        }
+        Boolean incumbentUsed = incumbentGate.mechanismUsageReview().usedFor(ChapterManuscript.of(incumbent));
+        if (incumbentUsed == null) {
+            return true;
+        }
+        Boolean challengerUsed = challengerGate == null || challengerGate.mechanismUsageReview() == null
+                ? null
+                : challengerGate.mechanismUsageReview().usedFor(ChapterManuscript.of(challenger));
+        if (Boolean.TRUE.equals(incumbentUsed)) {
+            return Boolean.TRUE.equals(challengerUsed);
+        }
+        return challengerUsed != null;
     }
 
     /**
@@ -491,17 +546,17 @@ public class ChapterCandidateService {
      * 字数下限：挑战者有效字 < 原稿 × {@link #CHALLENGER_MIN_LENGTH_RATIO}
      * 或（原稿未达参考线时）< 原稿自身长度即出局，避免盲评采纳严重缩水的稿件。
      */
-    private Challenger mechanicalBest(List<Challenger> challengers, String incumbent) {
+    private Challenger mechanicalBest(List<Challenger> challengers, String incumbent, int incumbentChars,
+                                      ChapterTextMetrics metrics) {
         // 下限以原稿为基准而非绝对 1500：原稿本就短时，拒绝更长的挑战者只会更糟——本闸防"缩水采纳"，
         // 不防"升级"；原稿自身的绝对不足由 QualityGate 密度信号回灌规划层治理。
-        int incumbentChars = ChapterLengthPolicy.effectiveCharacterCount(incumbent);
         int minChars = Math.max((int) (incumbentChars * CHALLENGER_MIN_LENGTH_RATIO),
                 Math.min(ChapterLengthPolicy.MINIMUM_EFFECTIVE_CHARACTERS, incumbentChars));
         return challengers.stream()
                 .filter(c -> StyleViolationPolicy.check(c.chapter().getContent()).isEmpty())
-                .filter(c -> ChapterLengthPolicy.effectiveCharacterCount(c.chapter().getContent()) >= minChars)
-                .filter(c -> NarrativeStylePolicy.regressionReason(incumbent, c.chapter().getContent()) == null)
-                .max(Comparator.comparingInt(c -> ChapterLengthPolicy.effectiveCharacterCount(c.chapter().getContent())))
+                .filter(c -> metrics.effectiveChars(c.chapter().getContent()) >= minChars)
+                .filter(c -> NarrativeStylePolicy.regressionReason(incumbent, c.chapter().getContent(), metrics) == null)
+                .max(Comparator.comparingInt(c -> metrics.effectiveChars(c.chapter().getContent())))
                 .orElse(null);
     }
 

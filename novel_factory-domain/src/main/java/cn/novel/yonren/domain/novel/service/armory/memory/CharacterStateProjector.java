@@ -385,6 +385,7 @@ public final class CharacterStateProjector {
                                           Map<String, List<String>> requiredReferences, boolean strict) {
         Projection projection = projection(summaries, beforeChapter, cast, Integer.MAX_VALUE, 0);
         Set<String> required = new LinkedHashSet<>();
+        Set<String> warnedReferences = new LinkedHashSet<>();
         if (requiredReferences != null) {
             requiredReferences.forEach((character, ids) -> {
                 if (ids == null) {
@@ -394,10 +395,16 @@ public final class CharacterStateProjector {
                     CharacterEffect fact = projection.confirmedFacts().get(id);
                     if (fact == null || !projection.snapshot().identity(character).equals(fact.characterId())
                             || fact.state() == State.FORGOTTEN || fact.state() == State.WITHDRAWN) {
+                        String actualOwner = fact == null ? "无（未确认）" : fact.character();
                         if (strict) {
-                            throw new IllegalArgumentException("场景人物事实依赖未确认、已失效或归属不符：" + character + " / " + id);
+                            throw new IllegalArgumentException(
+                                    "场景人物事实依赖未确认、已失效或归属不符：" + character + " / " + id
+                                            + "（实际归属：" + actualOwner + "）");
                         }
-                        log.warn("跳过未确认、已失效或归属不符的场景人物事实依赖：{} / {}", character, id);
+                        if (warnedReferences.add(character + "\0" + id)) {
+                            log.warn("跳过未确认、已失效或归属不符的场景人物事实依赖：{} / {}（实际归属：{}）",
+                                    character, id, actualOwner);
+                        }
                         continue;
                     }
                     required.add(id);

@@ -30,15 +30,15 @@ class UsedPatternPolicyTest {
     @DisplayName("同一舞台反复出现：聚合出次数并点名")
     void repeatedPlaceIsCalledOut() {
         List<ChapterSummaryEntity> summaries = List.of(
-                chapter(1, "老陆五金铺", "normal", "开张第一天"),
-                chapter(2, "老陆五金铺", "normal", "又来一批螺丝"),
-                chapter(3, "老陆五金铺", "normal", "父亲盘账"),
+                chapter(1, "东街修配铺", "normal", "开张第一天"),
+                chapter(2, "东街修配铺", "normal", "又来一批螺丝"),
+                chapter(3, "东街修配铺", "normal", "父亲盘账"),
                 chapter(4, "某宅客厅", "transition", "吃饭"));
 
         String block = UsedPatternPolicy.render(summaries, 5, 10);
 
         assertNotNull(block);
-        assertTrue(block.contains("老陆五金铺 ×3"), "应聚合出舞台复用次数：" + block);
+        assertTrue(block.contains("东街修配铺 ×3"), "应聚合出舞台复用次数：" + block);
         assertTrue(block.contains("重复点名"), "达阈值应点名：" + block);
         assertTrue(block.contains("第1/2/3章"), "点名要能定位到具体章号：" + block);
     }
@@ -102,7 +102,7 @@ class UsedPatternPolicyTest {
                 withBeats(chapter(1, "巷口", "normal", "一"), beat("小胖", "抢到角色庚兜里的点心吃")),
                 withBeats(chapter(2, "水井旁", "normal", "二"), beat("王阿婆", "倒煤灰，查证谁偷了她晒的梅干菜")),
                 withBeats(chapter(3, "巷拐", "climax", "三"), beat("小胖", "报复角色丙，抢走头绳泄愤")),
-                withBeats(chapter(4, "老陆五金铺", "normal", "四"), beat("角色戊", "核对本月账目")),
+                withBeats(chapter(4, "东街修配铺", "normal", "四"), beat("角色戊", "核对本月账目")),
                 withBeats(chapter(5, "院门口", "normal", "五"), beat("小胖", "抢走角色庚的糖")));
 
         String block = UsedPatternPolicy.render(summaries, 6, 10);
@@ -138,14 +138,14 @@ class UsedPatternPolicyTest {
     void repeatedAbilityShowcaseIsCalledOut() {
         // 多章同型能力展示达到阈值时应点名已用形态。
         List<ChapterSummaryEntity> summaries = List.of(
-                showcase(6, "手指蘸水画圈引人注意"),
-                showcase(7, "旁人评价不像四岁"),
+                showcase(6, "凭借洞察力点破账目破绽"),
+                showcase(7, "旁人惊讶其反应远超同辈"),
                 chapter(8, "某宅客厅", "normal", "日常吃饭，无展示"));
 
         String block = UsedPatternPolicy.render(summaries, 11, 5);
 
-        assertTrue(block.contains("能力/早慧展示频次"), "应渲染展示频次统计：" + block);
-        assertTrue(block.contains("第6章（手指蘸水画圈引人注意）"), "要点名章号与形态：" + block);
+        assertTrue(block.contains("主角能力/高光展示频次"), "应渲染展示频次统计：" + block);
+        assertTrue(block.contains("第6章（凭借洞察力点破账目破绽）"), "要点名章号与形态：" + block);
         assertFalse(block.contains("不得再连续安排"), "统计不能当作改变剧情的指令：" + block);
         assertTrue(block.contains("次数只是待查线索"));
         assertTrue(block.contains("重复点名"), "告警应进入汇总点名：" + block);
@@ -155,17 +155,17 @@ class UsedPatternPolicyTest {
     @DisplayName("无标注（老数据）或单次展示：不渲染告警，只列事实")
     void noShowcaseAlertWithoutEnoughSamples() {
         List<ChapterSummaryEntity> oldData = List.of(
-                chapter(1, "老陆五金铺", "normal", "一"),
+                chapter(1, "东街修配铺", "normal", "一"),
                 chapter(2, "某宅客厅", "normal", "二"));
         String block = UsedPatternPolicy.render(oldData, 3, 5);
-        assertFalse(block.contains("能力/早慧展示频次"), "老数据无标注不得渲染该节：" + block);
+        assertFalse(block.contains("主角能力/高光展示频次"), "老数据无标注不得渲染该节：" + block);
 
         List<ChapterSummaryEntity> single = List.of(
                 showcase(1, "对棋谱多看了一眼"),
                 chapter(2, "某宅客厅", "normal", "二"),
                 chapter(3, "院门口", "normal", "三"));
         String singleBlock = UsedPatternPolicy.render(single, 4, 5);
-        assertTrue(singleBlock.contains("能力/早慧展示频次"), "有标注就列事实：" + singleBlock);
+        assertTrue(singleBlock.contains("主角能力/高光展示频次"), "有标注就列事实：" + singleBlock);
         assertFalse(singleBlock.contains("不得再连续安排"), "单次展示未达阈值不告警：" + singleBlock);
     }
 
@@ -193,11 +193,11 @@ class UsedPatternPolicyTest {
     void blockSizeDoesNotScaleWithSummaryVerbosity() {
         String longText = "冗".repeat(600);
         List<ChapterSummaryEntity> terse = List.of(
-                chapter(1, "老陆五金铺", "normal", "一句话。"),
+                chapter(1, "东街修配铺", "normal", "一句话。"),
                 chapter(2, "某宅客厅", "normal", "一句话。"),
                 chapter(3, "院门口", "normal", "一句话。"));
         List<ChapterSummaryEntity> verbose = List.of(
-                withBeats(chapter(1, "老陆五金铺", "normal", longText), beat("小胖", longText)),
+                withBeats(chapter(1, "东街修配铺", "normal", longText), beat("小胖", longText)),
                 withBeats(chapter(2, "某宅客厅", "normal", longText), beat("小胖", longText)),
                 withBeats(chapter(3, "院门口", "normal", longText), beat("小胖", longText)));
 

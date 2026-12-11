@@ -748,6 +748,52 @@ class StoryRepositoryTest {
         assertEquals("{\"version\":1,\"entries\":[{\"id\":\"a1\"}]}", Files.readString(actions));
     }
 
+    @Test
+    void writeChapterPlan_persistsContinuityFieldsToYaml() throws Exception {
+        Path storyDir = workspace.resolve("20260902-story-0041");
+        Files.createDirectories(storyDir.resolve(StorageKeys.RECORD).resolve("run-job-test"));
+        Path runDir = storyDir.resolve(StorageKeys.RECORD).resolve("run-job-test");
+
+        ChapterPlanItemEntity item = ChapterPlanItemEntity.builder()
+                .chapterNo(2)
+                .title("第二章")
+                .goal("紧接上章动作")
+                .characters(List.of("陆瑾瑜", "陆远山"))
+                .keyEvents(List.of("继续问话"))
+                .dialogueScenes(List.of())
+                .endingHook("门外响动")
+                .suspenseBeat("推进一格")
+                .continuity(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.builder()
+                        .mode(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.IMMEDIATE)
+                        .deltaDays(0)
+                        .startPhase(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.DayPhase.MORNING)
+                        .endPhase(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.DayPhase.NOON)
+                        .climateOrSeason("冬末寒意")
+                        .displayTime("壬午年正月初八午前")
+                        .carryoverAnchor("陆远山手里那张宣传单")
+                        .openingMove(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.OpeningMove.DIALOGUE_FIRST)
+                        .closingMove(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ClosingMove.REVEAL_OR_SHIFT)
+                        .build())
+                .build();
+
+        repository.writeChapterPlan(runDir, ChapterPlanAggregate.builder()
+                .storyId("20260902-story-0041")
+                .chapters(List.of(item))
+                .build());
+
+        String yaml = Files.readString(runDir.resolve(StorageKeys.CHAPTER_PLAN_FILE));
+        assertTrue(yaml.contains("continuity:"));
+        assertTrue(yaml.contains("mode: IMMEDIATE"));
+        assertTrue(yaml.contains("deltaDays: 0"));
+        assertTrue(yaml.contains("startPhase: MORNING"));
+        assertTrue(yaml.contains("endPhase: NOON"));
+        assertTrue(yaml.contains("climateOrSeason: \"冬末寒意\""));
+        assertTrue(yaml.contains("displayTime: \"壬午年正月初八午前\""));
+        assertTrue(yaml.contains("carryoverAnchor: \"陆远山手里那张宣传单\""));
+        assertTrue(yaml.contains("openingMove: DIALOGUE_FIRST"));
+        assertTrue(yaml.contains("closingMove: REVEAL_OR_SHIFT"));
+    }
+
     private void writeChapters(Path storyDir, int chapterNo, String title, String content) throws IOException {
         ChapterContentEntity c = new ChapterContentEntity();
         c.setChapterNo(chapterNo);

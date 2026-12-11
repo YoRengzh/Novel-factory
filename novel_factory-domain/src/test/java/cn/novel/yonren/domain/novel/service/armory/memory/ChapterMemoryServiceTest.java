@@ -7,6 +7,7 @@ import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -26,6 +28,88 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ChapterMemoryServiceTest {
 
     private final ChapterMemoryService service = new ChapterMemoryService(new ForeshadowPriorityService());
+
+    @Test
+    void allLedgerRenderersUseTheSameHistoryEvenWhenPassedLaterOrIncompleteSummaries() {
+        var prior = ChapterSummaryEntity.builder().chapterNo(1)
+                .summary("桥边交接。").timePoint("第一日河畔").cultivationRealm("练气")
+                .itemStates(List.of(state("钥匙", "在守卫手里"))).build();
+        var current = ChapterSummaryEntity.builder().chapterNo(2)
+                .summary("市集交接。").timePoint("第二日市集").cultivationRealm("筑基")
+                .itemStates(List.of(state("钥匙", "在行商手里"))).build();
+        var history = List.of(prior);
+        var full = Arrays.asList(current, null, ChapterSummaryEntity.builder().build(), prior);
+        var ledger = service.ledgerBefore(full, 2);
+
+        String edge = service.renderLedgerEdgeFacts(full, ledger);
+        assertTrue(edge.contains("第一日河畔"));
+        assertTrue(edge.contains("守卫"));
+        assertFalse(edge.contains("第二日市集"));
+        assertEquals(service.renderLedgerEdgeFacts(history), edge);
+        assertEquals(service.renderLedgerEdgeState(history), service.renderLedgerEdgeState(full, ledger));
+        assertEquals(service.renderLedgerPrompt(history), service.renderLedgerPrompt(full, ledger));
+        assertEquals(service.renderSummaryLedgerPrompt(history, null, "钥匙"),
+                service.renderSummaryLedgerPrompt(full, null, "钥匙", ledger));
+        assertEquals(service.buildMemoryBlocks(history, null, null, null, null, null, null, null),
+                service.buildMemoryBlocks(full, null, null, null, null, null, null, null, ledger));
+        assertEquals(service.buildEntityDossierBlocks(history, null, null),
+                service.buildEntityDossierBlocks(full, null, null, ledger));
+
+        assertEquals(service.renderLedgerEdgeFacts(List.of(prior, current)), service.renderLedgerEdgeFacts(full, null));
+        assertEquals(service.renderLedgerPrompt(List.of(prior, current)), service.renderLedgerPrompt(full, null));
+        var empty = service.ledgerBefore(null, 1);
+        assertTrue(empty.history().isEmpty());
+        assertTrue(empty.characters().isEmpty());
+    }
+
+    @Test
+    void chapterLedgerKeepsCommitBoundaryAndOriginalMergeSemanticsAtDifferentHistorySizes() {
+        for (int count : List.of(8, 64, 256)) {
+            var history = java.util.stream.IntStream.rangeClosed(1, count)
+                    .mapToObj(no -> ChapterSummaryEntity.builder().chapterNo(no)
+                            .characterStates(List.of(new ChapterSummaryEntity.StateEntry(
+                                    "守门人", no == 1 ? "战死" : "出现于码头", "第" + no + "章的引文")))
+                            .itemStates(List.of(state("钥匙", "挂在门边")))
+                            .factionStates(List.of(state("守军", "退往北岸")))
+                            .build())
+                    .toList();
+            var committed = history.subList(0, count - 1);
+            var ledger = service.ledgerBefore(history, count);
+            assertEquals(service.buildCharacterLedger(committed), ledger.characters());
+            assertEquals(service.buildLedger(committed, ChapterSummaryEntity::getItemStates), ledger.items());
+            assertEquals(service.buildLedger(committed, ChapterSummaryEntity::getFactionStates), ledger.factions());
+            assertEquals(count - 1, ledger.characters().get(0).getLastChapterNo());
+            assertEquals("第2章的引文", ledger.characters().get(0).getEvidence());
+            assertTrue(ledger.characters().get(0).isReversalSuspect());
+            assertThrows(UnsupportedOperationException.class, () -> ledger.characters().clear());
+            assertTrue(service.ledgerBefore(history, 1).characters().isEmpty());
+        }
+    }
+
+    @Test
+    void pendingLedgerKeepsDistinctIdsAndRequiresUniqueLegacyReferences() {
+        var a = new ChapterSummaryEntity.SeedEntry("仓库钥匙", null, 2);
+        a.setForeshadowId("F1-1");
+        var b = new ChapterSummaryEntity.SeedEntry("仓库钥匙", null, 2);
+        b.setForeshadowId("F1-2");
+        var first = ChapterSummaryEntity.builder().chapterNo(1).foreshadowSeeds(List.of(a, b))
+                .foreshadowingNew(List.of("仓库钥匙", "维修完工")).build();
+        var close = ChapterSummaryEntity.builder().chapterNo(2)
+                .foreshadowingResolved(List.of("[f1-2] 任意说明", "维修尚未完工", "仓库钥匙", "[F3-1] 维修完工")).build();
+        var pending = service.buildPendingForeshadowDetailed(List.of(first, close));
+        assertEquals(List.of("仓库钥匙", "维修完工"), pending.stream().map(ChapterMemoryService.PendingForeshadow::content).toList());
+        assertEquals("F1-1", pending.get(0).foreshadowId());
+    }
+
+    @Test
+    void noProgressionWorldDoesNotInheritARealmFromOldSummaries() {
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).cultivationRealm("旧状态标签").build());
+        var ledger = service.ledgerBefore(history, 2).forStory(
+                cn.novel.yonren.domain.novel.model.entity.StoryContextEntity.builder().worldSetting("本书明确没有升级体系。").build());
+        assertFalse(service.renderLedgerEdgeFacts(history, ledger).contains("旧状态标签"));
+        assertFalse(service.renderLedgerEdgeFacts(List.of(ChapterSummaryEntity.builder().chapterNo(1)
+                .cultivationRealm("无").build())).contains("主角境界"));
+    }
 
     @Test
     void idResolutionKeepsSimilarTextAndDoesNotRemoveAReplantedSeed() {
@@ -1058,21 +1142,13 @@ class ChapterMemoryServiceTest {
     }
 
     @Test
-    void stripVoidedForeshadows_removesByExactContentAndKeepsOthers() {
-        List<ChapterSummaryEntity> summaries = new ArrayList<>();
-        summaries.add(summary(1, state("小陈", "炼气")));
-        summaries.add(summary(2, state("小陈", "炼气")));
-        // List.of 不可变清单也应可剔除（strip 以替换整表实现，不就地改写）
-        summaries.get(0).setForeshadowingNew(List.of("废弃的转发链路线索", "旧笔记本里的借书卡"));
-        summaries.get(1).setForeshadowingNew(Arrays.asList("刚埋的新钩子", " 废弃的转发链路线索 "));
-
-        service.stripVoidedForeshadows(summaries, Arrays.asList("废弃的转发链路线索", "  ", null));
-
-        assertEquals(List.of("旧笔记本里的借书卡"), summaries.get(0).getForeshadowingNew());
-        assertEquals(List.of("刚埋的新钩子"), summaries.get(1).getForeshadowingNew());
-        // 再剔除一次为幂等空操作
-        service.stripVoidedForeshadows(summaries, List.of("废弃的转发链路线索"));
-        assertEquals(List.of("旧笔记本里的借书卡"), summaries.get(0).getForeshadowingNew());
+    void unregisteredLegacySeedIsNotRevivedFromAnExplicitList() {
+        var plant = ChapterSummaryEntity.builder().chapterNo(1)
+                .foreshadowingNew(List.of("旧笔记本里的借书卡"))
+                .foreshadowSeeds(List.of(new ChapterSummaryEntity.SeedEntry("曾经被旧式清账删出登记的线", null, 3)))
+                .build();
+        assertEquals(List.of("旧笔记本里的借书卡"), service.buildPendingForeshadowing(List.of(plant)));
+        assertEquals(1, plant.getForeshadowSeeds().size(), "重放不删除历史种子");
     }
 
     @Test
@@ -1128,6 +1204,33 @@ class ChapterMemoryServiceTest {
 
     private LedgerEntry byName(List<LedgerEntry> ledger, String name) {
         return ledger.stream().filter(e -> e.getName().equals(name)).findFirst().orElseThrow();
+    }
+
+    @Test
+    @DisplayName("旧伏笔无 ID 回收：唯一包含可核销，多候选与否定冲突均拒绝")
+    void pendingLedger_supportsUniqueLegacyContainsAndRejectsAmbiguousOrNegated() {
+        var singlePlant = ChapterSummaryEntity.builder().chapterNo(1)
+                .foreshadowingNew(List.of("渡口的船何时返航")).build();
+        var singleClose = ChapterSummaryEntity.builder().chapterNo(2)
+                .foreshadowingResolved(List.of("船何时返航")).build();
+        assertTrue(service.buildPendingForeshadowDetailed(List.of(singlePlant, singleClose)).isEmpty(),
+                "老数据无 ID 时，唯一子串应可核销");
+
+        var multiPlant = ChapterSummaryEntity.builder().chapterNo(1)
+                .foreshadowingNew(List.of("渡口的船何时返航", "南岸渡口的船何时返航")).build();
+        var multiClose = ChapterSummaryEntity.builder().chapterNo(2)
+                .foreshadowingResolved(List.of("船何时返航")).build();
+        assertEquals(List.of("渡口的船何时返航", "南岸渡口的船何时返航"),
+                service.buildPendingForeshadowing(List.of(multiPlant, multiClose)),
+                "存在多个无 ID 包含候选时必须拒绝核销");
+
+        var negatedPlant = ChapterSummaryEntity.builder().chapterNo(1)
+                .foreshadowingNew(List.of("备用钥匙归还")).build();
+        var negatedClose = ChapterSummaryEntity.builder().chapterNo(2)
+                .foreshadowingResolved(List.of("备用钥匙未归还")).build();
+        assertEquals(List.of("备用钥匙归还"),
+                service.buildPendingForeshadowing(List.of(negatedPlant, negatedClose)),
+                "存在否定冲突时不得误核销");
     }
 
     private PromptBudgetGuard.Block blockByLabel(List<PromptBudgetGuard.Block> blocks, String label) {

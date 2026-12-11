@@ -56,8 +56,11 @@ public class ConsistencyIndexService {
             }
             for (ChapterSummaryEntity.StateEntry state : safe(summary.getItemStates())) {
                 if (state == null || blank(state.getName())) continue;
-                String lower = (state.getName() + " " + nullToBlank(state.getStatus())).toLowerCase(Locale.ROOT);
-                if (isMechanism(lower) && cheatRuleEnabled(storyVO)) mechanisms.put(state.getName(), new ConsistencyIndexEntity.MechanismEntry(state.getName(), "摘要物品状态", true, chapterNo, usageInterval(storyVO)));
+                String raw = state.getName() + " " + nullToBlank(state.getStatus());
+                if (isMechanism(raw, storyVO) && cheatRuleEnabled(storyVO)) {
+                    mechanisms.put(state.getName(), new ConsistencyIndexEntity.MechanismEntry(
+                            state.getName(), "摘要物品状态", true, chapterNo, usageInterval(storyVO)));
+                }
             }
             appendConsistencyFacts(index, injuries, summary, chapterNo);
         }
@@ -73,12 +76,11 @@ public class ConsistencyIndexService {
 
     /** 机制原理描述关键词（段落同时含机制名与其中任一关键词，即计一次"原理描述"） */
     private static final String[] MECHANISM_DESCRIPTION_KEYWORDS = {
-            "原理", "本质", "运作", "转换", "视界", "代码流", "拓扑", "底层逻辑",
-            "运作机制", "的本质是", "的原理是", "不再是", "分解成", "变成了"};
+            "原理", "本质", "运作", "转换", "运作机制", "的本质是", "的原理是", "不再是", "分解成", "变成了"};
 
-    /** 未显式配置机制名时的兜底名表（与 rebuild 的 isMechanism 口径一致） */
+    /** 未显式配置机制名时的兜底名表 */
     private static final String[] DEFAULT_MECHANISM_NAMES = {
-            "代码视界", "金手指", "系统", "面板", "剑意提取"};
+            "金手指", "系统", "面板", "外挂"};
 
     /** 显式配置的机制名；未配置返回 null（调用方回退默认名表） */
     private String mechanismName(StoryVO storyVO) {
@@ -320,12 +322,16 @@ public class ConsistencyIndexService {
         }
         String timePoint = null;
         Integer timeChapterNo = null;
+        cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock latestClock = null;
         String ageValue = null;
         Integer ageChapterNo = null;
         String ageSubject = null;
         for (ChapterSummaryEntity summary : summaries) {
             if (summary == null || summary.getChapterNo() == null) {
                 continue;
+            }
+            if (summary.getStoryClock() != null) {
+                latestClock = summary.getStoryClock();
             }
             if (!blank(summary.getTimePoint())) {
                 timePoint = summary.getTimePoint();
@@ -353,14 +359,82 @@ public class ConsistencyIndexService {
             return "";
         }
         StringBuilder sb = new StringBuilder("【时序锚】");
-        if (!blank(timePoint)) {
-            sb.append("当前故事时间：").append(timePoint)
+        if (latestClock != null) {
+            sb.append("截至上一章末故事时钟（本章起点）：").append(latestClock.renderLabel())
+                    .append(timeChapterNo == null ? "" : "（第" + timeChapterNo + "章）").append("；");
+        } else if (!blank(timePoint)) {
+            sb.append("截至上一章末故事时间（本章起点）：").append(timePoint)
                     .append(timeChapterNo == null ? "" : "（第" + timeChapterNo + "章）").append("；");
         }
         sb.append(blank(ageSubject) ? "主角" : ageSubject).append("年龄：").append(ageValue)
                 .append("（第").append(ageChapterNo).append("章摘要记录；请按故事时间推算至本章，不得倒推变小）。\n")
                 .append(anchorConstraints());
         return sb.toString();
+    }
+
+    /** 写手侧精简 1 行时序基准（不重复塞入 160 字审校条款）。 */
+    public static String renderWriterTimeAnchor(List<ChapterSummaryEntity> summaries) {
+        if (summaries == null || summaries.isEmpty()) {
+            return "";
+        }
+        String timePoint = null;
+        cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock latestClock = null;
+        String ageValue = null;
+        String ageSubject = null;
+        Integer ageChapterNo = null;
+        for (ChapterSummaryEntity summary : summaries) {
+            if (summary == null || summary.getChapterNo() == null) {
+                continue;
+            }
+            if (summary.getStoryClock() != null) {
+                latestClock = summary.getStoryClock();
+            }
+            if (!blank(summary.getTimePoint())) {
+                timePoint = summary.getTimePoint();
+            }
+            for (ChapterSummaryEntity.ConsistencyFact fact : safe(summary.getConsistencyFacts())) {
+                if (fact == null || blank(fact.getSubject()) || blank(fact.getValue())) {
+                    continue;
+                }
+                if (!"NUMBER".equalsIgnoreCase(nullToBlank(fact.getType()).trim())
+                        || !containsAny(fact.getSubject(), AGE_SUBJECT_KEYWORDS)) {
+                    continue;
+                }
+                if (ageChapterNo == null || summary.getChapterNo() >= ageChapterNo) {
+                    ageValue = fact.getValue();
+                    ageChapterNo = summary.getChapterNo();
+                    ageSubject = blank(fact.getScope()) ? stripAgeSuffix(fact.getSubject()) : fact.getScope();
+                }
+            }
+        }
+        if (blank(ageValue) && blank(timePoint) && latestClock == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("截至上一章末基准：");
+        if (latestClock != null) {
+            sb.append("叙事时钟=").append(latestClock.renderLabel()).append("；");
+        } else if (!blank(timePoint)) {
+            sb.append("时间=").append(timePoint).append("；");
+        }
+        if (!blank(ageValue)) {
+            sb.append(blank(ageSubject) ? "主角" : ageSubject).append("年龄=").append(ageValue).append("（严禁倒推或超龄行为）");
+        }
+        return sb.toString();
+    }
+
+    /** 写手首章精简 1 行起始年龄基准。 */
+    public static String renderWriterSettingsAgeAnchor(String worldSetting, String protagonist, String outline) {
+        String text = nullToBlank(worldSetting) + "\n" + nullToBlank(outline);
+        Matcher matcher = SETTINGS_CHILD_AGE.matcher(text);
+        if (!matcher.find()) {
+            return "";
+        }
+        Integer age = parseAgeNumber(matcher.group(1) != null ? matcher.group(1) : matcher.group(2));
+        if (age == null || age < 1 || age > 18) {
+            return "";
+        }
+        String subject = leadingName(protagonist);
+        return (subject == null ? "主角" : subject) + "起始年龄=" + age + "岁（按故事时间推算，体能言行贴合该年龄边界）";
     }
 
     /**
@@ -580,7 +654,22 @@ public class ConsistencyIndexService {
     private boolean containsInjury(String status) { String s = status.toLowerCase(Locale.ROOT); return s.contains("伤") || s.contains("创") || s.contains("骨折") || s.contains("中毒") || s.contains("残疾"); }
     private String injuryLocation(String status) { for (String part : status.split("[，,；;。 ]")) if (part.contains("肩") || part.contains("臂") || part.contains("腿") || part.contains("胸") || part.contains("腹") || part.contains("头") || part.contains("背")) return part; return "未明确部位"; }
     private String injurySeverity(String status) { if (status.contains("重伤") || status.contains("濒死") || status.contains("致命")) return "重"; if (status.contains("轻伤")) return "轻"; return "未评级"; }
-    private boolean isMechanism(String text) { return text.contains("系统") || text.contains("金手指") || text.contains("外挂") || text.contains("面板") || text.contains("剑意提取"); }
+    private boolean isMechanism(String text, StoryVO storyVO) {
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.contains("系统") || lower.contains("金手指") || lower.contains("外挂") || lower.contains("面板")) {
+            return true;
+        }
+        String configured = mechanismName(storyVO);
+        if (configured == null) {
+            return false;
+        }
+        for (String term : mechanismTerms(configured)) {
+            if (!blank(term) && lower.contains(term.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
     private void appendConsistencyFacts(ConsistencyIndexEntity index, Map<String, ConsistencyIndexEntity.InjuryEntry> injuries,
                                         ChapterSummaryEntity summary, Integer chapterNo) {
         for (ChapterSummaryEntity.ConsistencyFact fact : safe(summary.getConsistencyFacts())) {

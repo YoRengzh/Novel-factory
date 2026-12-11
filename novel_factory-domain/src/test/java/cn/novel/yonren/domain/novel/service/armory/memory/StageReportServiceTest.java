@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult;
 import cn.novel.yonren.types.enums.ChapterType;
 import org.junit.jupiter.api.Test;
 
@@ -35,6 +36,22 @@ class StageReportServiceTest {
 
     private static ChapterSummaryEntity summary(int ch, String place, String type) {
         return ChapterSummaryEntity.builder().chapterNo(ch).placePoint(place).chapterType(type).build();
+    }
+
+    @Test
+    void reportsOnlyReplayedPayoffsIncludingPriorStagePlantings() {
+        String content = "背面的档案编号";
+        var plant = ChapterSummaryEntity.builder().chapterNo(1).foreshadowingNew(List.of(content)).build();
+        var rejected = ChapterSummaryEntity.builder().chapterNo(2).manuscriptHash("proof")
+                .foreshadowingResolved(List.of(content))
+                .foreshadowResult(new ForeshadowChapterResult(ForeshadowChapterResult.CURRENT_VERSION,
+                        "proof", List.of(), List.of())).build();
+        var actual = ChapterSummaryEntity.builder().chapterNo(3).foreshadowingResolved(List.of(content)).build();
+
+        var report = service.buildStageReport(stage(2, 3), List.of(plant, rejected, actual),
+                List.of(content(2, 2000), content(3, 2000)));
+
+        assertTrue(report.contains("新埋 0 条 / 回收 1 条"), report);
     }
 
     @Test

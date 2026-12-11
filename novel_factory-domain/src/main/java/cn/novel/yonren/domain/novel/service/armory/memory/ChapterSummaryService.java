@@ -19,17 +19,23 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowEvidence;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds.Reference;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -46,19 +52,19 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class ChapterSummaryService {
 
-    private static final BeanOutputConverter<ChapterSummaryEntity> CONVERTER = new BeanOutputConverter<>(
-            ChapterSummaryEntity.class,
-            JsonMapper.builder()
-                    .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
-                    // 模型偶发在顶层多输出 evidence 等非实体字段，忽略未知字段避免整段解析失败
-                    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                    .build());
+    /** 专用摘要提取映射器：仅绑定 ChapterSummaryExtractDTO，不再暴露持久化实体上 27 个内部字段给模型。 */
+    private static final ObjectMapper EXTRACT_MAPPER = JsonMapper.builder()
+            .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+            .enable(com.fasterxml.jackson.databind.MapperFeature.ACCEPT_CASE_INSENSITIVE_ENUMS)
+            .enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
+            .enable(DeserializationFeature.ACCEPT_EMPTY_STRING_AS_NULL_OBJECT)
+            .enable(DeserializationFeature.READ_UNKNOWN_ENUM_VALUES_AS_NULL)
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
 
     /** 容错解析用：把 foreshadowingNew 误输出的对象数组转回字符串数组（详见 tryConvertWithForeshadowFix） */
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    /** 伏笔种子原文引用上限字数（与 prompt 约束一致，超长截断保住子串有效性） */
-    private static final int SEED_EXCERPT_MAX_LENGTH = 80;
     /** 重述判定最短字数：双方至少达到该长度才参与包含判定，防短关键词误杀正常新伏笔 */
     private static final int RESTATED_MIN_CHARS = 8;
     private static final Pattern CHARACTER_VOICE_PREFIX =
@@ -103,8 +109,13 @@ public class ChapterSummaryService {
     public ChapterSummaryEntity summarize(StoryVO storyVO, ChapterPlanItemEntity item, String content,
                                           int globalNo, String ledgerPrompt, List<String> pendingForeshadowing,
                                           List<ChapterSummaryEntity> historyForAnchor) {
-        lastLedgerMismatch.remove();
-        lastSeedNewSync.remove();
+        return summarizeWithDiagnostics(storyVO, item, content, globalNo, ledgerPrompt,
+                pendingForeshadowing, historyForAnchor).summary();
+    }
+
+    public SummaryResult summarizeWithDiagnostics(StoryVO storyVO, ChapterPlanItemEntity item, String content,
+                                                   int globalNo, String ledgerPrompt, List<String> pendingForeshadowing,
+                                                   List<ChapterSummaryEntity> historyForAnchor) {
         String lastRaw = null;
         String prompt = buildPrompt(item, content, globalNo, ledgerPrompt, pendingForeshadowing, historyForAnchor);
         for (int attempt = 1; attempt <= 2; attempt++) {
@@ -128,15 +139,18 @@ public class ChapterSummaryService {
                 if (summary != null) {
                     summary.setChapterNo(globalNo);
                     summary.setTitle(item.getTitle());
+                    summary.setManuscriptHash(null);
+                    summary.setCultivationRealm(ChapterMemoryService.confirmedRealm(summary.getCultivationRealm()));
                     validateForeshadowSeeds(summary, content);
                     filterRestatedForeshadows(summary, pendingForeshadowing);
                     // 顺序有讲究：补齐必须在重述过滤**之后**——过滤会把被判重述的条目
                     // 从 new 与 seeds 双向剔除，补齐若在前，会把刚剔掉的种子又补回 new。
                     // 补齐自身也要过一遍重述闸（模型可能把账本旧线只填进 seeds 没填 new），
                     // 否则重述条目借补齐通道绕过过滤重新入账。只补 resolvable=TRUE 且 new 缺失的种子
-                    syncSeedsIntoNew(summary, pendingForeshadowing);
-                    summary.setForeshadowingResolved(
-                            sanitizeResolved(summary.getForeshadowingResolved(), pendingForeshadowing));
+                    SeedNewSync seedNewSync = syncSeedsIntoNew(summary, pendingForeshadowing, globalNo);
+                    List<String> resolved = sanitizeResolved(summary.getForeshadowingResolved());
+                    summary.setForeshadowingResolved(resolved);
+                    LedgerMismatch ledgerMismatch = detectLedgerMismatch(resolved, pendingForeshadowing);
                     validateStateEvidence(summary, content);
                     // 数值事实兜底：必须在一致性证据校验**之前**——回填的事实取正文原句作证据，
                     // 走同一道 EvidenceMatch 校验，才能与模型输出的事实同等待遇
@@ -144,9 +158,11 @@ public class ChapterSummaryService {
                     validateConsistencyEvidence(summary, content);
                     CharacterBeatEvidencePolicy.sanitizeNewObservations(summary,
                             new cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript(globalNo, item.getTitle(), content));
+                    cn.novel.yonren.domain.novel.service.armory.plan.ContinuityRhythmPolicy
+                            .bindSummaryClockAndMoves(summary, item, historyForAnchor);
                     log.info("章节摘要生成完成，chapterNo: {}, 一致性偏差 {} 条", globalNo,
                             summary.getContinuityConflicts() == null ? 0 : summary.getContinuityConflicts().size());
-                    return summary;
+                    return new SummaryResult(summary, ledgerMismatch, seedNewSync);
                 }
                 log.warn("章节摘要第 {}/2 次输出无法解析，chapterNo: {}", attempt, globalNo);
             } catch (Exception e) {
@@ -156,12 +172,13 @@ public class ChapterSummaryService {
             }
         }
 
-        ChapterSummaryEntity salvaged = salvageSummary(lastRaw, globalNo, item.getTitle());
+        ChapterSummaryEntity salvaged = salvageSummary(lastRaw, globalNo, item == null ? null : item.getTitle(),
+                item, historyForAnchor);
         if (salvaged != null) {
             // 抢救成功：仅剧情摘要入账，账本状态/伏笔账缺失，打残缺标记供复盘与后续决策
             salvaged.setPartial(true);
-            log.warn("章节摘要解析失败，已降级为仅剧情摘要入账（账本状态缺失，partial 标记），chapterNo: {}", globalNo);
-            return salvaged;
+            log.warn("章节摘要解析失败，已降级为仅剧情摘要入账（保留叙事时钟与基线状态防回档，partial 标记），chapterNo: {}", globalNo);
+            return new SummaryResult(salvaged, null, null);
         }
         throw new AppException(ResponseCode.UN_ERROR.getCode(),
                 "第 " + globalNo + " 章摘要彻底失败，记忆无法入账，本批终止；"
@@ -172,8 +189,16 @@ public class ChapterSummaryService {
      * 尝试结构化解析，失败返回 null（不抛出）
      */
     private ChapterSummaryEntity tryConvert(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
         try {
-            return CONVERTER.convert(raw);
+            String repaired = JsonRepair.repair(raw);
+            if (repaired == null) {
+                return null;
+            }
+            ChapterSummaryExtractDTO dto = EXTRACT_MAPPER.readValue(repaired, ChapterSummaryExtractDTO.class);
+            return dto == null ? null : dto.toEntity();
         } catch (Exception e) {
             return null;
         }
@@ -227,183 +252,125 @@ public class ChapterSummaryService {
                 }
             }
             ((ObjectNode) root).set("foreshadowingNew", fixed);
-            return CONVERTER.convert(root.toString());
+            ChapterSummaryExtractDTO dto = EXTRACT_MAPPER.treeToValue(root, ChapterSummaryExtractDTO.class);
+            return dto == null ? null : dto.toEntity();
         } catch (Exception e) {
             return null;
         }
     }
 
     /**
-     * 最后兜底：从坏 JSON 中抢救 summary 字段，构造仅含剧情摘要的残缺记忆
-     * （账本状态缺失，但核心剧情事实保住，避免整章记忆空洞）
+     * 最后兜底：从坏 JSON 中抢救 summary/timePoint/placePoint 字段，并从计划与上章确定性继承
+     * 叙事时钟及上章基线状态，防止一章降级导致后续章节时间线与人物/物品状态回档。
      */
-    private ChapterSummaryEntity salvageSummary(String raw, int globalNo, String title) {
+    private ChapterSummaryEntity salvageSummary(String raw, int globalNo, String title,
+                                                ChapterPlanItemEntity item,
+                                                List<ChapterSummaryEntity> history) {
         // 取首个非空 summary——重复键时 JSON 库会取到后一个空串，按出现顺序扫才能拿回真正文
         String summary = JsonRepair.extractStringField(raw, "summary", true);
         if (StringUtils.isBlank(summary)) {
             return null;
         }
-        return ChapterSummaryEntity.builder()
+        String timePoint = JsonRepair.extractStringField(raw, "timePoint", true);
+        String placePoint = JsonRepair.extractStringField(raw, "placePoint", true);
+        ChapterSummaryEntity prev = latestHistoryBefore(history, globalNo);
+        if (StringUtils.isBlank(placePoint)) {
+            placePoint = fallbackPlacePoint(item, prev);
+        }
+        ChapterSummaryEntity salvaged = ChapterSummaryEntity.builder()
                 .chapterNo(globalNo)
                 .title(title)
                 .summary(summary)
+                .timePoint(StringUtils.trimToNull(timePoint))
+                .placePoint(StringUtils.trimToNull(placePoint))
+                .characterStates(prev == null ? null : copyStateEntries(prev.getCharacterStates()))
+                .itemStates(prev == null ? null : copyStateEntries(prev.getItemStates()))
                 .build();
+        cn.novel.yonren.domain.novel.service.armory.plan.ContinuityRhythmPolicy
+                .bindSummaryClockAndMoves(salvaged, item, history);
+        return salvaged;
     }
+
+    private static ChapterSummaryEntity latestHistoryBefore(List<ChapterSummaryEntity> history, int globalNo) {
+        if (history == null || history.isEmpty()) {
+            return null;
+        }
+        ChapterSummaryEntity latest = null;
+        for (ChapterSummaryEntity s : history) {
+            if (s != null && s.getChapterNo() != null && s.getChapterNo() < globalNo) {
+                if (latest == null || s.getChapterNo() > latest.getChapterNo()) {
+                    latest = s;
+                }
+            }
+        }
+        return latest;
+    }
+
+    private static String fallbackPlacePoint(ChapterPlanItemEntity item, ChapterSummaryEntity prev) {
+        if (item != null && item.getScenes() != null) {
+            for (int i = item.getScenes().size() - 1; i >= 0; i--) {
+                var scene = item.getScenes().get(i);
+                if (scene != null && StringUtils.isNotBlank(scene.location())) {
+                    return scene.location().trim();
+                }
+            }
+        }
+        return prev == null ? null : prev.getPlacePoint();
+    }
+
+    private static List<ChapterSummaryEntity.StateEntry> copyStateEntries(List<ChapterSummaryEntity.StateEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return null;
+        }
+        List<ChapterSummaryEntity.StateEntry> copy = new ArrayList<>(entries.size());
+        for (ChapterSummaryEntity.StateEntry e : entries) {
+            if (e == null) {
+                continue;
+            }
+            copy.add(new ChapterSummaryEntity.StateEntry(
+                    e.getName(), e.getStatus(), e.getEvidence(), e.getEvidenceTier(), e.getSourceAccount()));
+        }
+        return copy.isEmpty() ? null : copy;
+    }
+
+    private static final String SUMMARY_JSON_EXAMPLE = """
+            {
+              "summary": "150~200字剧情推进与章末角色去向",
+              "verifiableDetails": ["正文逐字关键动作或物证片段(<=50字,至多3条)"],
+              "characterStates": [{"name":"角色名","status":"当前伤势/能力/位置/持有物结论","evidence":"正文连续原句(<=50字)"}],
+              "itemStates": [{"name":"关键物品","status":"当前状态/归属","evidence":"正文连续原句(<=50字)"}],
+              "factionStates": [{"name":"势力名","status":"当前动向","evidence":"正文连续原句(<=50字)"}],
+              "foreshadowSeeds": [{"content":"新埋伏笔描述","excerpt":"埋设处正文连续原文(<=80字)","importance":3,"resolvable":true,"payoffHints":["揭示期谜底关键词(<=20字)"],"scheduleId":null}],
+              "foreshadowResolutionClaims": [{"foreshadowId":"F1-1","content":"原登记描述","quote":"本章兑现连续原文(<=80字)"}],
+              "timePoint": "YYYY年X月X日时段（如 2002年3月3日傍晚 或 第三日深夜）",
+              "placePoint": "2~12字稳定地名",
+              "cultivationRealm": null,
+              "cheatMechanismUsed": false,
+              "consistencyFacts": [{"type":"TIMELINE|INJURY|TERM|NUMBER|RELATION","subject":"主语/人物+年龄/关系A与B","value":"数值/别名/关系态","scope":"所属对象","evidence":"正文连续原句(<=50字)"}],
+              "continuityConflicts": []
+            }""";
 
     private String buildPrompt(ChapterPlanItemEntity item, String content, int globalNo,
                                String ledgerPrompt, List<String> pendingForeshadowing,
                                List<ChapterSummaryEntity> historyForAnchor) {
         StringBuilder sb = new StringBuilder();
-        sb.append("你是小说流水线的记忆管理员。阅读以下章节正文，产出供后续章节生成使用的结构化记忆。")
+        sb.append("你是小说记忆管理员。阅读本章正文，提取供后续章节使用的简洁结构化记忆。")
                 .append("\n要求：")
-                .append("\n1. summary：150-200 字概括核心剧情推进，保留已公开提及的具体地名、关键人物传闻与本章结束时各角色的去向；")
-                .append("只记录状态变化、决策、新信息；疼痛感受、情绪渲染、环境氛围一律不记入摘要，")
-                .append("除非它造成了可核查的状态变化（如伤势加重、位置移动、关系破裂）——")
-                .append("摘要会传给后续写手。summary、状态栏和伏笔都要保留认知归属和程度：")
-                .append("人物观察到的是线索，怀疑、推断、相信或转述要写明是谁的判断；")
-                .append("只有正文另有充分支持才可记成既定事实。计划安排的确认不能当作正文证据。")
-                .append("\n1.1 verifiableDetails：本章中被正文**明确描写**的关键动作或物证，")
-                .append("逐字摘录原句片段（≤50 字），至多 3 条，没有则为空数组。")
-                .append("这是为了补上核验所需的粒度——阶段退出条件常要求「某动作/某细节被文本明确描写」，")
-                .append("而 summary 只记主干、不记细节，于是会出现\"正文明明写了、核验却在摘要里找不到\"的假阴性；")
-                .append("只记**可观察的动作或物证**（如\"指尖在桌面上无意识地轻叩了两下\"\"切成三段：哒、哒哒、哒\"），")
-                .append("**严禁**记情绪、心理活动与环境氛围；必须逐字来自正文，严禁改写、拼接或概括；")
-                .append("\n2. characterStates：列出本章结束时状态发生变化（或首次登场）的每个角色及其当前状态")
-                .append("（伤势/修为/位置/情绪/持有物），主角配角都要记录，状态必须与正文一致；")
-                .append("status 只写引文能直接支持的当前状态。说话腔调、习惯与推测性的心理或态度不写入 status，也不从旧账本沿用；")
-                .append("若某角色位置/去留状态与下方当前账本记载相反（如账本记已离场、本章正文却仍在场，")
-                .append("或账本记在场、本章离场），status 必须标注轨迹\"第N章变化：旧状态 → 新状态\"，")
-                .append("且该反转必须已在本章正文中有过渡描写（归来/折返/离开）；无过渡描写时记入 continuityConflicts；")
-                .append("\n2.1 characterBeats：本章真正参与行动的关键配角观察（不含纯路人和无名群众），至多4条。")
-                .append("goal/decision/consequence/relationshipChange/nextIntent 均可空或省略；只填本章实际有支持的项，")
-                .append("没有目标、关系变化或后续意图就留空，不补满五项，不为人物凑个性/成长/代价。")
-                .append("态度确有变化时可在 relationshipChange 记录；只有间接线索时用 INTERPRETATION，写明谁可能如何看待谁，并附支持引文和上下文。")
-                .append("decision 可记录普通可观察动作，不要求正文包含姓名加心理谓词。characterEffects 才是权威状态增量，beat不是。")
-                .append("每个非空字段必须在 support 同名键各附自己的支持，禁止共用一条 evidence 默认证明五项；")
-                .append("support 是可选字段级对象，键仅 goal/decision/consequence/relationshipChange/nextIntent，值含 attribution、quote、context、effectRefs。")
-                .append("attribution=OBSERVABLE（无损原文动作摘录）、DIRECT_STATEMENT（人物明确发言/意图内容，不证明发言为真或已经兑现）、")
-                .append("INTERPRETATION（基于上下文的可能解释）、REPORTED（转述）、HYPOTHETICAL（假设未发生）、AMBIGUOUS（归因不明）。")
-                .append("quote 是支持此字段的本章连续原句（≤400字，不改写/拼接）；context 可选连续上下文（≤1200字，包含quote），")
-                .append("INTERPRETATION 必须附context并写明确可能措辞，保持解释归属。引用不必单独带人物姓名，但上下文必须明确该动作/发言属于谁；")
-                .append("不能用另一人的动作或话语证明该人物选择。直接发言可合理概括目标/意图，不能因一句承诺声称任务已完成。")
-                .append("OBSERVABLE 字段值请无损摘录quote中动作，不从捏碎玉简推成给指定对象已送达，更不能把发送能力当收到消息；")
-                .append("consequence/relationshipChange 的OBSERVABLE只无损保留自己的完整quote（可去句末标点），不裁去可能、否定、条件或主体限定；")
-                .append("consequence 只有正文另有实际结果支持才写，其他解释可放INTERPRETATION并保留可能，不升级成世界事实。")
-                .append("effectRefs 可代替quote，只引用账本中已confirmed effectId并回抄chapterNo/manuscriptHash，每条格式")
-                .append("{effectId,chapterNo,manuscriptHash}；pending/其他版本引用不得使用，ref只支持原已确认内容，不凭动作推演额外结果。")
-                .append("无法提供字段支持就留空；缺支持候选将隔离待核。旧evidence可空，只是兼容观察摘录。")
-                .append("不输出schemaVersion/chapterNo/manuscriptHash/pendingFields/quoteStart/quoteEnd/verification，这些由程序绑定。")
-                .append("示例：{\"name\":\"苏青\",\"decision\":\"捏碎玉简\",\"consequence\":null,")
-                .append("\"support\":{\"decision\":{\"attribution\":\"OBSERVABLE\",\"quote\":\"苏青抬手捏碎玉简。\",\"context\":null,\"effectRefs\":null}}}；")
-                .append("\n2.2 characterEffects：可选的人物状态增量，主角配角均可，没有明确变化则[]；不为每人凑字段。")
-                .append("每条输出 character、kind、key、state、value、evidence、acquisition、referenceId。")
-                .append("kind=ALIAS/KNOWLEDGE/BELIEF/GOAL/DECISION/INTENT/ACTION/COMMITMENT，key 是独立事项的稳定描述；")
-                .append("已存在事项沿用此前登记的 key 与 factId 作为 referenceId。")
-                .append("KNOWLEDGE 仅记该角色实际获知的命题，state=ESTABLISHED/FORGOTTEN；")
-                .append("BELIEF 记相信或怀疑的内容而非客观真相，state=ESTABLISHED/SUSPECTED/WITHDRAWN。")
-                .append("这两类都必须写 acquisition 说明该角色如何获知或形成信念，并给出支持该获知事件的正文连续引文；")
-                .append("不得因同场出现就让所有人都知道。")
-                .append("GOAL/DECISION 可 ESTABLISHED，INTENT 仅 INTENDED；ACTION 分 ATTEMPTED/COMPLETED/FAILED。")
-                .append("COMMITMENT 分 REQUESTED/ACCEPTED/COMPLETED/FAILED/WITHDRAWN；被要求不等于答应，打算不等于履行。")
-                .append("改变、遗忘、撤回或履行既有事项必须引用其 referenceId 并有本章新证据；同一事项本章只记最终明确状态。")
-                .append("ALIAS 仅明确同一人的别名关系，character 写既有姓名、key 写明确别名，evidence 需包含两者；有歧义不合并。")
-                .append("evidence 必须逐字来自本章且直接支持 value，无法定位则不入权威状态；空白代表未知而非不知道。")
-                .append("计划不是发生证据，不把未来场景、物品能力或全知叙述登记为人物已知；")
-                .append("不要输出 characterId/factId/effectId/chapterNo/manuscriptHash，这些由程序绑定。")
-                .append("\n3. itemStates：本章状态发生变化或首次出现的关键物品（法宝/金手指/信物等），没有则为空数组；")
-                .append("\n3.1 cheatMechanismUsed：仅当故事设定明确存在金手指/系统时填写 true/false，表示本章是否实际使用或有意义提及；没有金手指时必须为 false；")
-                .append("\n3.2 abilityShowcased（布尔）：本章是否出现【主角能力/早慧展示场景】——主角做出超出其阶段常规")
-                .append("的能力/认知表现，**且有他人在场可观察**（独自思考、暗中盘算、无人知晓的内心活动不算）；")
-                .append("判定要克制，只有构成「展示时刻」才算：旁人因该表现产生具体的注意、疑问或评价，")
-                .append("或主角以动作/载体向他人暗示了信息；单纯的日常行为、与主角阶段相称的行为不算，")
-                .append("本章无此类场景则为 false。")
-                .append("abilityShowcased=true 时必须同时在 abilityDisplayForm 用 8-16 字概括展示形态")
-                .append("（如「手指蘸水画圈引人注意」「旁人评价不像四岁」「对数字页反复专注」），")
-                .append("false 时该字段留空——该字段用于跨章检测「能力展示套路化」，宁可漏判不要误判；")
-                .append("\n4. factionStates：本章出现或动向变化的势力/组织，没有则为空数组；")
-                .append("三账本条目总量克制：角色至多 6 条、物品至多 5 条、势力至多 3 条（优先记录对后续剧情最重要的），")
-                .append("status 每条一句话概括结论，严禁长段铺陈——细节正文里有，账本只要结论；")
-                .append("\n5. evidence：characterStates/itemStates/factionStates 的每条状态必须附 evidence 字段——")
-                .append("从本章正文逐字摘录、直接支持该状态的连续原句片段（≤50 字），严禁改写、拼接或概括；")
-                .append("无法给出原文证据的状态不要输出该条；")
-                .append("\n6. foreshadowingNew：本章新埋下、尚未兑现的伏笔，写明角色与具体内容；")
-                .append("【格式强制】foreshadowingNew 必须是字符串数组，每项只是一句伏笔的纯文本描述，")
-                .append("如 [\"主角乙发现剑冢封印松动\", \"角色辛体内魔气即将暴走\"]；")
-                .append("严禁在 foreshadowingNew 里输出对象结构；含 content/excerpt/importance 的对象只能出现在 foreshadowSeeds。")
-                .append("伏笔必须是读者可感知的明确悬念或承诺——纯氛围渲染、场景点缀、无悬念指向的描写不得登记为伏笔；")
-                .append("与【此前埋设、尚未回收的伏笔账】实质重复的内容（同一悬念或同一人物势头的换句重述）严禁再次登记；")
-                .append("同一条内容严禁同时出现在 foreshadowingNew 与 foreshadowingResolved；")
-                .append("同时为每条新埋伏笔在 foreshadowSeeds 中登记：content 与 foreshadowingNew 对应条目一致，")
-                .append("excerpt 为该伏笔埋设处的正文原文引用，必须是本章正文中的连续原文（≤80 字），严禁改写或拼接；")
-                .append("importance 为该伏笔对主线的重要度评分（1-5）：1=纯氛围/路人闲聊，2=小钩子/装备支线，")
-                .append("3=势力/地图级布局，4=足以改变一段剧情走向的转折，5=整卷级核心谜题（一批至多 1-2 条）；")
-                .append("大多数伏笔应为 2-4 分，评分影响回收调度优先级，必须克制客观，每章评 5 分的伏笔至多 1 条；")
-                .append("同时必须为 seed 登记 resolvable（布尔值），判断**这条内容是否承担「兑现义务」**")
-                .append("（系统据此区分「要养要收的伏笔」与「人物状态/氛围点缀」）：")
-                .append("resolvable=true —— 有人**承诺/约定**了什么（「答应打银锁」「约定开春来验证」），")
-                .append("或出现了**未解释的物件/信息**（「夹层里一张来源未明的纸」「那家公司没再被提起」）；")
-                .append("resolvable=false —— 只是**人物的状态判断**（「父母觉得孩子邪性」）、")
-                .append("**氛围描写**（「张阿婆说小孩子眼睛干净」）或**当时的事实陈述**（「存折加棺材本刚够八千」）；")
-                .append("拿不准时填 true（宁可多算，不要漏掉真伏笔）。")
-                .append("⚠️ resolvable=false 的条目**不应出现在 foreshadowingNew 里**（那里只登记真伏笔），")
-                .append("本字段主要用于纠正历史数据与边界情况；")
-                .append("同时为有明确谜底的伏笔（importance≥2）在 seed 中登记 payoffHints（3-8 条，每条 ≤20 字）：")
-                .append("该伏笔的谜底/答案关键词——揭示时才会出现的人名、真相短语或关键道具名，")
-                .append("如 [\"魔气源头是宗主\",\"血玉实为封印钥匙\"]；")
-                .append("系统会在揭示前的所有章节机械拦截这些词，防止谜底提前泄露，因此只登记揭示后才该出现的词，")
-                .append("严禁把伏笔本身的前题词（埋设章已在用的词）登记进来；纯氛围伏笔可省略；")
-                .append("正确示例：\"foreshadowingNew\":[\"剑冢封印松动\"],\"foreshadowSeeds\":[{\"content\":\"剑冢封印松动\",\"excerpt\":\"…\",\"importance\":4}]；")
-                .append("错误示例：\"foreshadowingNew\":[{\"content\":\"剑冢封印松动\"}]（对象不能放进 foreshadowingNew）。")
-                .append("\n7. foreshadowingResolved：本章兑现的伏笔，只能从【此前埋设、尚未回收的伏笔账】中选取。")
-                .append("**账中每条都带 [F章号-序号] 形式的 ID——登记时回抄该 ID（如 \"[F7-2]\"），")
-                .append("ID 是最可靠的销账凭据（机械层按 ID 精确核销，不会因措辞差异漏账）。**")
-                .append("账中没有 ID 的旧条目才逐字沿用账中描述——账本按文本核对销账。")
-                .append("\n   ⚠️ **这是一项义务，不是可选项**：凡账中某条线在本章产生了它要的那个结果——")
-                .append("谁因此知道了什么、谁做了那个决定、什么被确认或被公开、什么东西被交出或被销毁——")
-                .append("**必须逐条登记**。漏记的后果不是「少记一笔」：该线永远关不掉账，")
-                .append("会在后续每一段被反复要求回收，把同一件事重写很多遍。")
-                .append("\n   判断口径：看**状态是否变化**，不是看物件是否出现。"
-                        + "「格子纸又出现在桌上」不算兑现；「父亲说出我不问了、等他自己开口」算关系/认知变化。")
-                .append("\n   ✅ 正确一（首选）：[\"[F7-2]\"]——回抄账中的 ID，最可靠；")
-                .append("\n   ✅ 正确二（账中无 ID 时）：[\"角色甲与角色乙就2026达成不再追问的默契\"]（账中原话，逐字沿用）")
-                .append("\n   ❌ 错误一：用自己的话复述事件经过（如「父亲把纸放进铁盒」）——无 ID 时账本按文本匹配，对不上就等于没登记；")
-                .append("\n   ❌ 错误二：因为「这条线埋得太久了、像是老账」就留空——老账恰恰最需要登记，")
-                .append("它正是被反复催收的那一批；")
-                .append("\n   ❌ 错误三：把本章**新埋**的线写进这里（新埋的归 foreshadowingNew）；")
-                .append("\n   确实一条都没兑现时，才输出空数组；")
-                .append("\n8. timePoint：本章结束时的**时间**（只写时间不写地点），如\"外门大比当日深夜\"；")
-                .append("⚠️ **现实年代题材（故事时间锚定在真实年份）必须写出年份**，格式\"YYYY年X月X日\"，")
-                .append("如\"2010年3月1日上午\"；只写\"三月一号\"会让后续所有章节的年份锚失效——")
-                .append("实测第 131-140 章摘要全部只写月份，时序锚取不到年份，规划层据此臆造出 2013 年")
-                .append("（而正文实际是 2010 年），年份链整段错位。")
-                .append("若本章未推进日期，写\"YYYY年X月X日（承接上章同日）\"；")
-                // 与计划侧 timeAdvance 口径对齐：同日仍须明确月日，
-                // 含糊日期会让后续章节无法沿链推算，不能以「某日」「具体日期未明」回避。
-                .append("**禁止「某日」「某月」「具体日期未明」这类含糊写法**：即便同日也要写出具体月日，")
-                .append("本章日期应与上一章或本章计划的 timeAdvance 一致，不得凭空模糊化；")
-                .append("境界纪年等非现实题材不受此限，沿用原口径。")
-                .append("\n9. placePoint：本章结束时主角所在的**地点**（只写地点不写时间），")
-                .append("用 2-12 字的稳定地名，如\"主角甲小院\"\"后山北坡第三号防御节点\"；")
-                .append("**同一地点在不同章必须用完全一致的写法**（严禁\"阵法堂\"与\"阵法堂内\"、")
-                .append("\"天机阁地下密室\"与\"天机阁密室\"混用）——该字段用于统计地点轨迹，")
-                .append("写法漂移会使同一地点被计成多个；场景确实迁移时才换新地名。")
-                .append("\n10. continuityConflicts：对照下方当前账本，找出本章正文中与账本矛盾之处")
-                .append("（位置瞬移、伤势凭空消失、修为倒退、死者复活等），逐条描述；无冲突则为空数组；")
-                .append("\n11. cultivationRealm：本章结束时主角的真实境界（如\"炼气三层\"）。")
-                .append("对照本章计划的关键事件：若不含突破/晋升类事件，必须与账本中主角当前境界保持一致，")
-                .append("严禁拔高；若本章确有突破，境界变更必须有过程铺垫与代价。")
-                .append("\n12. consistencyFacts：只提取正文明确出现且后续需要保持一致的事实，每条字段为 type/subject/value/scope/evidence。")
-                .append("type 仅允许 TIMELINE、INJURY、TERM、NUMBER、RELATION；TERM 用 subject 写规范名称、value 写正文别名或空；")
-                .append("NUMBER 用 subject 写数字含义、value 写数值、scope 写所属对象；")
-                .append("**主角的年龄/月龄只要正文提及就必须提取为 NUMBER（subject 写成「人物名+月龄/年龄」，scope 写人物名）**——")
-                .append("它是后续所有章节的年龄锚点（时序锚的唯一数据源）；正文若出现「满周岁」「一岁半」等换算表述，")
-                .append("按原文措辞提取即可，不要自行换算；")
-                .append("RELATION 用 subject 写「A与B」（双方名，全书顺序一致）、value 写**变化后**的当前关系态")
-                .append("（如「结盟」「决裂」「师徒，已生裂痕」）——仅当本章正文中关系**发生变化或首次确立**时才提取，")
-                .append("关系未变的章节严禁重复上报；")
-                .append("evidence 必须是正文连续原句（≤50 字）。")
-                .append("\n不要输出 Markdown，不要输出解释。")
-                .append("\n\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
+                .append("\n1. summary：150-200 字概括核心推进、公开地名、传闻及章末去向；只记状态变化、决策与新信息，区分线索/猜测/转述的认知归属。")
+                .append("\n2. verifiableDetails：逐字摘录正文明确描写的关键动作或物证（≤50 字，至多 3 条，无则 []），禁记情绪与概括。")
+                .append("\n3. 状态三账本（characterStates≤6、itemStates≤5、factionStates≤3）：记录本章变化或首登场的实体。status 一句话写结论（禁写腔调与推测心理；若与账本相反且无过渡描写则记入 continuityConflicts）。每条必须附逐字连续原文 evidence（≤50 字），严禁改写、拼接或概括；无证据不输出。")
+                .append("\n4. foreshadowSeeds：登记本章新埋伏笔（程序自动同步，无需另填数组；禁重复待回收账本旧线或纯氛围句）。")
+                .append("fields：content（一句清晰悬念描述）、excerpt（正文连续原文 ≤80 字）、importance（1-5 评分，每章评 5 分至多 1 条）、resolvable（承担兑现义务填 true，纯氛围/状态填 false）、")
+                .append("payoffHints（importance≥2 时填 3-8 个揭示期才出现的谜底词，≤20 字）、scheduleId（对应【待埋排期】则回抄如 \"S1-1\"，否则 null）。")
+                .append("\n5. foreshadowResolutionClaims：从【此前埋设、尚未回收的伏笔账】选出本章正文**已实际兑现**的条目，填 {\"foreshadowId\":\"F7-2\",\"content\":\"原描述\",\"quote\":\"本章支持实际兑现的逐字连续原文(≤80字)\"}；计划、承诺将来完成、再次提及、本章新埋和猜测均不算，无兑现则填 []。foreshadowingResolved 留空数组，伏笔种子编号、排期回收章、裁决结果与稿件身份由程序填写。")
+                .append("\n6. timePoint：只写时间不写地点；真实年代必须带年份（YYYY年X月X日时段），禁止「某日」「某月」等含糊写法；同日亦写具体月日。")
+                .append("\n7. placePoint：只写 2-12 字稳定地名；若仍在下方【已有地点名】中，请原样复用，写法不得漂移。")
+                .append("\n8. continuityConflicts：对照下方账本，列出正文中无法自圆其说的矛盾（无则 []）。")
+                .append("\n9. cultivationRealm：无升级体系填 null，有体系且确有突破需对应过程。")
+                .append("\n10. cheatMechanismUsed：设定无金手指填 false；有且实际提及/使用填 true。")
+                .append("\n11. consistencyFacts：仅提取 TIMELINE / INJURY / TERM / NUMBER / RELATION（年龄/月龄务必提为 NUMBER、subject 写成「人物名+年龄/月龄」、scope 写人物名；RELATION 仅在关系变化或首立时提取「A与B」），每条附 ≤50 字原文 evidence。")
+                .append("\n只输出一个 JSON 对象，不要输出 Markdown 或多余解释，格式示例：\n")
+                .append(SUMMARY_JSON_EXAMPLE);
         if (StringUtils.isNotBlank(ledgerPrompt)) {
             sb.append("\n\n【当前账本（正文创作前的事实基准）】\n").append(ledgerPrompt);
         }
@@ -425,10 +392,29 @@ public class ChapterSummaryService {
             if (StringUtils.isNotBlank(anchor)) {
                 sb.append("\n\n").append(anchor);
             }
+            String knownPlaces = renderKnownPlaces(historyForAnchor);
+            if (StringUtils.isNotBlank(knownPlaces)) {
+                sb.append("\n\n").append(knownPlaces);
+            }
         }
         sb.append("\n\n【本章正文】")
                 .append("\n").append(nullToBlank(content));
         return sb.toString();
+    }
+
+    private String renderKnownPlaces(List<ChapterSummaryEntity> history) {
+        java.util.Set<String> places = new java.util.LinkedHashSet<>();
+        for (int i = history.size() - 1; i >= 0 && places.size() < 12; i--) {
+            ChapterSummaryEntity item = history.get(i);
+            if (item == null || StringUtils.isBlank(item.getPlacePoint())) {
+                continue;
+            }
+            places.add(item.getPlacePoint().trim());
+        }
+        if (places.isEmpty()) {
+            return "";
+        }
+        return "【已有地点名（同一地点请原样复用）】\n" + String.join("、", places);
     }
 
     /** 谜底关键词单条长度上限（超出视为整句而非关键词，剔除防机械误杀） */
@@ -438,65 +424,65 @@ public class ChapterSummaryService {
     /** 谜底关键词条数上限 */
     private static final int PAYOFF_HINT_MAX_COUNT = 8;
 
-    /**
-     * 伏笔种子防编造校验：excerpt 必须是当章正文内的一段连续原文（经 {@link EvidenceMatch} 归一化校验）
-     * 且不超过 80 字，否则置空——模型引用不可信，宁缺勿滥。
-     * payoffHints 同步清洗：过滤空/超长/过短条目与和伏笔描述互为包含的"前题词"（拦截它会误伤悬念本身）
-     */
+    /** 仅保留完整可定位的种子引文；编号与回收章不接受模型自报。 */
     private void validateForeshadowSeeds(ChapterSummaryEntity summary, String content) {
-        if (summary.getForeshadowSeeds() == null) {
-            return;
-        }
-        // 正文归一化一次（引号一律统一为半角双引号 + 去空白），供各条 excerpt 复用
-        String normalizedContent = EvidenceMatch.normalize(content);
-        for (ChapterSummaryEntity.SeedEntry seed : summary.getForeshadowSeeds()) {
-            if (seed == null) {
-                continue;
-            }
-            String excerpt = seed.getExcerpt();
-            if (StringUtils.isNotBlank(excerpt)) {
-                excerpt = EvidenceMatch.truncate(excerpt, SEED_EXCERPT_MAX_LENGTH);
-                // 引用非当章正文（编造/漂移）则置空，content 保留用于账本匹配。
-                // 收编：此前是裸 content.indexOf——模型换了引号形态
-                // （本故事 ch3/ch4 正文通篇半角引号）就会把真实引用误清空；
-                // 现走 EvidenceMatch，只放宽标点/空白差异，编造引用仍拒收。
-                seed.setExcerpt(StringUtils.isNotBlank(excerpt)
-                        && EvidenceMatch.contained(excerpt, normalizedContent) ? excerpt : null);
-            }
+        summary.setForeshadowResult(null);
+        summary.setForeshadowClosures(null);
+        summary.setForeshadowSequence(null);
+        if (summary.getForeshadowSeeds() == null) return;
+        String manuscript = new cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript(
+                summary.getChapterNo(), summary.getTitle(), content).content();
+        var seeds = summary.getForeshadowSeeds().stream()
+                .filter(seed -> seed != null && StringUtils.isNotBlank(seed.getContent())).toList();
+        summary.setForeshadowSeeds(seeds);
+        long sequence = 0;
+        for (var seed : seeds) {
+            seed.setExcerpt(ForeshadowEvidence.locatedQuote(seed.getExcerpt(), manuscript));
+            seed.setForeshadowId("F" + summary.getChapterNo() + "-" + ++sequence);
+            seed.setScheduledPayoffChapter(null);
             sanitizePayoffHints(seed);
         }
-        summary.setForeshadowSeeds(summary.getForeshadowSeeds().stream()
-                .filter(seed -> seed != null && StringUtils.isNotBlank(seed.getContent()))
-                .toList());
-        assignForeshadowIds(summary);
+        if (sequence > 0) summary.setForeshadowSequence(sequence);
     }
 
-    /**
-     * 为本章伏笔种子分配**稳定 ID**：格式 {@code F{埋设章号}-{序号}}。
-     *
-     * 为什么在机械层分配：ID 是记账凭据，模型的职责是语义判断（这是不是伏笔、
-     * 算不算已兑现），记账归机械层——与 excerpt 子串校验、账本核销同一分工。
-     * 模型只需在回收时回抄 ID，机械层做集合差集，不再依赖措辞匹配。
-     *
-     * 为什么格式取"章号-序号"而非全局自增：它同时编码了埋设章（账本排序与滞留计算的依据）
-     * 与本章内顺序，且**天然幂等**——同一章重跑摘要会得到同样的 ID，不会因重试而产生 ID 漂移。
-     *
-     * 已带 ID 的条目不重编（续写/重试场景保持稳定）；老数据无 ID 时下游全部回退文本匹配。
-     */
-    private void assignForeshadowIds(ChapterSummaryEntity summary) {
-        if (summary.getChapterNo() == null || summary.getForeshadowSeeds() == null) {
-            return;
-        }
-        int seq = 0;
-        for (ChapterSummaryEntity.SeedEntry seed : summary.getForeshadowSeeds()) {
-            if (seed == null) {
-                continue;
-            }
-            seq++;
-            if (StringUtils.isBlank(seed.getForeshadowId())) {
-                seed.setForeshadowId("F" + summary.getChapterNo() + "-" + seq);
+    /** 编辑回流只继承能唯一对齐描述和连续引文的旧身份；释放的编号不复用。 */
+    public static void preserveForeshadowIds(ChapterSummaryEntity previous, ChapterSummaryEntity proposed) {
+        if (previous == null || proposed == null || proposed.getChapterNo() == null
+                || !Objects.equals(previous.getChapterNo(), proposed.getChapterNo())) return;
+        int chapter = proposed.getChapterNo();
+        String prefix = "F" + chapter + "-";
+        long sequence = Objects.requireNonNullElse(previous.getForeshadowSequence(), 0L);
+        List<ChapterSummaryEntity.SeedEntry> prior = previous.getForeshadowSeeds() == null
+                ? List.of() : previous.getForeshadowSeeds().stream().filter(Objects::nonNull).toList();
+        var priorIds = new HashMap<String, Integer>();
+        for (var seed : prior) {
+            String fid = ForeshadowIds.canonicalId(seed.getForeshadowId());
+            if (fid == null || !fid.startsWith(prefix)) continue;
+            priorIds.merge(fid, 1, Integer::sum);
+            try {
+                sequence = Math.max(sequence, Long.parseLong(fid.substring(prefix.length())));
+            } catch (NumberFormatException invalid) {
+                priorIds.remove(fid);
             }
         }
+        if (proposed.getForeshadowSeeds() != null) {
+            var seeds = proposed.getForeshadowSeeds().stream().filter(Objects::nonNull).toList();
+            Set<String> used = new HashSet<>();
+            for (var seed : seeds) {
+                var matches = prior.stream().filter(old -> sameSeed(old, seed)).limit(2).toList();
+                boolean unique = seeds.stream().filter(other -> sameSeed(other, seed)).limit(2).count() == 1;
+                String fid = matches.size() == 1 && unique
+                        ? ForeshadowIds.canonicalId(matches.get(0).getForeshadowId()) : null;
+                seed.setForeshadowId(fid != null && priorIds.getOrDefault(fid, 0) == 1 && used.add(fid)
+                        ? fid : prefix + ++sequence);
+            }
+        }
+        if (sequence > 0) proposed.setForeshadowSequence(sequence);
+    }
+
+    private static boolean sameSeed(ChapterSummaryEntity.SeedEntry a, ChapterSummaryEntity.SeedEntry b) {
+        return StringUtils.isNotBlank(b.getExcerpt()) && Objects.equals(a.getExcerpt(), b.getExcerpt())
+                && ForeshadowSpanPolicy.normalize(a.getContent()).equals(ForeshadowSpanPolicy.normalize(b.getContent()));
     }
 
     /** 谜底关键词清洗：长度 3-20 字、去重封顶 8 条、剔除与伏笔描述互为包含的条目（前题词） */
@@ -525,84 +511,42 @@ public class ChapterSummaryService {
      * 未命中只作**观测信号**：它是"摘要把事件经过写成了自己的话、而不是逐字沿用账中描述"的
      * 早期迹象，与体检的「清账静默兑现」同源（那边度量的是同一问题的存量）。
      */
-    private List<String> sanitizeResolved(List<String> resolved, List<String> pendingForeshadowing) {
-        if (resolved == null || resolved.isEmpty()) {
-            return List.of();
-        }
-        List<String> cleaned = resolved.stream()
+    private List<String> sanitizeResolved(List<String> resolved) {
+        return resolved == null ? List.of() : resolved.stream()
                 .filter(StringUtils::isNotBlank)
                 .map(String::trim)
                 .distinct()
                 .toList();
-        if (cleaned.isEmpty()) {
-            return List.of();
-        }
-        if (pendingForeshadowing != null && !pendingForeshadowing.isEmpty()) {
-            long matched = cleaned.stream().filter(r -> matchesLedger(r, pendingForeshadowing)).count();
-            if (matched == 0) {
-                log.warn("本章回收清单 {} 条在待收账本里一条都没匹配上（措辞漂移？）——账本按文本核销，"
-                        + "对不上就不会关账，该线会被反复要求回收：{}", cleaned.size(), cleaned);
-                lastLedgerMismatch.set(new LedgerMismatch(cleaned.size(),
-                        pendingForeshadowing.size(), List.copyOf(cleaned)));
-            } else {
-                lastLedgerMismatch.remove();
-            }
-        } else {
-            lastLedgerMismatch.remove();
-        }
-        return cleaned;
     }
 
-    private final ThreadLocal<LedgerMismatch> lastLedgerMismatch = new ThreadLocal<>();
+    /**
+     * 对外复核入口：供灰区逻辑裁决回写后重新检验是否仍存在整章回收失配。
+     */
+    public LedgerMismatch checkLedgerMismatch(List<String> resolved, List<String> pending) {
+        if (resolved == null || resolved.isEmpty() || pending == null || pending.isEmpty()
+                || resolved.stream().anyMatch(entry -> matchesLedger(entry, pending))) {
+            return null;
+        }
+        return new LedgerMismatch(resolved.size(), pending.size(), resolved);
+    }
+
+    private LedgerMismatch detectLedgerMismatch(List<String> resolved, List<String> pending) {
+        LedgerMismatch mismatch = checkLedgerMismatch(resolved, pending);
+        if (mismatch != null) {
+            log.warn("本章回收清单 {} 条在待收账本里一条都没匹配上（措辞漂移？）——账本按文本核销，"
+                    + "对不上就不会关账，该线会被反复要求回收：{}", resolved.size(), resolved);
+        }
+        return mismatch;
+    }
 
     /** 账本失配事实：登记回收条数 + 当时账本待收条数 + 登记的原文清单 */
     public record LedgerMismatch(int resolvedCount, int pendingCount, List<String> resolved) {
     }
 
-    /** 取出并清空当前线程最近一次失配事实 */
-    public LedgerMismatch consumeLedgerMismatch() {
-        LedgerMismatch mismatch = lastLedgerMismatch.get();
-        lastLedgerMismatch.remove();
-        return mismatch;
-    }
+    public record SummaryResult(ChapterSummaryEntity summary, LedgerMismatch ledgerMismatch, SeedNewSync seedNewSync) { }
 
-    /**
-     * 与账本核销同口径：**ID 命中优先，文本互相包含回退**。
-     *
-     * 账本清单可带 {@code [F7-2] } 前缀（见
-     * {@code ChapterMemoryService.buildForeshadowContextListWithIds}），故：
-     *
-     *   · 登记值是 ID 形态（{@code [F7-2]} / {@code F7-2}）时——与账本条目的 ID 前缀精确比对；
-     *   · 否则剥掉账本行的 ID 前缀后走既有双向 contains。
-     *
-     * 不剥离前缀直接比对会让**所有**文本回退路径都失配（账本行现在以 "[" 开头），
-     * 把失配告警刷成噪声、并掩盖真实的措辞漂移。
-     */
     private static boolean matchesLedger(String resolved, List<String> pendingForeshadowing) {
-        String r = resolved == null ? "" : resolved.trim();
-        if (r.isEmpty()) {
-            return false;
-        }
-        String normalizedId = ChapterMemoryService.normalizeForeshadowIdForm(r);
-        for (String pending : pendingForeshadowing) {
-            if (StringUtils.isBlank(pending)) {
-                continue;
-            }
-            String p = pending.trim();
-            String pendingId = ChapterMemoryService.extractForeshadowIdPrefix(p);
-            // ID 形态登记：与账本条目的 ID 精确比对（大小写不敏感）
-            if (normalizedId != null) {
-                if (pendingId != null && pendingId.equalsIgnoreCase(normalizedId)) {
-                    return true;
-                }
-                continue;
-            }
-            String pBody = ChapterMemoryService.stripForeshadowIdPrefix(p);
-            if (pBody.contains(r) || r.contains(pBody)) {
-                return true;
-            }
-        }
-        return false;
+        return Reference.parse(resolved).resolve(pendingForeshadowing, Reference::parse) != null;
     }
 
     /**
@@ -681,10 +625,9 @@ public class ChapterSummaryService {
      * （见 {@code stripVoidedForeshadows} 的契约——种子保留埋设痕迹供复盘）。
      * 故"seeds 多于 new"是**设计内的常态**，本方法只按内容做集合补齐，不推断缺口来源。
      */
-    private void syncSeedsIntoNew(ChapterSummaryEntity summary, List<String> pendingForeshadowing) {
-        lastSeedNewSync.remove();
+    private SeedNewSync syncSeedsIntoNew(ChapterSummaryEntity summary, List<String> pendingForeshadowing, int chapterNo) {
         if (summary.getForeshadowSeeds() == null || summary.getForeshadowSeeds().isEmpty()) {
-            return;
+            return null;
         }
         List<String> newList = summary.getForeshadowingNew() == null
                 ? new ArrayList<>() : new ArrayList<>(summary.getForeshadowingNew());
@@ -728,27 +671,17 @@ public class ChapterSummaryService {
             added.add(content);
         }
         if (added.isEmpty()) {
-            return;
+            return null;
         }
         newList.addAll(added);
         summary.setForeshadowingNew(newList);
         log.info("章节摘要补齐种子到新埋清单 {} 条（模型只填了 foreshadowSeeds），chapterNo: {}，新增：{}",
-                added.size(), summary.getChapterNo(), added);
-        lastSeedNewSync.set(new SeedNewSync(summary.getChapterNo() == null ? 0 : summary.getChapterNo(),
-                added.size(), List.copyOf(added)));
+                added.size(), chapterNo, added);
+        return new SeedNewSync(chapterNo, added.size(), List.copyOf(added));
     }
-
-    private final ThreadLocal<SeedNewSync> lastSeedNewSync = new ThreadLocal<>();
 
     /** 种子补 new 的补齐事实：章号 + 补齐条数 + 补齐内容 */
     public record SeedNewSync(int chapterNo, int addedCount, List<String> added) {
-    }
-
-    /** 取出并清空当前线程最近一次补齐事实 */
-    public SeedNewSync consumeSeedNewSync() {
-        SeedNewSync sync = lastSeedNewSync.get();
-        lastSeedNewSync.remove();
-        return sync;
     }
 
     /**
@@ -968,7 +901,7 @@ public class ChapterSummaryService {
      * （中文价格常用"块"后接角位或模糊后缀），两类写法均需覆盖。
      */
     private static final java.util.regex.Pattern NUMERIC_WITH_UNIT = java.util.regex.Pattern.compile(
-            "(?:[0-9]+(?:\\.[0-9]+)?|[一二三四五六七八九十百千两几]+(?:十|百|千)?)\\s*(?:块|元|美元|枚|股|万|亿)"
+            "(?:[0-9]+(?:\\.[0-9]+)?|[一二三四五六七八九十百千两几]+(?:十|百|千)?)\\s*(?:块|元|美元|枚|股|万|亿|两(?:银子|白银|黄金)?(?!\\s*[天日夜周月年岁时分秒刻个名位次遍回步种件本页家人半])|文|贯|钱|斤|石|信用点|灵石|金币|银币|铜币)"
                     + "(?:[一二三四五六七八九]|出头|多|左右|上下)?");
 
     /**
@@ -980,7 +913,8 @@ public class ChapterSummaryService {
      * 价格数字与"这是什么"常常分属两句。
      */
     private static final java.util.regex.Pattern ECONOMIC_CONTEXT = java.util.regex.Pattern.compile(
-            "某资产|行情|价格|币价|股价|仓位|持仓|补仓|建仓|清仓|割肉|亏损|盈利|本金|市值|估值|融资|报价|跌到|涨到");
+            "行情|价格|币价|股价|仓位|持仓|补仓|建仓|清仓|割肉|亏损|盈利|本金|市值|估值|融资|报价|跌到|涨到"
+                    + "|售价|单价|总价|合计|账本|债务|欠款|借款|赊账|报酬|酬金|赏银|定金|押金|租金|工钱|月钱|薪水|费用|成本|利润|收入|支出|预算|银子|白银|黄金");
 
     /** 数值句的经济语境判定窗口：本句与前后各一句 */
     private static final int ECONOMIC_CONTEXT_WINDOW = 1;

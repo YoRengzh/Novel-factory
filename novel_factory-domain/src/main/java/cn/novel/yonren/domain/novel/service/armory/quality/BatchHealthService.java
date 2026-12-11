@@ -10,8 +10,10 @@ import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.types.enums.ChapterType;
 import lombok.extern.slf4j.Slf4j;
 import cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.service.armory.plan.StoryPacing;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -26,6 +28,18 @@ import java.util.Set;
 @Slf4j
 @Service
 public class BatchHealthService {
+
+    @Autowired(required = false)
+    private StoryProperties storyProperties;
+
+    void setStoryProperties(StoryProperties storyProperties) {
+        this.storyProperties = storyProperties;
+    }
+
+    private boolean isDirectMode() {
+        return storyProperties != null
+                && storyProperties.getWriterContextMode() == StoryProperties.WriterContextMode.DIRECT;
+    }
 
     /** 阈值标定基准说明：写在代码里，避免后人把初值当圣旨 */
     public static final String THRESHOLD_NOTE =
@@ -179,6 +193,28 @@ public class BatchHealthService {
                                     List<ForeshadowSettlementEntity> settlements,
                                     String chapterGoal,
                                     List<String> qualityTrendLines) {
+        return assess(summaries, debts, blueprints, candidates, settlements, chapterGoal, qualityTrendLines, summaries);
+    }
+
+    /** 批次判停只评估本批质量，伏笔则从全历史重放至批末。 */
+    public BatchHealthReport assessWindow(List<ChapterSummaryEntity> summaries,
+                                          List<QualityDebtEntity> debts,
+                                          List<StageBlueprintEntity> blueprints,
+                                          CandidateSampleService.CandidateStats candidates,
+                                          List<ForeshadowSettlementEntity> settlements,
+                                          List<ChapterSummaryEntity> foreshadowHistory) {
+        return assess(summaries, debts, blueprints, candidates, settlements, null, List.of(),
+                foreshadowHistory == null ? summaries : foreshadowHistory);
+    }
+
+    private BatchHealthReport assess(List<ChapterSummaryEntity> summaries,
+                                     List<QualityDebtEntity> debts,
+                                     List<StageBlueprintEntity> blueprints,
+                                     CandidateSampleService.CandidateStats candidates,
+                                     List<ForeshadowSettlementEntity> settlements,
+                                     String chapterGoal,
+                                     List<String> qualityTrendLines,
+                                     List<ChapterSummaryEntity> foreshadowHistory) {
         List<ChapterSummaryEntity> chapters = summaries == null ? List.of() : summaries.stream()
                 .filter(s -> s != null && s.getChapterNo() != null)
                 .sorted(Comparator.comparing(ChapterSummaryEntity::getChapterNo))
@@ -212,29 +248,17 @@ public class BatchHealthService {
         addAuditVerifyDegradedShare(metrics, recommendations, chapters);
         addRecheckRecoveredShare(metrics, recommendations, blueprints);
         addSuspenseHold(metrics, recommendations, chapters, blueprints);
-        // 蓝图 fail-soft 降级的显式化——此前只留一条易被淹没的 WARN，
-        // 36-40 章实测整批在旧蓝图上滑行（排期 71 条原地踏步）而批末体检完全看不到
+        // 蓝图 fail-soft 降级的显式化——避免只留一条易被淹没的 WARN 导致整批退化而不易排查
         addStagePlanningCoverage(metrics, recommendations, chapters, blueprints);
         // 进度对齐——大纲（chapterGoal）按章段预算的时间/年龄 vs 时序锚实际值。
         // chapterGoal 缺失或无结构时豁免（fail-soft，与 stagePlanningCoverage 的 legacy 豁免同款）
         addOutlinePacing(metrics, recommendations, chapters, chapterGoal);
-        List<String> voided = ForeshadowSettlementEntity.voidedContents(settlements);
         int currentChapter = chapters.get(chapters.size() - 1).getChapterNo();
-        ForeshadowSpanPolicy.Analysis voidedAnalysis = ForeshadowSpanPolicy.analyze(chapters, currentChapter, voided);
-        addForeshadowSpan(metrics, recommendations, chapters, voidedAnalysis.spans());
-        addForeshadowPending(metrics, recommendations, voidedAnalysis.pending());
-        // 漏收伏笔数另需排除"长线在养"，以免有意养的长线被错算作漏收。
-        List<String> parked = ForeshadowSettlementEntity.parkedContents(settlements);
-        List<ForeshadowSpanPolicy.Pending> missedScopePending;
-        if (parked.isEmpty()) {
-            missedScopePending = voidedAnalysis.pending();
-        } else {
-            List<String> notMissed = new ArrayList<>(voided.size() + parked.size());
-            notMissed.addAll(voided);
-            notMissed.addAll(parked);
-            missedScopePending = ForeshadowSpanPolicy.pending(chapters, currentChapter, notMissed);
-        }
-        addForeshadowMissed(metrics, recommendations, currentChapter, missedScopePending);
+        var projection = ForeshadowReplay.through(foreshadowHistory, settlements, currentChapter);
+        var foreshadow = ForeshadowSpanPolicy.analyze(projection, currentChapter);
+        addForeshadowSpan(metrics, recommendations, ForeshadowSpanPolicy.unlabeledRate(projection), foreshadow.spans());
+        addForeshadowPending(metrics, recommendations, foreshadow.pending());
+        addForeshadowMissed(metrics, recommendations, currentChapter, foreshadow.pending());
         addSettlementAudit(metrics, recommendations, settlements);
         // 主观质量评分（唯一的 LLM 打分通道）与"评分-机械背离"：读数与自检，不作门禁
         addQualityReview(metrics, recommendations,
@@ -374,6 +398,7 @@ public class BatchHealthService {
     private void addOversizedChapterShare(List<BatchHealthReport.Metric> metrics,
                                           List<String> recommendations,
                                           List<ChapterSummaryEntity> chapters) {
+        int maxReference = ChapterLengthPolicy.maxReference(isDirectMode());
         int recorded = 0;
         int oversized = 0;
         for (ChapterSummaryEntity s : chapters) {
@@ -381,7 +406,7 @@ public class BatchHealthService {
                 continue;
             }
             recorded++;
-            if (s.getValidChars() > ChapterLengthPolicy.MAXIMUM_REFERENCE_CHARACTERS) {
+            if (s.getValidChars() > maxReference) {
                 oversized++;
             }
         }
@@ -393,13 +418,13 @@ public class BatchHealthService {
         metrics.add(new BatchHealthReport.Metric("oversizedChapterShare", "超长章占比",
                 share * 100, "%",
                 "≤" + pct(OVERSIZED_OK) + "（注水信号：有效字 >"
-                        + ChapterLengthPolicy.MAXIMUM_REFERENCE_CHARACTERS
+                        + maxReference
                         + " 且关键事件数未增；**不豁免过渡章**）",
                 BatchHealthReport.Direction.LOWER_IS_BETTER, level,
                 "超长 " + oversized + " / 有记录 " + recorded + " 章"));
         if (level != BatchHealthReport.Level.OK) {
             recommendations.add("篇幅注水：本批有 " + oversized + " 章超出参考上沿——先确认"
-                    + "story.paragraph-audit.enabled 是否开启，查看原稿与段落删改建议，再确认规划层的【注水反馈】块已回灌；"
+                    + "story.prose-scalpel.enabled 是否开启并查看【篇幅观测】回灌是否生效；"
                     + "不要在写手侧加压——拒收长章只会逼出另一种形态的注水。");
         }
     }
@@ -483,12 +508,9 @@ public class BatchHealthService {
         long scheduled = 0;
         long missed = 0;
         for (ForeshadowSpanPolicy.Pending p : inFlight) {
-            Integer payoff = p.scheduledPayoffChapter();
-            if (payoff != null) {
+            if (!p.parked() && p.scheduledPayoffChapter() != null) {
                 scheduled++;
-                if (current > payoff) {
-                    missed++;
-                }
+                if (p.overdueAt(current)) missed++;
             }
         }
         if (scheduled == 0) {
@@ -544,9 +566,8 @@ public class BatchHealthService {
 
     private void addForeshadowSpan(List<BatchHealthReport.Metric> metrics,
                                    List<String> recommendations,
-                                   List<ChapterSummaryEntity> chapters,
+                                   double unlabeled,
                                    List<ForeshadowSpanPolicy.Span> spans) {
-        double unlabeled = ForeshadowSpanPolicy.unlabeledRate(chapters);
         if (unlabeled > 0) {
             metrics.add(new BatchHealthReport.Metric("foreshadowUnlabeled", "伏笔未标注占比",
                     unlabeled * 100, "%",
@@ -1055,7 +1076,7 @@ public class BatchHealthService {
                     DialogueRatioPolicy.ratioOk(), DialogueRatioPolicy.ratioDegraded());
             metrics.add(new BatchHealthReport.Metric("dialogueRatio", "对白行占比",
                     avg * 100, "%", "≥" + pct(DialogueRatioPolicy.ratioOk())
-                    + "（旧书 45.6%，独白坍缩本 11%" + genreNote + "）",
+                    + "（低于 " + pct(DialogueRatioPolicy.ratioDegraded()) + " 易滑向纯独白" + genreNote + "）",
                     BatchHealthReport.Direction.HIGHER_IS_BETTER, level,
                     String.format("均值 %.1f%%，最低一章 %.1f%%（%d 章有数据）", avg * 100, min * 100, ratios.size())));
             if (level != BatchHealthReport.Level.OK) {
@@ -1102,9 +1123,8 @@ public class BatchHealthService {
      * **对白坍缩章占比**（逐章口径）：非过渡章中轮次密度低于劣化线的比例。
      *
      * 为什么必须单开一个占比口径：已有的「对白轮次密度」只报批次均值与最小值——
-     * 均值会被正常章拉平，最小值只给一个数字、不给章号。实测某章轮次密度远低于劣化线
-     * （同批其它章成倍于它），而批次均值照样落在健康区间，于是这一章从体检单上消失了，
-     * 直到读者反馈"对话崩了"才被发现。占比口径直接回答"崩了几章、是哪几章"。
+     * 均值会被正常章拉平，最小值只给一个数字、不给章号，无法直观定位退化章节。
+     * 占比口径直接回答"崩了几章、是哪几章"。
      *
      * 排除过渡章的理由与 {@link #addLowDensityShare} 同款：过渡章本就该短、该留白。
      */
@@ -1152,7 +1172,7 @@ public class BatchHealthService {
         }
     }
 
-    /** 质量评分读数的分级线：rubric 里 6=合格、7=良好（8=优秀）。实测分数集中在 7-9，故只作趋势读数 */
+    /** 质量评分读数的分级线：rubric 里 6=合格、7=良好（8=优秀）。常规分数多落在 7-9，只作趋势读数 */
     private static final double QUALITY_OVERALL_OK = 7.0;
     private static final double QUALITY_OVERALL_DEGRADED = 6.0;
 
@@ -1160,7 +1180,7 @@ public class BatchHealthService {
      * 质量评分（主观）与「评分-机械背离」两行读数。
      *
      * 为什么背离要单独报：那是"两把尺子对同一章给出相反结论"的计数——
-     * 实测有章被机械判对白坍缩（密度低于劣化线）而主观给 dialogue=8、问题 0 条。
+     * 避免出现机械已判对白坍缩但主观评分依然给高分却毫无提示的情况。
      * 分数本身只是观测值，但**背离率高说明那把主观尺子在该维度没有分辨力**，
      * 不能拿它去驱动规划层调整（要先改 rubric，或改成与上一窗口成对比较）。
      */
@@ -1176,7 +1196,7 @@ public class BatchHealthService {
             metrics.add(new BatchHealthReport.Metric("qualityOverall", "质量评分（主观）",
                     snapshot.overall(), "分",
                     "≥" + BatchHealthReport.format(QUALITY_OVERALL_OK)
-                            + "（rubric 里 6=合格 / 7=良好 / 8=优秀；实测分数集中在 7-9，只作趋势读数不作判据）",
+                            + "（rubric 里 6=合格 / 7=良好 / 8=优秀；常规分数多落在 7-9，只作趋势读数不作判据）",
                     BatchHealthReport.Direction.HIGHER_IS_BETTER,
                     higherIsBetter(snapshot.overall(), QUALITY_OVERALL_OK, QUALITY_OVERALL_DEGRADED),
                     window + "；各维度 " + snapshot.avg()));

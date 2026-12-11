@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -209,7 +210,7 @@ public final class DeliveryReviewPolicy {
                 + "正文只验了对手而原义务是验主角，仍是原核验 MISSING_DELIVERY；若已宣布据此过关/交付结果却缺原定核验，"
                 + "用 RESULT_WITHOUT_CAUSE 定位宣布句，并在 reason 指明被偷换的主体、项目或标准。"
                 + "只允许计划/作者/既定规则明确授权的替代及其条件；allowedAlternative 缺席不授权新增替代规则，"
-                + "‘拆穿考官即可免试’不能由正文临时发明，授权含糊用 UNKNOWN。"
+                + "未在细纲授权的替代过关方案不能由正文临时发明，授权含糊用 UNKNOWN。"
                 + "已有明确授权且条件在正文成立时可按该替代判 PASS，不强求再做被合法替代的原流程。"
                 + "核验失败、暂缓、待验也可兑现计划的失败/未决落点，不把失败强改成功；必要过程可以简短讲述，不要求演示配额。"
                 + "交换保持 offerer/receiver 的提供物与回报方向；无偿不补代价，期限未到或失败条件未触发时不提前要求支付/惩罚，"
@@ -290,12 +291,144 @@ public final class DeliveryReviewPolicy {
         return null;
     }
 
+    /** 归一化后的计划引文与固定清单义务字段的结构化映射，不依赖两者字符串全等。 */
+    public record ObligationMatch(String targetId, String planField) {}
+
+    /** 将归一化后的计划引文反向归属到本计划固定验收清单中的 (targetId, planField) 义务集合。 */
+    public static Set<ObligationMatch> matchObligations(ChapterPlanItemEntity item, String normalizedQuote) {
+        if (item == null || StringUtils.isBlank(normalizedQuote)) {
+            return Set.of();
+        }
+        Set<ObligationMatch> matches = new LinkedHashSet<>();
+        for (Target target : contract(item).targets().values()) {
+            if (target == null) continue;
+            for (var field : target.fields().entrySet()) {
+                if (!isObligationField(field.getKey())) continue;
+                if (quoteMatchesField(normalizedQuote, EvidenceMatch.normalize(field.getValue()))) {
+                    matches.add(new ObligationMatch(target.id(), field.getKey()));
+                }
+            }
+        }
+        return Set.copyOf(matches);
+    }
+
+    /**
+     * 结构级判定七维 pacing 引用的计划义务是否已被非 UNKNOWN 的 {@code deliveryChecks} 覆盖：
+     * 通过 (targetId, planField) 结构归属判断，不再要求两段引文字符串全等，避免同一义务截取不同子串导致 OBSERVE 重复触发修订。
+     */
+    public static boolean coversPlanEvidence(ChapterPlanItemEntity item, DeliveryReview review, String normalizedQuote) {
+        if (review == null || review.status() == DeliveryReview.Status.NOT_CHECKED
+                || review.unknown() || StringUtils.isBlank(normalizedQuote)) {
+            return false;
+        }
+        Set<String> coveredTargets = new HashSet<>();
+        Set<ObligationMatch> coveredFields = new HashSet<>();
+        List<CausalVerdict> decidedChecks = new ArrayList<>();
+        for (CausalVerdict check : review.checks()) {
+            if (check != null && check.verdict() != CausalVerdict.Status.UNKNOWN) {
+                decidedChecks.add(check);
+                if (StringUtils.isNotBlank(check.targetId())) {
+                    coveredTargets.add(check.targetId());
+                    if (StringUtils.isNotBlank(check.planField())) {
+                        coveredFields.add(new ObligationMatch(check.targetId(), check.planField()));
+                    }
+                }
+            }
+        }
+        if (decidedChecks.isEmpty()) {
+            return false;
+        }
+        if (item != null) {
+            Set<ObligationMatch> matches = matchObligations(item, normalizedQuote);
+            if (!matches.isEmpty()) {
+                return matches.stream()
+                        .allMatch(m -> coveredFields.contains(m) || coveredTargets.contains(m.targetId()));
+            }
+            // 未落在单个义务字段、但命中的是整章总目标且全部交付目标已完成非 UNKNOWN 核验时，同样归口交付清单
+            Contract contract = contract(item);
+            if (!contract.targets().isEmpty()
+                    && quoteMatchesField(normalizedQuote, EvidenceMatch.normalize(item.getGoal()))
+                    && !quoteMatchesField(normalizedQuote, EvidenceMatch.normalize(item.getEndingHook()))
+                    && coveredTargets.containsAll(contract.targets().keySet())) {
+                return true;
+            }
+        }
+        for (CausalVerdict check : decidedChecks) {
+            String normCheckQuote = EvidenceMatch.normalize(check.planEvidence());
+            if (StringUtils.isBlank(normCheckQuote)) continue;
+            if (normCheckQuote.equals(normalizedQuote)
+                    || normCheckQuote.contains(normalizedQuote)
+                    || normalizedQuote.contains(normCheckQuote)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 常规审校和逐项验收使用同一组义务字段，不把意图、人物名或背景当成必交付事项。 */
     public static boolean citesObligation(ChapterPlanItemEntity item, String normalizedQuote) {
-        return StringUtils.isNotBlank(normalizedQuote) && contract(item).targets().values().stream()
-                .flatMap(target -> target.fields().entrySet().stream())
-                .anyMatch(field -> isObligationField(field.getKey())
-                        && EvidenceMatch.normalize(field.getValue()).contains(normalizedQuote));
+        return !matchObligations(item, normalizedQuote).isEmpty();
+    }
+
+    /** 章节漏场/缺失交付核验（供 pacing/delivery 审校证据核对）：认可严格义务外，也认可 v2 scene outcome/function/steps 与 goal/endingHook，但不放行主观 intention。 */
+    public static boolean citesGapObligation(ChapterPlanItemEntity item, String normalizedQuote) {
+        if (citesObligation(item, normalizedQuote)) {
+            return true;
+        }
+        if (item == null || StringUtils.isBlank(normalizedQuote)) {
+            return false;
+        }
+        List<String> planSources = new java.util.ArrayList<>();
+        if (StringUtils.isNotBlank(item.getGoal())) planSources.add(item.getGoal());
+        if (StringUtils.isNotBlank(item.getEndingHook())) planSources.add(item.getEndingHook());
+        if (item.getKeyEvents() != null) planSources.addAll(item.getKeyEvents());
+        if (item.getScenes() != null) {
+            for (var scene : item.getScenes()) {
+                if (scene == null) continue;
+                if (StringUtils.isNotBlank(scene.outcome())) planSources.add(scene.outcome());
+                if (StringUtils.isNotBlank(scene.function())) planSources.add(scene.function());
+                if (scene.causality() != null && scene.causality().steps() != null) {
+                    for (var step : scene.causality().steps()) {
+                        if (step == null) continue;
+                        if (StringUtils.isNotBlank(step.action())) planSources.add(step.action());
+                        if (StringUtils.isNotBlank(step.response())) planSources.add(step.response());
+                        if (StringUtils.isNotBlank(step.because())) planSources.add(step.because());
+                    }
+                }
+            }
+        }
+        for (String raw : planSources) {
+            if (quoteMatchesField(normalizedQuote, EvidenceMatch.normalize(raw))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean quoteMatchesField(String normalizedQuote, String normalizedField) {
+        if (StringUtils.isBlank(normalizedQuote) || StringUtils.isBlank(normalizedField)) {
+            return false;
+        }
+        if (normalizedField.contains(normalizedQuote)) {
+            return true;
+        }
+        if (normalizedQuote.contains("…") || normalizedQuote.contains("...")) {
+            String[] parts = normalizedQuote.split("…+|\\.{3,}", -1);
+            int from = 0;
+            boolean matched = false;
+            for (String p : parts) {
+                String s = p.strip();
+                if (s.isEmpty()) continue;
+                int idx = normalizedField.indexOf(s, from);
+                if (idx < 0) {
+                    return false;
+                }
+                from = idx + s.length();
+                matched = true;
+            }
+            return matched;
+        }
+        return false;
     }
 
     private static boolean isObligationField(String field) {

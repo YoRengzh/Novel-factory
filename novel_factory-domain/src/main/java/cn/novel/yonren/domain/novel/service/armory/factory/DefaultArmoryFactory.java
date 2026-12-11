@@ -120,6 +120,9 @@ public class DefaultArmoryFactory {
         // 卷末清账结算（foreshadow-settlements.json 落盘）：阶段出口未填伏笔裁决台账——续写时预载，
         // 阶段出口清账时追加；VOID 条目已出账，RECOVER 条目由规划 prompt 按段起点注入限期回收
         private List<ForeshadowSettlementEntity> foreshadowSettlements;
+        // 批尾只补写尚未被逐章事务覆盖的数据。
+        private boolean chapterStateCommitted;
+        private boolean stageBlueprintsChangedAfterCommit;
         // 伏笔兑现排期表（foreshadow-schedule.json 落盘）：阶段蓝图为伏笔预排的埋设章/回收章。
         // 续写时预载（种子上 scheduledPayoffChapter 的打标依据），阶段蓝图生成时追加新一版。
         // ⚠️ 必须随检查点快照落盘——丢了会让种子的打标变成悬空引用

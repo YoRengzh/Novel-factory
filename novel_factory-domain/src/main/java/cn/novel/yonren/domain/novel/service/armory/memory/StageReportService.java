@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.domain.novel.service.armory.quality.PlaceTrajectoryPolicy;
 import cn.novel.yonren.types.enums.ChapterType;
 import org.apache.commons.lang3.StringUtils;
@@ -48,14 +49,14 @@ public class StageReportService {
         int chapterCount = stageContents.size();
         int avgLength = totalLength / chapterCount;
 
-        int foreshadowNew = 0;
-        int foreshadowResolved = 0;
+        List<ForeshadowReplay.Line> foreshadows = ForeshadowReplay.through(summaries, null, end).lines();
+        long foreshadowNew = foreshadows.stream().filter(line -> line.planting().chapterNo() >= start).count();
+        long foreshadowResolved = foreshadows.stream()
+                .filter(line -> line.state() == ForeshadowReplay.State.DONE && line.payoffChapter() >= start).count();
         int characterUpdates = 0;
         int itemUpdates = 0;
         int factionUpdates = 0;
         for (ChapterSummaryEntity summary : stageSummaries) {
-            foreshadowNew += count(summary.getForeshadowingNew());
-            foreshadowResolved += count(summary.getForeshadowingResolved());
             characterUpdates += count(summary.getCharacterStates());
             itemUpdates += count(summary.getItemStates());
             factionUpdates += count(summary.getFactionStates());

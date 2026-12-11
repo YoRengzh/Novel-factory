@@ -202,4 +202,24 @@ class NarrativeStylePolicyTest {
         // 确认结构节奏观测绝不污染 Observations.issues 阻断或 MINOR 计数
         assertTrue(NarrativeStylePolicy.inspect(prose).issues(2000).isEmpty());
     }
+
+    @Test
+    void detectsActionLeadDialogueStreakAndInlineAsideDashesForNextChapterHint() {
+        String prose = """
+                他挑眉看去：“怎么？”
+                她低头拨弄茶杯：“账不对。”
+                周贵手一顿：“哪笔？”
+                他递过账本——那是上周才盘完的流水——手指点着末行。
+                柜房里一静——没人敢在月初对这行数字提出异议——只有算盘珠响。
+                账房先生抿嘴——这是他打算赖账时的惯动作——慢吞吞翻页。
+                窗外风吹竹帘——这是西院巡夜要经过的信号——两人都没抬眼。
+                """;
+        assertEquals(3, NarrativeStylePolicy.countActionLeadDialogueStreak(prose));
+        assertEquals(4, NarrativeStylePolicy.countInlineAsideDashes(prose));
+        String hint = NarrativeStylePolicy.recentExpressionWarning(prose, "");
+        assertTrue(hint.contains("以动作引导短句起手"));
+        assertTrue(hint.contains("减少双破折号插入的旁白说明"));
+        assertEquals("", NarrativeStylePolicy.recentExpressionWarning("“直接开说。”他放下碗。", ""),
+                "未触发机械阈值时不得下发对白写法提示");
+    }
 }

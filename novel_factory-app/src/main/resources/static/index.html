@@ -120,6 +120,9 @@
                                     <option value="OFF">OFF · 沿原写作链路</option>
                                     <option value="OBSERVE">OBSERVE · 只记录观察</option>
                                     <option value="APPLY">APPLY · 应用决策卡并允许自动建档</option>
+                                    <!-- 只在续写且本书模式读不出来时被选中：给用户一个"未知"而不是
+                                         一个看着像"已关闭"的 OFF。disabled 保证它不会被主动选到。 -->
+                                    <option value="" disabled>本书模式未知（续写由服务端按书目录执行）</option>
                                 </select>
                                 <p id="generate-character-mode-hint" class="settings-hint">新书默认 OFF。APPLY 自动建档可能增加模型调用；因果核验是独立开关。续写继承书级版本，不发送表单默认值。</p>
                             </div>

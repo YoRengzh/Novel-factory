@@ -474,4 +474,22 @@ class CharacterStateProjectorTest {
         var conflict = summary(2, source, List.of(fact("苏青", Kind.ALIAS, "阿青", State.ESTABLISHED, "同一人", source, null)), List.of(distinct));
         assertTrue(conflict.getCharacterEffects().isEmpty());
     }
+
+    @Test
+    void renderForWriterReportsActualOwnerOnCrossCharacterMismatchAndTolerantSkipsDuplicates() {
+        String text = "苏青看见终端藏在地砖里。";
+        var s = summary(1, text, List.of(fact("苏青", Kind.KNOWLEDGE, "藏处", State.ESTABLISHED,
+                "地砖里", text, null)), List.of());
+        String suQingFactId = s.getCharacterEffects().get(0).factId();
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> CharacterStateProjector.renderForWriter(List.of(s), 2, List.of("苏青", "林远"), 4000,
+                        java.util.Map.of("林远", List.of(suQingFactId))));
+        assertTrue(ex.getMessage().contains("林远 / " + suQingFactId), ex.getMessage());
+        assertTrue(ex.getMessage().contains("实际归属：苏青"), ex.getMessage());
+
+        String tolerant = CharacterStateProjector.renderForWriterTolerant(List.of(s), 2, List.of("苏青", "林远"), 4000,
+                java.util.Map.of("林远", List.of(suQingFactId, suQingFactId), "苏青", List.of(suQingFactId)));
+        assertTrue(tolerant.contains("地砖里"), tolerant);
+    }
 }

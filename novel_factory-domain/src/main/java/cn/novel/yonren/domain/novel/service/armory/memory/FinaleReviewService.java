@@ -136,7 +136,7 @@ public class FinaleReviewService {
         sb.append("这是收官阶段（第 ").append(stage.getStartChapter()).append("-").append(stage.getEndChapter())
                 .append(" 章，阶段目标：").append(StringUtils.defaultString(stage.getStageGoal())).append("）。")
                 .append("\n请对照给定章节记忆，对下列 4 个维度逐项给出通过与否，维度标识固定为：")
-                .append("\n  FINALE_COMMITMENTS 终局承诺 / FORESHADOW 未回收伏笔 / CHARACTER_FATE 主要角色命运 / WORLD_STATE 灾后世界状态")
+                .append("\n  FINALE_COMMITMENTS 终局承诺 / FORESHADOW 未回收伏笔 / CHARACTER_FATE 主要角色命运 / WORLD_STATE 终局世界与局面状态")
                 .append("\n规则：")
                 .append("\n1. 4 个维度必须全部输出，dimension 用上述固定标识，顺序不限；")
                 .append("\n2. met=true 必须给出证据：chapterNo 为该事实发生/确立的章节号，")
@@ -287,7 +287,7 @@ public class FinaleReviewService {
             case DIM_COMMITMENTS -> "兑现终局承诺缺口：" + gap;
             case DIM_FORESHADOW -> "收束剩余伏笔：" + gap;
             case DIM_CHARACTER_FATE -> "交代主要角色命运：" + gap;
-            case DIM_WORLD_STATE -> "收束灾后世界状态：" + gap;
+            case DIM_WORLD_STATE -> "收束终局世界与局面状态：" + gap;
             default -> "收官缺口：" + gap;
         };
     }

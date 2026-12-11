@@ -189,7 +189,7 @@ public class StageExitReviewService {
         sb.append("\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
         sb.append("\n\n【输出示例】\n")
                 .append("{\"results\":[")
-                .append("{\"chapterNo\":3,\"condition\":\"示例条件一\",\"evidence\":\"陆沉在阵眼处逐步推演阵纹走向\",\"met\":true,\"note\":null},")
+                .append("{\"chapterNo\":3,\"condition\":\"示例条件一\",\"evidence\":\"角色甲在现场逐步梳理线索脉络\",\"met\":true,\"note\":null},")
                 .append("{\"chapterNo\":10,\"condition\":\"示例条件二\",\"evidence\":null,\"met\":false,\"note\":\"对应章节记忆中没有支撑该结论的原文\"}")
                 .append("]}");
         return sb.toString();

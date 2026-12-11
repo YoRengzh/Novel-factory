@@ -898,9 +898,8 @@ textarea { resize: vertical; line-height: 1.7; }
 
 .scene-row {
     display: grid;
-    /* 7 列：场景 / 当前生效 / 覆盖模型 / Tokens / 温度 / 中转站 / 操作。
-       原先是 8 列（Base URL 与 API Key 各占一列），改用中转站下拉后合并为 1 列 */
-    grid-template-columns: 1.3fr 1.15fr 1fr 0.7fr 0.6fr 1.1fr auto;
+    /* 8 列：场景 / 当前生效 / 覆盖模型 / Tokens / 温度 / 思考 / 中转站 / 操作 */
+    grid-template-columns: 1.3fr 1.1fr 1fr 0.65fr 0.55fr 0.65fr 1fr auto;
     gap: 10px;
     align-items: center;
     padding: 8px 10px;

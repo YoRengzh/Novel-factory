@@ -9,7 +9,7 @@ import java.util.List;
 
 /**
  * 终局审查实体：收官门禁（isStoryComplete）触发前后，独立审计对照四类全书级资产核验
- * 完结质量——终局承诺、未回收伏笔、主要角色命运、灾后世界状态。
+ * 完结质量——终局承诺、未回收伏笔、主要角色命运、终局世界与局面状态。
  * 判定严谨：任一维不通过即拒绝宣告完结并写回末卷返工；返工有界（reworkCount 重试预算
  * + sticky cap 顶帽头寸双护栏），预算/头寸耗尽被迫收官时 forcedClose=true 但 overallPass
  * 保留 false（不伪称通过），随末阶段蓝图 rolling-outline.json 落盘供人工复盘。

@@ -252,20 +252,20 @@ public class StoryJobService {
             Path storyDir = storyRepository.resolveStoryDirectory(storyDirName);
             List<ChapterSummaryEntity> summaries = storyRepository.readChapterSummaries(storyDir);
             List<QualityDebtEntity> debts = storyRepository.readQualityDebts(storyDir);
+            var settlements = storyRepository.readForeshadowSettlements(storyDir);
+            cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
+                    storyRepository.readForeshadowSchedule(storyDir), settlements);
+            List<ChapterSummaryEntity> foreshadowHistory = summaries;
             if (batchStart > 0 && batchEnd >= batchStart) {
+                foreshadowHistory = filterByChapterWindow(summaries, ChapterSummaryEntity::getChapterNo, 1, batchEnd);
                 summaries = filterByChapterWindow(summaries,
                         ChapterSummaryEntity::getChapterNo, batchStart, batchEnd);
                 debts = filterByChapterWindow(debts, QualityDebtEntity::getChapterNo, batchStart, batchEnd);
                 log.info("批末体检窗口：第 {}-{} 章（摘要 {} 条 / 质量债 {} 条）",
                         batchStart, batchEnd, summaries.size(), debts.size());
             }
-            return batchHealthService.assess(
-                    summaries,
-                    debts,
-                    storyRepository.readStageBlueprints(storyDir),
-                    null,
-                    // 结算台账：伏笔类指标须据此排除已弃置条目的污染，并产出静默兑现数
-                    storyRepository.readForeshadowSettlements(storyDir));
+            return batchHealthService.assessWindow(summaries, debts, storyRepository.readStageBlueprints(storyDir),
+                    null, settlements, foreshadowHistory);
         } catch (Exception e) {
             log.warn("作业批末体检读取失败，跳过健康判停：{}", storyDirName, e);
             return null;

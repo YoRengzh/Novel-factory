@@ -118,7 +118,7 @@ class ChapterCandidateServiceTest {
                 "prompt", chapterContent, clean, List.of(), StyleStatEntity.builder().build(), 1, null);
 
         assertSame(clean, result);
-        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
     }
 
     @Test
@@ -142,7 +142,7 @@ class ChapterCandidateServiceTest {
 
         assertSame(lowConfidenceGate, result);
         assertEquals("原稿", chapterContent.getTitle());
-        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
     }
 
     @Test
@@ -163,7 +163,7 @@ class ChapterCandidateServiceTest {
         assertEquals(longIncumbent, chapterContent.getContent(), "缩水挑战者不得替换原稿");
         verify(candidateSampleService).record(any(), eq(1), anyString(), eq("challenger-mechanical-reject"),
                 any(), any(), any(), any(), any());
-        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
     }
 
     @Test
@@ -214,7 +214,7 @@ class ChapterCandidateServiceTest {
             boolean challengerIsA = posC > posA && posC < posB;
             return "{\"winner\":\"" + (challengerIsA ? "A" : "B") + "\",\"reason\":\"重试后判定\"}";
         });
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(GateResult.of(List.of(), 0, 0));
 
         GateResult result = serviceWithProperties().challenge(command, item, PromptContext.builder().build(),
@@ -222,7 +222,7 @@ class ChapterCandidateServiceTest {
 
         assertEquals(GateResult.PassGrade.CLEAN_PASS, result.grade());
         assertEquals("挑战稿", chapterContent.getTitle());
-        verify(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+        verify(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
     }
 
     @Test
@@ -240,7 +240,7 @@ class ChapterCandidateServiceTest {
             boolean challengerIsA = posC > posA && posC < posB;
             return "{\"winner\":\"" + (challengerIsA ? "A" : "B") + "\",\"reason\":\"文风更干净\"}";
         });
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(GateResult.of(List.of(), 0, 1));
 
         GateResult result = serviceWithProperties().challenge(command, item, PromptContext.builder().build(),
@@ -265,7 +265,7 @@ class ChapterCandidateServiceTest {
             boolean challengerIsA = posC > posA && posC < posB;
             return "{\"winner\":\"" + (challengerIsA ? "A" : "B") + "\",\"reason\":\"更紧凑\"}";
         });
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(GateResult.of(List.of(
                         cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity.builder()
                                 .severity("BLOCKING").description("复审爆雷").build()), 0, 1));
@@ -443,7 +443,7 @@ class ChapterCandidateServiceTest {
         GateResult issue = lowConfidenceGate.withDeliveryReview(
                 reviewFor(chapterContent, Mode.ENFORCE, CausalVerdict.Status.ISSUE));
         stubDeliveryChallengerWins();
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenAnswer(inv -> GateResult.of(List.of(), 0, 0).withDeliveryReview(
                         reviewFor(inv.getArgument(2), Mode.ENFORCE, CausalVerdict.Status.PASS)));
 
@@ -454,7 +454,7 @@ class ChapterCandidateServiceTest {
         assertTrue(result.deliveryReview().enforced());
         assertEquals(ChapterManuscript.of(chapterContent).hash(), result.deliveryReview().manuscriptHash());
         assertEquals("挑战稿", chapterContent.getTitle());
-        verify(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+        verify(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
     }
 
     @ParameterizedTest
@@ -477,7 +477,7 @@ class ChapterCandidateServiceTest {
         for (GateResult rejected : List.of(degraded, debtWithoutBlocking, unverified, unknown,
                 clean.withPlanAdjustmentRequired("计划缺少必要前提"))) {
             assertTrue(rejected.unresolvedBlocking().isEmpty());
-            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                     .thenReturn(rejected);
             assertIncumbentRetained(lowConfidenceGate);
         }
@@ -503,7 +503,7 @@ class ChapterCandidateServiceTest {
                         valid.manuscriptHash(), valid.planHash(), List.of(), List.of()));
 
         for (DeliveryReview review : invalid) {
-            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                     .thenReturn(GateResult.of(List.of(), 0, 0).withDeliveryReview(review));
             assertIncumbentRetained(lowConfidenceGate);
         }
@@ -519,7 +519,7 @@ class ChapterCandidateServiceTest {
                 reviewFor(deliveryChallenger(), Mode.OBSERVE, CausalVerdict.Status.ISSUE));
         assertEquals(PassGrade.CLEAN_PASS, observeIssue.grade());
         assertFalse(observeIssue.deliveryReview().blocksCommit());
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(observeIssue);
 
         assertIncumbentRetained(lowConfidenceGate);
@@ -529,7 +529,7 @@ class ChapterCandidateServiceTest {
     void observeConfirmedIssue_isRecordedWithoutDeliveryCommitBlock() {
         configureDelivery(Mode.OBSERVE);
         stubDeliveryChallengerWins();
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(GateResult.of(List.of(), 0, 0).withDeliveryReview(
                         reviewFor(deliveryChallenger(), Mode.OBSERVE, CausalVerdict.Status.ISSUE)));
 
@@ -544,7 +544,7 @@ class ChapterCandidateServiceTest {
     void reviewForGeneratedChallenger_cannotBeReusedAfterRevision() {
         configureDelivery(Mode.ENFORCE);
         stubDeliveryChallengerWins();
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     ChapterContentEntity candidate = inv.getArgument(2);
                     DeliveryReview beforeRevision = reviewFor(candidate, Mode.ENFORCE, CausalVerdict.Status.PASS);
@@ -560,7 +560,7 @@ class ChapterCandidateServiceTest {
     void enforceAcceptsOnlyReportBoundToFinalRevisedChallenger() {
         configureDelivery(Mode.ENFORCE);
         stubDeliveryChallengerWins();
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     ChapterContentEntity candidate = inv.getArgument(2);
                     candidate.setTitle("复审挑战稿");
@@ -588,7 +588,7 @@ class ChapterCandidateServiceTest {
     void reAuditThrowsAfterMutation_finallyRestoresOriginalAndPreservesGate(Mode mode) {
         configureDelivery(mode);
         stubDeliveryChallengerWins();
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     ChapterContentEntity candidate = inv.getArgument(2);
                     candidate.setChapterNo(99);
@@ -620,7 +620,7 @@ class ChapterCandidateServiceTest {
                 candidate.setTitle("取消前的半成品");
                 candidate.setContent("本稿尚未完成交付核验。");
                 throw failure;
-            }).when(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+            }).when(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
 
             assertSame(cancelled, assertThrows(CancellationException.class, () -> challenge(lowConfidenceGate)));
             assertEquals(snapshot, chapterContent, "控制异常向上传递时 finally 仍须回滚标题与原文");
@@ -644,7 +644,7 @@ class ChapterCandidateServiceTest {
                 candidate.setTitle("拒绝前的半成品");
                 candidate.setContent("本地确定性拒绝不是模型失败。");
                 throw failure;
-            }).when(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any());
+            }).when(qualityGate).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
 
             assertSame(rejection, assertThrows(LlmLocalRejectionException.class, () -> challenge(lowConfidenceGate)));
             assertEquals(snapshot, chapterContent, "本地拒绝不能被 fail-soft 吞掉或留下未采纳稿");
@@ -659,7 +659,7 @@ class ChapterCandidateServiceTest {
         ChapterContentEntity snapshot = new ChapterContentEntity(chapterContent.getChapterNo(),
                 chapterContent.getTitle(), chapterContent.getContent());
         InterruptedException interrupted = new InterruptedException("Mock 核验中断");
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any()))
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     ChapterContentEntity candidate = inv.getArgument(2);
                     candidate.setContent("被中断的复审稿。");
@@ -812,5 +812,50 @@ class ChapterCandidateServiceTest {
             assertSame(signal, thrown);
             verify(llmGateway, org.mockito.Mockito.never()).complete(any(), any());
         }
+    }
+
+    @Test
+    void challengerMustPreserveVerifiedMechanismUsageBeforeReplacingIncumbent() {
+        stubDeliveryChallengerWins();
+        var incumbentGate = lowConfidenceGate.withMechanismUsageReview(
+                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
+                        ChapterManuscript.of(chapterContent),
+                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.USED));
+        ChapterContentEntity staleDoc = ChapterContentEntity.builder()
+                .chapterNo(1).title("旧挑战稿").content("旧版正文。").build();
+
+        List<GateResult> invalidChallengerGates = List.of(
+                GateResult.of(List.of(), 0, 0),
+                GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
+                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
+                                ChapterManuscript.of(deliveryChallenger()),
+                                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.UNKNOWN)),
+                GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
+                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
+                                ChapterManuscript.of(staleDoc),
+                                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.USED)));
+        for (GateResult badGate : invalidChallengerGates) {
+            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
+                    .thenReturn(badGate);
+            assertIncumbentRetained(incumbentGate);
+        }
+        verify(candidateSampleService, org.mockito.Mockito.times(invalidChallengerGates.size()))
+                .record(any(), eq(1), anyString(), eq("challenger-mechanism-reverted"),
+                        any(), any(), eq("challenger"), anyString(), any());
+        verify(candidateSampleService, never()).record(any(), anyInt(), anyString(), eq("challenger-adopted"),
+                any(), any(), any(), any(), any());
+
+        GateResult validGate = GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
+                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
+                        ChapterManuscript.of(deliveryChallenger()),
+                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.USED));
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
+                .thenReturn(validGate);
+
+        GateResult adopted = challenge(incumbentGate);
+        assertEquals("挑战稿", chapterContent.getTitle());
+        assertSame(validGate, adopted);
+        verify(candidateSampleService).record(any(), eq(1), anyString(), eq("challenger-adopted"),
+                any(), any(), eq("challenger"), anyString(), any());
     }
 }

@@ -20,13 +20,16 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.CheckpointEntity;
 import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.BookExport;
 import cn.novel.yonren.domain.novel.model.valobj.BookFormat;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.CheckpointService;
+import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringContext;
 import cn.novel.yonren.domain.novel.service.armory.edit.ChapterEditService;
 import cn.novel.yonren.domain.novel.service.armory.edit.SegmentEditService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
@@ -168,7 +171,28 @@ public class StoryManageService {
         dto.setNextChapterNo(latest + 1);
         dto.setSettingAvailable(bible.novelTitle() != null && !bible.novelTitle().isBlank());
         dto.setMissingFields(missingSettingFields(bible));
+        readResumeCharacterMode(storyDir, dto);
         return dto;
+    }
+
+    /** 与生成入口共用书级恢复规则。读取失败时保留未知状态，仍可返回基础设定。 */
+    private void readResumeCharacterMode(Path storyDir, StoryResumeDTO dto) {
+        try {
+            var context = new StoryContextEntity();
+            StoryAuthoringContext.prepare(context, storyRepository, storyDir, null);
+            var authoring = context.getStoryAuthoring();
+            // 旧版只保存了模式标签时，展示生成器实际解析出的默认模式。
+            if (context.getCharacterDepthSettings() != null
+                    || (authoring != null && authoring.characterDepthMode() != null)) {
+                dto.setCharacterDepthMode(CharacterDepthSettings.mode(context));
+            }
+            var profiles = context.getCharacterDecisionProfiles();
+            if (profiles != null) {
+                dto.setCharacterProfilesRevision(profiles.revision());
+            }
+        } catch (Exception e) {
+            log.warn("人物模式读取失败，续写准备不回填该展示字段：{}（{}）", dto.getStoryDirName(), e.getMessage());
+        }
     }
 
     /**
@@ -313,7 +337,7 @@ public class StoryManageService {
      *
      * <p>保存默认不回流后，这是让记忆跟上正文的显式入口。与保存共用同一把作业互斥，
      * 因此不会与生成或其它维护操作并发写同一目录。调用模型前先建立待办，失败可补算；
-     * 中间章成功后仍保留待办，供续写前按序重建后续关联记忆。
+     * 从最早受影响章重建后缀，摘要、伏笔排期和阶段结算对齐后再完成待办。
      *
      * @return 与保存同形的响应（{@code saved} 恒为 true，其余字段描述回流结果）
      */
@@ -324,6 +348,10 @@ public class StoryManageService {
         }
         try {
             Path storyDir = resolveStoryDir(storyDirName);
+            repo(() -> {
+                storyRepository.recoverChapterCommit(storyDir);
+                return null;
+            });
             ChapterContentEntity chapter = repo(() -> storyRepository.readChapter(storyDir, chapterNo));
             if (chapter == null || chapter.getContent() == null || chapter.getContent().isBlank()) {
                 throw new AppException(ResponseCode.CHAPTER_NOT_FOUND.getCode(),
@@ -408,6 +436,9 @@ public class StoryManageService {
         Path storyDir = resolveStoryDir(storyDirName);
         List<Integer> chapterNumbers = repo(() -> storyRepository.readChapterNumbers(storyDir));
         List<ChapterSummaryEntity> summaries = repo(() -> storyRepository.readChapterSummaries(storyDir));
+        cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
+                repo(() -> storyRepository.readForeshadowSchedule(storyDir)),
+                repo(() -> storyRepository.readForeshadowSettlements(storyDir)));
         List<QualityDebtEntity> debts = repo(() -> storyRepository.readQualityDebts(storyDir));
         List<StageBlueprintEntity> blueprints = repo(() -> storyRepository.readStageBlueprints(storyDir));
 
@@ -516,11 +547,14 @@ public class StoryManageService {
      */
     public BatchHealthDTO health(String storyDirName) {
         Path storyDir = resolveStoryDir(storyDirName);
-        BatchHealthReport report = batchHealthService.assess(
-                repo(() -> storyRepository.readChapterSummaries(storyDir)),
+        var summaries = repo(() -> storyRepository.readChapterSummaries(storyDir));
+        var settlements = repo(() -> storyRepository.readForeshadowSettlements(storyDir));
+        cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
+                repo(() -> storyRepository.readForeshadowSchedule(storyDir)), settlements);
+        BatchHealthReport report = batchHealthService.assess(summaries,
                 repo(() -> storyRepository.readQualityDebts(storyDir)),
                 repo(() -> storyRepository.readStageBlueprints(storyDir)),
-                candidateSampleService.readStats(storyDir));
+                candidateSampleService.readStats(storyDir), settlements);
         return toBatchHealthDTO(report);
     }
 

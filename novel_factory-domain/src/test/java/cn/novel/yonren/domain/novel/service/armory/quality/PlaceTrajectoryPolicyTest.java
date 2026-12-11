@@ -34,8 +34,8 @@ class PlaceTrajectoryPolicyTest {
         // 老数据无 placePoint：摘要 prompt 的样例是"时间，地点"，地点在后
         assertEquals("主角居所", PlaceTrajectoryPolicy.placeOf(
                 summary(1, null, "外门大比当日深夜，主角居所")));
-        assertEquals("阵眼核心大殿内", PlaceTrajectoryPolicy.placeOf(
-                summary(2, null, "当日深夜，阵眼核心大殿内")));
+        assertEquals("北翼档案室内", PlaceTrajectoryPolicy.placeOf(
+                summary(2, null, "当日深夜，北翼档案室内")));
     }
 
     @Test

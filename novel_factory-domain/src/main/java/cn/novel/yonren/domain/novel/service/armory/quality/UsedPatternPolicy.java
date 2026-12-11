@@ -146,9 +146,9 @@ public final class UsedPatternPolicy {
             sb.append("\n被点名的角色与冲突形态仅供核对无意义重复；因果必要的连续行动可以保留，不强制换对手或让人物退出。");
         }
 
-        // 四、能力/早慧展示频次 补实测）：「主角微动作展示 → 旁人注意/评价」
-        // 这一抽象结构连续复用（5 章 5 次，每次只换载体：蘸水画圈/盯钢琴/翻数字页），是早慧/重生题材
-        // 最典型的套路化指纹。与第三节同理由：抽象结构重复抓不了文本相似度，只能靠摘要的结构化标注
+        // 四、主角能力/高光展示频次：「主角微动作展示 → 旁人注意/评价」
+        // 这一抽象结构若跨章高频连续复用（每次仅换表层载体），易显刻意套路化。
+        // 与第三节同理，抽象结构重复抓不了文本相似度，只能靠摘要的结构化标注
         //（abilityShowcased/abilityDisplayForm）——标注是"展示时刻"的判定，不是关键词匹配。
         List<ChapterSummaryEntity> showcases = new ArrayList<>();
         for (ChapterSummaryEntity s : window) {
@@ -157,8 +157,8 @@ public final class UsedPatternPolicy {
             }
         }
         if (!showcases.isEmpty()) {
-            sb.append("\n四、能力/早慧展示频次（「主角微动作展示 → 旁人注意/评价」结构的重复，")
-                    .append("是早慧题材最典型的套路指纹）：");
+            sb.append("\n四、主角能力/高光展示频次（「主角微动作展示 → 旁人注意/评价」结构的重复，")
+                    .append("是易显得刻意套路化的高频指纹）：");
             for (ChapterSummaryEntity s : showcases) {
                 sb.append("\n- 第").append(s.getChapterNo()).append("章");
                 if (StringUtils.isNotBlank(s.getAbilityDisplayForm())) {
@@ -169,7 +169,7 @@ public final class UsedPatternPolicy {
             if (showcases.size() >= threshold) {
                 sb.append("\n最近 ").append(window.size()).append(" 章已有 ").append(showcases.size())
                         .append(" 章安排能力展示，次数只是待查线索；核对具体场景是否空转，不据次数强制藏拙、队友高光或失败。");
-                alerts.add("能力/早慧展示在最近 " + window.size() + " 章中已出现 " + showcases.size() + " 次");
+                alerts.add("主角能力/高光展示在最近 " + window.size() + " 章中已出现 " + showcases.size() + " 次");
             }
         }
 

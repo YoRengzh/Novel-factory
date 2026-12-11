@@ -143,13 +143,8 @@ class StoryJobServiceTest {
         when(storyRepository.resolveStoryDirectory("20260903-story-0001"))
                 .thenReturn(Path.of("docs/workspace/stories/20260903-story-0001"));
         when(storyRepository.readChapterNumbers(any())).thenReturn(List.of(1, 2, 3));
-        // ChapterWorker 走 4 参、StoryJobService 走 5 参：两处都桩上，避免静默返回 null 失去断言意义
-        when(batchHealthService.assess(any(), any(), any()))
-                .thenReturn(new cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport(
-                        3, List.of(), cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport.Level.OK,
-                        List.of()));
         when(storyRepository.readForeshadowSettlements(any())).thenReturn(List.of());
-        when(batchHealthService.assess(any(), any(), any(), any(), any()))
+        when(batchHealthService.assessWindow(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport(
                         3, List.of(), cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport.Level.OK,
                         List.of()));

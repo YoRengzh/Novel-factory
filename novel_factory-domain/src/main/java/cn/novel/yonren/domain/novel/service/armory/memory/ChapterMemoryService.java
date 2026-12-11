@@ -6,27 +6,23 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
 import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds;
-import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
 /**
  * 记忆组装服务：把章节摘要列表装配成本章生成的记忆前缀。
@@ -126,7 +122,7 @@ public class ChapterMemoryService {
     private static final List<String> ADVANCE_MARKERS =
             List.of("摊牌", "对质", "败露", "揭穿", "拆穿", "翻脸", "闹翻", "上门", "对峙", "戳穿", "识破");
     /** 揭示章豁免的词面匹配下限：关键事件与伏笔描述的最长公共子串达到该长度即认定指向同一伏笔
-     * （计划层常只引用伏笔核心短语而非全文，如"回收第N章埋设的剑冢封印松动"） */
+     * （计划层常只引用伏笔核心短语而非全文，如"回收第N章埋设的密室机关松动"） */
     private static final int REVEAL_MATCH_MIN_CHARS = 6;
     /** 禁泄关键词总量封顶：防百章后清单线性膨胀 */
     private static final int SECRECY_KEYWORD_LIMIT = 12;
@@ -377,7 +373,21 @@ public class ChapterMemoryService {
                                                            VolumeBlueprintEntity volume,
                                                            List<StoryMemoryService.RecallHit> recallHits,
                                                            String timeAdvance) {
-        if (summaries == null || summaries.isEmpty()) {
+        return buildMemoryBlocks(summaries, prevChapterTail, pendingConflicts, qualityDebts, stageBlueprint,
+                volume, recallHits, timeAdvance, null);
+    }
+
+    public List<PromptBudgetGuard.Block> buildMemoryBlocks(List<ChapterSummaryEntity> summaries,
+                                                           String prevChapterTail,
+                                                           List<String> pendingConflicts,
+                                                           List<QualityDebtEntity> qualityDebts,
+                                                           StageBlueprintEntity stageBlueprint,
+                                                           VolumeBlueprintEntity volume,
+                                                           List<StoryMemoryService.RecallHit> recallHits,
+                                                           String timeAdvance, LedgerSnapshot ledgerSnapshot) {
+        LedgerSnapshot ledger = resolveLedger(summaries, ledgerSnapshot);
+        List<ChapterSummaryEntity> ordered = ledger.history();
+        if (ordered.isEmpty()) {
             // 摘要为空 = 新书首段：**不能整块清空**——方向类块不依赖摘要，仍须注入。
             // 首段没有历史摘要时仍须保留蓝图/卷方向，避免规划失去长期约束。
             // 年龄约束由调用方经 prependSettingsAnchorIfNoSummaries 追加（摘要锚此时无从产生）。
@@ -394,14 +404,13 @@ public class ChapterMemoryService {
             }
             return blocks;
         }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
         int latestNo = ordered.get(ordered.size() - 1).getChapterNo();
 
         List<PromptBudgetGuard.Block> blocks = new ArrayList<>();
 
         // 境界锁定+头部：账本驱动的数值连续性硬约束，置于最顶部；极小且截半即误导，故不可截断
         StringBuilder head = new StringBuilder("==== 以下为前情记忆，正文必须与其保持一致，不得出现与之矛盾的事实 ====\n");
-        String realm = latestCultivationRealm(ordered);
+        String realm = ledger.realmDisabled() ? null : latestCultivationRealm(ordered);
         if (realm != null) {
             head.append("【主角境界锁定】主角当前真实境界：").append(realm)
                     .append("。这是最近已确认的境界记录，后章未提及不表示其失效。")
@@ -415,7 +424,7 @@ public class ChapterMemoryService {
         if (StringUtils.isNotBlank(timeAnchor)) {
             // 阶段学段是目标，不覆盖已有年龄事实；时间推进同样不是逐章配额。
             String locked = timeAnchor + "\n【时间锚·只防倒退】年龄/故事时间以上述已确认事实为准，"
-                    + "阶段目标中的学段不代表当前年龄，不能据此改写年龄事实。"
+                    + "阶段目标或长期规划中的预估时期不代表当前进度，不能据此改写时间事实。"
                     + "**禁止写回已确立时点之前**；向前推进随剧情自然发生，本章不跨时间也完全合法。\n"
                     + (StringUtils.isNotBlank(timeAdvance)
                             ? "【本章时间说明】本章时间跨到：" + timeAdvance
@@ -463,11 +472,11 @@ public class ChapterMemoryService {
         blocks.add(section("久远唤醒", MEMORY_PRIORITY_RECALL, true, recall));
 
         // 三账本：角色 / 物品 / 势力（活跃条目进前缀，沉寂条目并入沉淀名单防膨胀）
-        StringBuilder ledger = new StringBuilder();
-        appendLedger(ledger, "角色账本·当前状态", ordered, ChapterSummaryEntity::getCharacterStates, latestNo, true);
-        appendLedger(ledger, "物品账本·当前状态", ordered, ChapterSummaryEntity::getItemStates, latestNo, false);
-        appendLedger(ledger, "势力账本·当前状态", ordered, ChapterSummaryEntity::getFactionStates, latestNo, false);
-        blocks.add(section(LEDGER_BLOCK_LABEL, MEMORY_PRIORITY_LEDGER, true, ledger));
+        StringBuilder ledgerText = new StringBuilder();
+        appendLedger(ledgerText, "角色账本·当前状态", ledger.characters(), latestNo);
+        appendLedger(ledgerText, "物品账本·当前状态", ledger.items(), latestNo);
+        appendLedger(ledgerText, "势力账本·当前状态", ledger.factions(), latestNo);
+        blocks.add(section(LEDGER_BLOCK_LABEL, MEMORY_PRIORITY_LEDGER, true, ledgerText));
 
         // 伏笔账：新埋减去已回收；动态权重分级渲染（新埋/硬/软/背景/未填），尾部为最低分背景条目
         StringBuilder foreshadow = new StringBuilder();
@@ -603,14 +612,22 @@ public class ChapterMemoryService {
     public List<PromptBudgetGuard.Block> buildEntityDossierBlocks(List<ChapterSummaryEntity> summaries,
                                                                   ChapterPlanItemEntity item,
                                                                   ConsistencyIndexEntity index) {
-        if (summaries == null || summaries.isEmpty()) {
+        return buildEntityDossierBlocks(summaries, item, index, null);
+    }
+
+    public List<PromptBudgetGuard.Block> buildEntityDossierBlocks(List<ChapterSummaryEntity> summaries,
+                                                                 ChapterPlanItemEntity item,
+                                                                 ConsistencyIndexEntity index,
+                                                                 LedgerSnapshot ledgerSnapshot) {
+        LedgerSnapshot ledger = resolveLedger(summaries, ledgerSnapshot);
+        List<ChapterSummaryEntity> ordered = ledger.history();
+        if (ordered.isEmpty()) {
             return List.of();
         }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
         int latestNo = ordered.get(ordered.size() - 1).getChapterNo();
-        List<LedgerEntry> entries = new ArrayList<>(buildCharacterLedger(summaries));
-        entries.addAll(buildLedger(summaries, ChapterSummaryEntity::getItemStates));
-        entries.addAll(buildLedger(summaries, ChapterSummaryEntity::getFactionStates));
+        List<LedgerEntry> entries = new ArrayList<>(ledger.characters());
+        entries.addAll(ledger.items());
+        entries.addAll(ledger.factions());
         List<LedgerEntry> dormant = entries.stream()
                 .filter(e -> e != null && e.getName() != null && e.getLastChapterNo() != null
                         && e.getLastChapterNo() <= latestNo - ACTIVE_WINDOW)
@@ -837,36 +854,40 @@ public class ChapterMemoryService {
     private static final int SUMMARY_ACTIVE_WINDOW = 6;
 
     public String renderLedgerPrompt(List<ChapterSummaryEntity> summaries) {
+        return renderLedgerPrompt(summaries, null);
+    }
+
+    public String renderLedgerPrompt(List<ChapterSummaryEntity> summaries, LedgerSnapshot ledgerSnapshot) {
+        LedgerSnapshot ledger = resolveLedger(summaries, ledgerSnapshot);
         StringBuilder sb = new StringBuilder();
-        appendLedgerPromptLines(sb, "角色", buildCharacterLedger(summaries));
-        appendLedgerPromptLines(sb, "物品", buildLedger(summaries, ChapterSummaryEntity::getItemStates));
-        appendLedgerPromptLines(sb, "势力", buildLedger(summaries, ChapterSummaryEntity::getFactionStates));
-        sb.append(CharacterStateProjector.render(summaries, null, null));
+        appendLedgerPromptLines(sb, "角色", ledger.characters());
+        appendLedgerPromptLines(sb, "物品", ledger.items());
+        appendLedgerPromptLines(sb, "势力", ledger.factions());
+        sb.append(CharacterStateProjector.render(ledger.history(), null, null));
         return sb.length() == 0 ? null : sb.toString();
     }
 
     /** 摘要专用活跃账本：仅保留近 6 章活跃条目、角色首项（主角）以及本章正文或计划提及的实体。 */
     public String renderSummaryLedgerPrompt(List<ChapterSummaryEntity> summaries, ChapterPlanItemEntity item, String content) {
-        if (summaries == null || summaries.isEmpty()) {
+        return renderSummaryLedgerPrompt(summaries, item, content, null);
+    }
+
+    public String renderSummaryLedgerPrompt(List<ChapterSummaryEntity> summaries, ChapterPlanItemEntity item,
+                                            String content, LedgerSnapshot ledgerSnapshot) {
+        LedgerSnapshot ledger = resolveLedger(summaries, ledgerSnapshot);
+        List<ChapterSummaryEntity> history = ledger.history();
+        if (history.isEmpty()) {
             return null;
         }
-        int latestNo = ordered(summaries).stream()
-                .map(ChapterSummaryEntity::getChapterNo)
-                .filter(Objects::nonNull)
-                .max(Integer::compareTo)
-                .orElse(0);
+        int latestNo = history.get(history.size() - 1).getChapterNo();
         String hay = buildMentionHaystack(item, content);
-        List<LedgerEntry> characters = filterSummaryEntries(buildCharacterLedger(summaries), latestNo, hay, true);
-        List<LedgerEntry> items = filterSummaryEntries(
-                buildLedger(summaries, ChapterSummaryEntity::getItemStates), latestNo, hay, false);
-        List<LedgerEntry> factions = filterSummaryEntries(
-                buildLedger(summaries, ChapterSummaryEntity::getFactionStates), latestNo, hay, false);
+        List<LedgerEntry> characters = filterSummaryEntries(ledger.characters(), latestNo, hay, true);
+        List<LedgerEntry> items = filterSummaryEntries(ledger.items(), latestNo, hay, false);
+        List<LedgerEntry> factions = filterSummaryEntries(ledger.factions(), latestNo, hay, false);
         StringBuilder sb = new StringBuilder();
         appendLedgerPromptLines(sb, "角色", characters);
         appendLedgerPromptLines(sb, "物品", items);
         appendLedgerPromptLines(sb, "势力", factions);
-        List<String> cast = characters.stream().map(LedgerEntry::getName).filter(StringUtils::isNotBlank).toList();
-        sb.append(CharacterStateProjector.render(summaries, null, cast.isEmpty() ? null : cast));
         return sb.length() == 0 ? null : sb.toString();
     }
 
@@ -920,28 +941,37 @@ public class ChapterMemoryService {
      * 无任何可提炼事实时返回空串（第 1 章前）
      */
     public String renderLedgerEdgeState(List<ChapterSummaryEntity> summaries) {
-        String facts = renderLedgerEdgeFacts(summaries);
+        return renderLedgerEdgeState(summaries, null);
+    }
+
+    public String renderLedgerEdgeState(List<ChapterSummaryEntity> summaries, LedgerSnapshot ledger) {
+        String facts = renderLedgerEdgeFacts(summaries, ledger);
         return facts.isEmpty() ? "" :
-                "==== 以下为账本末态红线（截至上一章结束时的既成事实），关键持有物、伤势与修为不可吃设定；常规换场允许利落镜头硬切，不必逐帧流水账 ====\n"
+                "==== 以下为账本末态红线（截至上一章结束时的既成事实），关键持有物、伤势与核心能力状态不可吃设定；常规换场允许利落镜头硬切，不必逐帧流水账 ====\n"
                         + facts;
     }
 
     /** 共用末态事实，不带面向具体提示词的标题或写作指令。 */
     public String renderLedgerEdgeFacts(List<ChapterSummaryEntity> summaries) {
-        if (summaries == null || summaries.isEmpty()) {
+        return renderLedgerEdgeFacts(summaries, null);
+    }
+
+    public String renderLedgerEdgeFacts(List<ChapterSummaryEntity> summaries, LedgerSnapshot ledgerSnapshot) {
+        LedgerSnapshot ledger = resolveLedger(summaries, ledgerSnapshot);
+        List<ChapterSummaryEntity> ordered = ledger.history();
+        if (ordered.isEmpty()) {
             return "";
         }
-        List<ChapterSummaryEntity> ordered = ordered(summaries);
         ChapterSummaryEntity latest = ordered.get(ordered.size() - 1);
         StringBuilder sb = new StringBuilder();
         if (StringUtils.isNotBlank(latest.getTimePoint())) {
             sb.append("- 时间与地点：").append(latest.getTimePoint()).append("\n");
         }
-        String realm = latestCultivationRealm(ordered);
+        String realm = ledger.realmDisabled() ? null : latestCultivationRealm(ordered);
         if (StringUtils.isNotBlank(realm)) {
             sb.append("- 主角境界：").append(realm).append("\n");
         }
-        List<LedgerEntry> items = new ArrayList<>(buildLedger(ordered, ChapterSummaryEntity::getItemStates));
+        List<LedgerEntry> items = new ArrayList<>(ledger.items());
         items.sort(Comparator.comparing(LedgerEntry::getLastChapterNo,
                 Comparator.nullsLast(Comparator.reverseOrder())));
         List<LedgerEntry> topItems = items.subList(0, Math.min(EDGE_STATE_ITEM_LIMIT, items.size()));
@@ -1003,8 +1033,64 @@ public class ChapterMemoryService {
         if (summaries == null || summaries.isEmpty()) {
             return List.of();
         }
-        Map<String, LedgerEntry> ledger = new LinkedHashMap<>();
-        for (ChapterSummaryEntity summary : ordered(summaries)) {
+        return mergeLedger(ordered(summaries), extractor, deathReversalCheck);
+    }
+
+    /** 仅保留当前章之前的已提交事实，各环节自行筛选要使用的条目。 */
+    public LedgerSnapshot ledgerBefore(List<ChapterSummaryEntity> summaries, int chapterNo) {
+        return buildLedgerSnapshot(summaries, chapterNo);
+    }
+
+    private LedgerSnapshot resolveLedger(List<ChapterSummaryEntity> summaries, LedgerSnapshot ledger) {
+        return ledger == null ? buildLedgerSnapshot(summaries, null) : ledger;
+    }
+
+    private LedgerSnapshot buildLedgerSnapshot(List<ChapterSummaryEntity> summaries, Integer beforeChapter) {
+        List<ChapterSummaryEntity> history = summaries == null ? List.of() : summaries.stream()
+                .filter(summary -> summary != null && summary.getChapterNo() != null
+                        && (beforeChapter == null || summary.getChapterNo() < beforeChapter))
+                .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
+                .toList();
+        return new LedgerSnapshot(history, mergeLedger(history, ChapterSummaryEntity::getCharacterStates, true),
+                mergeLedger(history, ChapterSummaryEntity::getItemStates, false),
+                mergeLedger(history, ChapterSummaryEntity::getFactionStates, false), false);
+    }
+
+    /** 由 {@link #ledgerBefore} 从同一段已提交历史生成渲染用摘要和三本账。 */
+    @lombok.Getter
+    @lombok.experimental.Accessors(fluent = true)
+    public static final class LedgerSnapshot {
+        private final boolean realmDisabled;
+        private final List<ChapterSummaryEntity> history;
+        private final List<LedgerEntry> characters;
+        private final List<LedgerEntry> items;
+        private final List<LedgerEntry> factions;
+
+        private LedgerSnapshot(List<ChapterSummaryEntity> history, List<LedgerEntry> characters,
+                               List<LedgerEntry> items, List<LedgerEntry> factions, boolean realmDisabled) {
+            this.realmDisabled = realmDisabled;
+            this.history = history;
+            this.characters = List.copyOf(characters);
+            this.items = List.copyOf(items);
+            this.factions = List.copyOf(factions);
+        }
+
+        public LedgerSnapshot forStory(StoryContextEntity story) {
+            if (story == null || realmDisabled) return this;
+            boolean disabled = excludesRealmSystem(story.getWorldSetting());
+            var authoring = story.getStoryAuthoring();
+            if (!disabled && authoring != null && authoring.settingsOverrides() != null) {
+                disabled = authoring.settingsOverrides().values().stream().anyMatch(ChapterMemoryService::excludesRealmSystem);
+            }
+            return disabled ? new LedgerSnapshot(history, characters, items, factions, true) : this;
+        }
+    }
+
+    private List<LedgerEntry> mergeLedger(List<ChapterSummaryEntity> history,
+                                         Function<ChapterSummaryEntity, List<ChapterSummaryEntity.StateEntry>> extractor,
+                                         boolean deathReversalCheck) {
+        Map<String, LedgerState> ledger = new LinkedHashMap<>();
+        for (ChapterSummaryEntity summary : history) {
             List<ChapterSummaryEntity.StateEntry> states = extractor.apply(summary);
             if (states == null) {
                 continue;
@@ -1016,25 +1102,44 @@ public class ChapterMemoryService {
                 String name = state.getName().trim();
                 String newStatus = state.getStatus().trim();
                 String evidence = StringUtils.trimToNull(state.getEvidence());
-                LedgerEntry existing = ledger.get(name);
+                LedgerState existing = ledger.get(name);
                 if (existing == null) {
-                    ledger.put(name, new LedgerEntry(name, newStatus, summary.getChapterNo(),
-                            summary.getChapterNo(), null, evidence, false));
+                    ledger.put(name, new LedgerState(newStatus, evidence, summary.getChapterNo()));
                 } else {
-                    if (!existing.getStatus().equals(newStatus)) {
-                        existing.setPrevStatus(existing.getStatus());
-                        existing.setStatus(newStatus);
-                        // 状态变化即换用新章证据（旧证据支持的是旧状态）
-                        existing.setEvidence(evidence);
-                        if (deathReversalCheck && isSuspiciousDeathReversal(existing.getPrevStatus(), newStatus)) {
-                            existing.setReversalSuspect(true);
-                        }
-                    }
-                    existing.setLastChapterNo(summary.getChapterNo());
+                    existing.mention(newStatus, evidence, summary.getChapterNo(), deathReversalCheck);
                 }
             }
         }
-        return new ArrayList<>(ledger.values());
+        List<LedgerEntry> entries = new ArrayList<>(ledger.size());
+        ledger.forEach((name, state) -> entries.add(new LedgerEntry(name, state.status,
+                state.firstChapter, state.lastChapter, state.previousStatus, state.evidence, state.reversalSuspect)));
+        return entries;
+    }
+
+    private static final class LedgerState {
+        private final Integer firstChapter;
+        private Integer lastChapter;
+        private String status;
+        private String previousStatus;
+        private String evidence;
+        private boolean reversalSuspect;
+
+        private LedgerState(String status, String evidence, Integer chapter) {
+            this.status = status;
+            this.evidence = evidence;
+            firstChapter = chapter;
+            lastChapter = chapter;
+        }
+
+        private void mention(String newStatus, String newEvidence, Integer chapter, boolean deathReversalCheck) {
+            lastChapter = chapter;
+            if (!status.equals(newStatus)) {
+                previousStatus = status;
+                status = newStatus;
+                evidence = newEvidence;
+                reversalSuspect |= deathReversalCheck && isSuspiciousDeathReversal(previousStatus, status);
+            }
+        }
     }
 
     /** 死亡标记词表：上一状态命中即视为"曾死亡" */
@@ -1123,30 +1228,24 @@ public class ChapterMemoryService {
         return foreshadowContext(summaries, limit).stream().map(ChapterMemoryService::renderWithId).toList();
     }
 
-    private List<PendingForeshadow> foreshadowContext(List<ChapterSummaryEntity> summaries, int limit) {
-        if (limit <= 0) return List.of();
-        List<PendingForeshadow> pending = buildPendingForeshadowDetailed(summaries);
-        if (pending.isEmpty()) return List.of();
+    public List<PendingForeshadow> foreshadowContext(List<ChapterSummaryEntity> summaries, int limit) {
+        if (limit <= 0 || summaries == null || summaries.isEmpty()) return List.of();
         int latestNo = latestChapterNo(summaries);
-        Set<String> overdueContents = ForeshadowSpanPolicy.pending(summaries, latestNo, List.of()).stream()
-                .filter(p -> p.scheduledPayoffChapter() != null && latestNo > p.scheduledPayoffChapter())
-                .map(ForeshadowSpanPolicy.Pending::content)
-                .filter(StringUtils::isNotBlank)
-                .collect(Collectors.toSet());
+        Comparator<ForeshadowReplay.Line> order = Comparator
+                .comparing((ForeshadowReplay.Line line) -> !overdue(line, latestNo))
+                .thenComparingInt(line -> overdue(line, latestNo)
+                        ? line.planting().chapterNo() : -line.planting().chapterNo());
+        return ForeshadowReplay.replay(summaries).lines().stream()
+                .filter(ForeshadowReplay.Line::open).sorted(order).limit(limit)
+                .map(line -> pending(line.planting())).toList();
+    }
 
-        LinkedHashSet<PendingForeshadow> merged = new LinkedHashSet<>();
-        pending.stream()
-                .filter(p -> overdueContents.contains(p.content()))
-                .sorted(Comparator.comparingInt(PendingForeshadow::chapterNo))
-                .forEach(merged::add);
-        pending.stream()
-                .sorted(Comparator.comparingInt(PendingForeshadow::chapterNo).reversed())
-                .forEach(merged::add);
-        return merged.stream().limit(limit).toList();
+    private static boolean overdue(ForeshadowReplay.Line line, int latestNo) {
+        return line.planting().countedForSpan() && line.overdueAt(latestNo);
     }
 
     /** 渲染为 {@code [F7-2] 描述}；无 ID 时退化为纯描述（老数据） */
-    private static String renderWithId(PendingForeshadow pending) {
+    public static String renderWithId(PendingForeshadow pending) {
         return StringUtils.isBlank(pending.foreshadowId())
                 ? pending.content()
                 : "[" + pending.foreshadowId() + "] " + pending.content();
@@ -1227,98 +1326,24 @@ public class ChapterMemoryService {
         if (summaries == null || summaries.isEmpty()) {
             return List.of();
         }
-        return priorityService.score(buildPendingForeshadowDetailed(summaries), latestNo).stream()
+        var candidates = ForeshadowReplay.through(summaries, null, latestNo).lines().stream()
+                .filter(line -> line.open() && !line.parked())
+                .map(line -> pending(line.planting())).toList();
+        return priorityService.score(candidates, latestNo).stream()
                 .filter(s -> s.tier() == ForeshadowPriorityService.Tier.BREAKER)
                 .toList();
     }
 
-    /**
-     * 卷末清账出账：把裁决弃置（VOID）的伏笔从各章摘要的新埋清单中剔除——
-     * 按登记原文精确匹配（结算条目 content 映射自账本条目原文，无需模糊匹配）。
-     * 直接修改传入摘要对象，调用方负责随后落盘；出账后未填计数/蓝图输入/登记清单随之收敛
-     */
-    public void stripVoidedForeshadows(List<ChapterSummaryEntity> summaries, Collection<String> voidedContents) {
-        if (summaries == null || summaries.isEmpty() || voidedContents == null || voidedContents.isEmpty()) {
-            return;
-        }
-        Set<String> voided = voidedContents.stream()
-                .filter(StringUtils::isNotBlank)
-                .map(String::trim)
-                .collect(Collectors.toSet());
-        if (voided.isEmpty()) {
-            return;
-        }
-        for (ChapterSummaryEntity summary : summaries) {
-            if (summary == null || summary.getForeshadowingNew() == null || summary.getForeshadowingNew().isEmpty()) {
-                continue;
-            }
-            summary.setForeshadowingNew(summary.getForeshadowingNew().stream()
-                    .filter(item -> item == null || !voided.contains(item.trim()))
-                    .collect(Collectors.toCollection(ArrayList::new)));
-        }
+    /** 待回收伏笔明细（包括在养项）：共享重放决定身份和状态，记忆层只负责渲染。 */
+    public List<PendingForeshadow> buildPendingForeshadowDetailed(List<ChapterSummaryEntity> summaries) {
+        return ForeshadowReplay.replay(summaries).lines().stream()
+                .filter(ForeshadowReplay.Line::open)
+                .map(line -> pending(line.planting())).toList();
     }
 
-    /**
-     * 待回收伏笔明细：带埋设章号与种子原文引用（模型输出且通过正文子串校验的才有 excerpt）
-     */
-    public List<PendingForeshadow> buildPendingForeshadowDetailed(List<ChapterSummaryEntity> summaries) {
-        if (summaries == null || summaries.isEmpty()) {
-            return List.of();
-        }
-        Map<String, PendingForeshadow> pending = new LinkedHashMap<>();
-        Map<String, Set<String>> contentsById = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        for (ChapterSummaryEntity summary : summaries.stream().filter(Objects::nonNull)
-                .sorted(Comparator.comparingInt(s -> Objects.requireNonNullElse(s.getChapterNo(), 0))).toList()) {
-            Map<String, ChapterSummaryEntity.SeedEntry> seeds = seedsOf(summary);
-            if (summary.getForeshadowingNew() != null) {
-                for (String item : summary.getForeshadowingNew()) {
-                    if (StringUtils.isBlank(item)) continue;
-                    String content = item.trim();
-                    if (pending.containsKey(content)) continue;
-                    var seed = matchSeed(seeds, content);
-                    String id = seed == null ? null : seed.getForeshadowId();
-                    pending.put(content, new PendingForeshadow(Objects.requireNonNullElse(summary.getChapterNo(), 0),
-                            content, seed == null ? null : seed.getExcerpt(), seed == null ? null : seed.getImportance(), id));
-                    if (StringUtils.isNotBlank(id)) {
-                        contentsById.computeIfAbsent(id, key -> new LinkedHashSet<>()).add(content);
-                    }
-                }
-            }
-            if (summary.getForeshadowingResolved() == null) continue;
-            for (String item : summary.getForeshadowingResolved()) {
-                if (StringUtils.isBlank(item)) continue;
-                String resolved = item.trim();
-                String pureId = ForeshadowIds.normalize(resolved);
-                String id = pureId != null ? pureId : ForeshadowIds.extractPrefix(resolved);
-                if (id != null) {
-                    var contents = contentsById.remove(id);
-                    if (contents != null) {
-                        contents.forEach(pending::remove);
-                        continue;
-                    }
-                    if (pureId != null) {
-                        // 老账可能把 ID 本身当作描述；只核销全等的无 ID 条目。
-                        var legacy = pending.get(resolved);
-                        if (legacy != null && StringUtils.isBlank(legacy.foreshadowId())) pending.remove(resolved);
-                        continue;
-                    }
-                }
-                String description = id == null ? resolved : ForeshadowIds.stripPrefix(resolved);
-                if (description.isEmpty()) continue;
-                pending.values().removeIf(entry -> {
-                    if (!entry.content().contains(description) && !description.contains(entry.content())) return false;
-                    if (StringUtils.isNotBlank(entry.foreshadowId())) {
-                        var indexed = contentsById.get(entry.foreshadowId());
-                        if (indexed != null) {
-                            indexed.remove(entry.content());
-                            if (indexed.isEmpty()) contentsById.remove(entry.foreshadowId());
-                        }
-                    }
-                    return true;
-                });
-            }
-        }
-        return new ArrayList<>(pending.values());
+    private static PendingForeshadow pending(ForeshadowReplay.Planting planting) {
+        return new PendingForeshadow(planting.chapterNo(), planting.content(), planting.excerpt(),
+                planting.importance(), planting.foreshadowId());
     }
 
     /**
@@ -1614,10 +1639,7 @@ public class ChapterMemoryService {
                 && entry.getLastChapterNo() < latestNo;
     }
 
-    private void appendLedger(StringBuilder sb, String title, List<ChapterSummaryEntity> ordered,
-                              Function<ChapterSummaryEntity, List<ChapterSummaryEntity.StateEntry>> extractor,
-                              int latestNo, boolean deathReversalCheck) {
-        List<LedgerEntry> entries = buildLedger(ordered, extractor, deathReversalCheck);
+    private void appendLedger(StringBuilder sb, String title, List<LedgerEntry> entries, int latestNo) {
         if (entries.isEmpty()) {
             return;
         }
@@ -1746,12 +1768,25 @@ public class ChapterMemoryService {
     );
 
     /** 主角境界沿最近确认值继承；缺省和未知不表示境界变化。 */
+    private static final java.util.regex.Pattern NO_REALM_SYSTEM = java.util.regex.Pattern.compile(
+            "(?:^|[，。；：、,;:\\s])(?:本书|本作|世界观|设定中)?(?:设定)?(?:明确)?(?:无|没有|不存在|不设|不设置|不采用)"
+                    + "(?:设定)?(?:任何|明确的)?(?:升级|修炼|境界|等级)(?:体系|系统)");
+
+    private static boolean excludesRealmSystem(String setting) {
+        return setting != null && NO_REALM_SYSTEM.matcher(setting).find();
+    }
+
+    public static String confirmedRealm(String value) {
+        String realm = StringUtils.trimToNull(value);
+        return realm == null || "无".equals(realm) || UNKNOWN_REALM.matcher(realm).matches() ? null : realm;
+    }
+
     private String latestCultivationRealm(List<ChapterSummaryEntity> ordered) {
         for (int i = ordered.size() - 1; i >= 0; i--) {
-            String realm = ordered.get(i).getCultivationRealm();
-            if (StringUtils.isNotBlank(realm) && !UNKNOWN_REALM.matcher(realm.trim()).matches()) {
-                return realm.trim();
-            }
+            String raw = ordered.get(i).getCultivationRealm();
+            if ("无".equals(StringUtils.trim(raw))) return null;
+            String realm = confirmedRealm(raw);
+            if (realm != null) return realm;
         }
         return null;
     }

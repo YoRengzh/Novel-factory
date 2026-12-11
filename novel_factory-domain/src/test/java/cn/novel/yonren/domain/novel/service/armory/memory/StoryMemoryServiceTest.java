@@ -93,6 +93,26 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
     }
 
     @Test
+    void rebuildIndexForEdit_distinguishesUnconfiguredOrDisabledFromVectorFailure(@TempDir Path storyDir) {
+        var unconfigured = new StoryVO.Module();
+        unconfigured.setEmbeddingApi(new StoryVO.Module.EmbeddingApi());
+        assertTrue(service.rebuildIndexForEdit(unconfigured, storyDir, threeChapters(), null));
+        verify(vectorStore, never()).collectionDimensions(anyString());
+
+        var configured = new StoryVO.Module();
+        var api = new StoryVO.Module.EmbeddingApi();
+        api.setModel("embedding-test");
+        api.setApiKey("test-key");
+        api.setBaseUrl("https://example.invalid");
+        configured.setEmbeddingApi(api);
+        when(vectorStore.collectionDimensions(anyString())).thenThrow(new IllegalStateException("向量库不可用"));
+        assertFalse(service.rebuildIndexForEdit(configured, storyDir, threeChapters(), null));
+
+        properties.setEnabled(false);
+        assertTrue(service.rebuildIndexForEdit(configured, storyDir, threeChapters(), null));
+    }
+
+    @Test
     void rebuildIndex_writesWholeStoryOnce_whenCollectionEmpty(@TempDir Path storyDir) throws Exception {
         Files.writeString(storyDir.resolve("story-bible.txt"), "小说名称：测试\n世界观：架空");
         when(chapterMemoryService.buildCharacterLedger(anyList()))

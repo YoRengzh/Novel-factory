@@ -33,6 +33,12 @@ public class StoryResumeDTO {
     /** bible 是否解析出了设定。false = 该目录不是有效故事目录，或 bible 缺失/为空 */
     private boolean settingAvailable;
 
+    /** 续写时实际采用的人物深度模式，仅用于展示。无模式记录或读取失败时为 null。 */
+    private String characterDepthMode;
+
+    /** 与 {@link #characterDepthMode} 配套的人物档案版本；无档案为 null */
+    private String characterProfilesRevision;
+
     /**
      * 未能从 bible 取到的必需字段（中文名）。非空时前端应提示用户补齐——
      * 否则用户点"继续生成"只会撞上入参校验失败，却不知道缺的是哪一个（该校验是一条 or 链，不定位具体字段）

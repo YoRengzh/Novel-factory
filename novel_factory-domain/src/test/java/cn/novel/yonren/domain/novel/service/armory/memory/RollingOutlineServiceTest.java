@@ -36,6 +36,9 @@ class RollingOutlineServiceTest {
             assertTrue(prompt.contains("【因果推进与反套路】"));
             assertTrue(prompt.contains("结构模板及参考资料只是诊断工具"));
             assertTrue(prompt.contains("不要求每章吃亏"));
+            assertFalse(prompt.contains("某资产"));
+            assertFalse(prompt.contains("蓝皮本"));
+            assertFalse(prompt.contains("格子纸"));
         }
     }
 
@@ -896,6 +899,34 @@ class RollingOutlineServiceTest {
         assertNotNull(patch);
         assertEquals(25, patch.foreshadowSchedule().get(0).getSpan(), "span = payoff - plant 应机械回填");
         assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, patch.foreshadowSchedule().get(0).getStatus());
+        assertNotNull(patch.foreshadowSchedule().get(0).getScheduleId(), "应自动分配稳定 scheduleId");
+    }
+
+    @Test
+    void parseSchedule_assignsStageScopedIdsAndPreservesCarriedIdAcrossStages() {
+        StageBlueprintEntity stage2 = StageBlueprintEntity.builder()
+                .stageNo(2).startChapter(11).endChapter(55).build();
+        RollingOutlineService service = new RollingOutlineService();
+        RollingOutlineService.ForeshadowSchedulePatch patch = service.parseForeshadowSchedulePatch(
+                "{\"foreshadowSchedule\":["
+                        + "{\"intent\":\"第一条线\",\"plantChapter\":15,\"payoffChapter\":40},"
+                        + "{\"intent\":\"第二条线\",\"plantChapter\":20,\"payoffChapter\":60}]}",
+                stage2, 300);
+
+        assertNotNull(patch);
+        assertEquals("S2-1", patch.foreshadowSchedule().get(0).getScheduleId());
+        assertEquals("S2-2", patch.foreshadowSchedule().get(1).getScheduleId());
+
+        ForeshadowScheduleEntity.ScheduleItem carried = item("旧阶段长线", 5, 45);
+        carried.setScheduleId("S1-3");
+        carried.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        ForeshadowScheduleEntity.ScheduleItem duplicate = item("旧阶段长线。", 12, 50);
+        duplicate.setScheduleId("S2-1");
+
+        List<ForeshadowScheduleEntity.ScheduleItem> merged =
+                service.mergeScheduleItems(List.of(carried), List.of(duplicate));
+        assertEquals(1, merged.size());
+        assertEquals("S1-3", merged.get(0).getScheduleId(), "结转时必须保留原阶段排期编号与状态履历");
     }
 
     /**

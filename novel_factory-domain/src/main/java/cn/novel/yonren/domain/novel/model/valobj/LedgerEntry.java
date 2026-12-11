@@ -1,8 +1,6 @@
 package cn.novel.yonren.domain.novel.model.valobj;
 
-import lombok.AllArgsConstructor;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import lombok.Value;
 
 /**
  * 账本条目值对象：角色/物品/势力三类账本共用的通用条目。
@@ -11,9 +9,7 @@ import lombok.NoArgsConstructor;
  * 证据链：evidence 为当前状态最新一次的正文原文引用（经摘要侧 indexOf 机械校验），
  * 与 lastChapterNo 一起构成"状态出自第几章、哪段正文"的追溯链
  */
-@Data
-@NoArgsConstructor
-@AllArgsConstructor
+@Value
 public class LedgerEntry {
 
     // 名称（角色名/物品名/势力名）

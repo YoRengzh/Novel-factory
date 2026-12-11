@@ -3,8 +3,10 @@ package cn.novel.yonren.domain.novel.service.armory.quality;
 import cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult;
 import cn.novel.yonren.types.enums.ChapterType;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -68,6 +70,38 @@ class BatchHealthServiceTest {
     }
 
     // ---------------- 分级 ----------------
+
+    @Test
+    void batchWindowCountsHistoricallyOpenParkedAndOverdueByIdentity() {
+        var history = healthyChapters(9);
+        String content = "档案缺失的借阅名单";
+        for (int i = 1; i <= 3; i++) {
+            var seed = new ChapterSummaryEntity.SeedEntry(content, "他在封面写下一行。", 3);
+            seed.setForeshadowId("F" + i + "-1");
+            seed.setResolvable(true);
+            seed.setScheduledPayoffChapter(4);
+            history.get(i - 1).setForeshadowingNew(List.of(content));
+            history.get(i - 1).setForeshadowSeeds(List.of(seed));
+        }
+        var voided = ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(1).foreshadowId("F1-1")
+                .content(content).decision(ForeshadowSettlementEntity.DECISION_VOID).build();
+        var parked = ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(2).foreshadowId("F2-1")
+                .content(content).decision(ForeshadowSettlementEntity.DECISION_PARKED).build();
+        var settlement = ForeshadowSettlementEntity.builder().stageEndChapter(4).decisions(List.of(voided, parked)).build();
+        var end = history.get(7);
+        end.setManuscriptHash("new");
+        end.setForeshadowingResolved(List.of("F3-1"));
+        end.setForeshadowResult(new ForeshadowChapterResult(ForeshadowChapterResult.CURRENT_VERSION, "new", List.of(), List.of()));
+        history.get(8).setForeshadowingResolved(List.of("F3-1"));
+
+        var report = service.assessWindow(history.subList(3, 8), List.of(), List.of(), null, List.of(settlement), history);
+
+        assertEquals(5, report.chapterCount());
+        assertTrue(metric(report, "foreshadowPending").detail().contains("在途 2 条"), "PARKED 保留普通在途");
+        assertEquals(1.0, metric(report, "foreshadowMissed").value(), "仅第 3 章的同名线逾期");
+        assertTrue(metric(report, "foreshadowMissed").detail().contains("已排期在途 1 条"));
+        assertTrue(history.get(3).getForeshadowClosures() == null, "体检不修改摘要");
+    }
 
     @Test
     @DisplayName("样本不足：不给出健康结论，明确提示样本数与阈值需校准")
@@ -720,8 +754,9 @@ class BatchHealthServiceTest {
                 "两章超长应判 DEGRADED");
         assertTrue(metric(report, "oversizedChapterShare").detail().contains("超长 2 / 有记录 6 章"),
                 "过渡章不得被豁免：ch1 正是 transition：" + metric(report, "oversizedChapterShare").detail());
-        assertTrue(report.recommendations().stream().anyMatch(r -> r.contains("篇幅注水")),
-                "建议应指向 paragraph-audit 与【注水反馈】回灌：" + report.recommendations());
+        assertTrue(report.recommendations().stream().anyMatch(r -> r.contains("篇幅注水")
+                        && r.contains("story.prose-scalpel.enabled") && r.contains("【篇幅观测】")),
+                "建议应指向 prose-scalpel 与【篇幅观测】回灌：" + report.recommendations());
     }
 
     @Test
@@ -783,5 +818,28 @@ class BatchHealthServiceTest {
     @DisplayName("无 dialogueUtterances 的旧摘要：跳过密度指标")
     void dialogueDensitySkippedWithoutData() {
         assertFalse(metricOrNone(service.assess(healthyChapters(12), List.of(), List.of()), "dialogueDensity"));
+    }
+
+    @Test
+    @DisplayName("DIRECT 模式下超长章参考上限放宽至 3800 字")
+    void oversizedChapterShare_usesDirectCeilingInDirectMode() {
+        List<ChapterSummaryEntity> chapters = healthyChapters(6);
+        for (ChapterSummaryEntity chapter : chapters) {
+            chapter.setValidChars(3200);
+        }
+
+        BatchHealthReport legacyReport = service.assess(chapters, List.of(), List.of());
+        assertEquals(100.0, metric(legacyReport, "oversizedChapterShare").value(), 0.01);
+        assertEquals(BatchHealthReport.Level.DEGRADED, metric(legacyReport, "oversizedChapterShare").level());
+
+        cn.novel.yonren.domain.novel.config.StoryProperties props =
+                new cn.novel.yonren.domain.novel.config.StoryProperties();
+        props.setWriterContextMode(cn.novel.yonren.domain.novel.config.StoryProperties.WriterContextMode.DIRECT);
+        service.setStoryProperties(props);
+
+        BatchHealthReport directReport = service.assess(chapters, List.of(), List.of());
+        assertEquals(0.0, metric(directReport, "oversizedChapterShare").value(), 0.01);
+        assertEquals(BatchHealthReport.Level.OK, metric(directReport, "oversizedChapterShare").level());
+        assertTrue(metric(directReport, "oversizedChapterShare").healthyLine().contains("3800"));
     }
 }

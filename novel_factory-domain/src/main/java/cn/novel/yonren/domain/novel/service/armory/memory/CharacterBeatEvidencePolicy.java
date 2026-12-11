@@ -143,6 +143,8 @@ public final class CharacterBeatEvidencePolicy {
     private static BeatFieldSupport locate(BeatFieldSupport support, String content) {
         Integer from = null;
         Integer to = null;
+        String exactQuote = support.quote();
+        String exactContext = support.context();
         if (!blank(support.quote())) {
             String anchor = blank(support.context()) ? support.quote() : support.context();
             int contextAt = uniqueIndex(content, anchor);
@@ -150,9 +152,13 @@ public final class CharacterBeatEvidencePolicy {
             if (contextAt < 0 || quoteAt < 0) return null;
             from = contextAt + quoteAt;
             to = from + support.quote().length();
+            exactQuote = content.substring(from, to);
+            if (!blank(support.context())) {
+                exactContext = content.substring(contextAt, contextAt + anchor.length());
+            }
         }
         // 忽略模型回填的偏移与 verification；根据实际输入重新定位。
-        return new BeatFieldSupport(support.attribution(), support.quote(), support.context(),
+        return new BeatFieldSupport(support.attribution(), exactQuote, exactContext,
                 support.effectRefs(), from, to, LOCATED);
     }
 
@@ -385,8 +391,21 @@ public final class CharacterBeatEvidencePolicy {
 
     private static int uniqueIndex(String text, String part) {
         if (text == null || blank(part)) return -1;
+        int exact = exactUniqueIndex(text, part);
+        if (exact >= 0) return exact;
+        if (text.contains(part)) return -1;
+        // 仅在精确查找未命中时对中英文引号做 1:1 等长归一化，保持字符偏移严格对齐原文。
+        return exactUniqueIndex(normalizeQuotes(text), normalizeQuotes(part));
+    }
+
+    private static int exactUniqueIndex(String text, String part) {
         int at = text.indexOf(part);
         return at >= 0 && text.indexOf(part, at + 1) < 0 ? at : -1;
+    }
+
+    private static String normalizeQuotes(String text) {
+        return text.replace('“', '"').replace('”', '"')
+                .replace('‘', '\'').replace('’', '\'');
     }
 
     /** 仅核对直接引语的呈现形状，不据引号判定发言可靠、承诺被接受或事情已发生。 */

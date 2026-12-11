@@ -95,6 +95,8 @@ class FinaleReviewServiceTest {
                 .filter(d -> FinaleReviewService.DIM_WORLD_STATE.equals(d.getDimension())).findFirst().orElseThrow();
         assertFalse(world.getMet());
         assertTrue(world.getNote().contains("越界"));
+        assertTrue(audit.getReworkTasks().stream().anyMatch(t -> t.contains("终局世界与局面状态")));
+        assertFalse(audit.getReworkTasks().stream().anyMatch(t -> t.contains("灾后世界状态")));
     }
 
     @Test
@@ -141,6 +143,8 @@ class FinaleReviewServiceTest {
         assertTrue(user.contains("FORESHADOW"));
         assertTrue(user.contains("CHARACTER_FATE"));
         assertTrue(user.contains("WORLD_STATE"));
+        assertTrue(user.contains("终局世界与局面状态"));
+        assertFalse(user.contains("灾后世界状态"));
         assertTrue(user.contains("宁严勿松"));
         // 开放伏笔进 prompt
         assertTrue(user.contains("魔种未清"));

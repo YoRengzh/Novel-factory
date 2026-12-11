@@ -726,12 +726,37 @@ public class StoryMemoryService {
      */
     public void rebuildIndex(StoryVO.Module module, Path storyDir,
                              List<ChapterSummaryEntity> summaries, String worldId) {
-        if (!enabled(module, storyDir)) {
-            return;
+        if (enabled(module, storyDir)) {
+            reconcileIndex(effectiveEmbeddingModule(module), storyDir, summaries, worldId);
         }
+    }
+
+    /** 编辑回流需要区分成功/未配置与真正的向量失败，以决定能否清待办。 */
+    public boolean rebuildIndexForEdit(StoryVO.Module module, Path storyDir,
+                                       List<ChapterSummaryEntity> summaries, String worldId) {
+        if (!enabled(module, storyDir)) return true;
+        try {
+            StoryVO.Module resolved = effectiveEmbeddingModule(module);
+            var api = resolved == null ? null : resolved.getEmbeddingApi();
+            if (api == null || missingEmbeddingValue(api.getBaseUrl()) || missingEmbeddingValue(api.getModel())
+                    || missingEmbeddingValue(api.getApiKey())) {
+                return true;
+            }
+            return reconcileIndex(resolved, storyDir, summaries, worldId);
+        } catch (RuntimeException e) {
+            log.warn("编辑回流向量对账未完成：{}", e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean missingEmbeddingValue(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private boolean reconcileIndex(StoryVO.Module resolved, Path storyDir,
+                                   List<ChapterSummaryEntity> summaries, String worldId) {
         String normalizedWorldId = normalizeWorldId(worldId);
         List<ChapterSummaryEntity> snapshot = summaries == null ? List.of() : summaries;
-        StoryVO.Module resolved = effectiveEmbeddingModule(module);
         String signature = resolvedIndexSignature(resolved);
         String storyCollection = collectionOf(storyDir);
         Integer existingDimensions;
@@ -739,17 +764,15 @@ public class StoryMemoryService {
             existingDimensions = vectorStore.collectionDimensions(storyCollection);
             checkDimensions(storyCollection, existingDimensions, configuredDimensions(resolved));
         } catch (Exception e) {
-            log.warn("回滚向量索引无法确认维度，保留原有集合：{}", e.getMessage());
-            return;
+            log.warn("向量索引无法确认维度，保留原有集合：{}", e.getMessage());
+            return false;
         }
         if (needsRebuild(signature, storyDir, snapshot)) {
             if (snapshot.isEmpty()) {
-                fullRewrite(resolved, signature, storyDir, storyCollection,
+                return fullRewrite(resolved, signature, storyDir, storyCollection,
                         storyTexts(storyDir, snapshot, readBibleContent(storyDir), false), normalizedWorldId);
-            } else {
-                rebuildResolved(resolved, signature, storyDir, snapshot, normalizedWorldId);
             }
-            return;
+            return rebuildResolved(resolved, signature, storyDir, snapshot, normalizedWorldId) && !indexDirty(storyDir);
         }
         String bibleContent = readBibleContent(storyDir);
         List<MemText> desired = storyTexts(storyDir, snapshot, bibleContent, false);
@@ -758,8 +781,7 @@ public class StoryMemoryService {
             stored = vectorStore.listPoints(storyCollection);
         } catch (Exception e) {
             log.warn("回滚索引对账失败（读不回集合现状），退化为整集合重写：{}", e.getMessage());
-            fullRewrite(resolved, signature, storyDir, storyCollection, desired, normalizedWorldId);
-            return;
+            return fullRewrite(resolved, signature, storyDir, storyCollection, desired, normalizedWorldId);
         }
         Set<String> storedIds = stored.stream().map(StoredPoint::getId).collect(Collectors.toSet());
         Set<String> desiredIds = desired.stream().map(t -> stableId(t.stableKey())).collect(Collectors.toSet());
@@ -798,15 +820,18 @@ public class StoryMemoryService {
             if (actualManaged != desiredIds.size()) {
                 log.warn("回滚索引对账后受管点数不符（应 {} 实际 {}）：{} 可能有漏写/漏删，建议核对",
                         desiredIds.size(), actualManaged, storyCollection);
+                return false;
             }
+            return true;
         } catch (Exception e) {
-            log.warn("回滚索引对账失败（集合可能仍含回滚掉的点，记忆召回暂不可信）：{}", e.getMessage());
+            log.warn("向量索引对账失败（集合可能仍含旧点，记忆召回暂不可信）：{}", e.getMessage());
+            return false;
         }
     }
 
     /** 整集合重写：清空 + 全量写入 + 落元数据（对账不可用时的退化路径，语义与旧实现一致） */
-    private void fullRewrite(StoryVO.Module resolved, String signature, Path storyDir, String collection,
-                             List<MemText> texts, String normalizedWorldId) {
+    private boolean fullRewrite(StoryVO.Module resolved, String signature, Path storyDir, String collection,
+                                List<MemText> texts, String normalizedWorldId) {
         try {
             List<VectorPoint> points = embedPoints(resolved, texts);
             Integer existingDimensions = vectorStore.collectionDimensions(collection);
@@ -823,8 +848,10 @@ public class StoryMemoryService {
             }
             writeMetaRecord(storyDir, signature, false, worldCollection);
             log.info("回滚向量整集合重写完成：{}（{} 点）", collection, texts.size());
+            return true;
         } catch (Exception e) {
             log.warn("回滚向量整集合重写未完成：{}", e.getMessage());
+            return false;
         }
     }
 

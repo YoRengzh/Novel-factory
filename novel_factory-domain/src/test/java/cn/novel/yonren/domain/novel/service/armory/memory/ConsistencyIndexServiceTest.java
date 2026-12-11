@@ -17,12 +17,12 @@ class ConsistencyIndexServiceTest {
         StoryVO story = new StoryVO();
         StoryVO.StoryFeatures features = new StoryVO.StoryFeatures();
         features.setHasCheatMechanism(true);
-        features.setCheatMechanismName("剑意提取系统");
+        features.setCheatMechanismName("法则解析仪");
         story.setFeatures(features);
         ChapterSummaryEntity summary = ChapterSummaryEntity.builder()
                 .chapterNo(3).summary("夜探废矿").timePoint("寒潮第三日")
                 .characterStates(List.of(new ChapterSummaryEntity.StateEntry("林越", "左肩重伤，包扎后行动受限", "正文证据")))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("剑意提取系统", "冷却中", "系统提示")))
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("法则解析仪", "冷却中", "系统提示")))
                 .cheatMechanismUsed(true)
                 .build();
 
@@ -60,7 +60,7 @@ class ConsistencyIndexServiceTest {
         StoryVO enabled = new StoryVO();
         StoryVO.StoryFeatures features = new StoryVO.StoryFeatures();
         features.setHasCheatMechanism(true);
-        features.setCheatMechanismName("剑意提取系统");
+        features.setCheatMechanismName("法则解析仪");
         features.setCheatUsageInterval(3);
         enabled.setFeatures(features);
         assertEquals(1, service.mechanismUsageIssues(List.of(), enabled, 3).size());
@@ -101,8 +101,8 @@ class ConsistencyIndexServiceTest {
     @Test
     void mechanismUsageIssueWaivedWhenChapterItselfMentionsIt() {
         // 检查已上移到质量门内、摘要落盘之前 ⇒ 必须回读正文，否则"本章用了但摘要还没生成"会误判超期
-        StoryVO story = mechanismStory("剑意提取系统", 3);
-        String used = "他催动剑意提取系统，把残剑里的剑意一寸寸抽了出来。";
+        StoryVO story = mechanismStory("法则解析仪", 3);
+        String used = "他催动法则解析仪，把残片里的法则纹理一寸寸拓印出来。";
         String unused = "他只是静静地站着，看着窗外的雪。";
 
         assertTrue(service.mechanismUsageIssues(List.of(), story, 3, used).isEmpty(),
@@ -136,6 +136,16 @@ class ConsistencyIndexServiceTest {
     }
 
     @Test
+    void mechanismMentionsRespectQualifyingPrefixesWithoutSpecialCasing() {
+        StoryVO story = mechanismStory("风息感知与前世残魂印记共鸣", 3);
+
+        assertTrue(service.mentionsMechanism("她催动风息感知探查山谷动静。", story));
+        assertFalse(service.mentionsMechanism("她感应到残魂印记共鸣的波动。", story),
+                "不得擅自剥离限定词‘前世’以致通用词段越界命中");
+        assertFalse(service.mentionsMechanism("孩子需要良好的思维方式来学习拼音。", story));
+    }
+
+    @Test
     void explicitlyListedNamesAndShortNamesWithTrailingPunctuationStillMatch() {
         assertTrue(service.mentionsMechanism("她启用了光谱回溯。", mechanismStory("潮汐感知 / 光谱回溯", 3)));
         assertTrue(service.mentionsMechanism("她取出星钥。", mechanismStory("《星钥》。", 3)));
@@ -143,9 +153,9 @@ class ConsistencyIndexServiceTest {
 
     @Test
     void describesMechanismNeedsLongParagraphWithPrincipleKeyword() {
-        StoryVO story = mechanismStory("剑意提取系统", 3);
-        String withPrinciple = "剑意提取系统的运作原理是把剑意拆成可储存的片段，" + "字".repeat(40);
-        String nameOnly = "他拿出剑意提取系统看了一眼。" + "字".repeat(60);
+        StoryVO story = mechanismStory("法则解析仪", 3);
+        String withPrinciple = "法则解析仪的运作原理是把复杂纹路拆成可储存的片段，" + "字".repeat(40);
+        String nameOnly = "他拿出法则解析仪看了一眼。" + "字".repeat(60);
 
         assertTrue(service.describesMechanism(withPrinciple, story));
         assertFalse(service.describesMechanism(nameOnly, story), "只提名字、不讲原理不算描述");
@@ -155,7 +165,7 @@ class ConsistencyIndexServiceTest {
     @Test
     void mechanismDescriptionIsInertBeforeQuotaFilled() {
         // 额度 = MAX_MECHANISM_DESCRIPTIONS(2)：此前只描述过 1 次时，本章再描述仍合法
-        StoryVO story = mechanismStory("剑意提取系统", 3);
+        StoryVO story = mechanismStory("法则解析仪", 3);
         List<ChapterSummaryEntity> onePrior = List.of(described(22));
         List<ChapterSummaryEntity> twoPrior = List.of(described(22), described(26));
 
@@ -168,7 +178,7 @@ class ConsistencyIndexServiceTest {
     @Test
     void mechanismDescriptionFiresOnlyOnTheChapterThatExceedsQuota() {
         // 回归：累计额度已满后，只应报告本章新引入的描述，不得连坐后续未描述的章节。
-        StoryVO story = mechanismStory("剑意提取系统", 3);
+        StoryVO story = mechanismStory("法则解析仪", 3);
         List<ChapterSummaryEntity> beforeThird = List.of(described(22), described(26));
 
         assertEquals(1, service.mechanismDescriptionIssues(beforeThird, story, 28, true).size(),
@@ -465,5 +475,23 @@ class ConsistencyIndexServiceTest {
         assertTrue(rendered.contains("T19"), "窗口下沿（30-12+1=19）必须渲染");
         assertFalse(rendered.contains("T18"), "窗口外的老条目不再渲染");
         assertFalse(rendered.contains("T01"), "开篇条目不再渲染");
+    }
+
+    @Test
+    void rebuildAndDescribeMechanismRespectConfiguredNameWithoutHardcodedSpecialCases() {
+        StoryVO story = mechanismStory("星图罗盘", 3);
+        ChapterSummaryEntity summary = ChapterSummaryEntity.builder()
+                .chapterNo(4).summary("航道观测")
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("星图罗盘", "校准完毕", "正文")))
+                .build();
+
+        ConsistencyIndexEntity index = service.rebuild(List.of(summary), story);
+        assertEquals(1, index.getMechanisms().size(), "应按故事配置识别自定义机制条目，而非依赖硬编码名字");
+        assertEquals("星图罗盘", index.getMechanisms().get(0).getName());
+
+        String techNarration = "他用星图罗盘记录了航线的空间拓扑与底层逻辑路径变化，并未解释其来历。"
+                + "这段纯粹是常规航行观测，没有任何理论科普。".repeat(3);
+        assertFalse(service.describesMechanism(techNarration, story),
+                "去掉单本修仙词后，常规提及‘拓扑/底层逻辑’不得误判为机制原理解释");
     }
 }
