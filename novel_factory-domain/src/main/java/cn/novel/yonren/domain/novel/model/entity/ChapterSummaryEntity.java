@@ -64,8 +64,20 @@ public class ChapterSummaryEntity {
     // 本章新埋伏笔的种子：content 与 foreshadowingNew 对应条目一致，excerpt 为埋设处正文原文引用（≤80 字）。
     // excerpt 经 content.indexOf 子串校验，失败置空（防模型编造引用）；老数据该字段为 null，天然兼容
     private List<SeedEntry> foreshadowSeeds;
-    // 本章回收/印证的此前伏笔
+    // 本章回收/印证的此前伏笔（新章只镜像已确认的结案）
     private List<String> foreshadowingResolved;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult foreshadowResult;
+    /** 章内已分配序号的水位。编辑删去种子也不回收其 ID，避免旧引用绑到另一条线。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Long foreshadowSequence;
+    /** 章末可见的阶段裁决及经排期确认的旧账回收，供只持有摘要的读侧重放。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private List<ForeshadowSettlementEntity.SettlementDecision> foreshadowClosures;
+    // 仅供当章摘要协议提交候选，引文和身份核验前不落账。
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
+    private List<ForeshadowResolutionClaim> foreshadowResolutionClaims;
     // 本章结束时的时间与地点（时间线连续性锚点）
     private String timePoint;
     // 主角当前真实境界（如"炼气一层"）：随摘要滚动更新，记忆前缀置顶锁定，治境界数值瞬移
@@ -105,11 +117,11 @@ public class ChapterSummaryEntity {
     // 本章是否出现"机制名 + 原理解释"的大段描述（机械统计，非模型输出）：供金手指机制
     // 跨章重复描述检查跨批累计——批内 contents 每批从空开始，只有落进摘要才能守住"全篇至多 2 次"；老数据为 null
     private Boolean mechanismDescribed;
-    // 本章是否包含"主角能力/早慧展示"场景（摘要模型判定，）：供 UsedPatternPolicy
+    // 本章是否包含"主角能力/高光展示"场景（摘要模型判定）：供 UsedPatternPolicy
     // 检测「主角微动作展示 → 旁人注意/评价」的跨章套路——抽象结构重复抓不了文本相似度，
     // 只能靠结构化标注；老数据为 null（视为无标注，不参与统计）
     private Boolean abilityShowcased;
-    // 展示形态短语（8-16 字，如"手指蘸水画圈引人注意""旁人评价不像四岁"），abilityShowcased=true 时填写；
+    // 展示形态短语（8-16 字，如"凭借洞察力点破破绽""旁人惊讶反应远超常理"），abilityShowcased=true 时填写；
     // 用于黑名单里点名"已用过的形态"，逼下章换载体
     private String abilityDisplayForm;
 
@@ -166,6 +178,22 @@ public class ChapterSummaryEntity {
      * 放进独立字段既补上了核验所需的粒度，又不会把细节注水进 summary 去自我强化。
      */
     private List<String> verifiableDetails;
+
+    /** 全题材通用叙事时钟（相对天数 + 有序时段 + 气候/季节锚 + 展示时间）；老摘要为 null。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock storyClock;
+
+    /** 本章计划的章间承接模式（供下一章节奏校验与提示词消费）；老摘要为 null。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode continuityMode;
+
+    /** 本章开篇手法；老摘要为 null。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.OpeningMove openingMove;
+
+    /** 本章收尾手法；老摘要为 null。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ClosingMove closingMove;
 
     /**
      * 三账本归属：挂起层（pendingFacts）是三本账混合后的扁平列表，
@@ -276,6 +304,8 @@ public class ChapterSummaryEntity {
     public record BeatEffectRef(String effectId, Integer chapterNo, String manuscriptHash) { }
     public record PendingBeatField(String value, BeatFieldSupport support, String reason) { }
 
+    public record ForeshadowResolutionClaim(String foreshadowId, String content, String quote) { }
+
     /**
      * 伏笔种子条目：新埋伏笔 + 埋设处原文引用 + 主线重要度，供伏笔账回灌与动态权重打分
      */
@@ -338,6 +368,9 @@ public class ChapterSummaryEntity {
          * {@code null} = 未排期（老数据/自由萌发）——此时所有消费端行为与引入该字段前**完全一致**。
          */
         private Integer scheduledPayoffChapter;
+
+        /** 命中的待埋排期稳定编号（如 S1-2），由摘要模型回抄或灰区裁决回填；自由新伏笔/老数据为 null */
+        private String scheduleId;
 
         /** 三参便利构造器（老 schema：无谜底关键词），兼容既有调用点 */
         public SeedEntry(String content, String excerpt, Integer importance) {

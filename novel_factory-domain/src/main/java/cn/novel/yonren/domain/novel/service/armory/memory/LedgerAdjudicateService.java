@@ -2,7 +2,10 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
@@ -183,6 +186,52 @@ public class LedgerAdjudicateService {
         return rescued;
     }
 
+    /** 伏笔灰区裁决结果：仅统计经过正文引文核验并成功固化标准 ID 的条目数 */
+    public record ForeshadowAdjudicationResult(int resolvedMatched, int scheduleMatched) {
+        public static final ForeshadowAdjudicationResult EMPTY = new ForeshadowAdjudicationResult(0, 0);
+
+        public boolean changed() {
+            return resolvedMatched > 0 || scheduleMatched > 0;
+        }
+    }
+
+    public ForeshadowAdjudicationResult adjudicateForeshadows(
+            StoryVO storyVO, ChapterSummaryEntity summary, String content,
+            List<ChapterMemoryService.PendingForeshadow> pendingForeshadows, List<ForeshadowScheduleEntity> schedules) {
+        if (summary == null || summary.getChapterNo() == null) return ForeshadowAdjudicationResult.EMPTY;
+        return adjudicateForeshadows(storyVO, summary,
+                new ChapterManuscript(summary.getChapterNo(), summary.getTitle(), content), pendingForeshadows, schedules, true);
+    }
+
+    /** 未开启或灰区未核验同样绑定空确认结果，避免旧字段重新驱动账本和排期。 */
+    public ForeshadowAdjudicationResult adjudicateForeshadows(
+            StoryVO storyVO, ChapterSummaryEntity summary, ChapterManuscript manuscript,
+            List<ChapterMemoryService.PendingForeshadow> pendingForeshadows, List<ForeshadowScheduleEntity> schedules,
+            boolean allowModel) {
+        if (summary == null || manuscript == null || !Integer.valueOf(manuscript.chapterNo()).equals(summary.getChapterNo())) {
+            return ForeshadowAdjudicationResult.EMPTY;
+        }
+        if (summary.getForeshadowResult() != null) return ForeshadowAdjudicationResult.EMPTY;
+        var result = new ForeshadowAdjudicator(llmGateway, storyProperties)
+                .adjudicate(storyVO, summary, manuscript, pendingForeshadows, schedules, allowModel);
+        summary.setManuscriptHash(result.manuscriptHash());
+        summary.setForeshadowResult(result);
+        summary.setForeshadowingResolved(result.resolutions().stream().filter(ForeshadowChapterResult.Decision::confirmed)
+                .map(decision -> StringUtils.defaultIfBlank(decision.foreshadowId(), decision.legacyContent()))
+                .distinct().toList());
+        summary.setForeshadowResolutionClaims(null);
+        if (summary.getForeshadowSeeds() != null) {
+            for (var seed : summary.getForeshadowSeeds()) {
+                if (seed != null) {
+                    seed.setScheduleId(null);
+                    seed.setScheduledPayoffChapter(null);
+                }
+            }
+        }
+        return new ForeshadowAdjudicationResult(summary.getForeshadowingResolved().size(),
+                (int) result.plantings().stream().filter(ForeshadowChapterResult.Decision::confirmed).count());
+    }
+
     /** 调用模型并把编号-判定结果整理成 map；任何失败返回空 map（fail-soft，挂起层原样保留） */
     private Map<Integer, Verdict> invoke(StoryVO storyVO, ChapterSummaryEntity summary,
                                          String content, List<Item> batch) {
@@ -344,7 +393,7 @@ public class LedgerAdjudicateService {
         sb.append("\n\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
         sb.append("\n\n【输出示例】\n")
                 .append("{\"verdicts\":[")
-                .append("{\"index\":1,\"supported\":true,\"quote\":\"陆沉把黑色令牌拍在案角\",\"note\":null},")
+                .append("{\"index\":1,\"supported\":true,\"quote\":\"角色甲把信物拍在桌角\",\"note\":null},")
                 .append("{\"index\":2,\"supported\":false,\"quote\":null,\"note\":\"正文中无支撑该结论的原文\"}")
                 .append("]}");
         return sb.toString();

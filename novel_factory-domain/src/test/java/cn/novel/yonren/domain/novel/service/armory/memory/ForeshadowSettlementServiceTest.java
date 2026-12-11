@@ -2,12 +2,14 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -95,7 +97,7 @@ class ForeshadowSettlementServiceTest {
     void settle_doneRequiresPayoffChapterOrDowngradesToRecover() {
         stubModel("{\"results\":["
                 + "{\"index\":1,\"decision\":\"DONE\",\"reason\":\"第18章已确认\"},"
-                + "{\"index\":2,\"decision\":\"DONE\",\"reason\":\"第30章已确认\",\"actualPayoffChapter\":30}]}");
+                + "{\"index\":2,\"decision\":\"DONE\",\"reason\":\"第18章已确认\",\"actualPayoffChapter\":18}]}");
 
         List<ForeshadowSettlementEntity.SettlementDecision> decisions =
                 service.settle(module(), stage(), null, breakers(), summaries(), null);
@@ -105,7 +107,7 @@ class ForeshadowSettlementServiceTest {
         assertNull(decisions.get(0).getActualPayoffChapter());
         assertTrue(decisions.get(0).getReason().contains("降级"), decisions.get(0).getReason());
         assertEquals(ForeshadowSettlementEntity.DECISION_DONE, decisions.get(1).getDecision());
-        assertEquals(30, decisions.get(1).getActualPayoffChapter().intValue());
+        assertEquals(18, decisions.get(1).getActualPayoffChapter().intValue());
     }
 
     /**
@@ -148,6 +150,55 @@ class ForeshadowSettlementServiceTest {
         assertEquals(1, ForeshadowSettlementEntity.recoverTargets(List.of(settlement), 21).size());
         assertTrue(ForeshadowSettlementEntity.recoverTargets(List.of(settlement), 22).isEmpty());
         assertTrue(ForeshadowSettlementEntity.voidedContents(null).isEmpty());
+    }
+
+    @Test
+    void stageMirrorsVoidOnlyForItsStableFWithoutDeletingOriginalSeeds() {
+        String content = "旧笔记本里的陌生借书卡";
+        var firstSeed = new ChapterSummaryEntity.SeedEntry(content, "借书卡", 4);
+        firstSeed.setForeshadowId("F3-1");
+        var secondSeed = new ChapterSummaryEntity.SeedEntry(content, "另一张借书卡", 4);
+        secondSeed.setForeshadowId("F5-1");
+        var first = ChapterSummaryEntity.builder().chapterNo(3).foreshadowingNew(List.of(content))
+                .foreshadowSeeds(List.of(firstSeed)).build();
+        var second = ChapterSummaryEntity.builder().chapterNo(5).foreshadowingNew(List.of(content))
+                .foreshadowSeeds(List.of(secondSeed)).build();
+        var end = summaries().get(0);
+        var history = List.of(first, second, end);
+        var decision = ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(3).content(content)
+                .foreshadowId("F3-1").decision(ForeshadowSettlementEntity.DECISION_VOID).build();
+        List<ForeshadowSettlementEntity> settlements = new ArrayList<>();
+
+        service.applyStageDecisions(stage(), history, settlements, List.of(decision));
+
+        assertEquals(List.of(decision), settlements.get(0).getDecisions());
+        assertEquals(List.of(decision), end.getForeshadowClosures());
+        assertNull(end.getForeshadowingResolved());
+        assertEquals(List.of(content), first.getForeshadowingNew());
+        assertEquals(List.of(firstSeed), first.getForeshadowSeeds());
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        assertEquals(List.of("[F5-1] " + content), memory.buildForeshadowContextListWithIds(history, 10));
+    }
+
+    @Test
+    void parkedLineStaysOpenButDoesNotReturnToLaterStageReview() {
+        String content = "旧笔记本里的陌生借书卡";
+        var seed = new ChapterSummaryEntity.SeedEntry(content, "借书卡", 4);
+        seed.setForeshadowId("F3-1");
+        var plant = ChapterSummaryEntity.builder().chapterNo(3).foreshadowingNew(List.of(content))
+                .foreshadowSeeds(List.of(seed)).build();
+        var parked = ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(3).content(content)
+                .foreshadowId("F3-1").decision(ForeshadowSettlementEntity.DECISION_PARKED).build();
+        var priorStage = ChapterSummaryEntity.builder().chapterNo(10).foreshadowClosures(List.of(parked)).build();
+        var staleSchedule = ForeshadowScheduleEntity.ScheduleItem.builder()
+                .foreshadowId("F3-1").intent(content).plantChapter(3).actualPlantChapter(3).payoffChapter(7)
+                .status(ForeshadowScheduleEntity.STATUS_PLANTED).build();
+        var history = List.of(plant, priorStage, summaries().get(0));
+        var schedules = List.of(ForeshadowScheduleEntity.builder().items(List.of(staleSchedule)).build());
+
+        assertTrue(service.reviewStageBreakers(module(), stage(), null, history, null, schedules).isEmpty());
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        assertEquals(List.of("[F3-1] " + content), memory.buildForeshadowContextListWithIds(history, 10));
     }
 
     private ForeshadowSettlementEntity.SettlementDecision decision(String content, String decision, String reason) {

@@ -89,22 +89,16 @@ class ForeshadowScheduleServiceTest {
         }
     }
 
-    /**
-     * **短锚点回归**：排期 intent 与摘要 seed 可能改写措辞，按公共子串匹配应接受 LCS=4。
-     * 阈值 4 用于避免短锚在旧 6 字门槛下被误判 MISSED。
-     */
     @Test
-    @DisplayName("stamp：4 字锚点（老银镯子）在窗口内必须命中")
-    void stamp_matchesShortAnchor() {
-        ChapterSummaryEntity summary = chapter(28);
-        plant(summary, "陆周氏将借条与老银镯子塞入角色丙摇篮缝隙棉布下，称等他长大自己来看");
-        List<ForeshadowScheduleEntity> schedules = scheduleWith(item(
-                "陆周氏拿出养老钱时，特意取出一对老银镯子说留给未来孙媳妇", 29, 52));
-
-        ForeshadowScheduleService.StampResult r = service.stamp(summary, schedules);
-
-        assertEquals(1, r.planted(), "LCS='老银镯子'（4 字）必须命中——旧 6 字门槛下的实测假阴性形态");
-        assertEquals(52, summary.getForeshadowSeeds().get(0).getScheduledPayoffChapter());
+    void aSharedObjectDoesNotBindASeedToTheSchedule() {
+        var summary = chapter(6);
+        plant(summary, "巡夜人将备用钥匙交给了守门人");
+        summary.getForeshadowSeeds().get(0).setForeshadowId("F6-1");
+        var plan = item("守门人销毁了备用钥匙", 6, 10);
+        var result = service.stamp(summary, scheduleWith(plan));
+        assertEquals(0, result.planted());
+        assertNull(plan.getForeshadowId());
+        assertNull(summary.getForeshadowSeeds().get(0).getScheduledPayoffChapter());
     }
 
     /** 超出窗口则不认领，且排期项最终会转 MISSED（"模型没按排期埋"，与"埋了没收"分开记） */
@@ -262,7 +256,7 @@ class ForeshadowScheduleServiceTest {
         ChapterSummaryEntity plantCh = chapter(7);
         ChapterSummaryEntity.SeedEntry seed = new ChapterSummaryEntity.SeedEntry();
         seed.setForeshadowId("F7-2");
-        seed.setContent("黑市密信背后的真实买主");
+        seed.setContent(stage1Copy.getIntent());
         plantCh.setForeshadowSeeds(new java.util.ArrayList<>(List.of(seed)));
 
         ForeshadowScheduleService.StampResult plantResult = service.stamp(plantCh, schedules);
@@ -278,5 +272,189 @@ class ForeshadowScheduleServiceTest {
         assertEquals(ForeshadowScheduleEntity.STATUS_PAID, stage2Copy.getStatus());
         assertEquals(ForeshadowScheduleEntity.STATUS_PAID, stage1Copy.getStatus(), "历史阶段副本也应同步置为 PAID");
         assertEquals(22, stage1Copy.getActualPayoffChapter());
+    }
+
+    @Test
+    void oppositeActionsDoNotBindASeedEvenWithSharedNamesAndObjects() {
+        var plan = item("甲方把图纸交给乙方再封存", 3, 7);
+        var summary = chapter(3);
+        plant(summary, "乙方将图纸交还甲方随后销毁");
+        summary.getForeshadowSeeds().get(0).setForeshadowId("F3-1");
+        assertEquals(0, service.stamp(summary, scheduleWith(plan)).planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, plan.getStatus());
+        assertNull(plan.getForeshadowId());
+    }
+
+    @Test
+    void aResolutionOnlyClosesCopiesOfTheSpecifiedIdentity() {
+        var first = item("北岸仓库的钥匙", 1, 10);
+        var second = item(first.getIntent(), 2, 10);
+        first.setForeshadowId("F1-1");
+        second.setForeshadowId("F2-1");
+        first.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        second.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        var schedules = scheduleWith(first, second);
+        var summary = chapter(10);
+        resolve(summary, first.getIntent());
+        assertEquals(0, service.stamp(summary, schedules).paid());
+        summary.setForeshadowingResolved(List.of("[F2-1] 备用钥匙的去向已交代", first.getIntent()));
+        assertEquals(1, service.stamp(summary, schedules).paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, first.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PAID, second.getStatus());
+        assertEquals(0, service.stamp(summary, schedules).paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, first.getStatus());
+    }
+
+    @Test
+    void stageSettlementWritesTheSameIdentityToScheduleAndSummary() {
+        var first = item("仪表偏差的来源", 1, 10);
+        var second = item(first.getIntent(), 2, 10);
+        first.setForeshadowId("F1-1");
+        second.setForeshadowId("F2-1");
+        first.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        second.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        var result = ForeshadowSettlementEntity.SettlementDecision.builder()
+                .content(second.getIntent()).foreshadowId("F2-1")
+                .decision(ForeshadowSettlementEntity.DECISION_DONE).actualPayoffChapter(9).build();
+        var summary = chapter(10);
+        assertEquals(1, service.applySettlementOutcomes(scheduleWith(first, second), List.of(result), 10));
+        assertTrue(summary.getForeshadowingResolved().isEmpty(), "阶段结算不能伪装为本章正文回收");
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, first.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PAID, second.getStatus());
+    }
+
+    @Test
+    void unknownExplicitIdDoesNotResolveAnOldItemByDescription() {
+        var planned = item("北岸仓库的钥匙", 1, 10);
+        planned.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        var summary = chapter(10);
+        resolve(summary, "[F8-1] 北岸仓库的钥匙");
+        assertEquals(0, service.stamp(summary, scheduleWith(planned)).paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, planned.getStatus());
+    }
+
+    @Test
+    @DisplayName("stamp：无 ID 回收严禁因虚词拼接或相反动作误结清，有不同 ID 时也不走文本误消")
+    void stamp_doesNotPayOffOppositeOrDifferentEventWithoutId() {
+        List<String[]> oppositePairs = List.of(
+                new String[]{"北岸仓库的备用钥匙已归还", "北岸仓库的备用钥匙未归还"},
+                new String[]{"甲方交图纸给乙方封存", "乙方还图纸给甲方并销毁"},
+                new String[]{"甲方把图纸交给乙方封存", "乙方把图纸还给甲方并销毁"},
+                new String[]{"甲方把绝密工程图纸交给乙方封存", "乙方把绝密工程图纸还给甲方并销毁"});
+        for (String[] pair : oppositePairs) {
+            ForeshadowScheduleEntity.ScheduleItem planted = item(pair[0], 3, 12);
+            planted.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+            planted.setActualPlantChapter(3);
+            ChapterSummaryEntity payoffCh = chapter(10);
+            resolve(payoffCh, pair[1]);
+
+            ForeshadowScheduleService.StampResult result = service.stamp(payoffCh, scheduleWith(planted));
+            assertEquals(0, result.paid(), "语义相反或不同事件不得无 ID 误结清: " + pair[0] + " vs " + pair[1]);
+            assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, planted.getStatus());
+        }
+
+        // 已绑定不同 foreshadowId 时禁止文本回退误消
+        ForeshadowScheduleEntity.ScheduleItem idItem = item("角色甲交出钥匙密码", 3, 12);
+        idItem.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        idItem.setForeshadowId("F3-1");
+        ChapterSummaryEntity diffIdCh = chapter(10);
+        resolve(diffIdCh, "[F9-1] 角色甲交出钥匙密码");
+        assertEquals(0, service.stamp(diffIdCh, scheduleWith(idItem)).paid(), "携带不同 ID 时不得文本误消");
+
+        // 老排期没有 ID，唯一的完整原条目仍可正常结清
+        ForeshadowScheduleEntity.ScheduleItem exactPlanted = item("甲方把绝密工程图纸交给乙方封存", 3, 12);
+        exactPlanted.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        ChapterSummaryEntity exactPayoff = chapter(10);
+        resolve(exactPayoff, exactPlanted.getIntent());
+        assertEquals(1, service.stamp(exactPayoff, scheduleWith(exactPlanted)).paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PAID, exactPlanted.getStatus());
+    }
+
+    @Test
+    @DisplayName("stamp：排期种子轻微改写可唯一进入 PLANTED，多候选与否定冲突均拦截")
+    void stamp_matchesMinorSeedRewriteAndGuardsAmbiguityOrNegation() {
+        // 最小复现：排期「渡口的船何时返航」，摘要 seed「船何时返航」
+        var minPlan = item("渡口的船何时返航", 3, 12);
+        var minSummary = chapter(3);
+        plant(minSummary, "船何时返航");
+        minSummary.getForeshadowSeeds().get(0).setForeshadowId("F3-1");
+        var minResult = service.stamp(minSummary, scheduleWith(minPlan));
+        assertEquals(1, minResult.planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, minPlan.getStatus());
+        assertEquals(12, minSummary.getForeshadowSeeds().get(0).getScheduledPayoffChapter());
+        assertEquals("F3-1", minPlan.getForeshadowId());
+
+        // 正向轻微改写：「渡口的船何时返航」vs「渡口老船何时返航」
+        var rewritePlan = item("渡口的船何时返航", 4, 15);
+        var rewriteSummary = chapter(4);
+        plant(rewriteSummary, "渡口老船何时返航");
+        rewriteSummary.getForeshadowSeeds().get(0).setForeshadowId("F4-1");
+        var rewriteResult = service.stamp(rewriteSummary, scheduleWith(rewritePlan));
+        assertEquals(1, rewriteResult.planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, rewritePlan.getStatus());
+        assertEquals(15, rewriteSummary.getForeshadowSeeds().get(0).getScheduledPayoffChapter());
+
+        // 反向：多候选近似排期拒收
+        var planA = item("渡口的船何时返航", 5, 16);
+        var planB = item("南岸渡口的船何时返航", 5, 18);
+        var multiSummary = chapter(5);
+        plant(multiSummary, "船何时返航");
+        var multiResult = service.stamp(multiSummary, scheduleWith(planA, planB));
+        assertEquals(0, multiResult.planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, planA.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, planB.getStatus());
+
+        // 反向：否定极性冲突严禁绑定
+        for (String intent : List.of("北岸仓库的备用钥匙已归还", "北岸仓库的备用钥匙归还")) {
+            var negPlan = item(intent, 6, 16);
+            var negSummary = chapter(6);
+            plant(negSummary, "北岸仓库的备用钥匙未归还");
+            negSummary.getForeshadowSeeds().get(0).setForeshadowId("F6-1");
+            assertEquals(0, service.stamp(negSummary, scheduleWith(negPlan)).planted());
+            assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, negPlan.getStatus());
+            assertNull(negPlan.getForeshadowId());
+        }
+    }
+
+    @Test
+    @DisplayName("scheduleId：注入带 [S1-1] 前缀，即使大幅改写描述也能精确绑定且跨阶段同步")
+    void stamp_bindsByStableScheduleIdDespiteMajorRephrase() {
+        var stage1Copy = item("渡口的船何时返航", 3, 25);
+        stage1Copy.setScheduleId("S1-1");
+        var stage2Copy = item("渡口的船何时返航", 3, 25);
+        stage2Copy.setScheduleId("S1-1");
+        var legacyNoId = item("旧无编号排期条目", 3, 20);
+        var schedules = List.of(
+                ForeshadowScheduleEntity.builder().stageNo(1)
+                        .items(new ArrayList<>(List.of(stage1Copy, legacyNoId))).build(),
+                ForeshadowScheduleEntity.builder().stageNo(2)
+                        .items(new ArrayList<>(List.of(stage2Copy))).build());
+
+        String instructions = service.plantInstructions(schedules, 3);
+        assertTrue(instructions.contains("[S1-1] 渡口的船何时返航"));
+        assertTrue(instructions.contains("旧无编号排期条目"));
+
+        // 字面完全改写，但回抄了 scheduleId="S1-1" → 精确命中并同步副本
+        var summary = chapter(3);
+        plant(summary, "江边老船夫终于把失踪三年的货船划回码头");
+        summary.getForeshadowSeeds().get(0).setForeshadowId("F3-1");
+        summary.getForeshadowSeeds().get(0).setScheduleId("s1-1");
+
+        var result = service.stamp(summary, schedules);
+        assertEquals(1, result.planted());
+        assertEquals(25, summary.getForeshadowSeeds().get(0).getScheduledPayoffChapter());
+        assertEquals("S1-1", summary.getForeshadowSeeds().get(0).getScheduleId());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, stage1Copy.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, stage2Copy.getStatus());
+        assertEquals("F3-1", stage2Copy.getForeshadowId());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, legacyNoId.getStatus());
+
+        // 若 seed.scheduleId 明确指向另一条已存在但不在本章窗口内的排期，严禁降级误绑同章窗口内的旧排期
+        var mismatchedSummary = chapter(3);
+        plant(mismatchedSummary, "旧无编号排期条目");
+        mismatchedSummary.getForeshadowSeeds().get(0).setScheduleId("S1-1");
+        var mismatchedResult = service.stamp(mismatchedSummary, schedules);
+        assertEquals(0, mismatchedResult.planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, legacyNoId.getStatus());
     }
 }

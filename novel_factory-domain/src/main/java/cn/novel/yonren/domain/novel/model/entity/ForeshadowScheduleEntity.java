@@ -59,6 +59,8 @@ public class ForeshadowScheduleEntity {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class ScheduleItem {
+        /** 排期稳定编号（如 S1-2），蓝图产出时机械分配并随结转跨阶段保持不变；老数据为 null */
+        private String scheduleId;
         /** 这条线要达成什么（蓝图写的**意图**，供段计划理解后落到具体情节） */
         private String intent;
         /** 绑定的稳定伏笔 ID（如 F7-2），matchPlant 匹配种子时回填，供 ID 精确核销 */

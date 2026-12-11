@@ -61,10 +61,10 @@ class ForeshadowSpanPolicyTest {
         assertEquals(2.0, ForeshadowSpanPolicy.averageSpan(summaries), 1e-9);
     }
 
-    /** 措辞被改写时靠最长公共子串仍能配对 */
+    /** 体检只统计明确回收的事件。 */
     @Test
-    @DisplayName("spans：改写措辞仍可配对")
-    void spans_matchesRewrittenContent() {
+    @DisplayName("spans：未确认的改写不计兑现")
+    void spans_doesNotCountUnconfirmedParaphrases() {
         List<ChapterSummaryEntity> summaries = List.of(
                 chapter(1, List.of("角色辰私攒两百块买书钱已取出，旧书铺购书结果未定"), null),
                 chapter(2, List.of(),
@@ -72,8 +72,8 @@ class ForeshadowSpanPolicyTest {
 
         List<ForeshadowSpanPolicy.Span> spans = ForeshadowSpanPolicy.spans(summaries);
 
-        assertEquals(1, spans.size(), "改写措辞应仍能配对");
-        assertEquals(1, spans.get(0).chapters());
+        assertTrue(spans.isEmpty());
+        assertEquals(1, ForeshadowSpanPolicy.analyze(summaries, 2, List.of()).pending().size());
     }
 
     /** 配不上的条目丢弃不计——宁可漏报也不制造假数据 */
@@ -304,9 +304,7 @@ class ForeshadowSpanPolicyTest {
     // ==================== 弃置排除（P2a：与账本同口径） ====================
 
     /**
-     * **回归（口径分裂）**：`stripVoidedForeshadows` 只清理 `foreshadowingNew`，
-     * 而本策略读 `foreshadowSeeds`——**后者从未被清理**。
-     * 若不显式排除，弃置掉的长线会被当成"永远在途"，把滞留中位数单调推高。
+     * 只有旧的原文排除调用方使用此重载；新阶段结算使用统一投影中的结构化身份。
      */
     @Test
     @DisplayName("pending/spans：已弃置条目不参与统计")
@@ -384,5 +382,23 @@ class ForeshadowSpanPolicyTest {
         assertEquals(spans, analysis.spans());
         assertEquals(pending, analysis.pending());
         assertEquals(1, analysis.pending().size());
+    }
+
+    @Test
+    @DisplayName("老数据无 ID 近似回收：唯一包含计入闭环，多候选拒收")
+    void legacyApproximateResolution_matchesUniqueAndRejectsAmbiguous() {
+        List<ChapterSummaryEntity> uniqueResolved = List.of(
+                chapter(1, List.of("渡口的船何时返航"), null),
+                chapter(4, List.of(), List.of("船何时返航")));
+        ForeshadowSpanPolicy.Analysis uniqueAnalysis = ForeshadowSpanPolicy.analyze(uniqueResolved, 5, List.of());
+        assertEquals(1, uniqueAnalysis.spans().size(), "老数据唯一包含回收应计入 spans，与账本口径一致");
+        assertTrue(uniqueAnalysis.pending().isEmpty(), "老数据核销后不得继续算在途");
+
+        List<ChapterSummaryEntity> ambiguous = List.of(
+                chapter(1, List.of("渡口的船何时返航", "南岸渡口的船何时返航"), null),
+                chapter(4, List.of(), List.of("船何时返航")));
+        ForeshadowSpanPolicy.Analysis ambiguousAnalysis = ForeshadowSpanPolicy.analyze(ambiguous, 5, List.of());
+        assertTrue(ambiguousAnalysis.spans().isEmpty(), "存在多个近似候选时必须拒绝核销");
+        assertEquals(2, ambiguousAnalysis.pending().size());
     }
 }

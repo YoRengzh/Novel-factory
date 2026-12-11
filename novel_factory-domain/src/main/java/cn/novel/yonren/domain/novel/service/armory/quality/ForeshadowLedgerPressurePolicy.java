@@ -48,21 +48,15 @@ public final class ForeshadowLedgerPressurePolicy {
 
     /**
      * 当前在途伏笔数（= 已埋 − 已回收），口径与体检
-     * {@link ForeshadowSpanPolicy#pending} **完全一致**（严格口径：{@code resolvable=TRUE} 的种子；
-     * 已回收按同章归一化匹配核销；已弃置出账的排除）。
-     *
-     * @param voided 已弃置条目的登记原文（{@code ForeshadowSettlementEntity.voidedContents}）——
-     *               弃置出账的线不再欠账，不推高压力读数
+     * {@link ForeshadowSpanPolicy#pending} 完全一致：先重放身份与结案，再选 resolvable=TRUE 的在途种子。
+     * 兼容的文字排除参数只认唯一条目；新调用用结构化结算投影。
      */
     public static int pendingCount(List<ChapterSummaryEntity> summaries, Collection<String> voided) {
-        if (summaries == null || summaries.isEmpty()) {
-            return 0;
-        }
-        int latest = latestChapterNo(summaries);
-        if (latest <= 0) {
-            return 0;
-        }
-        return ForeshadowSpanPolicy.pending(summaries, latest, voided).size();
+        return pendingCount(ForeshadowReplay.replay(summaries).excludingLegacyVoids(voided), latestChapterNo(summaries));
+    }
+
+    private static int pendingCount(ForeshadowReplay.Projection projection, int latest) {
+        return ForeshadowSpanPolicy.pending(projection, latest).size();
     }
 
     /** 是否处于高压期（账已满，应转收线优先） */
@@ -83,10 +77,13 @@ public final class ForeshadowLedgerPressurePolicy {
      */
     public static String render(List<ChapterSummaryEntity> summaries, Collection<String> voided,
                                int recentLookback) {
-        if (summaries == null || summaries.isEmpty()) {
-            return null;
-        }
-        int pending = pendingCount(summaries, voided);
+        return renderFromProjection(summaries, ForeshadowReplay.replay(summaries).excludingLegacyVoids(voided),
+                latestChapterNo(summaries), recentLookback);
+    }
+
+    public static String renderFromProjection(List<ChapterSummaryEntity> summaries, ForeshadowReplay.Projection projection,
+                                              int asOfChapter, int recentLookback) {
+        int pending = pendingCount(projection, asOfChapter);
         if (pending < HIGH_PRESSURE_PENDING) {
             return null;
         }
@@ -94,7 +91,7 @@ public final class ForeshadowLedgerPressurePolicy {
                 .append(pending).append(" 条**，已超过健康水位 ").append(HIGH_PRESSURE_PENDING)
                 .append(" 条——账太满时，读者感受到的不是「悬念多」，而是「作者到处挖坑不填」。");
         if (recentLookback > 0) {
-            NetGrowth growth = netGrowth(summaries, recentLookback, voided);
+            NetGrowth growth = netGrowthFromProjection(summaries, recentLookback, projection, asOfChapter);
             if (growth.totalNew() > 0 || growth.totalResolved() > 0) {
                 sb.append("\n最近 ").append(growth.windowSize()).append(" 章：新埋 ")
                         .append(growth.totalNew()).append(" 条 / 回收 ").append(growth.totalResolved())
@@ -169,12 +166,16 @@ public final class ForeshadowLedgerPressurePolicy {
     public static String validatePlanNetGrowth(List<ChapterPlanItemEntity> chapters,
                                                List<ChapterSummaryEntity> summaries,
                                                Collection<String> voided) {
-        if (chapters == null || chapters.isEmpty()) {
-            return null;
-        }
-        if (!isHighPressure(summaries, voided)) {
-            return null;
-        }
+        return validatePlanNetGrowth(chapters, pendingCount(summaries, voided));
+    }
+
+    public static String validatePlanNetGrowth(List<ChapterPlanItemEntity> chapters,
+                                               ForeshadowReplay.Projection projection, int asOfChapter) {
+        return validatePlanNetGrowth(chapters, pendingCount(projection, asOfChapter));
+    }
+
+    private static String validatePlanNetGrowth(List<ChapterPlanItemEntity> chapters, int pending) {
+        if (chapters == null || chapters.isEmpty() || pending < HIGH_PRESSURE_PENDING) return null;
         int planted = 0;
         int recovered = 0;
         for (ChapterPlanItemEntity chapter : chapters) {
@@ -241,9 +242,16 @@ public final class ForeshadowLedgerPressurePolicy {
      * 两处若用不同口径，就会出现"净增为 0 却在途上涨"的自相矛盾读数。
      */
     static NetGrowth netGrowth(List<ChapterSummaryEntity> summaries, int lookback, Collection<String> voided) {
+        return netGrowthFromProjection(summaries, lookback, ForeshadowReplay.replay(summaries).excludingLegacyVoids(voided),
+                latestChapterNo(summaries));
+    }
+
+    private static NetGrowth netGrowthFromProjection(List<ChapterSummaryEntity> summaries, int lookback,
+                                                      ForeshadowReplay.Projection projection, int asOfChapter) {
+        if (summaries == null || lookback <= 0) return new NetGrowth(0, 0, 0);
         List<ChapterSummaryEntity> ordered = new ArrayList<>();
         for (ChapterSummaryEntity s : summaries) {
-            if (s != null && s.getChapterNo() != null) {
+            if (s != null && s.getChapterNo() != null && s.getChapterNo() <= asOfChapter) {
                 ordered.add(s);
             }
         }
@@ -255,12 +263,12 @@ public final class ForeshadowLedgerPressurePolicy {
         }
         int windowStartNo = window.get(0).getChapterNo();
         int totalNew = 0;
-        for (ChapterSummaryEntity s : window) {
-            totalNew += ForeshadowSpanPolicy.strictSeedCount(s, voided);
+        int totalResolved = 0;
+        for (var line : projection.lines()) {
+            if (!line.planting().countedForSpan() || line.state() == ForeshadowReplay.State.VOID) continue;
+            if (line.planting().chapterNo() >= windowStartNo) totalNew++;
+            if (line.state() == ForeshadowReplay.State.DONE && line.payoffChapter() >= windowStartNo) totalResolved++;
         }
-        int totalResolved = (int) ForeshadowSpanPolicy.spans(summaries, voided).stream()
-                .filter(span -> span.resolveChapterNo() >= windowStartNo)
-                .count();
         return new NetGrowth(window.size(), totalNew, totalResolved);
     }
 
@@ -271,6 +279,7 @@ public final class ForeshadowLedgerPressurePolicy {
 
     private static int latestChapterNo(List<ChapterSummaryEntity> summaries) {
         int latest = 0;
+        if (summaries == null) return latest;
         for (ChapterSummaryEntity s : summaries) {
             if (s != null && s.getChapterNo() != null && s.getChapterNo() > latest) {
                 latest = s.getChapterNo();

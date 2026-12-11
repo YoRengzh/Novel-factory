@@ -1,25 +1,38 @@
 package cn.novel.yonren.domain.novel.service.armory.memory;
 
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
-import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
-import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity.ScheduleItem;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Decision;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Source;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Status;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
+import cn.novel.yonren.types.enums.ModelScene;
+import com.alibaba.fastjson2.JSON;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -296,5 +309,276 @@ class LedgerAdjudicateServiceTest {
         assertEquals(1, summary.getPendingFacts().size());
         assertEquals("幽冥使", summary.getPendingFacts().get(0).getName(), "NO_MATCH 状态挂起项必须保留");
         assertEquals(2, summary.getPendingConsistencyFacts().size(), "NO_MATCH 一致性事实挂起项必须保留");
+    }
+
+    @Test
+    @DisplayName("灰区裁决镜像标准 F 或唯一旧描述，只有打标才绑定 S 与推进排期")
+    void adjudicateForeshadows_resolvesRephrasedResolutionAndPlantingWithEvidenceGate() {
+        String plantingQuote = "守夜人抄下火情卷宗上一枚从未见过的印章，把图样藏进衣襟。";
+        String chapterText = "暮色沉落渡口，江面雾气散开，老船夫终于摇着桨把失踪三年的货船划回码头。"
+                + "街尾钟楼下，守夜人翻出当年的火情卷宗，确认是供台烛台倾倒引燃了陈年木梁。" + plantingQuote;
+        var seed = seed("F8-1", "守夜人记下火情卷宗里那枚陌生印章", null);
+        var summary = foreshadows(8, seed);
+        summary.setForeshadowingResolved(List.of("老船夫终于把货船划回码头", "查清钟楼当年是烛台倾倒起火"));
+
+        var pending = List.of(
+                new ChapterMemoryService.PendingForeshadow(2, "渡口的船何时返航", null, 4, "F2-1"),
+                new ChapterMemoryService.PendingForeshadow(3, "旧钟楼失火的真正原因", null, 3, null));
+        var returnPlan = schedule("S1-1", pending.get(0).content(), 2, 8);
+        returnPlan.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        returnPlan.setForeshadowId("F2-1");
+        var legacyPlan = schedule("S1-2", pending.get(1).content(), 3, 8);
+        legacyPlan.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        var newPlan = schedule("S1-3", "旧钟楼火情卷宗上陌生印章的来历", 8, 20);
+        var schedules = schedules(returnPlan, legacyPlan, newPlan);
+
+        stubForeshadowModel("""
+                {
+                  "resolutions": [
+                    {"index": 1, "candidateKey": "C1", "status": "CONFIRMED", "quote": "老船夫终于摇着桨把失踪三年的货船划回码头。"},
+                    {"index": 2, "candidateKey": "C2", "status": "CONFIRMED", "quote": "确认是供台烛台倾倒引燃了陈年木梁。"}
+                  ],
+                  "plantings": [
+                    {"index": 1, "planKey": "P1", "status": "CONFIRMED", "quote": "%s"}
+                  ]
+                }
+                """.formatted(plantingQuote));
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, chapterText, pending, schedules);
+
+        assertEquals(2, result.resolvedMatched());
+        assertEquals(1, result.scheduleMatched());
+        assertEquals(List.of("F2-1", "旧钟楼失火的真正原因"), summary.getForeshadowingResolved());
+        var planting = summary.getForeshadowResult().plantings().get(0);
+        assertEquals(Status.CONFIRMED, planting.status());
+        assertEquals(Source.MODEL, planting.source());
+        assertEquals("S1-3", planting.scheduleId());
+        assertEquals(plantingQuote, planting.quote());
+        assertNull(seed.getScheduleId());
+        assertNull(seed.getScheduledPayoffChapter());
+        assertNull(seed.getExcerpt());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, newPlan.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, returnPlan.getStatus());
+
+        var stamp = new ForeshadowScheduleService().stamp(summary, schedules);
+        assertEquals(1, stamp.planted());
+        assertEquals(2, stamp.paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, newPlan.getStatus());
+        assertEquals("F8-1", newPlan.getForeshadowId());
+        assertEquals(8, returnPlan.getActualPayoffChapter());
+        assertEquals(8, legacyPlan.getActualPayoffChapter());
+        assertEquals("S1-3", seed.getScheduleId());
+        assertEquals(20, seed.getScheduledPayoffChapter());
+        assertEquals(plantingQuote, seed.getExcerpt());
+    }
+
+    @Test
+    @DisplayName("空引文、全伪引文和 50 字真前缀加伪后缀都不能入账，未核验状态可回读")
+    void adjudicateForeshadows_rejectsInvalidQuotesWithoutLosingUnverifiedDecisions() {
+        String chapterText = "守夜人把被雨水浸透的旧巡防卷宗摊在桌上，又挪来一盏灯。"
+                + "他反复翻检每一页，直到烛蜡滴进墨迹，也始终辨不清卷宗上盖着的是什么。";
+        String forgedQuote = chapterText.substring(0, 50) + "终于辨出纵火者的名字。";
+        var seed = seed("F5-1", "巡防卷宗上陌生印章的来历", null);
+        var summary = foreshadows(5, seed);
+        summary.setForeshadowingResolved(List.of("老船夫归来", "查明巡防卷宗记载的纵火者"));
+        var pending = List.of(
+                new ChapterMemoryService.PendingForeshadow(1, "渡口的船何时返航", null, 4, "F1-1"),
+                new ChapterMemoryService.PendingForeshadow(2, "谁纵火烧了北城门", null, 4, "F2-1"));
+        var plan = schedule("S1-1", seed.getContent(), 5, 15);
+        var schedules = schedules(plan);
+        stubForeshadowModel("""
+                {
+                  "resolutions": [
+                    {"index": 1, "candidateKey": "C1", "status": "CONFIRMED", "quote": "老船夫领着满船伙计回到渡口。"},
+                    {"index": 2, "candidateKey": "C2", "status": "CONFIRMED", "quote": "%s"}
+                  ],
+                  "plantings": [{"index": 1, "planKey": "P1", "status": "CONFIRMED", "quote": ""}]
+                }
+                """.formatted(forgedQuote));
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, chapterText, pending, schedules);
+
+        verify(llmGateway).complete(any(), any());
+        assertFalse(result.changed());
+        assertEquals(List.of(), summary.getForeshadowingResolved());
+        assertNull(seed.getScheduleId());
+        var restored = JSON.parseArray(JSON.toJSONString(List.of(summary)), ChapterSummaryEntity.class).get(0);
+        assertEquals(List.of(), restored.getForeshadowingResolved());
+        assertTrue(restored.getForeshadowResult().appliesTo(restored.getManuscriptHash()));
+        assertEquals(List.of(Status.UNVERIFIED, Status.UNVERIFIED),
+                restored.getForeshadowResult().resolutions().stream().map(Decision::status).toList());
+        assertEquals(Status.UNVERIFIED, restored.getForeshadowResult().plantings().get(0).status());
+        assertEquals(0, new ForeshadowScheduleService().stamp(restored, schedules).planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, plan.getStatus());
+    }
+
+    @Test
+    void explicitlyRejectedPlantingCannotBindByTextAtStamp() {
+        String chapterText = "守夜人摊开巡防卷宗，纸上是他亲手盖的官印。";
+        var seed = seed("F5-1", "旧巡防卷宗里有一枚陌生印章", "守夜人摊开巡防卷宗");
+        var summary = foreshadows(5, seed);
+        var plan = schedule("S1-1", seed.getContent(), 5, 15);
+        var schedules = schedules(plan);
+        stubForeshadowModel("""
+                {"resolutions":[],"plantings":[{"index":1,"planKey":null,"status":"REJECTED","quote":null}]}
+                """);
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, chapterText, List.of(), schedules);
+
+        assertFalse(result.changed());
+        var decision = summary.getForeshadowResult().plantings().get(0);
+        assertEquals(Status.REJECTED, decision.status());
+        assertEquals(Source.MODEL, decision.source());
+        // 与排期描述逐字相同，但不能由 stamp 退回文本认领。
+        assertEquals(0, new ForeshadowScheduleService().stamp(summary, schedules).planted());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, plan.getStatus());
+        assertNull(seed.getScheduleId());
+        assertNull(seed.getScheduledPayoffChapter());
+    }
+
+    @Test
+    void earlierSimilarSeedCannotTakeLaterSupportedScheduleClaim() {
+        String intent = "旧仓铁门上留有三道刻痕";
+        String nearbyQuote = "他从包中取出一张旧仓铁门的拓片，没人说得出它的来历。";
+        String supportedQuote = intent + "。";
+        var earlier = seed("F5-1", intent + "的拓片来历不明", nearbyQuote);
+        var later = seed("F5-2", intent, supportedQuote);
+        later.setScheduleId("S1-1");
+        var summary = foreshadows(5, earlier, later);
+        var plan = schedule("S1-1", intent, 5, 15);
+        var schedules = schedules(plan);
+        properties.getForeshadowAdjudicate().setEnabled(true);
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, nearbyQuote + supportedQuote, List.of(), schedules);
+
+        assertEquals(1, result.scheduleMatched());
+        verifyNoInteractions(llmGateway);
+        assertEquals(List.of(Status.UNVERIFIED, Status.CONFIRMED),
+                summary.getForeshadowResult().plantings().stream().map(Decision::status).toList());
+        assertNull(later.getScheduleId());
+        assertEquals(1, new ForeshadowScheduleService().stamp(summary, schedules).planted());
+        assertNull(earlier.getScheduleId());
+        assertNull(earlier.getScheduledPayoffChapter());
+        assertEquals("F5-2", plan.getForeshadowId());
+        assertEquals("S1-1", later.getScheduleId());
+        assertEquals(15, later.getScheduledPayoffChapter());
+    }
+
+    @Test
+    void exactDescriptionAndCompleteSupportingSentenceResolveToFWithoutModel() {
+        String description = "沈砚归还了北门钥匙";
+        String quote = description + "。";
+        var summary = foreshadows(5);
+        summary.setForeshadowResolutionClaims(List.of(new ChapterSummaryEntity.ForeshadowResolutionClaim(null, description, quote)));
+        var pending = List.of(new ChapterMemoryService.PendingForeshadow(1, description, null, 4, "F1-1"));
+        properties.getForeshadowAdjudicate().setEnabled(true);
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, "守卫让出门道。" + quote, pending, List.of());
+
+        assertEquals(1, result.resolvedMatched());
+        assertEquals(List.of("F1-1"), summary.getForeshadowingResolved());
+        assertNull(summary.getForeshadowResolutionClaims());
+        var decision = summary.getForeshadowResult().resolutions().get(0);
+        assertEquals(Status.CONFIRMED, decision.status());
+        assertEquals(Source.LOCAL, decision.source());
+        assertEquals(quote, decision.quote());
+        verifyNoInteractions(llmGateway);
+    }
+
+    @Test
+    void disabledForeshadowModelLeavesGreyClaimUnverifiedWithoutCallingGateway() {
+        var summary = foreshadows(5);
+        summary.setForeshadowingResolved(List.of("沈砚把钥匙交还给守门人"));
+        var pending = List.of(new ChapterMemoryService.PendingForeshadow(1, "北门钥匙的下落", null, 4, "F1-1"));
+        properties.getForeshadowAdjudicate().setEnabled(false);
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, "沈砚把北门钥匙交还给守门人。", pending, List.of());
+
+        assertFalse(result.changed());
+        assertEquals(List.of(), summary.getForeshadowingResolved());
+        assertEquals(Status.UNVERIFIED, summary.getForeshadowResult().resolutions().get(0).status());
+        verifyNoInteractions(llmGateway);
+    }
+
+    @Test
+    void conflictingModelClaimsCannotCloseTheSameCandidate() {
+        String chapterText = "沈砚把北门钥匙交还给守门人。";
+        var summary = foreshadows(5);
+        summary.setForeshadowingResolved(List.of("沈砚当面交回钥匙", "北门失物终于物归原主"));
+        var pending = List.of(new ChapterMemoryService.PendingForeshadow(1, "北门钥匙的下落", null, 4, "F1-1"));
+        var oldPlan = schedule("S1-1", pending.get(0).content(), 1, 5);
+        oldPlan.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+        oldPlan.setForeshadowId("F1-1");
+        var schedules = schedules(oldPlan);
+        stubForeshadowModel("""
+                {"resolutions":[
+                   {"index":1,"candidateKey":"C1","status":"CONFIRMED","quote":"%1$s"},
+                   {"index":2,"candidateKey":"C1","status":"CONFIRMED","quote":"%1$s"}
+                 ],"plantings":[]}
+                """.formatted(chapterText));
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, chapterText, pending, schedules);
+
+        assertFalse(result.changed());
+        assertEquals(List.of(), summary.getForeshadowingResolved());
+        var decisions = summary.getForeshadowResult().resolutions();
+        assertEquals(List.of(Status.UNVERIFIED, Status.UNVERIFIED), decisions.stream().map(Decision::status).toList());
+        assertEquals(List.of("CONFLICT", "CONFLICT"), decisions.stream().map(Decision::reason).toList());
+        assertEquals(0, new ForeshadowScheduleService().stamp(summary, schedules).paid());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, oldPlan.getStatus());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"S1-1", "P99", "P2"})
+    void modelCannotBypassFrozenOptionsOrSwitchAnExplicitSchedule(String invalidKey) {
+        String intent = "巡防卷宗上盖着一枚陌生印章";
+        String quote = intent + "。";
+        var seed = seed("F5-1", intent, null);
+        seed.setScheduleId("S1-1");
+        var summary = foreshadows(5, seed);
+        var requested = schedule("S1-1", intent, 5, 15);
+        var other = schedule("S1-2", "巡防卷宗里夹着一张外城通行证", 5, 16);
+        var schedules = schedules(requested, other);
+        stubForeshadowModel("""
+                {"resolutions":[],"plantings":[{"index":1,"planKey":"%s","status":"CONFIRMED","quote":"%s"}]}
+                """.formatted(invalidKey, quote));
+
+        var result = service.adjudicateForeshadows(storyVO(), summary, quote, List.of(), schedules);
+
+        verify(llmGateway).complete(any(), any());
+        assertFalse(result.changed());
+        assertEquals(Status.UNVERIFIED, summary.getForeshadowResult().plantings().get(0).status());
+        assertEquals(0, new ForeshadowScheduleService().stamp(summary, schedules).planted());
+        assertNull(seed.getScheduleId());
+        assertNull(seed.getScheduledPayoffChapter());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, requested.getStatus());
+        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, other.getStatus());
+    }
+
+    private void stubForeshadowModel(String json) {
+        properties.getForeshadowAdjudicate().setEnabled(true);
+        when(llmGateway.supportsDedicatedScene(any(), eq(ModelScene.FORESHADOW_ADJUDICATE))).thenReturn(true);
+        stubModel(json);
+    }
+
+    private static ChapterSummaryEntity foreshadows(int chapterNo, ChapterSummaryEntity.SeedEntry... seeds) {
+        return ChapterSummaryEntity.builder().chapterNo(chapterNo).title("夜泊")
+                .foreshadowSeeds(List.of(seeds))
+                .foreshadowingNew(Arrays.stream(seeds).map(ChapterSummaryEntity.SeedEntry::getContent).toList()).build();
+    }
+
+    private static ChapterSummaryEntity.SeedEntry seed(String id, String content, String excerpt) {
+        var seed = new ChapterSummaryEntity.SeedEntry(content, excerpt, 3);
+        seed.setForeshadowId(id);
+        return seed;
+    }
+
+    private static ScheduleItem schedule(String id, String intent, int plantChapter, int payoffChapter) {
+        return ScheduleItem.builder().scheduleId(id).intent(intent).plantChapter(plantChapter).payoffChapter(payoffChapter)
+                .status(ForeshadowScheduleEntity.STATUS_PLANNED).build();
+    }
+
+    private static List<ForeshadowScheduleEntity> schedules(ScheduleItem... items) {
+        return List.of(ForeshadowScheduleEntity.builder().items(List.of(items)).build());
     }
 }

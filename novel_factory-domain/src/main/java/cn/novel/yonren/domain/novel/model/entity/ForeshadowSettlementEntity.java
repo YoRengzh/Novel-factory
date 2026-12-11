@@ -71,6 +71,7 @@ public class ForeshadowSettlementEntity {
     @AllArgsConstructor
     public static class SettlementDecision {
         private String content;
+        private String foreshadowId;
         private Integer chapterNo;
         private String decision;
         private String reason;

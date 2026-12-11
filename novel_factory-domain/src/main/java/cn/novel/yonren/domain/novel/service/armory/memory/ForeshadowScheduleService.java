@@ -2,205 +2,264 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity.ScheduleItem;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
+import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds.Reference;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
-import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.UUID;
 
-@Slf4j
 @Service
 public class ForeshadowScheduleService {
 
-
     public static final int PLANT_MATCH_WINDOW = 2;
 
+    record ScheduleLine(String scheduleId, List<ScheduleItem> copies) {
+        ScheduleItem latest() { return copies.get(copies.size() - 1); }
 
-    private static final int MATCH_MIN_CHARS = 4;
-
-    public StampResult stamp(ChapterSummaryEntity summary, List<ForeshadowScheduleEntity> schedules) {
-        if (summary == null || summary.getChapterNo() == null) {
-            return StampResult.EMPTY;
-        }
-        int chapterNo = summary.getChapterNo();
-        List<ForeshadowScheduleEntity.ScheduleItem> items = openItems(schedules);
-        if (items.isEmpty()) {
-            return StampResult.EMPTY;
+        boolean consistent() {
+            var last = latest();
+            String intent = ForeshadowSpanPolicy.normalize(last.getIntent());
+            return copies.stream().allMatch(copy -> Objects.equals(copy.getPlantChapter(), last.getPlantChapter())
+                    && Objects.equals(copy.getPayoffChapter(), last.getPayoffChapter())
+                    && intent.equals(ForeshadowSpanPolicy.normalize(copy.getIntent())));
         }
 
-        int planted = matchPlant(summary, items, schedules, chapterNo);
-        int paid = matchPayoff(summary, items, schedules, chapterNo);
-        int missed = expireUnplanted(items, chapterNo);
-        return new StampResult(planted, paid, missed, items.size());
+        Reference reference() {
+            return new Reference(latest().getForeshadowId(), latest().getIntent());
+        }
+
+        int actualPlantChapter() {
+            return Objects.requireNonNullElse(latest().getActualPlantChapter(),
+                    Objects.requireNonNullElse(latest().getPlantChapter(), 0));
+        }
+
+        boolean plantable(int chapterNo) {
+            ScheduleItem item = latest();
+            return consistent() && ForeshadowScheduleEntity.STATUS_PLANNED.equals(item.getStatus())
+                    && item.getPlantChapter() != null && item.getPayoffChapter() != null
+                    && Math.abs((long) chapterNo - item.getPlantChapter()) <= PLANT_MATCH_WINDOW;
+        }
+
+        List<ScheduleItem> withStatus(String status) {
+            Set<ScheduleItem> dedup = Collections.newSetFromMap(new IdentityHashMap<>());
+            return copies.stream().filter(item -> status.equals(item.getStatus()) && dedup.add(item)).toList();
+        }
     }
 
-    /** 全部排期项（跨版本展平）；null 安全 */
-    private static List<ForeshadowScheduleEntity.ScheduleItem> openItems(List<ForeshadowScheduleEntity> schedules) {
-        if (schedules == null || schedules.isEmpty()) {
-            return List.of();
-        }
-        java.util.LinkedHashMap<String, ForeshadowScheduleEntity.ScheduleItem> dedup = new java.util.LinkedHashMap<>();
-        schedules.stream()
-                .filter(java.util.Objects::nonNull)
-                .flatMap(s -> ForeshadowScheduleEntity.itemsOf(s).stream())
-                .filter(java.util.Objects::nonNull)
-                .forEach(item -> {
-                    String key = ForeshadowSpanPolicy.normalize(item.getIntent());
-                    if (StringUtils.isBlank(key)) {
-                        // 无意图条目不参与去重，逐条保留（保持旧行为）
-                        dedup.put(java.util.UUID.randomUUID().toString(), item);
-                        return;
-                    }
-                    dedup.put(key, item);
-                });
-        return List.copyOf(dedup.values());
-    }
-
-    /**
-     * 把本章新埋的 seed 与**窗口内待埋**的排期项配对。
-     *
-     * 匹配口径与仓库其它处一致：精确相等优先，退最长公共子串 ≥ {@value #MATCH_MIN_CHARS}。
-     * 一条排期项只认领一个 seed（先到先得），避免"一条意图吸走多个种子"。
-     */
-    private int matchPlant(ChapterSummaryEntity summary, List<ForeshadowScheduleEntity.ScheduleItem> items,
-                           List<ForeshadowScheduleEntity> schedules, int chapterNo) {
-        if (summary.getForeshadowSeeds() == null || summary.getForeshadowSeeds().isEmpty()) {
-            return 0;
-        }
-        int planted = 0;
-        for (ChapterSummaryEntity.SeedEntry seed : summary.getForeshadowSeeds()) {
-            if (seed == null || StringUtils.isBlank(seed.getContent()) || seed.getScheduledPayoffChapter() != null) {
-                continue;
+    /** 老排期按完整列表的初见顺序获得候选编号，未认领前只读；不随窗口和候选筛选重新编号。 */
+    static List<ScheduleLine> scheduleLines(List<ForeshadowScheduleEntity> schedules) {
+        if (schedules == null) return List.of();
+        Map<String, List<ScheduleItem>> legacyGroups = new LinkedHashMap<>();
+        Set<String> reserved = new HashSet<>();
+        for (var schedule : schedules) {
+            for (var item : ForeshadowScheduleEntity.itemsOf(schedule)) {
+                if (item == null || StringUtils.isBlank(item.getIntent())) continue;
+                String sid = ForeshadowIds.extractScheduleId(item.getScheduleId());
+                String key = sid;
+                if (sid != null) {
+                    reserved.add(sid);
+                } else {
+                    key = item.getPlantChapter() + "/" + item.getPayoffChapter() + "/"
+                            + new Reference(item.getForeshadowId(), item.getIntent()).key();
+                }
+                legacyGroups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(item);
             }
-            ForeshadowScheduleEntity.ScheduleItem hit =
-                    bestPlantCandidate(seed.getContent(), items, chapterNo);
-            if (hit == null) {
-                continue;
-            }
-            seed.setScheduledPayoffChapter(hit.getPayoffChapter());
-            String seedId = StringUtils.trimToNull(seed.getForeshadowId());
-            String hitKey = ForeshadowSpanPolicy.normalize(hit.getIntent());
-            for (ForeshadowScheduleEntity schedule : schedules) {
-                for (ForeshadowScheduleEntity.ScheduleItem copy : ForeshadowScheduleEntity.itemsOf(schedule)) {
-                    if (copy == null) continue;
-                    if (copy == hit || (!hitKey.isEmpty() && hitKey.equals(ForeshadowSpanPolicy.normalize(copy.getIntent()))
-                            && ForeshadowScheduleEntity.STATUS_PLANNED.equals(copy.getStatus()))) {
-                        copy.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
-                        copy.setActualPlantChapter(chapterNo);
-                        if (seedId != null) {
-                            copy.setForeshadowId(seedId);
-                        }
-                    }
+        }
+        int ordinal = 0;
+        List<ScheduleLine> lines = new ArrayList<>();
+        for (var entry : legacyGroups.entrySet()) {
+            ordinal++;
+            String sid = entry.getKey();
+            if (!reserved.contains(sid)) {
+                int plantNo = Math.max(0, Objects.requireNonNullElse(entry.getValue().get(0).getPlantChapter(), 0));
+                String base = "S0-" + plantNo + "-" + ordinal;
+                sid = base;
+                for (int collision = 1; !reserved.add(sid); collision++) {
+                    sid = base + "-" + collision;
                 }
             }
+            lines.add(new ScheduleLine(sid, entry.getValue()));
+        }
+        return lines;
+    }
+
+    public String plantInstructions(List<ForeshadowScheduleEntity> schedules, int chapterNo) {
+        return plantInstructions(schedules, chapterNo, 20);
+    }
+
+    public String plantInstructions(List<ForeshadowScheduleEntity> schedules, int chapterNo, int candidateLimit) {
+        List<String> rendered = scheduleLines(schedules).stream().filter(line -> line.plantable(chapterNo))
+                .limit(Math.max(1, candidateLimit))
+                .map(line -> "[" + line.scheduleId() + "] " + line.latest().getIntent()).toList();
+        return rendered.isEmpty() ? "" : "\n【待埋排期】只有本章正文确实埋下对应事件时，"
+                + "才在对应 foreshadowSeeds 条目的 scheduleId 字段回抄排期编号（如 \"S1-1\"），"
+                + "content 与 foreshadowingNew 保持一致，excerpt 必须引用支持该事件的连续正文。\n"
+                + String.join("\n", rendered);
+    }
+
+    public StampResult stamp(ChapterSummaryEntity summary, List<ForeshadowScheduleEntity> schedules) {
+        if (summary == null || summary.getChapterNo() == null) return StampResult.EMPTY;
+        List<ScheduleLine> lines = scheduleLines(schedules);
+        if (lines.isEmpty()) return StampResult.EMPTY;
+        int chapterNo = summary.getChapterNo();
+        var result = summary.getForeshadowResult();
+        int planted;
+        int paid;
+        if (result == null) {
+            planted = plantLegacy(summary, lines, chapterNo);
+            paid = payLegacy(summary, lines, chapterNo);
+        } else if (result.appliesTo(summary.getManuscriptHash())) {
+            planted = plantConfirmed(summary, lines, chapterNo, result.plantings());
+            paid = payConfirmed(lines, chapterNo, result.resolutions());
+        } else {
+            return StampResult.EMPTY;
+        }
+        int missed = 0;
+        for (var line : lines) {
+            var item = line.latest();
+            if (line.consistent() && ForeshadowScheduleEntity.STATUS_PLANNED.equals(item.getStatus())
+                    && item.getPlantChapter() != null && (long) chapterNo - item.getPlantChapter() > PLANT_MATCH_WINDOW) {
+                line.withStatus(ForeshadowScheduleEntity.STATUS_PLANNED)
+                        .forEach(copy -> copy.setStatus(ForeshadowScheduleEntity.STATUS_MISSED));
+                missed++;
+            }
+        }
+        return new StampResult(planted, paid, missed, lines.size());
+    }
+
+    private static int plantConfirmed(ChapterSummaryEntity summary, List<ScheduleLine> lines, int chapterNo,
+                                       List<ForeshadowChapterResult.Decision> decisions) {
+        if (summary.getForeshadowSeeds() == null || decisions.isEmpty()) return 0;
+        Map<String, Integer> scheduleClaims = new HashMap<>();
+        Map<String, Integer> seedClaims = new HashMap<>();
+        for (var decision : decisions) {
+            if (!decision.confirmed()) continue;
+            scheduleClaims.merge(ForeshadowIds.normalizeScheduleId(decision.scheduleId()), 1, Integer::sum);
+            seedClaims.merge(ForeshadowIds.canonicalId(decision.foreshadowId()), 1, Integer::sum);
+        }
+        int planted = 0;
+        for (var decision : decisions) {
+            if (!decision.confirmed() || !Integer.valueOf(chapterNo).equals(decision.plantChapter())
+                    || StringUtils.isBlank(decision.quote())) continue;
+            String sid = ForeshadowIds.normalizeScheduleId(decision.scheduleId());
+            String fid = ForeshadowIds.canonicalId(decision.foreshadowId());
+            if (sid == null || fid == null || scheduleClaims.get(sid) != 1 || seedClaims.get(fid) != 1) continue;
+            var seeds = summary.getForeshadowSeeds().stream().filter(Objects::nonNull)
+                    .filter(seed -> fid.equals(ForeshadowIds.canonicalId(seed.getForeshadowId()))).limit(2).toList();
+            if (seeds.size() != 1) continue;
+            var seed = seeds.get(0);
+            var hit = lines.stream().filter(line -> sid.equals(line.scheduleId()) && line.plantable(chapterNo))
+                    .findFirst().orElse(null);
+            if (hit == null || Boolean.FALSE.equals(seed.getResolvable())
+                    || !Objects.equals(decision.claim(), seed.getContent())) continue;
+            seed.setExcerpt(decision.quote());
+            bindPlanting(hit, seed, chapterNo);
             planted++;
         }
         return planted;
     }
 
-    /** 候选 = 状态 PLANNED 且 plantChapter 落在 [本章-窗口, 本章+窗口] 内，取相似度最高者 */
-    private ForeshadowScheduleEntity.ScheduleItem bestPlantCandidate(
-            String seedContent, List<ForeshadowScheduleEntity.ScheduleItem> items, int chapterNo) {
-        String target = ForeshadowSpanPolicy.normalize(seedContent);
-        if (target.isEmpty()) {
-            return null;
-        }
-        ForeshadowScheduleEntity.ScheduleItem best = null;
-        int bestScore = 0;
-        for (ForeshadowScheduleEntity.ScheduleItem item : items) {
-            if (!ForeshadowScheduleEntity.STATUS_PLANNED.equals(item.getStatus())
-                    || item.getPlantChapter() == null
-                    || item.getPayoffChapter() == null) {
-                continue;
-            }
-            if (Math.abs(item.getPlantChapter() - chapterNo) > PLANT_MATCH_WINDOW) {
-                continue;
-            }
-            String intent = ForeshadowSpanPolicy.normalize(item.getIntent());
-            if (intent.isEmpty()) {
-                continue;
-            }
-            int score = intent.equals(target) ? Integer.MAX_VALUE
-                    : ForeshadowSpanPolicy.longestCommonSubstring(intent, target);
-            if (score > bestScore) {
-                bestScore = score;
-                best = item;
-            }
-        }
-        return bestScore >= MATCH_MIN_CHARS ? best : null;
-    }
-
-    private int matchPayoff(ChapterSummaryEntity summary, List<ForeshadowScheduleEntity.ScheduleItem> items,
-                            List<ForeshadowScheduleEntity> schedules, int chapterNo) {
-        if (summary.getForeshadowingResolved() == null || summary.getForeshadowingResolved().isEmpty()) {
-            return 0;
-        }
+    private static int payConfirmed(List<ScheduleLine> lines, int chapterNo,
+                                     List<ForeshadowChapterResult.Decision> decisions) {
         int paid = 0;
-        for (String resolved : summary.getForeshadowingResolved()) {
-            if (StringUtils.isBlank(resolved)) {
-                continue;
-            }
-            String resolvedId = ForeshadowIds.normalize(resolved);
-            if (resolvedId == null) {
-                resolvedId = ForeshadowIds.extractPrefix(resolved);
-            }
-            ForeshadowScheduleEntity.ScheduleItem hit = null;
-            if (resolvedId != null) {
-                for (ForeshadowScheduleEntity.ScheduleItem item : items) {
-                    if (ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())
-                            && resolvedId.equalsIgnoreCase(StringUtils.trimToNull(item.getForeshadowId()))) {
-                        hit = item;
-                        break;
-                    }
-                }
-            }
-            if (hit == null) {
-                String target = ForeshadowSpanPolicy.normalize(resolved);
-                for (ForeshadowScheduleEntity.ScheduleItem item : items) {
-                    if (!ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())) {
-                        continue;
-                    }
-                    String intent = ForeshadowSpanPolicy.normalize(item.getIntent());
-                    if (intent.isEmpty()) {
-                        continue;
-                    }
-                    if (intent.equals(target)
-                            || ForeshadowSpanPolicy.longestCommonSubstring(intent, target) >= MATCH_MIN_CHARS) {
-                        hit = item;
-                        break;
-                    }
-                }
-            }
+        for (var decision : decisions) {
+            if (!decision.confirmed() || decision.plantChapter() == null || decision.plantChapter() >= chapterNo
+                    || StringUtils.isBlank(decision.quote())) continue;
+            ScheduleLine hit = matchPlanted(lines, decision.foreshadowId(), decision.plantChapter(), decision.legacyContent());
             if (hit != null) {
-                String hitKey = ForeshadowSpanPolicy.normalize(hit.getIntent());
-                String hitId = StringUtils.trimToNull(hit.getForeshadowId());
-                for (ForeshadowScheduleEntity schedule : schedules) {
-                    for (ForeshadowScheduleEntity.ScheduleItem copy : ForeshadowScheduleEntity.itemsOf(schedule)) {
-                        if (copy == null || !ForeshadowScheduleEntity.STATUS_PLANTED.equals(copy.getStatus())) {
-                            continue;
-                        }
-                        boolean sameIntent = !hitKey.isEmpty()
-                                && hitKey.equals(ForeshadowSpanPolicy.normalize(copy.getIntent()));
-                        boolean sameId = hitId != null && hitId.equalsIgnoreCase(StringUtils.trimToNull(copy.getForeshadowId()));
-                        if (copy == hit || sameIntent || sameId) {
-                            copy.setStatus(ForeshadowScheduleEntity.STATUS_PAID);
-                            copy.setActualPayoffChapter(chapterNo);
-                        }
-                    }
-                }
+                pay(hit, chapterNo);
                 paid++;
             }
         }
         return paid;
+    }
+
+    private static int plantLegacy(ChapterSummaryEntity summary, List<ScheduleLine> lines, int chapterNo) {
+        var plantable = lines.stream().filter(line -> line.plantable(chapterNo)).toList();
+        int planted = 0;
+        if (summary.getForeshadowSeeds() != null) {
+            for (var seed : summary.getForeshadowSeeds()) {
+                if (seed == null || StringUtils.isBlank(seed.getContent()) || seed.getScheduledPayoffChapter() != null) continue;
+                var ref = new Reference(seed.getForeshadowId(), seed.getContent());
+                String sid = ForeshadowIds.extractScheduleId(seed.getScheduleId());
+                ScheduleLine hit = null;
+                if (sid != null) {
+                    hit = plantable.stream().filter(line -> sid.equals(line.scheduleId()) && line.plantable(chapterNo))
+                            .findFirst().orElse(null);
+                    if (hit == null) {
+                        if (lines.stream().anyMatch(line -> sid.equals(line.scheduleId()))) continue;
+                        seed.setScheduleId(null);
+                    }
+                }
+                if (hit == null) hit = ref.matchPlantable(plantable, ScheduleLine::reference);
+                if (hit == null || !hit.plantable(chapterNo)) continue;
+                bindPlanting(hit, seed, chapterNo);
+                planted++;
+            }
+        }
+        return planted;
+    }
+
+    private static void bindPlanting(ScheduleLine line, ChapterSummaryEntity.SeedEntry seed, int chapterNo) {
+        seed.setScheduledPayoffChapter(line.latest().getPayoffChapter());
+        seed.setScheduleId(line.scheduleId());
+        for (var copy : line.withStatus(ForeshadowScheduleEntity.STATUS_PLANNED)) {
+            copy.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
+            copy.setActualPlantChapter(chapterNo);
+            if (StringUtils.isNotBlank(seed.getForeshadowId())) copy.setForeshadowId(seed.getForeshadowId());
+            copy.setScheduleId(line.scheduleId());
+        }
+    }
+
+    private static int payLegacy(ChapterSummaryEntity summary, List<ScheduleLine> lines, int chapterNo) {
+        var plantedLines = lines.stream().filter(line -> isPlanted(line)
+                || Integer.valueOf(chapterNo).equals(line.latest().getActualPayoffChapter())).toList();
+        int paid = 0;
+        if (summary.getForeshadowingResolved() != null) {
+            for (String resolved : summary.getForeshadowingResolved()) {
+                var hit = Reference.parse(resolved).resolve(plantedLines, ScheduleLine::reference);
+                if (hit == null || !isPlanted(hit) || hit.actualPlantChapter() >= chapterNo) continue;
+                pay(hit, chapterNo);
+                paid++;
+            }
+        }
+        return paid;
+    }
+
+    private static void pay(ScheduleLine line, int chapterNo) {
+        for (var copy : line.withStatus(ForeshadowScheduleEntity.STATUS_PLANTED)) {
+            copy.setStatus(ForeshadowScheduleEntity.STATUS_PAID);
+            copy.setActualPayoffChapter(chapterNo);
+        }
+    }
+
+    private static boolean isPlanted(ScheduleLine line) {
+        return line.consistent() && ForeshadowScheduleEntity.STATUS_PLANTED.equals(line.latest().getStatus());
+    }
+
+    private static ScheduleLine matchPlanted(List<ScheduleLine> lines, String id, Integer plantChapter, String legacyText) {
+        String fid = ForeshadowIds.canonicalId(id);
+        if (fid == null && (StringUtils.isNotBlank(id) || StringUtils.isBlank(legacyText))) return null;
+        String normalized = ForeshadowSpanPolicy.normalize(legacyText);
+        var matches = lines.stream().filter(ForeshadowScheduleService::isPlanted)
+                .filter(line -> fid != null || plantChapter == null || plantChapter <= 0 || line.actualPlantChapter() == plantChapter)
+                .filter(line -> fid == null ? normalized.equals(line.reference().text()) : fid.equals(line.reference().id()))
+                .limit(2).toList();
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 
     /**
@@ -208,16 +267,13 @@ public class ForeshadowScheduleService {
      *
      * 闭环的最后一段：裁决说"这条线已在第 X 章完成"，排期项就必须真的关掉。
      * 只把 DONE 写进结算文件而不回写排期表，它下一段仍会以「逾期补收」再被下令一次——
-     * 那正是"藏物/记号纸反复出现"的机制本身。一条线可能早已在在中段兑现，只是
-     * {@link #matchPayoff} 认不出来（那边只比对摘要里的短句，见该方法注释）。
+     * 章节摘要漏登已兑现的伏笔时，阶段结算可补写这次回收。
      *
      * PARKED 是另一半：有些线判 DONE 不对（它确实还没兑现），
      * 判 RECOVER 也不对（没有可指定的回收章，只会被每段催一遍）。它们在排期项上打
      * {@code parkedAtChapter} 标记——保留追踪、但不再进逾期补收/挂起，也不再被送回裁决。
      *
-     * 匹配口径用**归一化 intent 精确相等**：裁决的 content 来自账本、排期项的 intent 来自蓝图，
-     * 两者实测逐字相同；不相等就静默跳过——宁可不回写，也不能把另一条线误判为已兑现
-     * （误关会永久丢掉一条真伏笔，代价不可逆）。
+     * 与章节回收共用稳定 ID 或唯一原文的匹配口径。
      *
      * @param decidedAtChapter 本次裁决发生在哪一章的出口（记录进 {@code parkedAtChapter} 供复盘）
      * @return 实际回写条数（0 = 无 DONE/PARKED 或无命中）
@@ -228,64 +284,28 @@ public class ForeshadowScheduleService {
         if (schedules == null || schedules.isEmpty() || decisions == null || decisions.isEmpty()) {
             return 0;
         }
-        Map<String, Integer> payoffByIntent = new HashMap<>();
-        Set<String> parkedIntents = new HashSet<>();
-        for (ForeshadowSettlementEntity.SettlementDecision decision : decisions) {
-            if (decision == null || StringUtils.isBlank(decision.getContent())) {
-                continue;
-            }
-            String key = ForeshadowSpanPolicy.normalize(decision.getContent());
-            if (ForeshadowSettlementEntity.DECISION_DONE.equals(decision.getDecision())
-                    && decision.getActualPayoffChapter() != null) {
-                payoffByIntent.put(key, decision.getActualPayoffChapter());
-            } else if (ForeshadowSettlementEntity.DECISION_PARKED.equals(decision.getDecision())) {
-                parkedIntents.add(key);
-            }
-        }
-        if (payoffByIntent.isEmpty() && parkedIntents.isEmpty()) {
-            return 0;
-        }
+        List<ScheduleLine> plantedLines = scheduleLines(schedules).stream()
+                .filter(ForeshadowScheduleService::isPlanted).toList();
         int written = 0;
-        for (ForeshadowScheduleEntity schedule : schedules) {
-            for (ForeshadowScheduleEntity.ScheduleItem item : ForeshadowScheduleEntity.itemsOf(schedule)) {
-                if (item == null || !ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())) {
-                    continue;
-                }
-                String key = ForeshadowSpanPolicy.normalize(item.getIntent());
-                Integer payoff = payoffByIntent.get(key);
-                if (payoff != null) {
-                    item.setStatus(ForeshadowScheduleEntity.STATUS_PAID);
-                    item.setActualPayoffChapter(payoff);
+        for (var decision : decisions) {
+            if (decision == null) continue;
+            var hit = matchPlanted(plantedLines, decision.getForeshadowId(), decision.getChapterNo(), decision.getContent());
+            if (hit == null) continue;
+            for (var copy : hit.withStatus(ForeshadowScheduleEntity.STATUS_PLANTED)) {
+                if (ForeshadowSettlementEntity.DECISION_DONE.equals(decision.getDecision()) && decision.getActualPayoffChapter() != null) {
+                    copy.setStatus(ForeshadowScheduleEntity.STATUS_PAID);
+                    copy.setActualPayoffChapter(decision.getActualPayoffChapter());
                     written++;
-                    continue;
-                }
-                if (parkedIntents.contains(key) && !item.parked()) {
-                    item.setParkedAtChapter(decidedAtChapter);
+                } else if (ForeshadowSettlementEntity.DECISION_VOID.equals(decision.getDecision())) {
+                    copy.setStatus(ForeshadowScheduleEntity.STATUS_DROPPED);
+                    written++;
+                } else if (ForeshadowSettlementEntity.DECISION_PARKED.equals(decision.getDecision()) && !copy.parked()) {
+                    copy.setParkedAtChapter(decidedAtChapter);
                     written++;
                 }
             }
-        }
-        if (written > 0) {
-            log.info("阶段出口裁决回写排期：{} 条更新（已完成→PAID {}；长线在养→PARKED {}）",
-                    written, payoffByIntent.size(), parkedIntents.size());
         }
         return written;
-    }
-
-    private int expireUnplanted(List<ForeshadowScheduleEntity.ScheduleItem> items, int chapterNo) {
-        int missed = 0;
-        for (ForeshadowScheduleEntity.ScheduleItem item : items) {
-            if (ForeshadowScheduleEntity.STATUS_PLANNED.equals(item.getStatus())
-                    && item.getPlantChapter() != null
-                    && chapterNo > item.getPlantChapter() + PLANT_MATCH_WINDOW) {
-                item.setStatus(ForeshadowScheduleEntity.STATUS_MISSED);
-                missed++;
-            }
-        }
-        if (missed > 0) {
-            log.info("伏笔排期：第{}章结算，{} 条排期项到期未埋，标记 MISSED", chapterNo, missed);
-        }
-        return missed;
     }
 
     /**

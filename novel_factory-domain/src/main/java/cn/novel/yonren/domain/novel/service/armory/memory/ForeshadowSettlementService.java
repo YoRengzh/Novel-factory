@@ -3,15 +3,13 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
-import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
-import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
-import java.util.HashSet;
-import java.util.Set;
-import java.util.stream.Collectors;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
@@ -26,8 +24,11 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 卷末清账服务：阶段末章完成后，对本阶段出口长期未填的伏笔逐条 LLM 裁决——
@@ -108,34 +109,52 @@ public class ForeshadowSettlementService {
             List<ChapterSummaryEntity> summaries, Map<String, String> promptSink,
             List<ForeshadowScheduleEntity> schedules) {
         int stageEndNo = stage.getEndChapter() == null ? 0 : stage.getEndChapter();
+        var projection = ForeshadowReplay.through(summaries, null, stageEndNo);
         List<ForeshadowPriorityService.ScoredForeshadow> breakers =
                 chapterMemoryService.buildBreakerForeshadows(summaries, stageEndNo);
-        Map<String, OverdueSchedule> overdueItems = overdueItems(schedules, stageEndNo);
-        Map<String, Integer> overdueByIntent = new HashMap<>();
-        overdueItems.forEach((k, v) -> overdueByIntent.put(k, v.overdueChapters()));
-        List<ForeshadowPriorityService.ScoredForeshadow> candidates =
-                withOverdueScheduled(breakers, overdueItems.values(), stageEndNo);
-        if (candidates.isEmpty()) {
-            return List.of();
+        Map<ForeshadowReplay.Line, Integer> overdue = new LinkedHashMap<>();
+        Set<ForeshadowReplay.Line> parked = new HashSet<>();
+        for (var schedule : ForeshadowScheduleService.scheduleLines(schedules)) {
+            var item = schedule.latest();
+            if (!ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())) continue;
+            var line = projection.find(item);
+            if (line == null || !line.open()) continue;
+            if (item.parked() || line.parked()) {
+                parked.add(line);
+            } else if (item.getPayoffChapter() != null && item.getPayoffChapter() <= stageEndNo) {
+                overdue.put(line, stageEndNo - item.getPayoffChapter());
+            }
         }
-        return settle(module, stage, chapterGoal, candidates, summaries, promptSink, overdueByIntent);
+        Map<ForeshadowReplay.Line, ForeshadowPriorityService.ScoredForeshadow> candidates = new LinkedHashMap<>();
+        for (var breaker : breakers) {
+            var item = breaker.item();
+            var line = projection.find(item.foreshadowId(), item.chapterNo(), item.content());
+            if (line != null && line.open() && !line.parked() && !parked.contains(line)) candidates.put(line, breaker);
+        }
+        Map<String, Integer> overdueByIdentity = new HashMap<>();
+        overdue.forEach((line, overdueChapters) -> {
+            if (parked.contains(line)) return;
+            var planted = line.planting();
+            var item = new ChapterMemoryService.PendingForeshadow(planted.chapterNo(), planted.content(),
+                    planted.excerpt(), planted.importance(), planted.foreshadowId());
+            candidates.putIfAbsent(line, new ForeshadowPriorityService.ScoredForeshadow(
+                    item, Integer.MAX_VALUE, ForeshadowPriorityService.Tier.BREAKER));
+            overdueByIdentity.put(overdueKey(item), overdueChapters);
+        });
+        return candidates.isEmpty() ? List.of() : settle(module, stage, chapterGoal,
+                List.copyOf(candidates.values()), summaries, promptSink, overdueByIdentity);
     }
 
     public void applyStageDecisions(StageBlueprintEntity stage, List<ChapterSummaryEntity> summaries,
                                     List<ForeshadowSettlementEntity> settlements,
                                     List<ForeshadowSettlementEntity.SettlementDecision> decisions) {
-        // VOID 出账：登记原文精确剔除，随调用方的检查点/预载对齐落盘
-        List<String> voided = decisions.stream()
-                .filter(d -> ForeshadowSettlementEntity.DECISION_VOID.equals(d.getDecision()))
-                .map(ForeshadowSettlementEntity.SettlementDecision::getContent)
-                .filter(StringUtils::isNotBlank)
-                .toList();
-        chapterMemoryService.stripVoidedForeshadows(summaries, voided);
-        settlements.add(ForeshadowSettlementEntity.builder()
+        var settlement = ForeshadowSettlementEntity.builder()
                 .stageNo(stage.getStageNo())
                 .stageEndChapter(stage.getEndChapter() == null ? 0 : stage.getEndChapter())
                 .decisions(decisions)
-                .build());
+                .build();
+        settlements.add(settlement);
+        ForeshadowReplay.mirrorStageClosure(summaries, settlement);
     }
 
     /**
@@ -182,7 +201,7 @@ public class ForeshadowSettlementService {
                 log.warn("卷末清账输出无法解析或条数不齐（期望 {}），未填伏笔保持冻结", breakerItems.size());
                 return null;
             }
-            return alignAndNormalize(breakerItems, output.getResults());
+            return alignAndNormalize(breakerItems, output.getResults(), stage.getEndChapter());
         } catch (Exception e) {
             LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("卷末清账异常，未填伏笔保持冻结（fail-soft），stage: {}", stage.getStageNo(), e);
@@ -216,7 +235,7 @@ public class ForeshadowSettlementService {
             // 带出逾期章数：判"被写忘了"还是"有意养的长线"要靠这个数字（实测逾期两簇：
             // 仍在推进的 11-22 章、真正卡死的 48-74 章）
             Integer overdueBy = overdueIntents == null
-                    ? null : overdueIntents.get(ForeshadowSpanPolicy.normalize(item.content()));
+                    ? null : overdueIntents.get(overdueKey(item));
             if (overdueBy != null) {
                 sb.append("【⚠️ 已过计划回收章，已逾期 ").append(overdueBy).append(" 章——欠账，不是闲笔】");
             }
@@ -246,7 +265,7 @@ public class ForeshadowSettlementService {
                         + "这类），短期内不可能兑现，而它**没有**明确的自然连接点可以指定回收章。")
                 .append("判 PARKED 的效果是：保留追踪，但**不再每段要求它回收**——")
                 .append("反复催一条设计上就该慢的线，只会逼规划层反复重写同一件事"
-                        + "（实测「记号纸」被催出了一连串'又一次被折好收起'的静态动作）。")
+                        + "（例如同一关键物件被反复收起却无实质推进的静态动作）。")
                 .append("判 PARKED 必须写明 reason：**为什么它是长线**（它指向的是哪一个跨阶段的悬念）；")
                 .append("\n   · VOID——剧情已走远，弃置不再追踪；")
                 .append("\n1.1 ⚠️ 凡标了【已过计划回收章，已逾期 N 章——欠账】的条目，")
@@ -270,66 +289,10 @@ public class ForeshadowSettlementService {
         return sb.toString();
     }
 
-    private record OverdueSchedule(String rawIntent, Integer actualPlantChapter, int overdueChapters) { }
-
-    /**
-     * 逾期排期线：按归一化 intent 取最新一份排期（与 {@link ForeshadowScheduleService} 口径对齐，
-     * 避免旧阶段历史副本未置 PAID 导致假逾期），保留原始 intent 与实际埋设章。
-     */
-    private static Map<String, OverdueSchedule> overdueItems(List<ForeshadowScheduleEntity> schedules, int stageEndNo) {
-        if (schedules == null || schedules.isEmpty() || stageEndNo <= 0) {
-            return Map.of();
-        }
-        Map<String, ForeshadowScheduleEntity.ScheduleItem> latestByIntent = new java.util.LinkedHashMap<>();
-        for (ForeshadowScheduleEntity schedule : schedules) {
-            for (ForeshadowScheduleEntity.ScheduleItem item : ForeshadowScheduleEntity.itemsOf(schedule)) {
-                if (item != null && StringUtils.isNotBlank(item.getIntent())) {
-                    String key = ForeshadowSpanPolicy.normalize(item.getIntent());
-                    if (!key.isEmpty()) {
-                        latestByIntent.put(key, item);
-                    }
-                }
-            }
-        }
-        Map<String, OverdueSchedule> result = new HashMap<>();
-        for (Map.Entry<String, ForeshadowScheduleEntity.ScheduleItem> entry : latestByIntent.entrySet()) {
-            ForeshadowScheduleEntity.ScheduleItem item = entry.getValue();
-            if (ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())
-                    && !item.parked()
-                    && item.getPayoffChapter() != null && item.getPayoffChapter() <= stageEndNo) {
-                int plantCh = item.getActualPlantChapter() != null
-                        ? item.getActualPlantChapter()
-                        : (item.getPlantChapter() != null ? item.getPlantChapter() : 0);
-                result.put(entry.getKey(), new OverdueSchedule(
-                        item.getIntent(), plantCh, stageEndNo - item.getPayoffChapter()));
-            }
-        }
-        return result;
-    }
-
-    /** 候选并集：BREAKER 档 ∪ 逾期排期线（保留原始 intent 与埋设章号，防止归一化文本污染账本） */
-    private static List<ForeshadowPriorityService.ScoredForeshadow> withOverdueScheduled(
-            List<ForeshadowPriorityService.ScoredForeshadow> breakers,
-            java.util.Collection<OverdueSchedule> overdueItems,
-            int stageEndNo) {
-        List<ForeshadowPriorityService.ScoredForeshadow> all = new ArrayList<>(breakers);
-        if (overdueItems == null || overdueItems.isEmpty()) {
-            return all;
-        }
-        Set<String> covered = breakers.stream()
-                .map(b -> ForeshadowSpanPolicy.normalize(b.item().content()))
-                .collect(Collectors.toSet());
-        for (OverdueSchedule overdue : overdueItems) {
-            if (covered.contains(ForeshadowSpanPolicy.normalize(overdue.rawIntent()))) {
-                continue;
-            }
-            all.add(new ForeshadowPriorityService.ScoredForeshadow(
-                    new ChapterMemoryService.PendingForeshadow(
-                            overdue.actualPlantChapter() == null ? 0 : overdue.actualPlantChapter(),
-                            overdue.rawIntent(), null, null),
-                    Integer.MAX_VALUE, ForeshadowPriorityService.Tier.BREAKER));
-        }
-        return all;
+    /** 逾期题面与裁决按同一身份，对无 F 的条目也不可跨章按描述合并。 */
+    private static String overdueKey(ChapterMemoryService.PendingForeshadow item) {
+        String id = ForeshadowIds.canonicalId(item.foreshadowId());
+        return id == null ? "legacy:" + item.chapterNo() + "/" + item.content() : "id:" + id;
     }
 
     /** 阶段区间内的剧情摘要，按章号排序 */
@@ -349,7 +312,8 @@ public class ForeshadowSettlementService {
      * 弃置（宁弃置不强收），理由缺失补默认值
      */
     private List<ForeshadowSettlementEntity.SettlementDecision> alignAndNormalize(
-            List<ForeshadowPriorityService.ScoredForeshadow> breakerItems, List<DecisionOutput> modelResults) {
+            List<ForeshadowPriorityService.ScoredForeshadow> breakerItems, List<DecisionOutput> modelResults,
+            Integer stageEndChapter) {
         List<ForeshadowSettlementEntity.SettlementDecision> decisions = new ArrayList<>();
         for (int i = 0; i < breakerItems.size(); i++) {
             DecisionOutput model = modelResults.get(i);
@@ -358,10 +322,11 @@ public class ForeshadowSettlementService {
             boolean done = ForeshadowSettlementEntity.DECISION_DONE.equalsIgnoreCase(rawDecision);
             boolean parked = ForeshadowSettlementEntity.DECISION_PARKED.equalsIgnoreCase(rawDecision);
             Integer payoffChapter = model == null ? null : model.getActualPayoffChapter();
+            var item = breakerItems.get(i).item();
             String reason = model == null ? "" : StringUtils.trimToEmpty(model.getReason());
-            // DONE 必须带章号才可用：没有章号的"已完成"无法核验，也无法回写排期表——
-            // 降级回 RECOVER（继续追踪）而不是直接关账，因为误关会永久丢掉一条真伏笔
-            if (done && (payoffChapter == null || payoffChapter <= 0)) {
+            // 兑现必须发生在埋设之后、裁决之前，非法章号不能关闭排期或伏笔账。
+            if (done && (payoffChapter == null || payoffChapter <= item.chapterNo()
+                    || stageEndChapter == null || payoffChapter > stageEndChapter)) {
                 done = false;
                 recover = true;
                 reason = "判 DONE 但未给出有效的 actualPayoffChapter，降级为限期回收" +
@@ -381,9 +346,9 @@ public class ForeshadowSettlementService {
             if (StringUtils.isBlank(reason)) {
                 reason = recover ? "未给出连接点" : "剧情已走远（未给出理由）";
             }
-            ChapterMemoryService.PendingForeshadow item = breakerItems.get(i).item();
             decisions.add(ForeshadowSettlementEntity.SettlementDecision.builder()
                     .content(item.content())
+                    .foreshadowId(item.foreshadowId())
                     .chapterNo(item.chapterNo())
                     .decision(done ? ForeshadowSettlementEntity.DECISION_DONE
                             : (parked ? ForeshadowSettlementEntity.DECISION_PARKED
