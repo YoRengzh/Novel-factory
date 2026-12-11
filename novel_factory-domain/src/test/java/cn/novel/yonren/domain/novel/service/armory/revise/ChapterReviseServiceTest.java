@@ -354,11 +354,11 @@ class ChapterReviseServiceTest {
         ChapterIssueEntity mechanical = ChapterIssueEntity.builder()
                 .dimension("aesthetic")
                 .severity("BLOCKING")
-                .evidence("喉结滚动×2、缓缓×3")
+                .evidence("喉结滚动")
                 .description("身体反应套话复读")
                 .suggestion("替换为微动作")
                 .build();
-        service.revise(storyVO(), planItem(), "原稿正文，小陈拔剑。",
+        service.revise(storyVO(), planItem(), "门外风声很紧。\n他喉结滚动了一下。\n屋里无人应声。",
                 List.of(mechanical), null, null, emptyStyleStat(), 1, null);
 
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
@@ -366,9 +366,12 @@ class ChapterReviseServiceTest {
         String prompt = captor.getValue().getUserPrompt();
 
         assertTrue(prompt.contains("【本轮文风问题定位】"));
-        assertTrue(prompt.contains("喉结滚动×2、缓缓×3"));
+        assertTrue(prompt.contains("喉结滚动"));
+        assertTrue(prompt.contains("【原稿上下话轮参考】"));
+        assertTrue(prompt.contains("（前段）门外风声很紧。"));
+        assertTrue(prompt.contains("（后段）屋里无人应声。"));
         assertTrue(prompt.contains("只修改 issue 指向且核实成立的局部"));
-        assertTrue(prompt.contains("补丁可以只做删除"));
+        assertTrue(prompt.contains("禁止直接整句删空造成上下文断头"));
         assertFalse(prompt.contains("程序逐字扫描确认"));
         assertFalse(prompt.contains("删除或替换每一个命中词"));
     }
@@ -652,7 +655,7 @@ class ChapterReviseServiceTest {
         assertTrue(prompt.contains(context.writerUserPrompt()));
         assertTrue(captor.getValue().getSystemPrompt().contains("审校修订员"));
         assertFalse(prompt.contains("不要输出 JSON、代码块或任何解释说明"));
-        assertTrue(prompt.contains(ScenePlanPolicy.render(item.getScenes())));
+        assertTrue(prompt.contains(ScenePlanPolicy.renderCompact(item.getScenes())));
         assertTrue(prompt.contains("可信冻结事实"));
         assertTrue(prompt.contains("不编造取回过程"));
         assertTrue(prompt.contains("不改写历史稿"));
@@ -693,7 +696,7 @@ class ChapterReviseServiceTest {
                 emptyStyleStat(), 1, null);
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(llmGateway).complete(any(), captor.capture());
-        assertTrue(captor.getValue().getUserPrompt().contains(ScenePlanPolicy.render(item.getScenes())));
+        assertTrue(captor.getValue().getUserPrompt().contains(ScenePlanPolicy.renderCompact(item.getScenes())));
     }
 
     @Test
@@ -1029,6 +1032,96 @@ class ChapterReviseServiceTest {
         // 先让 service 按自己的切分规则记录长句，保证测试句子与运行时一致
         styleStatService.merge(stat, "这也是一句很长的话用来凑字数");
         return stat;
+    }
+
+    @Test
+    void patch_splitsAdjacentMultiSpeakerDialogueIntoParagraphsWithoutBreakingSingleSpeaker() {
+        String pasted = "边角有点皱，但红圈还在。“你没弄皱。”沈清欢说。“我夹在里面的。”陆瑾瑜把糖纸放到桌角，“昨天你借我，我就收起来了。”";
+        String normalized = ChapterReviseService.normalizeMultiSpeakerPatchReplacement(pasted);
+        assertEquals("边角有点皱，但红圈还在。\n\n“你没弄皱。”沈清欢说。\n\n“我夹在里面的。”陆瑾瑜把糖纸放到桌角，“昨天你借我，我就收起来了。”",
+                normalized, "多说话人粘连对白应独立成段，同时单人逗号承接动作不得被拆断");
+
+        String singleCommaTurn = "“走吧，”他顿了顿，“天黑了。”";
+        assertEquals(singleCommaTurn, ChapterReviseService.normalizeMultiSpeakerPatchReplacement(singleCommaTurn));
+
+        String singleIntro = "他推开木门。“来了。”他低声道。";
+        assertEquals(singleIntro, ChapterReviseService.normalizeMultiSpeakerPatchReplacement(singleIntro));
+
+        String original = "事件A发生。小陈把旧信递过去。事件B随后发生。";
+        String rawPatchJson = "{\"patches\":[{\"anchor\":\"小陈把旧信递过去。\","
+                + "\"replacement\":\"小陈把旧信递过去。“信件完好。”小陈说。“我放盒底了。”李四接过信，“等天亮再看。”\"}]}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(rawPatchJson);
+
+        ChapterReviseService.ReviseResult result = patchService().revise(
+                storyVO(), planItem(), original,
+                List.of(blockingIssue()), null, null, emptyStyleStat(), 1, null);
+
+        assertTrue(result.decision().isAccepted());
+        assertEquals("事件A发生。小陈把旧信递过去。\n\n“信件完好。”小陈说。\n\n“我放盒底了。”李四接过信，“等天亮再看。”事件B随后发生。",
+                result.revisedContent().getContent());
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        assertTrue(captor.getValue().getUserPrompt().contains("让不同说话人的对白各自独立成段"));
+    }
+
+    @Test
+    void dialogueContextWindowLocatesMultipleOccurrencesAndEllipsisEvidence() {
+        String multiBody = "清晨小陈刚踏进值房。\n\n"
+                + "他把铜盒推到桌心：“这单生意你到底做不做？”\n\n"
+                + "管事捏着算盘没立刻回话。\n\n"
+                + "午后转到北仓后巷。\n\n"
+                + "他把铜盒推到桌心：“这单生意你到底做不做？”\n\n"
+                + "后巷外传来三声梆子响。\n\n"
+                + "旁人递过来一份盖印货单，落款写着天明前核验完成。";
+        ChapterIssueEntity repeatIssue = ChapterIssueEntity.builder()
+                .dimension("aesthetic").severity("BLOCKING")
+                .evidence("“这单生意你到底做不做？”")
+                .description("跨章对白逐字重复")
+                .build();
+        ChapterIssueEntity ellipsisIssue = ChapterIssueEntity.builder()
+                .dimension("aesthetic").severity("BLOCKING")
+                .evidence("旁人递过来……天明前核验完成")
+                .description("对白节奏需理顺")
+                .build();
+
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(REWRITE_JSON);
+        service.revise(storyVO(), planItem(), multiBody,
+                List.of(repeatIssue, ellipsisIssue), null, null, emptyStyleStat(), 1, null);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("【第 1 处（第 2 段）】"), "应标注第一处所在段落：" + prompt);
+        assertTrue(prompt.contains("（后段）管事捏着算盘没立刻回话。"), prompt);
+        assertTrue(prompt.contains("【第 2 处（第 5 段）】"), "应标注第二处所在段落：" + prompt);
+        assertTrue(prompt.contains("（后段）后巷外传来三声梆子响。"), prompt);
+        assertTrue(prompt.contains("旁人递过来一份盖印货单"), "带省略号 evidence 应通过字面片段回退定位话轮：" + prompt);
+    }
+
+    @Test
+    void dialogueContextWindowPrioritizesJointEllipsisMatchBeyondTopThreeSingleFragmentHits() {
+        String prefix = "“你把账本交出来，别逼我翻脸。”";
+        String suffix = "今夜必须把旧账一次结清。";
+        String original = prefix + "第1段旁白。\n\n"
+                + prefix + "第2段旁白。\n\n"
+                + prefix + "第3段旁白。\n\n"
+                + prefix + "双方僵持半晌，屋檐滴水不断，" + suffix + "\n\n"
+                + "第5段收尾。";
+        String ellipsisEvidence = prefix + "……" + suffix;
+
+        ChapterIssueEntity issue = ChapterIssueEntity.builder()
+                .dimension("aesthetic").severity("BLOCKING")
+                .evidence(ellipsisEvidence)
+                .description("对白节奏冗余").build();
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(REWRITE_JSON);
+
+        service.revise(storyVO(), planItem(), original,
+                List.of(issue), null, null, emptyStyleStat(), 1, null);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains(suffix), "前3段仅含前半句时，真正同时命中前后两段的第4段必须被优先展示，不得被前3处截断：" + prompt);
     }
 
 }

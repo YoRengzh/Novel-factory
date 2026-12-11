@@ -26,13 +26,6 @@ public class ThreadPoolConfig {
                 new ThreadPoolExecutor.AbortPolicy());
     }
 
-    /** 冻结初稿的只读段落建议与主审重叠，每次最多占用一个额外请求。 */
-    @Bean(name = "paragraphReviewExecutor", destroyMethod = "close")
-    @ConditionalOnMissingBean(name = "paragraphReviewExecutor")
-    public SimpleAsyncTaskExecutor paragraphReviewExecutor() {
-        return createMdcExecutor("novel-paragraph-review-", 1);
-    }
-
     /** 并行 LLM 辅助调用池（蓝图补采、双分支推演、质量多章抽评）。 */
     @Bean(name = "parallelLlmExecutor", destroyMethod = "close")
     @ConditionalOnMissingBean(name = "parallelLlmExecutor")

@@ -42,6 +42,8 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -67,6 +69,11 @@ public class ChapterReviseService {
             new BeanOutputConverter<>(CompletionStatus.class, STATUS_MAPPER);
 
     private static final double MIN_LENGTH_RATIO = 0.8;
+    private static final Pattern MULTI_SPEAKER_AFTER_ATTRIBUTION = Pattern.compile(
+            "([”」][^“”「」\\r\\n]{1,18}(?:说|道|问|答|笑|叹|喊|叫|回|低声|嘟囔|接话|开口|插话)[^“”「」\\r\\n]{0,6}[。！？!?])[ \\t]*(?=[“「])");
+    private static final Pattern NARRATION_END_BEFORE_ATTRIBUTED_DIALOGUE = Pattern.compile(
+            "^([^“”「」\\r\\n]*[。！？!?])[ \\t]*(?=[“「][^“”「」\\r\\n]{2,}[”」][^“”「」\\r\\n]{0,12}(?:说|道|问|答|笑|叹|喊|叫|回|低声|嘟囔|接话|开口|插话))");
+    private static final Pattern COMPLETE_QUOTE_SPAN = Pattern.compile("“[^”\\r\\n]{2,}”|「[^」\\r\\n]{2,}」");
 
     private static final JsonMapper PATCH_MAPPER = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -107,7 +114,9 @@ public class ChapterReviseService {
                     + "\n3. 一处问题一个补丁，补丁之间不得重叠；"
                     + "\n4. 只有当问题**确实无法用局部改动收敛**（例如需要重排整章结构、事件顺序整体错乱）时，"
                     + "才返回空 patches 和 rewriteReason，指出具体哪些场景或事件必须整体调整。"
-                    + "锚点找不到、格式不确定或修改太长时，应重新定位原文并缩小改动。"
+                    + "锚点找不到、格式不确定或修改太长时，应重新定位原文并缩小改动；"
+                    + "\n5. 保留原稿的中文网文分段习惯：若 replacement 包含多位角色交替发言的对白，"
+                    + "必须用空行（\\n\\n）让不同说话人的对白各自独立成段，严禁把两位说话人的台词与动作粘在同一行。"
                     + "\n\n【补丁的典型形态（示例）】"
                     + "\n问题：正文首次持有某物，但可信上下文已明确记录取回，只漏了本章衔接"
                     + "\n正确做法：anchor = 该物首次出现的那一句原文；replacement = 同一句 + 有事实依据的衔接"
@@ -411,7 +420,7 @@ public class ChapterReviseService {
             }
             Patch patch = new Patch();
             patch.setAnchor(entry.path("anchor").textValue());
-            patch.setReplacement(entry.path("replacement").textValue());
+            patch.setReplacement(normalizeMultiSpeakerPatchReplacement(entry.path("replacement").textValue()));
             patches.add(patch);
         }
         PatchOutcome outcome = applyPatchesKeepingParagraphs(originalContent, patches);
@@ -432,6 +441,44 @@ public class ChapterReviseService {
 
     private static PatchAttempt patchFailure(String reason) {
         return new PatchAttempt(new PatchOutcome(null, reason), null);
+    }
+
+    /**
+     * 规范化补丁替换文本中的多说话人对白粘连：当单行包含多组完整对白且前一句对白带说话归属收束后
+     * 紧跟另一轮带说话人的对白，按中文网文习惯以空行独立成段；单人逗号续接或单轮对白不拆分。
+     */
+    static String normalizeMultiSpeakerPatchReplacement(String replacement) {
+        if (StringUtils.isBlank(replacement)) {
+            return replacement;
+        }
+        StringBuilder out = new StringBuilder();
+        String[] paragraphs = replacement.split("\\r?\\n", -1);
+        for (int i = 0; i < paragraphs.length; i++) {
+            if (i > 0) {
+                out.append('\n');
+            }
+            String para = paragraphs[i];
+            if (countMatches(COMPLETE_QUOTE_SPAN, para) < 2) {
+                out.append(para);
+                continue;
+            }
+            String prepared = NARRATION_END_BEFORE_ATTRIBUTED_DIALOGUE.matcher(para).replaceAll("$1\n\n");
+            String split = MULTI_SPEAKER_AFTER_ATTRIBUTION.matcher(prepared).replaceAll("$1\n\n");
+            out.append(split);
+        }
+        return out.toString();
+    }
+
+    private static int countMatches(Pattern pattern, String text) {
+        if (StringUtils.isBlank(text)) {
+            return 0;
+        }
+        int count = 0;
+        Matcher matcher = pattern.matcher(text);
+        while (matcher.find()) {
+            count++;
+        }
+        return count;
     }
 
     private record PatchAttempt(PatchOutcome outcome, String rewriteReason) { }
@@ -570,7 +617,7 @@ public class ChapterReviseService {
                 .append("\n目标：").append(nullToBlank(item.getGoal()));
         if (scenes.isEmpty()) {
             plan.append("\n关键事件：").append(joinList(item.getKeyEvents()));
-            scenes = ScenePlanPolicy.render(item.getScenes());
+            scenes = ScenePlanPolicy.renderCompact(item.getScenes());
         }
         return plan.append(ChapterContract.renderEndingForWriting(item.getEndingHook(), null))
                 .append("\n章节类型：").append(item.getChapterType() == null ? "normal" : item.getChapterType().getCode())
@@ -603,7 +650,7 @@ public class ChapterReviseService {
                 .append("修改时按「1. 因果/知识边界/指代/数量单位与动作可行性错误 → 2. 删多余解释与修背景插入位置 → 3. 核对对白承接与人物声音 → 4. 连读改动前后接口」推进，")
                 .append("绝不因局部瑕疵顺手润色或改写冻结段落。")
                 .append("\n【一致性裁决规则】可信冻结事实与作者明确设定优先；账本、摘要和 issue 是待核对的依据，不天然绝对正确。")
-                .append("事实修正优先：位置、持有物、修为与人物状态的变化须有已知事实或当前场景中可成立的因果支持；")
+                .append("事实修正优先：位置、持有物、能力状态与人物状态的变化须有已知事实或当前场景中可成立的因果支持；")
                 .append("不编造取回过程、异地转移、能力升级或历史承诺来迁就账本及计划。")
                 .append("若证据不足或冲突无法在原范围内消解，按完成状态规则拒绝，不改写历史稿。")
                 .append("\n").append(COMPLETION_RULE);
@@ -668,9 +715,19 @@ public class ChapterReviseService {
             for (String evidence : aestheticEvidence) {
                 sb.append("- ").append(evidence).append("\n");
             }
+            for (ChapterIssueEntity issue : blockingIssues) {
+                if ("aesthetic".equalsIgnoreCase(issue.getDimension()) && StringUtils.isNotBlank(issue.getEvidence())) {
+                    String window = dialogueContextWindow(originalContent, issue.getEvidence());
+                    if (StringUtils.isNotBlank(window)) {
+                        sb.append("\n【原稿上下话轮参考】针对「").append(StringUtils.abbreviate(issue.getEvidence(), 40))
+                                .append("」：\n").append(window).append("\n");
+                    }
+                }
+            }
             sb.append("只修改 issue 指向且核实成立的局部。先看原句中哪部分带来了新信息，保留它，省去重复解释。")
                     .append("同一修辞换连接词或喻体，停顿换一个数目，仍要按原问题检查看读感是否改善。")
-                    .append("删去赘句即可读通时，补丁可以只做删除。作者有意的辨析、准确意象、时限与有后续作用的盘点须保留。");
+                    .append("涉及对白或因果衔接处，禁止直接整句删空造成上下文断头，须顺着前后话轮自然改写；仅纯旁白解释赘句可直接删去。")
+                    .append("作者有意的辨析、准确意象、时限与有后续作用的盘点须保留。");
         }
 
         sb.append("\n\n【原稿全文】\n").append(originalContent);
@@ -688,6 +745,133 @@ public class ChapterReviseService {
         }
 
         return sb.toString();
+    }
+
+    /** 为对白重复等文风问题摘出原稿中的命中段及前后各 1 段上下文（支持省略号多片段联合定位与多处场景命中），防止修订断头删台词。 */
+    static String dialogueContextWindow(String original, String evidence) {
+        if (StringUtils.isBlank(original) || StringUtils.isBlank(evidence)) {
+            return null;
+        }
+        String[] paragraphs = original.split("\\r?\\n+");
+        String needle = evidence.strip();
+        java.util.LinkedHashSet<Integer> matchedIndices = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < paragraphs.length; i++) {
+            String p = paragraphs[i];
+            if (p != null && !p.isBlank() && p.contains(needle)) {
+                matchedIndices.add(i);
+            }
+        }
+        if (matchedIndices.isEmpty()) {
+            List<String> allFragments = literalManuscriptFragments(original, evidence);
+            List<String> fragments = allFragments.size() > 1
+                    ? allFragments.stream().filter(f -> f.length() >= 3).toList()
+                    : allFragments;
+            if (fragments.isEmpty()) {
+                fragments = allFragments;
+            }
+            if (fragments.size() >= 2) {
+                // 优先级 1：单段按序包含全部省略号片段，优先入选，避免只含单一高频片段的前 3 段挤占真正命中
+                for (int i = 0; i < paragraphs.length; i++) {
+                    String p = paragraphs[i];
+                    if (p != null && !p.isBlank() && containsFragmentsInOrder(p, fragments)) {
+                        matchedIndices.add(i);
+                    }
+                }
+                // 优先级 2：若跨段截断，匹配相邻（最多跨 3 段）按序覆盖全部片段的窗口
+                if (matchedIndices.isEmpty()) {
+                    for (int i = 0; i < paragraphs.length; i++) {
+                        String first = paragraphs[i];
+                        if (first == null || first.isBlank() || !first.contains(fragments.get(0))) {
+                            continue;
+                        }
+                        StringBuilder window = new StringBuilder(first);
+                        int maxEnd = Math.min(paragraphs.length - 1, i + 2);
+                        for (int j = i + 1; j <= maxEnd; j++) {
+                            if (paragraphs[j] != null && !paragraphs[j].isBlank()) {
+                                window.append('\n').append(paragraphs[j]);
+                            }
+                            if (containsFragmentsInOrder(window.toString(), fragments)) {
+                                matchedIndices.add(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+                // 优先级 3：无全部联合命中时，按命中片段覆盖数降序 → 命中字符总长降序 → 段序升序选出最优候选
+                if (matchedIndices.isEmpty()) {
+                    record ScoredPara(int idx, int hits, int chars) {}
+                    List<ScoredPara> scored = new ArrayList<>();
+                    for (int i = 0; i < paragraphs.length; i++) {
+                        String p = paragraphs[i];
+                        if (p == null || p.isBlank()) continue;
+                        int hits = 0;
+                        int chars = 0;
+                        for (String frag : fragments) {
+                            if (p.contains(frag)) {
+                                hits++;
+                                chars += frag.length();
+                            }
+                        }
+                        if (hits > 0) {
+                            scored.add(new ScoredPara(i, hits, chars));
+                        }
+                    }
+                    scored.stream()
+                            .sorted(java.util.Comparator.comparingInt(ScoredPara::hits).reversed()
+                                    .thenComparing(java.util.Comparator.comparingInt(ScoredPara::chars).reversed())
+                                    .thenComparingInt(ScoredPara::idx))
+                            .limit(3)
+                            .forEach(s -> matchedIndices.add(s.idx()));
+                }
+            } else if (fragments.size() == 1) {
+                String frag = fragments.get(0);
+                for (int i = 0; i < paragraphs.length; i++) {
+                    String p = paragraphs[i];
+                    if (p != null && !p.isBlank() && p.contains(frag)) {
+                        matchedIndices.add(i);
+                    }
+                }
+            }
+        }
+        if (matchedIndices.isEmpty()) {
+            return null;
+        }
+        List<Integer> limited = matchedIndices.stream().limit(3).toList();
+        if (limited.size() == 1) {
+            return formatParagraphWindow(paragraphs, limited.get(0));
+        }
+        StringBuilder multi = new StringBuilder();
+        for (int k = 0; k < limited.size(); k++) {
+            int idx = limited.get(k);
+            if (k > 0) multi.append('\n');
+            multi.append("【第 ").append(k + 1).append(" 处（第 ").append(idx + 1).append(" 段）】\n")
+                    .append(formatParagraphWindow(paragraphs, idx));
+        }
+        return multi.toString();
+    }
+
+    private static boolean containsFragmentsInOrder(String text, List<String> fragments) {
+        int from = 0;
+        for (String frag : fragments) {
+            int idx = text.indexOf(frag, from);
+            if (idx < 0) {
+                return false;
+            }
+            from = idx + frag.length();
+        }
+        return true;
+    }
+
+    private static String formatParagraphWindow(String[] paragraphs, int i) {
+        StringBuilder win = new StringBuilder();
+        if (i > 0 && StringUtils.isNotBlank(paragraphs[i - 1])) {
+            win.append("（前段）").append(paragraphs[i - 1].strip()).append('\n');
+        }
+        win.append("（命中段）").append(paragraphs[i].strip());
+        if (i + 1 < paragraphs.length && StringUtils.isNotBlank(paragraphs[i + 1])) {
+            win.append('\n').append("（后段）").append(paragraphs[i + 1].strip());
+        }
+        return win.toString();
     }
 
     /** 审校证据可宽松匹配；修订锚点只展示原稿中可直接逐字查找的片段。 */

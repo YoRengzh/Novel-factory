@@ -33,8 +33,8 @@ public class FeatureToggles {
 
     /** 章节审校（每章 1 次 LLM） */
     public static final String AUDIT = "audit";
-    /** 段落密度审校（每章 1 次 LLM） */
-    public static final String PARAGRAPH_AUDIT = "paragraphAudit";
+    /** 主编轻精修（信号门控去 AI 味/解释腔刮油刀） */
+    public static final String PROSE_SCALPEL = "proseScalpel";
     /** 章节修订（审校发现问题才触发） */
     public static final String REVISE = "revise";
     /** 候选选优（低置信时整章重写 + 双稿盲评，单次 20 分钟级） */
@@ -64,8 +64,8 @@ public class FeatureToggles {
     @Getter
     public enum Def {
         AUDIT(FeatureToggles.AUDIT, "章节审校", "审校正文并给出问题清单；关掉则正文直接落盘不做质量检查", "每章 1 次调用"),
-        PARAGRAPH_AUDIT(FeatureToggles.PARAGRAPH_AUDIT, "段落密度审校",
-                "逐段检查信息密度与注水句；关掉可省一次调用，但灌水段落不会被拦", "每章 1 次调用"),
+        PROSE_SCALPEL(FeatureToggles.PROSE_SCALPEL, "主编轻精修（刮油刀）",
+                "仅当命中旁白解释、连续动作台词或 AI 味套话信号时，轻修文风与解释腔（信号干净时零调用）", "命中信号时 1 次调用"),
         REVISE(FeatureToggles.REVISE, "章节修订",
                 "审校发现问题后自动改写；关掉则只报告不修（问题会进质量债）", "发现问题时 1-2 次调用"),
         CANDIDATE(FeatureToggles.CANDIDATE, "候选选优",
@@ -187,8 +187,8 @@ public class FeatureToggles {
     private boolean readStatic(String key) {
         return switch (key) {
             case AUDIT -> storyProperties.getAudit() != null && storyProperties.getAudit().isEnabled();
-            case PARAGRAPH_AUDIT -> storyProperties.getParagraphAudit() != null
-                    && storyProperties.getParagraphAudit().isEnabled();
+            case PROSE_SCALPEL -> storyProperties.getProseScalpel() != null
+                    && storyProperties.getProseScalpel().isEnabled();
             case REVISE -> storyProperties.getRevise() != null && storyProperties.getRevise().isEnabled();
             case CANDIDATE -> storyProperties.getCandidate() != null
                     && storyProperties.getCandidate().isEnabled();
@@ -210,9 +210,9 @@ public class FeatureToggles {
                     storyProperties.getAudit().setEnabled(value);
                 }
             }
-            case PARAGRAPH_AUDIT -> {
-                if (storyProperties.getParagraphAudit() != null) {
-                    storyProperties.getParagraphAudit().setEnabled(value);
+            case PROSE_SCALPEL -> {
+                if (storyProperties.getProseScalpel() != null) {
+                    storyProperties.getProseScalpel().setEnabled(value);
                 }
             }
             case REVISE -> {

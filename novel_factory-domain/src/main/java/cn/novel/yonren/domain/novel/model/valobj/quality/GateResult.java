@@ -1,6 +1,7 @@
 package cn.novel.yonren.domain.novel.model.valobj.quality;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.List;
 
@@ -12,12 +13,21 @@ public record GateResult(List<ChapterIssueEntity> unresolvedBlocking, PassGrade 
                          String semanticFeedbackHash,
                          @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                          String planAdjustmentReason,
-                         DeliveryReview deliveryReview) {
+                         DeliveryReview deliveryReview,
+                         @JsonInclude(JsonInclude.Include.NON_NULL) MechanismUsageReview mechanismUsageReview) {
 
     public GateResult {
         deliveryReview = deliveryReview == null ? DeliveryReview.notChecked() : deliveryReview;
         if (deliveryReview.unknown()) grade = PassGrade.UNVERIFIED;
         else if (deliveryReview.blocksCommit()) grade = PassGrade.DEBT;
+    }
+
+    public GateResult(List<ChapterIssueEntity> unresolvedBlocking, PassGrade grade,
+                      int minorCount, List<ChapterIssueEntity> mechanicalMinor, int reviseRounds,
+                      List<ChapterIssueEntity> semanticMinors, boolean auditVerifyDegraded,
+                      String semanticFeedbackHash, String planAdjustmentReason, DeliveryReview deliveryReview) {
+        this(unresolvedBlocking, grade, minorCount, mechanicalMinor, reviseRounds, semanticMinors,
+                auditVerifyDegraded, semanticFeedbackHash, planAdjustmentReason, deliveryReview, null);
     }
 
     public GateResult(List<ChapterIssueEntity> unresolvedBlocking, PassGrade grade,
@@ -39,19 +49,25 @@ public record GateResult(List<ChapterIssueEntity> unresolvedBlocking, PassGrade 
 
     public GateResult withSemanticFeedbackHash(String hash) {
         return new GateResult(unresolvedBlocking, grade, minorCount, mechanicalMinor, reviseRounds,
-                semanticMinors, auditVerifyDegraded, hash, planAdjustmentReason, deliveryReview);
+                semanticMinors, auditVerifyDegraded, hash, planAdjustmentReason, deliveryReview, mechanismUsageReview);
     }
 
     public GateResult withDeliveryReview(DeliveryReview review) {
         return new GateResult(unresolvedBlocking, gradeOf(unresolvedBlocking, minorCount, reviseRounds),
                 minorCount, mechanicalMinor, reviseRounds, semanticMinors, auditVerifyDegraded,
-                semanticFeedbackHash, planAdjustmentReason, review);
+                semanticFeedbackHash, planAdjustmentReason, review, mechanismUsageReview);
     }
 
     /** 计划与可信事实冲突：保留当前稿并停止无效重试，等待调整计划，而不是伪装成普通质量债。 */
     public GateResult withPlanAdjustmentRequired(String reason) {
         return new GateResult(unresolvedBlocking, grade, minorCount, mechanicalMinor, reviseRounds,
-                semanticMinors, auditVerifyDegraded, semanticFeedbackHash, reason, deliveryReview);
+                semanticMinors, auditVerifyDegraded, semanticFeedbackHash, reason, deliveryReview, mechanismUsageReview);
+    }
+
+    public GateResult withMechanismUsageReview(MechanismUsageReview review) {
+        if (review == mechanismUsageReview) return this;
+        return new GateResult(unresolvedBlocking, grade, minorCount, mechanicalMinor, reviseRounds,
+                semanticMinors, auditVerifyDegraded, semanticFeedbackHash, planAdjustmentReason, deliveryReview, review);
     }
 
     public boolean planAdjustmentRequired() {

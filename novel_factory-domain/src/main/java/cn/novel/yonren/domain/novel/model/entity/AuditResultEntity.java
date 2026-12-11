@@ -2,6 +2,7 @@ package cn.novel.yonren.domain.novel.model.entity;
 
 import cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
+import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -32,6 +33,14 @@ public class AuditResultEntity {
 
     @JsonIgnore
     private boolean auditUnavailable;
+
+    @JsonIgnore
+    private MechanismUsageReview.Status mechanismUsage;
+
+    public AuditResultEntity(List<ChapterIssueEntity> issues, List<CausalVerdict> deliveryChecks,
+                             DeliveryReview deliveryReview, boolean auditUnavailable) {
+        this(issues, deliveryChecks, deliveryReview, auditUnavailable, null);
+    }
 
     public AuditResultEntity(List<ChapterIssueEntity> issues) {
         this.issues = issues;

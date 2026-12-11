@@ -88,7 +88,7 @@ RootNode
 4. 章节契约判定与写作模式选择（FREE / RECOVERY）
 5. 写作计划生成（`ChapterWritingPlanService`，分段写作任务；失败则降级）
 6. 正文生成（2 次尝试 + JSON 修复 + 正文主体抢救）
-7. 段落密度审校
+7. 主编轻精修（`ProseScalpelService`，信号门控刮油刀，仅命中机械文风信号时单次触发）
 8. 审校 → 修订 → 复审闭环
 9. 候选选优（低置信章触发）
 10. 质量债结算、逐章摘要、检查点落盘
@@ -191,9 +191,9 @@ docs/workspace/stories/
 
 `UsedPatternPolicy` 不依赖语义理解，靠结构化标注统计：按 `placePoint`（回退 `timePoint`）聚合舞台复用次数、同（舞台×章型）组合连用、角色作为冲突发起方次数（21 个冲突动词词表）、能力展示章数。回看窗口正文 5 章、规划 10 章——注释记录了实测原因：5 章窗口看不到 8–16 章的重复史。输出是给模型看的"已用情节模式·本章必须避开"文本块。
 
-**段落密度审校与修订闭环**
-`audit/ParagraphDensityAuditService`、`revise/ChapterReviseService`
-审校 → 修订（最多 2 轮，支持 patch 模式）→ 复审；修订后必须复审才算闭环。
+**审校、轻精修与修订闭环**
+`audit/ChapterAuditService`、`revise/ChapterReviseService`、`revise/ProseScalpelService`
+初稿若命中机械节奏或解释腔信号先经一次信号门控轻精修（刮油刀），随后进入审校 → 修订（最多 2 轮，支持 patch 模式）→ 复审闭环。
 
 ### 4.4 候选盲评：对抗自我偏好
 
@@ -234,7 +234,7 @@ docs/workspace/stories/
 `job/LlmBudgetFuse`
 网关用 MDC 中的 `trace-id` 找到作业，将供应商上报的 token 累加到 `GenerationJob.tokensUsed`。同一作业的并发回调同步累加，日志写入失败也会计数。达到硬上限后，规划、写作或审校在下一处预算检查停止，续写从已提交章节恢复。默认预警线为 120 万 token，硬上限为 250 万 token。
 
-段落建议默认关闭。开启后，它和主审读取同一份冻结初稿。在没有硬上限的作业中，两者可以重叠执行，进程最多增加一个段落建议请求。设有硬上限时，段落建议先返回并记账，再启动主审。
+主编轻精修（`story.prose-scalpel.enabled`，默认开启且带信号门控 `gate-by-signals=true`）仅在初稿命中机械套话/解释腔信号时串行执行一次：跳过时零额外请求，设有预算硬上限时先校验预算再调用；原逐段并行建议链路与专属线程池已全面下线。
 
 **错误分类**
 `armory/llm/LlmErrorClassifier`

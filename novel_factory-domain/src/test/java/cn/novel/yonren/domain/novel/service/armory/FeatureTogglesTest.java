@@ -25,7 +25,7 @@ class FeatureTogglesTest {
     private StoryProperties storyProperties() {
         StoryProperties p = new StoryProperties();
         p.getAudit().setEnabled(true);
-        p.getParagraphAudit().setEnabled(true);
+        p.getProseScalpel().setEnabled(true);
         p.getRevise().setEnabled(true);
         p.getCandidate().setEnabled(true);
         p.getLedgerAdjudicate().setEnabled(true);
@@ -79,10 +79,15 @@ class FeatureTogglesTest {
         StoryProperties story = storyProperties();
         FeatureToggles toggles = toggles(story);
 
-        toggles.apply(Map.of("not-a-real-toggle", false));
+        toggles.apply(Map.of("not-a-real-toggle", false, "paragraphAudit", false));
 
         assertFalse(toggles.isOverridden("not-a-real-toggle"));
+        assertFalse(toggles.isOverridden("paragraphAudit"), "已下线的历史开关 key 必须被安全忽略");
         assertTrue(story.getAudit().isEnabled(), "未知 key 不得误伤任何开关");
+        assertTrue(story.getProseScalpel().isEnabled());
+
+        toggles.apply(Map.of(FeatureToggles.PROSE_SCALPEL, false));
+        assertFalse(story.getProseScalpel().isEnabled());
     }
 
     @Test

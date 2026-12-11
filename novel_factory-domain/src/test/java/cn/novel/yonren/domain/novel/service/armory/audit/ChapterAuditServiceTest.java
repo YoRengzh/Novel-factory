@@ -8,6 +8,7 @@ import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
+import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
 import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmLocalRejectionException;
@@ -270,7 +271,7 @@ class ChapterAuditServiceTest {
 
         var result = auditDelivery(item, body, request);
 
-        assertEquals("ENFORCE".equals(mode) ? List.of("hook") : List.of("pacing", "hook"), result.getIssues().stream()
+        assertEquals("OFF".equals(mode) ? List.of("pacing", "hook") : List.of("hook"), result.getIssues().stream()
                 .filter(issue -> "BLOCKING".equals(issue.getSeverity())).map(ChapterIssueEntity::getDimension).toList());
         assertTrue(result.getIssues().stream().anyMatch(issue -> "MINOR".equals(issue.getSeverity())));
     }
@@ -1308,6 +1309,31 @@ class ChapterAuditServiceTest {
         assertTrue(capturedCalls(1).get(0).getUserPrompt().contains("scene:exam/verification:1"));
     }
 
+    @Test
+    void deliveryAndMechanismChecksShareEachCallAndBindEvidenceToTheReviewedBody() {
+        var item = deliveryPlan();
+        String quote = "她贴着石壁听了片刻，循着空洞的回音找到了出口";
+        String body = DELIVERED + quote + "。";
+        var evidence = new AuditEvidence(List.of(), null, List.of(), null, null, List.of(), List.of(), "回声寻路");
+        String usage = ",\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"" + quote + "\"}}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                "{\"issues\":[],\"deliveryChecks\":[" + passCheck() + "]" + usage,
+                "{\"verdicts\":[],\"deliveryChecks\":[" + passCheck() + "]" + usage);
+
+        var audit = service.auditWithEvidence(storyVO(), item, body, null, null, null, 1,
+                null, deliveryRequest(item, body), evidence);
+        var revised = service.verifyFixes(storyVO(), item, DELIVERED, List.of(), null, null, 1,
+                null, List.of(), deliveryRequest(item, DELIVERED), evidence);
+
+        assertEquals(DeliveryReview.Status.PASS, audit.getDeliveryReview().status());
+        assertEquals(MechanismUsageReview.Status.USED, audit.getMechanismUsage());
+        assertEquals(DeliveryReview.Status.PASS, revised.deliveryReview().status());
+        assertEquals(MechanismUsageReview.Status.UNKNOWN, revised.mechanismUsage());
+        var calls = capturedCalls(2);
+        assertTrue(calls.get(0).getUserPrompt().contains("读完【本章正文】"));
+        assertTrue(calls.get(1).getUserPrompt().contains("读完【修订稿】"));
+    }
+
     private static final String DELIVERED_QUOTE = "执事接过药签，核对编号后收进匣子";
     private static final String DELIVERED = "他递出药签。" + DELIVERED_QUOTE + "。";
 
@@ -1469,6 +1495,225 @@ class ChapterAuditServiceTest {
                 null, null, 1, ctx);
 
         assertTrue(verification.degraded(), "重复键与尾随垃圾 token 均不得放行");
+    }
+
+    @Test
+    void buildPrompt_variantBAndSeverityStandardsCoverArithmeticAndReturnContinuity() {
+        String aPrompt = service.buildPrompt(planItem(), "正文", null, null, null, 2, null);
+        assertTrue(aPrompt.contains("正文内部给出完整算式的金额合计、单价计算或找零差额自相矛盾"), aPrompt);
+        assertTrue(aPrompt.contains("前场已明确外出未交代何时返回却直接现身室内原处"), aPrompt);
+
+        System.setProperty(AuditPromptVariant.SYSTEM_PROPERTY, "B");
+        try {
+            String bPrompt = service.buildPrompt(planItem(), "正文", null, null, null, 2, null);
+            assertTrue(bPrompt.contains("价格/数量加减与找零算术"), bPrompt);
+            assertTrue(bPrompt.contains("前场已明确外出的人物未交代归来直接现身原处"), bPrompt);
+        } finally {
+            System.clearProperty(AuditPromptVariant.SYSTEM_PROPERTY);
+        }
+    }
+
+    @Test
+    void mechanismPromptExposesMechanismUsageSchemaWhenDueAndRejectsWeakOrArrayEvidence() {
+        var item = deliveryPlan();
+        String body = DELIVERED + "她贴着石壁听了片刻，循着空洞的回音找到了出口。";
+        var evidence = new AuditEvidence(List.of(), null, List.of(), null, null, List.of(), List.of(), "回声寻路");
+
+        // 1. 到期核验时首审与复审 JSON Schema 均须包含 mechanismUsage（OFF 与 ON 两模式）
+        String auditLegacy = service.buildPrompt(item, body, null, null, null, 1, null, null, evidence);
+        String auditDelivery = service.buildPrompt(item, body, null, null, null, 1, null, deliveryRequest(item, body), evidence);
+        String verifyLegacy = service.buildFixVerifyPrompt(List.of(), body, null, item, null, null, evidence);
+        String verifyDelivery = service.buildFixVerifyPrompt(List.of(), body, null, item, null, deliveryRequest(item, body), evidence);
+        for (String prompt : List.of(auditLegacy, auditDelivery, verifyLegacy, verifyDelivery)) {
+            assertTrue(prompt.contains("\"mechanismUsage\""), "到期核验 Schema 必须允许输出 mechanismUsage: " + prompt);
+            assertTrue(prompt.contains("\"evidence\"") && prompt.contains("\"reason\""), prompt);
+        }
+
+        // 未到期时不注入 mechanismUsage
+        String ordinary = service.buildPrompt(item, body, null, null, null, 1, null, null, AuditEvidence.legacy(null, null));
+        assertFalse(ordinary.contains("mechanismUsage"));
+
+        // 2. USED 单字“的”、仅引用设定名称，或 MISSING 配合数组引文均不得过检或触发返工
+        String onlyNameBody = "她翻到旧书里写着回声寻路的一页，的字模糊不清。";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
+                "{\"issues\":[],\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"的\"}}",
+                "{\"issues\":[],\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"旧书里写着回声寻路的一页\"}}",
+                "{\"issues\":[],\"mechanismUsage\":{\"status\":\"MISSING\",\"evidence\":[\"某条引文\"],\"reason\":\"未用\"}}",
+                "{\"issues\":[],\"mechanismUsage\":{\"status\":\"MISSING\",\"evidence\":[],\"reason\":\"未用\"}}");
+
+        for (int i = 0; i < 4; i++) {
+            var res = service.auditWithEvidence(storyVO(), item, onlyNameBody, null, null, null, 1, null, null, evidence);
+            assertEquals(MechanismUsageReview.Status.UNKNOWN, res.getMechanismUsage());
+        }
+    }
+
+    @Test
+    void auditAndVerifyPromptsIncludeDeclaredTimeAdvanceAndPermissiveTimelineRule() {
+        ChapterPlanItemEntity item = planItem();
+        item.setTimeAdvance("次日清晨");
+        var evidence = new AuditEvidence(List.of(), "【时序锚】第2章结束于：前一天夜里。", List.of(), null, null, List.of());
+        String auditPrompt = service.buildPrompt(item, "次日一早她出门采购。", null, null, null, 3,
+                null, null, evidence);
+        assertTrue(auditPrompt.contains("时间推进：次日清晨"));
+        assertTrue(auditPrompt.contains("若【本章计划】声明了「时间推进」"));
+
+        String verifyPrompt = service.buildFixVerifyPrompt(List.of(), "次日一早她出门采购。", null, item, null, null,
+                AuditEvidence.legacy(null, null));
+        assertTrue(verifyPrompt.contains("时间推进：次日清晨"));
+    }
+
+    @Test
+    void verifyEvidence_keepsSameSentenceArithmeticSelfContradictionAsBlocking() {
+        String body = "柜台上的账本写着，这笔货一共一万块，先付了一万八，还剩三千未结。";
+        ChapterIssueEntity arithmetic = ChapterIssueEntity.builder()
+                .dimension("consistency")
+                .severity("BLOCKING")
+                .evidence("一共一万块，先付了一万八，还剩三千未结")
+                .factEvidence("一共一万块，先付了一万八，还剩三千未结")
+                .description("同句金额算术自相矛盾：总价一万却先付一万八又剩三千")
+                .build();
+        AuditResultEntity result = new AuditResultEntity();
+        result.setIssues(List.of(arithmetic));
+
+        service.verifyEvidence(result, body, AuditEvidence.legacy(null, null), planItem(), 2, null);
+
+        assertEquals(1, result.getIssues().size());
+        assertEquals("BLOCKING", result.getIssues().get(0).getSeverity());
+    }
+
+    @Test
+    void verifyEvidence_keepsEmptyBodySceneDeliveryGapWhenCitingV2SceneOutcome() {
+        var scene = new ScenePlan("ch-2-scene-2", List.of("陈老板"), "核算周转资金", "供货商催款",
+                List.of(), "陈老板拍板先垫付五千货款并签下借据", "交易落定", List.of(), "柜台", null, null);
+        ChapterPlanItemEntity item = ChapterPlanItemEntity.builder()
+                .chapterNo(2).title("筹款").goal("谈妥货款")
+                .scenes(List.of(scene))
+                .endingHook("门外响起三声敲门声")
+                .build();
+        ChapterIssueEntity omitted = ChapterIssueEntity.builder()
+                .dimension("pacing")
+                .severity("BLOCKING")
+                .planEvidence("陈老板拍板先垫付五千货款")
+                .evidence("")
+                .description("整场漏写：第2场签约垫款情节完全缺失未交付")
+                .build();
+        AuditResultEntity result = new AuditResultEntity();
+        result.setIssues(List.of(omitted));
+
+        service.verifyEvidence(result, "她独自在家收拾了一整夜旧书。",
+                AuditEvidence.legacy(null, null), item, 2, null);
+
+        assertEquals(1, result.getIssues().size());
+        assertEquals("BLOCKING", result.getIssues().get(0).getSeverity());
+    }
+
+    @Test
+    void verifyFixes_ignoresNoisyIntroducedConflictWithoutDegradingWhileKeepingSupportedConflict() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"verdicts":[{"index":1,"fixed":true}],
+                 "continuityChecked":true,
+                 "introducedConflicts":[
+                   {"description":"无效幻觉冲突","evidence":"原文根本不存在的翡翠簪子"},
+                   {"description":"已交出的药签重现","evidence":"他从袖里取出药签","factEvidence":"他把药签交给执事"}
+                 ]}
+                """);
+        var context = new RewriteContext(null, null, new ChapterManuscript(1, "标题", "他把药签交给执事。"));
+
+        var result = service.verifyFixes(storyVO(), planItem(), "他从袖里取出药签。", List.of(blocking(null)),
+                null, null, 1, context);
+
+        assertFalse(result.degraded(), "单条噪音不应导致整轮复核降级");
+        assertTrue(result.introducedFactConflict());
+        assertEquals(1, result.unfixed().size());
+        assertEquals("已交出的药签重现", result.unfixed().get(0).getDescription());
+    }
+
+    @Test
+    void verifyEvidence_deduplicatesCoveredObserveDeliveryButPreservesOffAndEnforcesRealArithmeticOnly() {
+        var plan = deliveryPlan();
+        var verdict = new cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict(
+                null, cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict.Status.ISSUE,
+                "", null, "未交付", "补足",
+                cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict.FailureType.MISSING_DELIVERY,
+                null, null, null, null, "event:1", "keyEvents[0]", "交付药签");
+        var observeReview = new DeliveryReview(DeliveryReview.Status.ISSUE, false, DeliveryReview.Scope.EVENTS,
+                "mh", "ph", List.of(verdict), List.of());
+
+        ChapterIssueEntity pacingDuplicate = ChapterIssueEntity.builder()
+                .dimension("pacing").severity("BLOCKING").planEvidence("交付药签")
+                .evidence("").description("计划交付缺失：未发生药签交付").build();
+        AuditResultEntity observeResult = new AuditResultEntity();
+        observeResult.setIssues(List.of(pacingDuplicate));
+        service.verifyEvidence(observeResult, "正文无药签。", AuditEvidence.legacy(null, null), plan, 1, observeReview);
+        assertTrue(observeResult.getIssues().isEmpty(), "OBSERVE 模式同引文已有非 UNKNOWN 交付结论时，七维 pacing/BLOCKING 必须去重");
+
+        AuditResultEntity offResult = new AuditResultEntity();
+        offResult.setIssues(List.of(ChapterIssueEntity.builder()
+                .dimension("pacing").severity("BLOCKING").planEvidence("交付药签")
+                .evidence("").description("计划交付缺失：未发生药签交付").build()));
+        service.verifyEvidence(offResult, "正文无药签。", AuditEvidence.legacy(null, null), plan, 1, DeliveryReview.notChecked());
+        assertEquals(1, offResult.getIssues().size(), "OFF（NOT_CHECKED）下独立七维逻辑应保留");
+
+        // 算术校验收紧：真实算术矛盾放行，无关数字+泛词矛盾 / 算术正确必转待核实
+        String calcBody = "兜里揣着五百块，付了三百块押金，低头一看只剩一百块。"
+                + "甲分了三两、乙分了五两，账本合计十两。"
+                + "三天后他走上二楼，手里五百块付三百块还剩两百块。";
+        ChapterIssueEntity subErr = ChapterIssueEntity.builder().dimension("consistency").severity("BLOCKING")
+                .evidence("兜里揣着五百块，付了三百块押金，低头一看只剩一百块")
+                .description("余额计算错误：500减300只剩100").build();
+        ChapterIssueEntity addErr = ChapterIssueEntity.builder().dimension("consistency").severity("BLOCKING")
+                .evidence("甲分了三两、乙分了五两，账本合计十两")
+                .description("账目合计错误：3加5不应等于10").build();
+        ChapterIssueEntity genericWords = ChapterIssueEntity.builder().dimension("consistency").severity("BLOCKING")
+                .evidence("三天后他走上二楼")
+                .description("前后矛盾对不上，数量异常").build();
+        ChapterIssueEntity correctCalc = ChapterIssueEntity.builder().dimension("consistency").severity("BLOCKING")
+                .evidence("手里五百块付三百块还剩两百块")
+                .description("余额计算错误").build();
+
+        AuditResultEntity arithResult = new AuditResultEntity();
+        arithResult.setIssues(List.of(subErr, addErr, genericWords, correctCalc));
+        service.verifyEvidence(arithResult, calcBody, AuditEvidence.legacy(null, null), plan, 1, null);
+
+        assertEquals("BLOCKING", arithResult.getIssues().get(0).getSeverity());
+        assertEquals("BLOCKING", arithResult.getIssues().get(1).getSeverity());
+        assertEquals("MINOR", arithResult.getIssues().get(2).getSeverity(), "无关数字+泛词矛盾必须降级转待核实");
+        assertTrue(arithResult.getIssues().get(2).getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+        assertEquals("MINOR", arithResult.getIssues().get(3).getSeverity(), "算术实际正确时必须降级转待核实");
+        assertTrue(arithResult.getIssues().get(3).getDescription().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX));
+    }
+
+    @Test
+    void verifyEvidence_deduplicatesObserveDeliveryByTargetAndFieldRegardlessOfQuoteSubstring() {
+        ChapterPlanItemEntity plan = ChapterPlanItemEntity.builder()
+                .chapterNo(1)
+                .title("归还钥匙")
+                .goal("小李归还房间钥匙")
+                .keyEvents(List.of("小李把钥匙交给房东"))
+                .endingHook("楼梯口响起急促脚步声")
+                .build();
+        var verdict = new cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict(
+                null, cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict.Status.ISSUE,
+                "", null, "未交付", "补足",
+                cn.novel.yonren.domain.novel.model.valobj.plan.CausalVerdict.FailureType.MISSING_DELIVERY,
+                null, null, null, null, "event:1", "keyEvents[0]", "小李把钥匙交给房东");
+        var observeReview = new DeliveryReview(DeliveryReview.Status.ISSUE, false, DeliveryReview.Scope.EVENTS,
+                "mh", "ph", List.of(verdict), List.of());
+
+        ChapterIssueEntity differentSubstringPacing = ChapterIssueEntity.builder()
+                .dimension("pacing").severity("BLOCKING").planEvidence("把钥匙交给房东")
+                .evidence("").description("未写入钥匙交付过程").build();
+        ChapterIssueEntity hookIssue = ChapterIssueEntity.builder()
+                .dimension("hook").severity("BLOCKING").planEvidence("楼梯口响起急促脚步声")
+                .evidence("").description("结尾未出现脚步声落点").build();
+
+        AuditResultEntity observeResult = new AuditResultEntity();
+        observeResult.setIssues(List.of(differentSubstringPacing, hookIssue));
+        service.verifyEvidence(observeResult, "走廊静悄悄的，没有任何钥匙或脚步。", AuditEvidence.legacy(null, null),
+                plan, 1, observeReview);
+
+        assertEquals(1, observeResult.getIssues().size(), "同目标字段的不同引文子串（把钥匙交给房东 vs 小李把钥匙交给房东）必须按结构归属去重，仅保留独立的 hook");
+        assertEquals("hook", observeResult.getIssues().get(0).getDimension());
     }
 
     private ChapterPlanItemEntity planItem() {

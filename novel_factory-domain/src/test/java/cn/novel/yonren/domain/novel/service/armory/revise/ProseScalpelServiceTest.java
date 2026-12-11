@@ -113,33 +113,34 @@ class ProseScalpelServiceTest {
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(gateway).complete(any(), captor.capture());
         String prompt = captor.getValue().getUserPrompt();
-        assertTrue(prompt.contains("每条补丁先做删除测试"));
+        assertTrue(prompt.contains("每条补丁先做删除与必要性测试"));
         assertTrue(prompt.contains("并做具体性测试"));
         assertTrue(prompt.contains("事实、证据、人物声口、关键停顿、伏笔或必要衔接"));
-        assertTrue(prompt.contains("新增的判断、交换条件、情绪余波或人物取舍有叙事作用，应保留"));
-        assertTrue(prompt.contains("“不是A，而是B / 并非A，而是B / 不再是A，而是B”：删去虚设的否定前半句，保留肯定内容 B"));
-        assertTrue(prompt.contains("“是A，而不是B”：删去虚设的否定后半句，保留肯定内容 A"));
-        assertTrue(prompt.contains("“不是A，是B”“不是A。是B。”“不是A，不是B，是C”“不像A，更像B”“没有立刻A，而是B / 并未立刻A，而是B”"));
-        assertTrue(prompt.contains("紧接着对白又复述同一原理"));
-        assertTrue(prompt.contains("行内用双破折号/单破折号插入的物品用途注解"));
-        assertTrue(prompt.contains("首次交代的用途、来源、能力、因果或伏笔须保留"));
+        assertTrue(prompt.contains("有新决策或情绪余波的句子保留"));
+        assertTrue(prompt.contains("上帝旁白与破折号注解"));
+        assertTrue(prompt.contains("人物自我解释动机与否定转折套话"));
+        assertTrue(prompt.contains("连续机械动作引导与扎堆微动作套话"));
+        assertTrue(prompt.contains("严禁改动任何引号内的对白文字"));
+        assertTrue(prompt.contains("紧接着对白复述同一原理的亦一并精简"));
         assertFalse(prompt.contains("【本章机械定位的高频重复句式"));
     }
 
     @Test
-    void skipsDeletingUniqueDashAsideAndAppliesRedundantAsideDeletion() {
-        String original = "炭条专门画图用。\n\n刘全把炭条——专门画图用——塞进衣袖。\n\n"
-                + "星盘里忽然传来一声叹息——那是师父留在星盘里的神念。\n\n" + longManuscript();
+    void allowsDeletingRedundantOrAsideDashesNowThatInlineAsideLockIsRemoved() {
+        String original = "旧怀表里忽然传来一声轻响——那是老师父留下的机关暗扣。\n\n"
+                + "刘全把炭条——专门画图用——塞进衣袖。\n\n" + longManuscript();
         LlmGateway gateway = (module, call) -> """
                 {"patches":[
-                  {"anchor":"那是师父留在星盘里的神念","replacement":""},
-                  {"anchor":"——专门画图用——","replacement":""}
+                  {"anchor":"——专门画图用——","replacement":""},
+                  {"anchor":"——那是老师父留下的机关暗扣","replacement":""}
                 ]}
                 """;
 
         String trimmed = new ProseScalpelService(gateway, enabledProps(8)).trim(new StoryVO.Module(), item(), original, 1);
 
-        assertEquals(original.replace("——专门画图用——", ""), trimmed);
+        assertNotNull(trimmed);
+        assertFalse(trimmed.contains("——专门画图用——"));
+        assertFalse(trimmed.contains("那是老师父留下的机关暗扣"));
     }
 
     @Test
@@ -273,16 +274,15 @@ class ProseScalpelServiceTest {
     }
 
     @Test
-    void rejectsChangesInsideQuotesWhileKeepingSafeNarrationPatch() {
+    void allowsLightDialoguePolishWhileRejectingBlankingOutDialogueAndUnsafeDeletes() {
         LlmGateway gateway = mock(LlmGateway.class);
-        String dialogue = "守卫道：\u201c不是内鬼，不是逃兵，是巡夜人。\n\n\n"
-                + "　　\u201c他昨天也来过。\u201d\n\n她回道：『请先核对封条。』\n\n"
-                + "访客低声说：‘还没找到钥匙。’\n\n";
+        String dialogue = "守卫皱眉道：\u201c不是内鬼，是巡夜人。\u201d\n\n"
+                + "她回道：『请先核对封条。』\n\n";
         when(gateway.complete(any(), any())).thenReturn("""
                 {"patches":[
-                  {"anchor":"不是内鬼，不是逃兵，","replacement":""},
-                  {"anchor":"请先核对","replacement":"核对"},
-                  {"anchor":"还没找到钥匙","replacement":"找到钥匙"},
+                  {"anchor":"守卫皱眉道：“不是内鬼，是巡夜人。”","replacement":"守卫摆手：“不是内鬼，是巡夜人。”"},
+                  {"anchor":"她回道：『请先核对封条。』","replacement":"她沉声道：『先验明封条完好。』"},
+                  {"anchor":"『请先核对封条。』","replacement":""},
                   {"anchor":"刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。","replacement":""}
                 ]}
                 """);
@@ -291,7 +291,9 @@ class ProseScalpelServiceTest {
                 .trim(new StoryVO.Module(), item(), dialogue + longManuscript(), 1);
 
         assertNotNull(trimmed);
-        assertTrue(trimmed.startsWith(dialogue));
+        assertTrue(trimmed.contains("守卫摆手：“不是内鬼，是巡夜人。”"), "仅删改引号外动作引导语、对白原文不动应放行");
+        assertTrue(trimmed.contains("她回道：『请先核对封条。』"), "改写引号内对白事实的补丁必须被拦截");
+        assertTrue(trimmed.contains("『请先核对封条。』"), "整句删空对白引号的破坏补丁必须被拦截");
         assertFalse(trimmed.contains("平日最爱在管事面前刷脸踩人"));
     }
 
@@ -436,11 +438,13 @@ class ProseScalpelServiceTest {
     }
 
     @Test
-    void rejectsEqualLengthRewriteWhileAllowingPunctuationFix() {
-        String original = "他拿起桌上旧灯盏准备出门。\n\n" + longManuscript();
+    void allowsModestSmoothingRewriteWithinBoundsWhileRejectingHeavyExpansion() {
+        String original = "他放下桌上旧灯盏准备出门。\n\n"
+                + "油灯晃出一圈昏影。\n\n" + longManuscript();
         LlmGateway gateway = (module, call) -> """
                 {"patches":[
-                  {"anchor":"他拿起桌上旧灯盏准备出门。","replacement":"她放下手里新瓷碗转身离去。"},
+                  {"anchor":"他放下桌上旧灯盏准备出门。","replacement":"他吹熄桌边旧灯盏，拎包迈出门槛。"},
+                  {"anchor":"油灯晃出一圈昏影。","replacement":"尝试强行扩写一整段完全多余的长段落来试探上限，这里加进了一连串冗长而与当前动作毫无关系的环境科普与心理总结文字。"},
                   {"anchor":"刘全比苏尘早入药园一年，平日最爱在管事面前刷脸踩人。","replacement":""}
                 ]}
                 """;
@@ -448,8 +452,10 @@ class ProseScalpelServiceTest {
                 .trim(new StoryVO.Module(), item(), original, 1);
 
         assertNotNull(trimmed);
-        assertTrue(trimmed.contains("他拿起桌上旧灯盏准备出门。"), "等长替换剧情句必须被只删不扩锁拦下");
-        assertFalse(trimmed.contains("她放下手里新瓷碗转身离去。"));
+        assertTrue(trimmed.contains("拎包迈出门槛。"), "温和微润顺句在 +40 字与比例上限内应放行");
+        assertTrue(trimmed.contains("油灯晃出一圈昏影。"), "超限扩写补丁必须被拦截");
+        assertFalse(trimmed.contains("尝试强行扩写"));
+        assertFalse(trimmed.contains("平日最爱在管事面前刷脸踩人"));
     }
 
     @Test
@@ -478,5 +484,85 @@ class ProseScalpelServiceTest {
         assertTrue(ProseScalpelService.shouldTrim(clean + "\n\n这不是偶然，而是早就写好的圈套。"));
         assertTrue(ProseScalpelService.shouldTrim(clean + "\n\n他递过炭条——专门用来画阵纹用的——示意对方收下。"));
         assertTrue(ProseScalpelService.shouldTrim(clean + "\n\n局面 somehow 变得安静下来。"));
+        String actionStreak = clean + "\n\n他挑眉看去：“怎么？”\n她低头拨弄茶杯：“账不对。”\n周贵手一顿：“哪笔？”";
+        assertTrue(ProseScalpelService.shouldTrim(actionStreak), "连续三段动作+冒号+短台词必须触发刮油刀");
+    }
+
+    @Test
+    void shouldTrim_triggersOnMechanicalReactionOveruseAndAdjacentParagraphReplay() {
+        String base = "他把修配单据放在桌角，顺手倒了半杯温水。\n\n"
+                + "街口有人推着自行车走过，车铃清脆地响了两声。";
+        assertFalse(ProseScalpelService.shouldTrim(base), "正常干净短文本不得误触发");
+
+        String reactionHeavy = base + "\n\n"
+                + "老周没吭声。唐明也愣了一下。旁边学徒手一顿。\n\n"
+                + "老周顿了顿，低头看账本。小吴没接话。唐明皱了皱眉，合上夹子。";
+        assertTrue(ProseScalpelService.shouldTrim(reactionHeavy), "机械反应套话扎堆必须触发刮油刀");
+
+        String replayHeavy = base + "\n\n"
+                + "他把旧报纸仔细折好放到桌角，又搬了两本图册稳稳压在报纸上面。\n\n"
+                + "灶间里传来水烧开的响声，锅盖微微跳动了一下。\n\n"
+                + "他重新抽出那张旧报纸瞄了一眼，随后把报纸折好放回桌角，又压上两本图册。";
+        assertTrue(ProseScalpelService.shouldTrim(replayHeavy), "邻近段落动作复读必须触发刮油刀");
+
+        LlmGateway gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn("{\"patches\":[]}");
+        ProseScalpelService service = new ProseScalpelService(gateway, enabledProps(8));
+        service.trim(new StoryVO.Module(), item(), reactionHeavy, 1);
+        service.trim(new StoryVO.Module(), item(), replayHeavy, 2);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway, org.mockito.Mockito.times(2)).complete(any(), captor.capture());
+        assertTrue(captor.getAllValues().get(0).getUserPrompt().contains("机械反应套话候选"));
+        assertTrue(captor.getAllValues().get(1).getUserPrompt().contains("邻近动作复读候选"));
+    }
+
+    @Test
+    void rejectsQuoteContentRewriteEvenWhenQuoteCountUnchangedButAllowsNarrationTrim() {
+        String base = "他推门进去时桌边还点着半截油灯，\n\n" + "山风穿过长廊吹得木窗作响，他顺手把账册合上压在砚台底下。".repeat(20);
+        String original = "周贵搓了搓手，低声道：“不是内鬼，是巡夜人。”\n\n" + base;
+
+        LlmGateway badGateway = (module, call) -> """
+                {"patches":[{"anchor":"周贵搓了搓手，低声道：“不是内鬼，是巡夜人。”","replacement":"周贵沉声道：“内鬼就是巡夜人。”"}]}
+                """;
+        assertNull(new ProseScalpelService(badGateway, enabledProps(6))
+                .trim(new StoryVO.Module(), item(), original, 1), "引号数不变但改动对白文字必须被拦截");
+
+        LlmGateway goodGateway = (module, call) -> """
+                {"patches":[{"anchor":"周贵搓了搓手，低声道：“不是内鬼，是巡夜人。”","replacement":"周贵道：“不是内鬼，是巡夜人。”"}]}
+                """;
+        String edited = new ProseScalpelService(goodGateway, enabledProps(6))
+                .trim(new StoryVO.Module(), item(), original, 1);
+        assertNotNull(edited, "仅删改引号外动作引导语、引号内对白逐字不变应放行");
+        assertTrue(edited.contains("周贵道：“不是内鬼，是巡夜人。”"));
+        assertFalse(edited.contains("搓了搓手"));
+    }
+
+    @Test
+    void enforcesChapterCeilingOfOnePointZeroEightAcrossMultipleValidPatches() {
+        String seg1 = "苏尘沿着石阶走进前院西侧厢房门口，把竹篮轻轻搁在青石台阶上，抬头确认檐角铜铃没有被人动过位置，随后才伸手推门。";
+        String seg2 = "刘全站在木架旁边清点晾晒好的青穗草，听见门口鞋底蹭过碎石的声音，慢悠悠转过半个身子，打量着刚进屋来的外门杂役。";
+        String seg3 = "灶间里的老赵头正往陶罐里添冷水，见两人迎面站着谁也没先开口，便用木勺敲了敲锅沿，示意赶紧把今天的草药搬去东棚。";
+        String tail = "风吹过药棚北窗下的长条凳，几张泛黄的出入签被吹得微微翻起一角，又落回原地。";
+        String original = seg1 + "\n\n" + seg2 + "\n\n" + seg3 + "\n\n" + tail;
+        int origEff = cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy.effectiveCharacterCount(original);
+
+        // 三段各约 60 字，各增加 12 字（单条 ≤ anchor.length() + 12 的单条放行线），但合计增加 36 字 > 8% 全章上限
+        LlmGateway gateway = (module, call) -> "{\"patches\":["
+                + "{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(seg1) + ",\"replacement\":"
+                + com.alibaba.fastjson2.JSON.toJSONString(seg1 + "接着侧身进了屋里。") + "},"
+                + "{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(seg2) + ",\"replacement\":"
+                + com.alibaba.fastjson2.JSON.toJSONString(seg2 + "手里还捏着半截麻绳。") + "},"
+                + "{\"anchor\":" + com.alibaba.fastjson2.JSON.toJSONString(seg3) + ",\"replacement\":"
+                + com.alibaba.fastjson2.JSON.toJSONString(seg3 + "免得耽误下午煎药时辰。") + "}"
+                + "]}";
+
+        String edited = new ProseScalpelService(gateway, enabledProps(6))
+                .trim(new StoryVO.Module(), item(), original, 1);
+        assertNotNull(edited, "前几条安全微调可落地，越过全章 1.08 倍上限的后续补丁应被截停");
+        int editedEff = cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy.effectiveCharacterCount(edited);
+        assertTrue(editedEff <= (int) Math.ceil(origEff * 1.08),
+                "全章有效字不得超过 1.08 倍上限，实际 " + editedEff + " vs 上限 " + Math.ceil(origEff * 1.08));
+        assertFalse(edited.contains("免得耽误下午煎药时辰"), "触发超限的第 3 条补丁应被拦截");
     }
 }
