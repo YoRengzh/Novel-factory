@@ -15,14 +15,15 @@
     const KINDS = {CHARACTER: '人物', ITEM: '物品', FACTION: '势力', FORESHADOW: '伏笔'};
     const KIND_IDS = {CHARACTER: 'character', ITEM: 'item', FACTION: 'faction', FORESHADOW: 'foreshadow'};
     const TABS = ['overview', 'chapters', 'authoring', 'runs'];
-    const AUTHORING_TABS = ['settings', 'characters', 'items', 'factions', 'foreshadow', 'issues', 'depth'];
+    const AUTHORING_TABS = ['settings', 'characters', 'items', 'factions', 'foreshadow', 'issues', 'depth', 'narrative'];
     const text = value => typeof value === 'string' ? value : '';
     const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
     const positive = value => Number.isInteger(value) && value > 0;
     const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
     const copy = value => JSON.parse(JSON.stringify(value));
     const CHARACTER_FIELDS = [['want', '当前欲望'], ['need', '内在需要'], ['fearAndDefense', '恐惧与防御'],
-        ['valuePriorities', '价值排序'], ['boundaries', '行为底线'], ['independentConcerns', '独立牵挂'], ['decisionPattern', '决策习惯']];
+        ['valuePriorities', '价值排序'], ['boundaries', '行为底线'], ['independentConcerns', '独立牵挂'], ['decisionPattern', '决策习惯'],
+        ['expressionBoundary', '外在表达与行动边界']];
     const DEPTH_MODES = ['OFF', 'OBSERVE', 'APPLY'];
 
     function editableCharacterProfiles(profiles) {
@@ -38,7 +39,8 @@
             CHARACTER_FIELDS.forEach(([key]) => {
                 if (profile[key] != null && typeof profile[key] !== 'string') throw new Error('人物字段不是文本：' + key);
                 if (text(profile[key]).length > 2048) throw new Error('人物字段过长：' + key);
-                result[key] = text(profile[key]);
+                // 未填写与作者显式清空在服务端有不同含义，原样保留以免误改锁定卡。
+                result[key] = profile[key] ?? null;
             });
             return result;
         });
@@ -794,6 +796,163 @@
                 pending.appendChild(row);
             });
             if (!pending.children.length) pending.appendChild(node('p', '暂无未入账事实。', 'empty-hint'));
+            renderNarrativePanel(data.narrative);
+        }
+        function renderNarrativePanel(narrative) {
+            const summaryBox = el('workbench-narrative-summary');
+            const stageBox = el('workbench-narrative-stage');
+            const eventsBox = el('workbench-narrative-events');
+            const diagBox = el('workbench-narrative-diagnostics');
+            const badge = el('workbench-narrative-mode-badge');
+            if (!summaryBox || !stageBox || !eventsBox || !diagBox) return;
+            summaryBox.replaceChildren();
+            stageBox.replaceChildren();
+            eventsBox.replaceChildren();
+            diagBox.replaceChildren();
+            if (!narrative) {
+                if (badge) badge.textContent = 'OFF';
+                summaryBox.appendChild(node('p', '暂无叙事重放数据。', 'empty-hint'));
+                return;
+            }
+            const modeText = (text(narrative.effectiveMode) || 'OFF') + ' · '
+                    + (text(narrative.effectiveMaxAutoScope) || 'NONE') + ' · 阶段 '
+                    + (text(narrative.effectiveStageTransition) || 'OBSERVE');
+            if (badge) {
+                badge.textContent = modeText;
+                badge.className = 'narrative-badge' + (narrative.effectiveMode === 'APPLY' ? ' narrative-badge-active' : '');
+            }
+
+            const healthText = narrative.hasHistoryCorruption
+                    ? '第 ' + narrative.firstCorruptedChapter + ' 章起受损（可恢复至第 ' + (narrative.recoverableThroughChapter || 0) + ' 章）'
+                    : '正常';
+            const metricItems = [
+                ['已建帧章数', (narrative.framedChapterCount || 0) + ' / ' + (narrative.throughChapter || 0) + ' 章'],
+                ['活跃 / 暂放 / 已结案', (narrative.openEventCount || 0) + ' / ' + (narrative.dormantEventCount || 0) + ' / ' + (narrative.closedEventCount || 0)],
+                ['停滞 / 待承接后果', (narrative.stallReviewCount || 0) + ' / ' + (narrative.unconsumedConsequenceCount || 0)],
+                ['帧链状态', healthText]
+            ];
+            metricItems.forEach(pair => {
+                const card = node('div', null, 'metric-card narrative-metric-card');
+                card.appendChild(node('span', pair[0], 'metric-label'));
+                card.appendChild(node('strong', pair[1], 'metric-value' + (narrative.hasHistoryCorruption && pair[0] === '帧链状态' ? ' narrative-warn' : '')));
+                summaryBox.appendChild(card);
+            });
+
+            // 阶段目标与多态裁决
+            stageBox.appendChild(node('h4', '阶段目标与多态裁决', 'narrative-subtitle'));
+            const stage = narrative.stage;
+            if (!stage) {
+                stageBox.appendChild(node('p', '尚未生成阶段蓝图。', 'empty-hint'));
+            } else {
+                const stageCard = node('article', null, 'book-record narrative-card');
+                const rangeLabel = '第 ' + (stage.stageNo || '?') + ' 阶段（第 ' + (stage.startChapter || '?') + '–' + (stage.endChapter || '?') + ' 章）';
+                stageCard.appendChild(node('h4', rangeLabel + (stage.hasExplicitRoutes ? ' · 显式多路线' : ' · 默认单路线')));
+                if (stage.question) stageCard.appendChild(node('p', text(stage.question), 'book-long-text'));
+                if (Array.isArray(stage.routes) && stage.routes.length) {
+                    const routeList = node('div', null, 'narrative-route-list');
+                    stage.routes.forEach(r => {
+                        const row = node('div', null, 'narrative-route-row');
+                        const tags = [];
+                        if (r.failureRoute) tags.push('失败交接');
+                        tags.push(r.compatibleWithAuthorLocks ? '硬约束兼容' : '违反硬约束');
+                        tags.push(r.authorized ? '已获执行授权' : '仅观察未授权');
+                        row.appendChild(node('strong', (text(r.label) || text(r.routeId)) + ' [' + tags.join(' / ') + ']'));
+                        if (r.nextTarget) row.appendChild(node('p', '后继行动：' + text(r.nextTarget), 'settings-hint'));
+                        routeList.appendChild(row);
+                    });
+                    stageCard.appendChild(routeList);
+                }
+                const dec = stage.latestDecision;
+                if (dec) {
+                    const decBlock = node('div', null, 'narrative-decision-box');
+                    const verdictMap = {CONTINUE: '继续推进', WRAP: '收口补兑现', ADVANCE: '切入后继路线', READY_WAIT: '已就绪待窗口', REROUTE: '重新选路', VERIFY: '待核实', BLOCKED: '已阻断'};
+                    const title = '最新裁决（第 ' + (dec.chapterNo || '?') + ' 章）：' + (verdictMap[dec.verdict] || text(dec.verdict))
+                            + (dec.routeId ? ' · 路线 ' + text(dec.routeId) : '')
+                            + (dec.shadowOnly ? '（影子观察）' : '（正式生效）');
+                    decBlock.appendChild(node('strong', title));
+                    const metaParts = [];
+                    if (dec.reasonCode) metaParts.push('原因=' + text(dec.reasonCode));
+                    if (dec.executionAuthorized !== null && dec.executionAuthorized !== undefined) metaParts.push('授权=' + (dec.executionAuthorized ? '是' : '否'));
+                    if (dec.executionBlockedReason) metaParts.push('未执行说明=' + text(dec.executionBlockedReason));
+                    if (dec.effectiveFrom) metaParts.push('最早生效=第' + dec.effectiveFrom + '章');
+                    if (metaParts.length) decBlock.appendChild(node('p', metaParts.join(' ｜ '), 'character-card-source'));
+                    if (Array.isArray(dec.conditionResults) && dec.conditionResults.length) {
+                        const ul = node('ul', null, 'narrative-cond-list');
+                        dec.conditionResults.forEach(c => {
+                            const li = node('li', null, 'narrative-cond-item');
+                            const vBadge = node('span', text(c.verdict) || 'UNKNOWN', 'narrative-verdict narrative-verdict-' + (text(c.verdict) || 'UNKNOWN').toLowerCase());
+                            li.appendChild(vBadge);
+                            li.appendChild(node('span', ' ' + (text(c.conditionId) ? c.conditionId + ' · ' : '') + text(c.description)));
+                            if (c.evidenceQuote) {
+                                li.appendChild(node('blockquote', (c.evidenceChapterNo ? '第' + c.evidenceChapterNo + '章：' : '') + text(c.evidenceQuote)));
+                            } else if (c.reason) {
+                                li.appendChild(node('p', text(c.reason), 'settings-hint'));
+                            }
+                            ul.appendChild(li);
+                        });
+                        decBlock.appendChild(ul);
+                    }
+                    stageCard.appendChild(decBlock);
+                } else {
+                    stageCard.appendChild(node('p', '本阶段尚未到达出口裁决点。', 'settings-hint'));
+                }
+                stageBox.appendChild(stageCard);
+            }
+
+            // 事件生命周期清单
+            eventsBox.appendChild(node('h4', '事件生命周期（' + ((narrative.events || []).length) + '）', 'narrative-subtitle'));
+            if (!Array.isArray(narrative.events) || !narrative.events.length) {
+                eventsBox.appendChild(node('p', '当前无已签发事件。在「05 项目模型设置 → 叙事动态控制」启用 APPLY 后，新生成章节将自动追踪事件。', 'empty-hint'));
+            } else {
+                const statusLabels = {OPEN: '活跃', DORMANT: '暂放', CLOSED: '已结案', PROPOSED: '提案'};
+                const originLabels = {CHARACTER_CHOICE: '人物选择', WORLD_EVENT: '世界事件', DERIVED_CONSEQUENCE: '衍生后果'};
+                narrative.events.forEach(ev => {
+                    const row = node('article', null, 'book-record narrative-card');
+                    const head = (statusLabels[ev.status] || text(ev.status)) + (ev.outcome ? '/' + text(ev.outcome) : '') + ' · ' + text(ev.question);
+                    row.appendChild(node('h4', head));
+                    const meta = [
+                        '来源：' + (originLabels[ev.origin] || text(ev.origin) || '未知'),
+                        '最近变动：第 ' + (ev.lastChangedChapter || '?') + ' 章',
+                        '无进展触达：' + (ev.stalledTouches || 0) + ' 次'
+                    ];
+                    if (ev.owners && ev.owners.length) meta.push('主体：' + ev.owners.join('、'));
+                    if (ev.stallReview) meta.push('⚑ 已达停滞提醒');
+                    if (ev.dueRecheck) meta.push('⚑ 到期复查');
+                    if (!ev.trusted) meta.push('⚠ 依赖受影响（已暂停自动动作）');
+                    row.appendChild(node('p', meta.join(' ｜ '), 'character-card-source'));
+                    if (ev.wakeCondition) row.appendChild(node('p', '唤醒条件：' + text(ev.wakeCondition), 'settings-hint'));
+                    if (Array.isArray(ev.unconsumedConsequences) && ev.unconsumedConsequences.length) {
+                        row.appendChild(node('p', '待承接后果：' + ev.unconsumedConsequences.join('；'), 'book-long-text'));
+                    }
+                    eventsBox.appendChild(row);
+                });
+            }
+
+            // 分级诊断折叠区
+            const diags = Array.isArray(narrative.diagnostics) ? narrative.diagnostics : [];
+            const details = node('details', null, 'narrative-diag-details');
+            const rejectedCount = diags.filter(d => d.category === 'CANDIDATE_REJECTED').length;
+            const severeCount = diags.length - rejectedCount;
+            details.appendChild(node('summary', '分级诊断记录（共 ' + diags.length + ' 条：候选拒收 ' + rejectedCount + ' / 依赖或历史异常 ' + severeCount + '）'));
+            if (!diags.length) {
+                details.appendChild(node('p', '暂无诊断记录。', 'empty-hint'));
+            } else {
+                const catMap = {
+                    CANDIDATE_REJECTED: '候选拒收（不影响正式历史）',
+                    EVENT_DEPENDENCY_INVALID: '事件依赖失效',
+                    STAGE_EVIDENCE_STALE: '阶段证据已变动',
+                    HISTORY_CORRUPTED: '历史帧损坏'
+                };
+                diags.forEach(d => {
+                    const row = node('article', null, 'book-record narrative-diag-row');
+                    const ch = d.chapterNo ? '第 ' + d.chapterNo + ' 章 · ' : '';
+                    const ord = d.candidateOrdinal ? '候选 #' + d.candidateOrdinal + ' · ' : '';
+                    row.appendChild(node('strong', ch + ord + (catMap[d.category] || text(d.category))));
+                    row.appendChild(node('p', text(d.reason), 'settings-hint'));
+                    details.appendChild(row);
+                });
+            }
+            diagBox.appendChild(details);
         }
         function open(storyDir) {
             state.epoch++; state.version++; state.readRequest++; state.qualityRequest++; state.historyRequest++;
@@ -802,6 +961,7 @@
                 issues: [], issuesRead: false, issueNotes: Object.create(null), issueStatus: Object.create(null), qualityBusy: false, busy: false, history: Object.create(null), workbench: null, characterDraft: null});
             invalidatePreview(); Object.keys(KINDS).forEach(mountEntry); renderAuthoring(); renderQuality();
             el('workbench-character-observation').textContent = '深度建议待读取；不代表没有问题。';
+            if (el('workbench-narrative-summary')) el('workbench-narrative-summary').textContent = '叙事状态待读取…';
             el('book-current-mode').textContent = '当前执行模式待读取';
             ['workbench-items', 'workbench-factions', 'workbench-foreshadow', 'book-pending-facts'].forEach(id => { el(id).textContent = '正在读取…'; });
             el('book-workspace').classList.toggle('hidden', !storyDir);

@@ -81,6 +81,96 @@ public class StoryWorkbenchDTO {
     private String causalityPlanMode;
     private String causalityAuditMode;
 
+    /** 叙事状态只读投影（活跃事件 / 阶段多态裁决与授权 / 分级诊断，零模型调用） */
+    private NarrativeWorkbenchDTO narrative;
+
+    @Data
+    public static class NarrativeWorkbenchDTO {
+        private String effectiveMode;
+        private String effectiveMaxAutoScope;
+        private String effectiveStageTransition;
+        private String policyVersion;
+        private int framedChapterCount;
+        private int throughChapter;
+        private boolean hasHistoryCorruption;
+        private Integer firstCorruptedChapter;
+        private int recoverableThroughChapter;
+        private int openEventCount;
+        private int dormantEventCount;
+        private int closedEventCount;
+        private int stallReviewCount;
+        private int unconsumedConsequenceCount;
+        private List<NarrativeEventDTO> events = new ArrayList<>();
+        private NarrativeStageDTO stage;
+        private List<NarrativeDiagnosticDTO> diagnostics = new ArrayList<>();
+    }
+
+    public record NarrativeEventDTO(
+            String eventId,
+            String question,
+            String origin,
+            String status,
+            String outcome,
+            List<String> owners,
+            Integer lastChangedChapter,
+            int stalledTouches,
+            boolean stallReview,
+            boolean dueRecheck,
+            String wakeCondition,
+            boolean trusted,
+            List<String> unconsumedConsequences) { }
+
+    @Data
+    public static class NarrativeStageDTO {
+        private Integer stageNo;
+        private Integer startChapter;
+        private Integer endChapter;
+        private String objectiveId;
+        private String question;
+        private boolean hasExplicitRoutes;
+        private List<String> authorizedRouteIds = new ArrayList<>();
+        private List<NarrativeRouteDTO> routes = new ArrayList<>();
+        private NarrativeStageDecisionDTO latestDecision;
+    }
+
+    public record NarrativeRouteDTO(
+            String routeId,
+            String label,
+            String nextTarget,
+            boolean failureRoute,
+            boolean compatibleWithAuthorLocks,
+            boolean authorized) { }
+
+    public record NarrativeStageDecisionDTO(
+            Integer chapterNo,
+            String verdict,
+            String routeId,
+            boolean shadowOnly,
+            Boolean executionAuthorized,
+            String executionBlockedReason,
+            String reasonCode,
+            Integer effectiveFrom,
+            String evidenceRangeFingerprint,
+            List<NarrativeConditionResultDTO> conditionResults) { }
+
+    public record NarrativeConditionResultDTO(
+            String conditionId,
+            String kind,
+            String description,
+            String verdict,
+            String reason,
+            Integer evidenceChapterNo,
+            String evidenceQuote) { }
+
+    public record NarrativeDiagnosticDTO(
+            String category,
+            Integer chapterNo,
+            Integer candidateOrdinal,
+            String eventId,
+            String dependencyId,
+            String objectiveId,
+            String reason) { }
+
     public record CharacterObservationDTO(Integer chapterNo, String status, String manuscriptHash, String profileHash,
                                           List<String> observations) { }
 

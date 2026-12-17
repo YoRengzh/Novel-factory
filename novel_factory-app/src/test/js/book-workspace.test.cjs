@@ -86,6 +86,22 @@ test('人物卡请求只提交可编辑设计，不自授来源和身份', () =>
     assert.throws(() => api.editableCharacterProfiles([{displayName: '甲'}, {displayName: '甲'}]), /同名/);
 });
 
+test('人物卡往返保留外在表达边界，兼容旧卡和显式清空', () => {
+    const expressionBoundary = '仅可通过手势沟通';
+    const [edited, locked, legacy] = api.editableCharacterProfiles([
+        {displayName: '甲', want: '修改其他字段', expressionBoundary},
+        {displayName: '乙', locked: true, expressionBoundary},
+        {displayName: '丙'}
+    ]);
+    assert.equal(edited.expressionBoundary, expressionBoundary);
+    assert.equal(locked.expressionBoundary, expressionBoundary);
+    assert.equal(locked.locked, true);
+    assert.equal(legacy.expressionBoundary, null);
+    assert.equal(locked.need, null);
+    assert.equal(api.editableCharacterProfiles([{...edited, expressionBoundary: ''}])[0].expressionBoundary, '');
+    assert.throws(() => api.editableCharacterProfiles([{...edited, expressionBoundary: 1}]), /expressionBoundary/);
+});
+
 test('人物卡保存差异可见，不只展示模式变更', () => {
     const base = {settings: api.readSettings({}), snapshot: null};
     const changed = {settings: api.readSettings({}), snapshot: {characterDepthMode: 'APPLY', entries: [], characterExecution: {

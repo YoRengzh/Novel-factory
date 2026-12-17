@@ -3159,6 +3159,7 @@
         renderSceneMatrix(data);
         renderFallback(data);
         renderFeatureToggles(data.toggles);
+        renderNarrativeConfig(data.narrative);
         renderEmbedding(data.embedding);
         renderReferenceMode(data);
     }
@@ -3236,6 +3237,90 @@
     if (btnResetToggles) {
         // 空表 = 清空全部开关覆盖 → 回退 yml（程序内置）静态值
         btnResetToggles.addEventListener('click', function () { saveToggles({}); });
+    }
+
+    // ===== 叙事动态控制（运行时覆盖 story.narrative.*，跨重启保留）=====
+    const selectNarrativeMode = document.getElementById('narrative_mode');
+    const selectNarrativeScope = document.getElementById('narrative_max_auto_scope');
+    const selectNarrativeTransition = document.getElementById('narrative_stage_transition');
+    const checkNarrativeStrict = document.getElementById('narrative_strict_character_support');
+    const narrativeOverrideBadge = document.getElementById('narrative-override-badge');
+    const narrativeConfigStatus = document.getElementById('narrative-config-status');
+    const btnSaveNarrative = document.getElementById('btn-save-narrative');
+    const btnPresetNarrativeL2 = document.getElementById('btn-preset-narrative-l2');
+    const btnResetNarrative = document.getElementById('btn-reset-narrative');
+
+    function renderNarrativeConfig(narrative) {
+        if (!selectNarrativeMode || !narrative) return;
+        selectNarrativeMode.value = narrative.effectiveMode || 'OFF';
+        if (selectNarrativeScope) selectNarrativeScope.value = narrative.effectiveMaxAutoScope || 'NONE';
+        if (selectNarrativeTransition) selectNarrativeTransition.value = narrative.effectiveStageTransition || 'OBSERVE';
+        if (checkNarrativeStrict) checkNarrativeStrict.checked = !!narrative.effectiveStrictCharacterSupport;
+        if (narrativeOverrideBadge) {
+            narrativeOverrideBadge.classList.toggle('hidden', !narrative.overridden);
+            narrativeOverrideBadge.className = narrative.overridden ? 'scene-badge scene-badge-on' : 'scene-badge hidden';
+        }
+    }
+
+    function saveNarrativeConfig(payload, successText) {
+        if (btnSaveNarrative) btnSaveNarrative.disabled = true;
+        if (btnPresetNarrativeL2) btnPresetNarrativeL2.disabled = true;
+        if (btnResetNarrative) btnResetNarrative.disabled = true;
+        fetchJson('/api/config/llm', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        })
+        .then(function (data) {
+            renderLlmConfig(data);
+            if (narrativeConfigStatus) {
+                narrativeConfigStatus.className = 'config-status has-config';
+                narrativeConfigStatus.classList.remove('hidden');
+                narrativeConfigStatus.textContent = successText;
+            }
+        })
+        .catch(function (err) {
+            if (narrativeConfigStatus) {
+                narrativeConfigStatus.className = 'config-status';
+                narrativeConfigStatus.classList.remove('hidden');
+                narrativeConfigStatus.textContent = '保存失败：' + err.message;
+            }
+        })
+        .finally(function () {
+            if (btnSaveNarrative) btnSaveNarrative.disabled = false;
+            if (btnPresetNarrativeL2) btnPresetNarrativeL2.disabled = false;
+            if (btnResetNarrative) btnResetNarrative.disabled = false;
+        });
+    }
+
+    if (btnSaveNarrative) {
+        btnSaveNarrative.addEventListener('click', function () {
+            saveNarrativeConfig({
+                narrative: {
+                    mode: selectNarrativeMode ? selectNarrativeMode.value : 'OFF',
+                    maxAutoScope: selectNarrativeScope ? selectNarrativeScope.value : 'NONE',
+                    stageTransition: selectNarrativeTransition ? selectNarrativeTransition.value : 'OBSERVE',
+                    strictCharacterSupport: checkNarrativeStrict ? !!checkNarrativeStrict.checked : false
+                }
+            }, '叙事配置已保存并立即生效（下一章起按新配置执行）');
+        });
+    }
+    if (btnPresetNarrativeL2) {
+        btnPresetNarrativeL2.addEventListener('click', function () {
+            saveNarrativeConfig({
+                narrative: {
+                    mode: 'APPLY',
+                    maxAutoScope: 'L2',
+                    stageTransition: 'OBSERVE',
+                    strictCharacterSupport: false
+                }
+            }, '已切换为日常推荐档（APPLY / L2 / OBSERVE），下一章起生效');
+        });
+    }
+    if (btnResetNarrative) {
+        btnResetNarrative.addEventListener('click', function () {
+            saveNarrativeConfig({ resetNarrative: true }, '已清除叙事运行时覆盖，恢复内置默认（OFF / NONE / OBSERVE）');
+        });
     }
 
     // ===== 资料检索方式开关（运行时覆盖 llm|vector）=====
@@ -3383,7 +3468,13 @@
                 + '<span class="scene-static-meta">' + esc(staticMeta.join(' · ')) + '</span></div>'
                 + '<input type="text" class="scene-input" data-field="model" placeholder="留空 = 跟随全局" autocomplete="off"'
                 + (thinkingHint ? ' title="' + esc(thinkingHint) + '"' : '') + '>'
+                + (s.key === 'chapter-content' ? '<div>' : '')
                 + '<input type="number" class="scene-input" data-field="maxTokens" min="1" placeholder="留空回退" autocomplete="off">'
+                + (s.key === 'chapter-content'
+                    ? '<label class="scene-static-meta"><span>读取超时（秒）</span>'
+                        + '<input type="number" class="scene-input" data-field="readTimeoutSeconds" min="1" max="600" step="1" autocomplete="off">'
+                        + '</label></div>'
+                    : '')
                 + '<input type="number" class="scene-input" data-field="temperature" min="0" max="1" step="0.1" placeholder="留空回退" autocomplete="off">'
                 + '<select class="scene-input" data-field="enableThinking">'
                 + '<option value="">默认</option>'
@@ -3408,6 +3499,12 @@
             if (!rowEl) return;
             rowEl.querySelector('[data-field="model"]').value = s.overrideModel || '';
             rowEl.querySelector('[data-field="maxTokens"]').value = s.overrideMaxTokens != null ? s.overrideMaxTokens : '';
+            const readTimeout = rowEl.querySelector('[data-field="readTimeoutSeconds"]');
+            if (readTimeout) {
+                readTimeout.value = s.overrideReadTimeoutSeconds != null ? s.overrideReadTimeoutSeconds : '';
+                readTimeout.dataset.inheritPlaceholder = s.staticReadTimeoutSeconds != null
+                    ? ('继承 ' + s.staticReadTimeoutSeconds + ' 秒') : '继承网关默认';
+            }
             rowEl.querySelector('[data-field="temperature"]').value = s.overrideTemperature != null ? s.overrideTemperature : '';
             rowEl.querySelector('[data-field="enableThinking"]').value =
                 s.overrideEnableThinking === true ? 'true' : (s.overrideEnableThinking === false ? 'false' : '');
@@ -3456,6 +3553,14 @@
         sceneMatrixDiv.querySelectorAll('[data-field="providerId"]').forEach(function (select) {
             select.disabled = !apiOn || chatGpt;
         });
+        const readTimeout = sceneMatrixDiv.querySelector('[data-field="readTimeoutSeconds"]');
+        if (readTimeout) {
+            readTimeout.disabled = chatGpt;
+            readTimeout.previousElementSibling.textContent = chatGpt ? '读取超时：OAuth 不适用' : '读取超时（秒）';
+            readTimeout.placeholder = chatGpt ? 'OAuth 不适用' : readTimeout.dataset.inheritPlaceholder;
+            readTimeout.title = chatGpt ? 'OAuth 不适用；切回普通 API 后沿用已保存的设置'
+                : '1–600 秒，留空' + readTimeout.dataset.inheritPlaceholder;
+        }
     }
 
     // 场景级 API 开关勾选即保存，但仅更新开关，不回填其他配置草稿。
@@ -3499,9 +3604,18 @@
     }
 
     function saveSceneOverrides() {
+        const readTimeoutInput = sceneMatrixDiv.querySelector('[data-field="readTimeoutSeconds"]');
+        const readTimeoutSeconds = readTimeoutInput && readTimeoutInput.value !== ''
+            ? readTimeoutInput.valueAsNumber : null;
+        if (readTimeoutInput && (readTimeoutInput.validity.badInput || (readTimeoutSeconds != null
+                && (!Number.isInteger(readTimeoutSeconds) || readTimeoutSeconds < 1 || readTimeoutSeconds > 600)))) {
+            sceneStatus('正文读取超时须为 1–600 的整数秒，留空则继承。', 'error');
+            return;
+        }
         const scenes = {};
         sceneMatrixDiv.querySelectorAll('.scene-row[data-scene-key]').forEach(function (rowEl) {
             const key = rowEl.getAttribute('data-scene-key');
+            const rowTimeout = key === 'chapter-content' ? readTimeoutSeconds : null;
             const model = rowEl.querySelector('[data-field="model"]').value.trim();
             const maxTokens = rowEl.querySelector('[data-field="maxTokens"]').value.trim();
             const temperature = rowEl.querySelector('[data-field="temperature"]').value.trim();
@@ -3509,15 +3623,16 @@
             // 中转站：空=跟随全局；__legacy__=保留旧版手动地址覆盖（不提交该字段，后端原样保留）
             const providerRaw = rowEl.querySelector('[data-field="providerId"]').value;
             const providerId = providerRaw === '__legacy__' ? null : providerRaw;
-            if (!model && !maxTokens && !temperature && !thinkingRaw && !providerId) {
-                // 整行留空 = 该场景清除覆盖。但旧版密钥不回显：本行若只剩一个看不见的密钥覆盖，
-                // 必须发 apiKey 空串显式清除（后端对"不在表里"的场景另有不可见字段保护，删不掉它）
+            if (!model && !maxTokens && !temperature && !thinkingRaw && !providerId && rowTimeout == null) {
+                // 正文只清超时时显式提交空行，保留不可见的旧地址/密钥。不提交实际凭据。
                 if (sceneKeyClears[key]) scenes[key] = { apiKey: '' };
+                else if (key === 'chapter-content' && providerRaw === '__legacy__') scenes[key] = {};
                 return;
             }
             const entry = {};
             if (model) entry.model = model;
             if (maxTokens) entry.maxTokens = parseInt(maxTokens, 10);
+            if (rowTimeout != null) entry.readTimeoutSeconds = rowTimeout;
             if (temperature !== '') entry.temperature = parseFloat(temperature);
             if (thinkingRaw === 'true' || thinkingRaw === 'false') {
                 entry.enableThinking = (thinkingRaw === 'true');

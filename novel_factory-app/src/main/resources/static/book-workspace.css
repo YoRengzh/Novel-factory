@@ -157,6 +157,26 @@ html.book-library-active { scrollbar-gutter: stable; }
 #book-advanced select { display: block; min-width: min(100%, 320px); margin: 10px 0; }
 #book-authoring-status { white-space: pre-wrap; overflow-wrap: anywhere; }
 #book-character-facts-read { padding: 16px; border: 1px solid var(--line); background: var(--panel-2); border-radius: 6px; }
+.narrative-badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted); }
+.narrative-badge-active { border-color: var(--accent, #2e6b5e); color: var(--accent, #2e6b5e); font-weight: 600; }
+.narrative-metrics { margin: 12px 0 18px; }
+.narrative-metric-card .metric-value.narrative-warn { color: #b45309; }
+.narrative-section { margin-top: 18px; }
+.narrative-subtitle { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.narrative-card { margin-bottom: 10px; }
+.narrative-route-list { display: grid; gap: 8px; margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); }
+.narrative-route-row p { margin: 4px 0 0; }
+.narrative-decision-box { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.narrative-cond-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 8px; }
+.narrative-cond-item { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); font-size: 13px; }
+.narrative-cond-item blockquote { margin: 6px 0 0; padding-left: 10px; border-left: 2px solid var(--line); color: var(--muted); font-size: 12px; }
+.narrative-verdict { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; background: var(--line); color: var(--ink); }
+.narrative-verdict-met { background: rgba(34, 139, 94, 0.16); color: #166534; }
+.narrative-verdict-refuted, .narrative-verdict-conflict { background: rgba(185, 28, 28, 0.14); color: #991b1b; }
+.narrative-diag-details summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--ink); padding: 6px 0; }
+.narrative-diag-row { margin-top: 8px; }
+.narrative-config-grid { margin-bottom: 10px; }
+.narrative-strict-group { display: flex; flex-direction: column; justify-content: center; gap: 6px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0; }
 @media (max-width: 900px) {
     .book-workspace { --book-content-padding: 18px; }
