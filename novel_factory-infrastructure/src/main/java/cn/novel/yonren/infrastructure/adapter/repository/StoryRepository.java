@@ -838,9 +838,10 @@ public class StoryRepository implements IStoryRepository {
         return storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(file);
     }
 
-    /** 依据来源：设定、编辑纪元、摘要、蓝图、伏笔账与正式章号共同决定"这一稿是否还能提交"。 */
+    /** 依据来源：设定、作者约束快照、编辑纪元、摘要、蓝图、伏笔账与正式章号共同决定"这一稿是否还能提交"。 */
     private static List<Path> basisSources(Path storyDir) {
         return List.of(storyDir.resolve(StorageKeys.STORY_BIBLE_FILE),
+                workFile(storyDir, StorageKeys.AUTHORING_CONTEXT_FILE),
                 workFile(storyDir, StorageKeys.CHAPTER_WORK_EPOCH_FILE),
                 workFile(storyDir, StorageKeys.SUMMARIES_FILE),
                 workFile(storyDir, StorageKeys.ROLLING_OUTLINE_FILE),

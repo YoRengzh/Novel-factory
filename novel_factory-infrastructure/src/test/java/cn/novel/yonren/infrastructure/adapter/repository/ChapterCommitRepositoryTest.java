@@ -1,5 +1,11 @@
 package cn.novel.yonren.infrastructure.adapter.repository;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange;
+import cn.novel.yonren.domain.novel.service.armory.memory.StageExitReviewService;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective;
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay;
+import cn.novel.yonren.domain.novel.service.armory.narrative.EventEvidenceBinder;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
@@ -231,6 +237,21 @@ class ChapterCommitRepositoryTest {
         assertNotEquals(initial, afterCommit, "提交后正式历史与摘要都变了，依据必须跟着变");
 
         assertEquals(afterCommit, repository.chapterWorkBasis(storyDir), "同一磁盘状态必须得到同一依据");
+
+        Path authoringContext = storyDir.resolve(StorageKeys.MEMORY_DIR).resolve(StorageKeys.AUTHORING_CONTEXT_FILE);
+        Files.createDirectories(authoringContext.getParent());
+        Files.writeString(authoringContext, "{\"revision\":\"rev-2\"}", StandardCharsets.UTF_8);
+        String afterAuthoringChange = repository.chapterWorkBasis(storyDir);
+        assertNotEquals(afterCommit, afterAuthoringChange, "作者约束快照变更必须立即改变工作依据");
+
+        repository.writePendingChapterEdit(storyDir, new IStoryRepository.PendingChapterEdit(1, false));
+        assertThrows(IllegalStateException.class, () -> repository.commitChapterReflow(
+                storyDir, afterCommit, new IStoryRepository.PendingChapterEdit(1, false),
+                new IStoryRepository.ChapterReflowState(
+                        new IStoryRepository.PendingChapterEdit(1, true),
+                        Map.of(1, ChapterManuscript.of(chapter(1, "开端", "正文一")).hash()),
+                        List.of(summary(1, "梗概一")), new ConsistencyIndexEntity(), null, null)),
+                "作者约束快照变更后，基于旧 basis 的回流提交必须被拦截");
     }
 
     @Test
@@ -614,4 +635,111 @@ class ChapterCommitRepositoryTest {
             assertTrue(residues.isEmpty(), "残留临时文件：" + residues);
         }
     }
+
+    @Test
+    void rawSummaryStartsAnEventAndRestoresItsConsequenceFromCommittedChapters() throws Exception {
+        verifyNarrativeCommit(false);
+    }
+
+    @Test
+    void interruptedBlueprintWriteRecoversDecisionAndConsequenceTogether() throws Exception {
+        verifyNarrativeCommit(true);
+    }
+
+    private void verifyNarrativeCommit(boolean interruptAtHandoff) throws Exception {
+        Path dir = storyDir("20260902-story-0082");
+        var config = new StoryProperties();
+        config.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
+        var llm = mock(LlmGateway.class);
+        var summaries = new ChapterSummaryService(llm);
+        summaries.setStoryProperties(config);
+        when(llm.complete(any(), any())).thenReturn("""
+                {"summary":"接单","eventCandidates":[{"kind":"OPEN","question":"订单能否按时交货",
+                "quote":"沈砚接下订单。","attribution":"EXPLICIT_NARRATION"}]}
+                """, """
+                {"summary":"退单","eventCandidates":[{"kind":"CLOSE","ref":"E1","outcome":"FAILED",
+                "quote":"订单正式取消。依约须退回订金。","fact":"订单正式取消","consequence":"退回订金","attribution":"EXPLICIT_NARRATION"}]}
+                """);
+        config.getNarrative().setMaxAutoScope(StoryProperties.NarrativeProperties.AutoScope.L3);
+        config.getNarrative().setStageTransition(StoryProperties.NarrativeProperties.StageTransitionMode.APPLY);
+        String action = "沈砚读完取消通知，独自到柜台退回订金";
+        var objective = new StageObjective("stage-1", 1, 1, "能否交货", List.of(),
+                List.of(new StageObjective.ConditionSpec("B", "订单取消", StageObjective.ConditionKind.REQUIRED_STATE,
+                        StageObjective.ConditionSource.AUTHOR, "STAGE", 1)),
+                List.of(new StageObjective.RouteSpec("cancel", "退单", List.of("B"), action, true, true)),
+                List.of(), new StageObjective.Boundary(null, 2, false, 1, 2), List.of());
+        var source = StageBlueprintEntity.builder().stageNo(1).volumeNo(1).startChapter(1).endChapter(2)
+                .stageObjective(objective).build();
+        cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport
+                .restrictGeneratedRoutes(source, "【允许路线：退单】");
+        var next = StageBlueprintEntity.builder().stageNo(2).volumeNo(1).startChapter(3).endChapter(4)
+                .mainLineByChapter(List.of(new StageBlueprintEntity.MainLineBeat(3, "发货"))).build();
+        var worker = new ChapterWorker();
+        ReflectionTestUtils.setField(worker, "storyRepository", repository);
+        ReflectionTestUtils.setField(worker, "stageExitReviewService", new StageExitReviewService((module, call) -> """
+                {"results":[{"conditionId":"B","verdict":"MET","chapterNo":2,"evidence":"订单正式取消。"}]}
+                """));
+        String[] prose = {"沈砚接下订单。","订单正式取消。依约须退回订金。"};
+        for (int no = 1; no <= 2; no++) {
+            var history = repository.readChapterSummaries(dir);
+            var item = ChapterPlanItemEntity.builder().chapterNo(no).title("第" + no + "章").build();
+            var chapter = chapter(no, item.getTitle(), prose[no - 1]);
+            var ms = ChapterManuscript.of(chapter);
+            var s = summaries.summarize(new StoryVO(), item, ms.content(), no, null, List.of(), history);
+            s.setManuscriptHash(ms.hash());
+            cn.novel.yonren.domain.novel.service.armory.memory.CharacterEvidenceBinder.bind(s, ms, history, false);
+            var all = new java.util.ArrayList<>(history);
+            all.add(s);
+            var ctx = DefaultArmoryFactory.DynamicContext.builder().stageBlueprints(List.of(source, next))
+                    .chapterSummaries(all).storyDir(dir).maxChapterCount(4).build();
+            source.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(1, 2, all));
+            ReflectionTestUtils.invokeMethod(worker, "applyNarrativeDecisionAndFrame", config.getNarrative(),
+                    new StoryVO.Module(), source, no, ms, s, all, List.of(chapter), ctx, null);
+            var state = new ChapterCommitState(all, null, null, null, null, null, null, ctx.getStageBlueprints(), null);
+            if (interruptAtHandoff && no == 2) {
+                var interrupted = new StoryRepository() {
+                    @Override public void writeStageBlueprints(Path path, List<StageBlueprintEntity> stages) throws IOException {
+                        throw new IOException("模拟摘要落盘后蓝图写入中断");
+                    }
+                };
+                var error = assertThrows(IOException.class, () -> interrupted.commitChapter(dir, chapter, state));
+                assertEquals("模拟摘要落盘后蓝图写入中断", error.getMessage());
+                assertTrue(Files.exists(journal(dir)));
+                assertEquals(2, repository.readChapterSummaries(dir).size());
+                assertEquals("发货", repository.readStageBlueprints(dir).get(1).getMainLineByChapter().get(0).getAdvance());
+            } else {
+                repository.commitChapter(dir, chapter, state);
+            }
+            var reopened = new StoryRepository();
+            reopened.recoverChapterCommit(dir);
+            assertFalse(Files.exists(journal(dir)));
+            reopened.recoverChapterCommit(dir);
+            var saved = reopened.readChapterSummaries(dir);
+            var after = NarrativeReplay.through(saved, no);
+            assertEquals(NarrativeReplay.through(all, no), after);
+            assertTrue(after.pendingVerifications().isEmpty(), after.pendingVerifications().toString());
+            assertEquals(1, after.events().size());
+            assertTrue(saved.get(no - 1).getEventCandidates() == null);
+            if (no == 1) assertEquals(1, after.openEventIds().size());
+            else {
+                assertEquals(1, after.closedEventIds().size());
+                assertTrue(EventEvidenceBinder.catalog(saved, 3, null).text().contains("退回订金"));
+                var restored = reopened.readStageBlueprints(dir);
+                var target = restored.get(1);
+                assertEquals(1, target.getRouteRevisions().size());
+                assertEquals(action, target.getMainLineByChapter().get(0).getAdvance());
+                assertEquals(after.closedEventIds(), target.getRouteRevisions().get(0).eventRefs());
+                assertNull(EffectiveRoutePolicy.verifySource(restored, target, 3, saved));
+                var candidate = ChapterPlanItemEntity.builder().chapterNo(3).mainLineAdvance(action).build();
+                EffectiveRoutePolicy.bind(target, candidate, config.getNarrative());
+                var result = new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService()
+                        .prepare(new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.PrepareRequest(
+                                null, null, candidate, saved, target,
+                                dir, null, config.getNarrative(), false, null, null));
+                assertFalse(result.isBlocked(), result.blockReason());
+                assertTrue(result.impactReport().unconsumedConsequences().get(0).contains("退回订金"));
+            }
+        }
+    }
+
 }
