@@ -42,7 +42,8 @@ public class CharacterDecisionProfileService {
                     content(raw.valuePriorities(), "valuePriorities"),
                     content(raw.boundaries(), "boundaries"),
                     content(raw.independentConcerns(), "independentConcerns"),
-                    content(raw.decisionPattern(), "decisionPattern"), null, null);
+                    content(raw.decisionPattern(), "decisionPattern"),
+                    content(raw.expressionBoundary(), "expressionBoundary"), null, null);
             List<FieldEntry> entries = fieldEntries(normalized);
             if (name == null) {
                 if (!entries.isEmpty() || Boolean.TRUE.equals(raw.locked())) throw invalid("有内容的人物档案必须提供 displayName");
@@ -115,7 +116,9 @@ public class CharacterDecisionProfileService {
                     first(previous.valuePriorities(), candidate.valuePriorities()),
                     first(previous.boundaries(), candidate.boundaries()),
                     first(previous.independentConcerns(), candidate.independentConcerns()),
-                    first(previous.decisionPattern(), candidate.decisionPattern()), Source.MODEL_DESIGN, Adoption.AUTO_APPLIED);
+                    first(previous.decisionPattern(), candidate.decisionPattern()),
+                    first(previous.expressionBoundary(), candidate.expressionBoundary()),
+                    Source.MODEL_DESIGN, Adoption.AUTO_APPLIED);
             result.put(candidate.displayName(), bind(merged, previous == null ? null : previous.locked(),
                     Source.MODEL_DESIGN, Adoption.AUTO_APPLIED));
         }
@@ -127,6 +130,7 @@ public class CharacterDecisionProfileService {
         if (profile == null) return List.of();
         List<FieldEntry> entries = new ArrayList<>();
         add(entries, "want", "外在诉求", profile.want());
+        add(entries, "expressionBoundary", "外在表达边界", profile.expressionBoundary());
         add(entries, "need", "内在需要", profile.need());
         add(entries, "fearAndDefense", "恐惧与防御", profile.fearAndDefense());
         add(entries, "valuePriorities", "价值优先序", profile.valuePriorities());
@@ -162,6 +166,11 @@ public class CharacterDecisionProfileService {
             token(canonical, profile.decisionPattern());
             token(canonical, Objects.toString(profile.source(), null));
             token(canonical, Objects.toString(profile.adoption(), null));
+            // 仅在新增可选字段非空时并入哈希，保证历史已落盘档案的校验哈希字节级向后兼容。
+            if (profile.expressionBoundary() != null) {
+                token(canonical, "expressionBoundary");
+                token(canonical, profile.expressionBoundary());
+            }
         });
         return ChapterManuscript.digest(canonical.toString());
     }
@@ -213,7 +222,7 @@ public class CharacterDecisionProfileService {
     private static CharacterDecisionProfile bind(CharacterDecisionProfile profile, Boolean locked, Source source, Adoption adoption) {
         return new CharacterDecisionProfile(characterId(profile.displayName()), profile.displayName(), locked,
                 profile.want(), profile.need(), profile.fearAndDefense(), profile.valuePriorities(), profile.boundaries(),
-                profile.independentConcerns(), profile.decisionPattern(), source, adoption);
+                profile.independentConcerns(), profile.decisionPattern(), profile.expressionBoundary(), source, adoption);
     }
 
     private static Map<String, CharacterDecisionProfile> byName(List<CharacterDecisionProfile> profiles) {
@@ -227,7 +236,8 @@ public class CharacterDecisionProfileService {
                 && Objects.equals(left.need(), right.need()) && Objects.equals(left.fearAndDefense(), right.fearAndDefense())
                 && Objects.equals(left.valuePriorities(), right.valuePriorities()) && Objects.equals(left.boundaries(), right.boundaries())
                 && Objects.equals(left.independentConcerns(), right.independentConcerns())
-                && Objects.equals(left.decisionPattern(), right.decisionPattern());
+                && Objects.equals(left.decisionPattern(), right.decisionPattern())
+                && Objects.equals(left.expressionBoundary(), right.expressionBoundary());
     }
 
     private static String first(String previous, String candidate) { return previous == null ? candidate : previous; }

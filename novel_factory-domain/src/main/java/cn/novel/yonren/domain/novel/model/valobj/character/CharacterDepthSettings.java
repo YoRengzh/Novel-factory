@@ -12,7 +12,7 @@ public record CharacterDepthSettings(String mode, int contextMaxChars, int feedb
                                      int maxNewProfilesPerPass, String policyVersion) {
     public static final String POLICY_VERSION = "character-depth-v1";
     public static final int DEFAULT_CONTEXT_CHARS = 4800;
-    public static final int DIRECT_WRITER_CONTEXT_CHARS = 600;
+    public static final int DIRECT_WRITER_CONTEXT_CHARS = 850;
     public static final int DEFAULT_FEEDBACK_CHARS = 600;
     public static final int DEFAULT_MAX_NEW_PROFILES = 4;
     public CharacterDepthSettings {

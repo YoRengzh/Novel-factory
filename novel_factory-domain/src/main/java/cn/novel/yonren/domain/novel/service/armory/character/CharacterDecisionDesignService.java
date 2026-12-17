@@ -21,11 +21,14 @@ public class CharacterDecisionDesignService {
 
     public Result design(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext context, List<String> names) {
         if (names.isEmpty()) return new Result(List.of(), "NO_KNOWN_CORE");
-        String prompt = "只针对人物在开篇与当前阶段的性格底色、私心与眼下处境生成精简决策卡（每字段限 1 句、总计不超过 50 字），"
-                + "严禁写入中后期尚未发生的跨年履历、远期成就或终局身份，不能改写设定或把设计当成已发生事实。只输出JSON："
+        String prompt = "只针对人物在开篇与当前阶段的性格底色、私心、外在表达边界与眼下处境生成精简决策卡（每字段限 1 句、总计不超过 60 字），"
+                + "严禁照搬全书终局身份、中后期尚未发生的跨年履历、远期成就或尚未登场的抽象宏大理念（如后期商业/权谋/终局口号），不能改写设定或把设计当成已发生事实。"
+                + "expressionBoundary 必须写清人物当前阶段受生理年龄、体能、社会身份或对外伪装约束的外在说话方式、词汇与条理上限及行为红线（内在认知可按设定成熟，但须与对外表达壳子分开写；若无特殊受限则写当前日常声口与举止底色）。"
+                + "只输出JSON："
                 + "{\"profiles\":[{\"displayName\":\"名单中的原名\",\"want\":\"当前阶段直接诉求\",\"need\":\"内在需要\","
-                + "\"fearAndDefense\":\"忌惮与软肋\",\"valuePriorities\":\"价值排序\",\"boundaries\":\"行为底线\","
-                + "\"independentConcerns\":\"眼下牵挂\",\"decisionPattern\":\"当下行事习惯\"}]}。"
+                + "\"fearAndDefense\":\"忌惮与软肋\",\"valuePriorities\":\"价值排序\",\"boundaries\":\"当前阶段行为底线\","
+                + "\"independentConcerns\":\"眼下牵挂\",\"decisionPattern\":\"当下行事习惯\","
+                + "\"expressionBoundary\":\"当前年龄/身份/伪装下的外在说话方式、词汇条理上限与行动边界\"}]}。"
                 + "不强制全员成长、代价、秘密或人际冲突。姓名名单：" + JSON.toJSONString(names)
                 + "\n故事设定：" + context.getStoryContext();
         for (int attempt = 0; attempt < 2; attempt++) {

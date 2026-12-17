@@ -101,4 +101,34 @@ class CharacterContextAssemblerTest {
         assertFalse(compact.text().contains("攒钱离开"));
         assertEquals(List.of(lockedId + ":want", bareId + ":fearAndDefense"), compact.visibleFieldIds());
     }
+
+    @Test
+    void expressionBoundaryIsProjectedToWriterAndPlanningAndPreservesLegacyHashCompatibility() {
+        var legacyCard = new CharacterDecisionProfile("陆瑾瑜", false, "护住家里安稳", "弥补前世遗憾",
+                "怕家人受骗", "家人＞名利", "不伤至亲", "家里存单快到期", "借势观察");
+        var legacySet = CharacterDecisionProfileService.adoptAuthor(null, List.of(legacyCard), 1);
+        // 老档案（无 expressionBoundary 字段）经序列化反序列化后，contentHash 与 validatePersisted 必须保持兼容。
+        String legacyJson = com.alibaba.fastjson2.JSON.toJSONString(legacySet);
+        assertFalse(legacyJson.contains("expressionBoundary"));
+        var reloadedLegacy = com.alibaba.fastjson2.JSON.parseObject(legacyJson,
+                cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfileSet.class);
+        assertDoesNotThrow(() -> CharacterDecisionProfileService.validatePersisted(reloadedLegacy));
+        assertEquals(legacySet.hash(), CharacterDecisionProfileService.contentHash(reloadedLegacy));
+
+        // 带外在表达边界的新卡：参与 hash 防篡改，并在轻装写手视图与全量规划视图中透传。
+        var boundedCard = new CharacterDecisionProfile("陆瑾瑜", false, "护住家里安稳", "弥补前世遗憾",
+                "怕家人受骗", "家人＞名利", "不伤至亲", "家里存单快到期", "借势观察",
+                "生理与身份受当前幼龄外壳约束：口语只能零碎短句与日常具象词，不可分条分析或使用成人专业术语");
+        var boundedSet = CharacterDecisionProfileService.adoptAuthor(null, List.of(boundedCard), 1);
+        assertNotEquals(legacySet.hash(), boundedSet.hash());
+
+        var story = StoryContextEntity.builder()
+                .characterDepthSettings(CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(boundedSet).build();
+        String compact = new CharacterContextAssembler().assembleCompactForWriter(story, List.of("陆瑾瑜"), 1).text();
+        String planning = new CharacterContextAssembler().assemble(story, List.of("陆瑾瑜"), 1).text();
+
+        assertTrue(compact.contains("外在表达与行动边界：生理与身份受当前幼龄外壳约束"));
+        assertTrue(planning.contains("外在表达边界 [expressionBoundary]：生理与身份受当前幼龄外壳约束"));
+    }
 }

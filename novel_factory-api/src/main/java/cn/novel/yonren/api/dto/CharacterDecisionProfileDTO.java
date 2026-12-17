@@ -15,6 +15,7 @@ public class CharacterDecisionProfileDTO {
     private String boundaries;
     private String independentConcerns;
     private String decisionPattern;
+    private String expressionBoundary;
     private String source;
     private String adoption;
 }

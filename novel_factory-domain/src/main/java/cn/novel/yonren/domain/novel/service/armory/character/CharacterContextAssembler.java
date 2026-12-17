@@ -18,6 +18,7 @@ import java.util.Objects;
 public class CharacterContextAssembler {
     private static final Map<String, String> COMPACT_WRITER_LABELS = Map.of(
             "want", "诉求",
+            "expressionBoundary", "外在表达与行动边界",
             "fearAndDefense", "忌惮与软肋",
             "boundaries", "底线",
             "independentConcerns", "眼下牵挂");
@@ -63,7 +64,7 @@ public class CharacterContextAssembler {
                               String guidance, int limit, boolean writerView, boolean compact) {
         var profiles = story.getCharacterDecisionProfiles();
         StringBuilder content = new StringBuilder(compact
-                ? "\n\n【出场人物底色】仅拿捏当前阶段脾气与当下牵挂，不覆盖即时反应。"
+                ? "\n\n【出场人物底色】仅拿捏当前阶段脾气、外在表达与行动边界及当下牵挂，不覆盖即时反应。"
                 : "\n\n【人物决策卡·设计依据而非已发生事实】");
         if (!writerView) {
             content.append("档案版本：").append(profiles.revision()).append(" · hash：").append(profiles.hash());
