@@ -1045,7 +1045,10 @@ class QualityGateTest {
         var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 3, null);
 
         assertEquals(GateResult.PassGrade.CLEAN_PASS, result.grade());
-        assertEquals(Boolean.TRUE, result.mechanismUsageReview().usedFor(ChapterManuscript.of(chapterContent)));
+        var reviewed = ChapterManuscript.of(chapterContent);
+        assertEquals(Boolean.TRUE, result.mechanismUsageReview().usedFor(reviewed));
+        assertEquals("听出下面的回声只从左边传来，便领着矿工绕到了西门", result.mechanismUsageReview().evidenceFor(reviewed));
+        assertNull(result.mechanismUsageReview().evidenceFor(new ChapterManuscript(3, "另一稿标题", reviewed.content())));
         verify(gateway).complete(any(), any(LlmCall.class));
         verify(chapterReviseService, never()).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
     }
@@ -1068,7 +1071,11 @@ class QualityGateTest {
         var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 3, null);
 
         assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
-        assertEquals(Boolean.TRUE, result.mechanismUsageReview().usedFor(ChapterManuscript.of(chapterContent)));
+        var revised = ChapterManuscript.of(chapterContent);
+        assertEquals(Boolean.TRUE, result.mechanismUsageReview().usedFor(revised));
+        assertEquals(revised.hash(), result.mechanismUsageReview().manuscriptHash());
+        assertEquals("听出下面的回声只从左边传来，便领着矿工绕到了西门", result.mechanismUsageReview().evidenceFor(revised));
+        assertNull(result.mechanismUsageReview().evidenceFor(new ChapterManuscript(3, "原标题", "她坐在矿井门口等人回来。")));
         verify(gateway, times(2)).complete(any(), any(LlmCall.class));
         verify(chapterReviseService).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
     }
@@ -2042,5 +2049,72 @@ class QualityGateTest {
         assertEquals(GateResult.PassGrade.DEBT, caughtEditedRepeat.grade());
         assertTrue(caughtEditedRepeat.unresolvedBlocking().stream()
                 .anyMatch(i -> i.getDescription().contains("章首写法") && i.getDescription().contains("第 1 章")));
+    }
+
+    @Test
+    void renderCharacterExpressionBoundariesFiltersActiveCastAndRespectsSettings() {
+        var protagonist = new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile(
+                "主角沈舟", false, "保命脱身", null, null, null, null, null, null,
+                "对外伪装成目不识丁的哑巴杂役，仅靠手势和眼神沟通，不可突然出口成章或越级发号施令");
+        var absent = new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile(
+                "谢大人", false, "查清账目", null, null, null, null, null, null,
+                "官场老辣，惯用反问试探");
+        var plain = new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile(
+                "阿福", false, "守住门房", null, null, null, null, null, null, null);
+        var set = cn.novel.yonren.domain.novel.service.armory.character.CharacterDecisionProfileService
+                .adoptAuthor(null, List.of(protagonist, absent, plain), 2);
+
+        StoryContextEntity story = StoryContextEntity.builder()
+                .characterDepthSettings(cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(set)
+                .build();
+        ChapterPlanItemEntity plan = ChapterPlanItemEntity.builder()
+                .chapterNo(2)
+                .characters(List.of("沈舟", "阿福"))
+                .build();
+
+        assertEquals("", QualityGate.renderCharacterExpressionBoundaries(story, plan, 1), "未到生效章不注入");
+        String rendered = QualityGate.renderCharacterExpressionBoundaries(story, plan, 2);
+        assertTrue(rendered.contains("【出场人物外在表达与行动边界·审校对照】"));
+        assertTrue(rendered.contains("- 沈舟：对外伪装成目不识丁的哑巴杂役"));
+        assertFalse(rendered.contains("谢大人"), "未出场人物不注入");
+        assertFalse(rendered.contains("阿福"), "未声明外在边界的人物不输出空条目");
+
+        StoryContextEntity offStory = StoryContextEntity.builder()
+                .characterDepthMode("OFF")
+                .characterDecisionProfiles(set)
+                .build();
+        assertEquals("", QualityGate.renderCharacterExpressionBoundaries(offStory, plan, 2));
+    }
+
+    @Test
+    void renderFallbackAgeBoundaryForAuditUsesHistoryOrOutlineWhenDepthModeOff() {
+        StoryContextEntity childOutlineStory = StoryContextEntity.builder()
+                .characterDepthMode("OFF")
+                .protagonist("林小安，重生归来")
+                .outline("主角重生回到 2002 年旧弄堂，变成4岁幼童，靠细微观察帮家里避坑。")
+                .build();
+        String ch1Fallback = QualityGate.renderFallbackAgeBoundaryForAudit(childOutlineStory, List.of());
+        assertTrue(ch1Fallback.contains("【出场人物年龄与外在表达边界·审校对照】"));
+        assertTrue(ch1Fallback.contains("起始年龄=4岁"));
+        assertTrue(ch1Fallback.contains("旁人面对明显超常言行"));
+
+        ChapterSummaryEntity ch1Summary = ChapterSummaryEntity.builder()
+                .chapterNo(1)
+                .timePoint("2002年春末")
+                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                        "NUMBER", "林小安年龄", "4岁", "林小安", "四岁幼童")))
+                .build();
+        String ch2Fallback = QualityGate.renderFallbackAgeBoundaryForAudit(childOutlineStory, List.of(ch1Summary));
+        assertTrue(ch2Fallback.contains("【出场人物年龄与外在表达边界·审校对照】"));
+        assertTrue(ch2Fallback.contains("林小安年龄=4岁"));
+
+        StoryContextEntity adultStory = StoryContextEntity.builder()
+                .characterDepthMode("OFF")
+                .protagonist("顾长风，三十岁老刑警")
+                .outline("追查一桩十年前的旧案。")
+                .build();
+        assertEquals("", QualityGate.renderFallbackAgeBoundaryForAudit(adultStory, List.of()),
+                "无年龄边界约束的成人题材不应强行注入年龄兜底块");
     }
 }

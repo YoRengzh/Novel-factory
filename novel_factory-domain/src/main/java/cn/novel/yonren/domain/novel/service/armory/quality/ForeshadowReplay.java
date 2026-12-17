@@ -61,9 +61,26 @@ public final class ForeshadowReplay {
         }
     }
 
-    public record Projection(List<Line> lines) {
+    public record UnverifiedResolution(int chapterNo, String lineKey, String reason) {
+        public boolean disabledOrNoModel() {
+            return "DISABLED".equals(reason) || "NO_MODEL".equals(reason);
+        }
+    }
+
+    public record UnverifiedStats(int distinctLines, int totalCandidates, int disabledOrNoModelCount) {
+        public boolean allDisabledOrNoModel() {
+            return totalCandidates > 0 && disabledOrNoModelCount == totalCandidates;
+        }
+    }
+
+    public record Projection(List<Line> lines, List<UnverifiedResolution> unverifiedResolutions) {
         public Projection {
             lines = List.copyOf(lines);
+            unverifiedResolutions = unverifiedResolutions == null ? List.of() : List.copyOf(unverifiedResolutions);
+        }
+
+        public Projection(List<Line> lines) {
+            this(lines, List.of());
         }
 
         public Line find(String id, Integer plantChapter, String content) {
@@ -76,6 +93,79 @@ public final class ForeshadowReplay {
 
         public Line find(SettlementDecision decision) {
             return find(decision.getForeshadowId(), decision.getChapterNo(), decision.getContent());
+        }
+
+        public Set<String> unverifiedOpenLineKeys() {
+            if (unverifiedResolutions.isEmpty()) {
+                return Set.of();
+            }
+            Set<String> openKeys = new HashSet<>();
+            for (Line line : lines) {
+                if (line.open()) {
+                    openKeys.add(lineKey(line.planting()));
+                }
+            }
+            Set<String> result = new HashSet<>();
+            for (UnverifiedResolution item : unverifiedResolutions) {
+                if (openKeys.contains(item.lineKey())) {
+                    result.add(item.lineKey());
+                }
+            }
+            return Set.copyOf(result);
+        }
+
+        public boolean hasUnverifiedResolution(Line line) {
+            if (line == null || !line.open() || unverifiedResolutions.isEmpty()) {
+                return false;
+            }
+            String key = lineKey(line.planting());
+            return unverifiedResolutions.stream().anyMatch(item -> key.equals(item.lineKey()));
+        }
+
+        public boolean hasUnverifiedResolution(ForeshadowSpanPolicy.Pending pending) {
+            if (pending == null || unverifiedResolutions.isEmpty()) {
+                return false;
+            }
+            Set<String> openUnverified = unverifiedOpenLineKeys();
+            if (openUnverified.isEmpty()) {
+                return false;
+            }
+            for (Line line : lines) {
+                if (!line.open()) {
+                    continue;
+                }
+                Planting p = line.planting();
+                if (p.chapterNo() == pending.plantChapterNo()
+                        && Objects.equals(p.content(), pending.content())
+                        && openUnverified.contains(lineKey(p))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public UnverifiedStats unverifiedInRange(int startChapter, int endChapter) {
+            if (unverifiedResolutions.isEmpty()) {
+                return new UnverifiedStats(0, 0, 0);
+            }
+            Set<String> openKeys = unverifiedOpenLineKeys();
+            Set<String> distinct = new HashSet<>();
+            int total = 0;
+            int disabledCount = 0;
+            for (UnverifiedResolution item : unverifiedResolutions) {
+                if (item.chapterNo() < startChapter || item.chapterNo() > endChapter) {
+                    continue;
+                }
+                if (!openKeys.contains(item.lineKey())) {
+                    continue;
+                }
+                distinct.add(item.lineKey());
+                total++;
+                if (item.disabledOrNoModel()) {
+                    disabledCount++;
+                }
+            }
+            return new UnverifiedStats(distinct.size(), total, disabledCount);
         }
 
         /** 旧调用方只提供原文时，歧义宁可不排除；新的结算一律传结构化身份。 */
@@ -91,7 +181,7 @@ public final class ForeshadowReplay {
             }
             return new Projection(lines.stream()
                     .map(line -> excluded.contains(line) ? new Line(line.planting(), State.VOID, null, null) : line)
-                    .toList());
+                    .toList(), unverifiedResolutions);
         }
     }
 
@@ -223,18 +313,22 @@ public final class ForeshadowReplay {
             if (stageEnd <= chapters.lastKey()) timeline.putIfAbsent(stageEnd, List.of());
         }
         List<MutableLine> lines = new ArrayList<>();
+        List<UnverifiedResolution> unverified = new ArrayList<>();
         // 记录阶段旧写入的 DONE 别名，不能在同一章被当作无身份的普通回收再关一次。
         timeline.forEach((no, group) -> {
             List<SettlementDecision> atEnd = closures.getOrDefault(no, List.of());
             Set<MutableLine> resolved = new HashSet<>();
-            for (var summary : group) collectResolutions(summary, lines, atEnd, resolved);
+            for (var summary : group) {
+                collectResolutions(summary, lines, atEnd, resolved);
+                collectUnverifiedResolutions(summary, no, lines, unverified);
+            }
             resolved.forEach(line -> line.pay(no));
             for (var summary : group) {
                 for (var planting : plantings(summary)) lines.add(new MutableLine(planting));
             }
             for (var decision : atEnd) applyClosure(decision, no, lines);
         });
-        return new Projection(lines.stream().map(MutableLine::snapshot).toList());
+        return new Projection(lines.stream().map(MutableLine::snapshot).toList(), unverified);
     }
 
     private static List<Planting> plantings(ChapterSummaryEntity summary) {
@@ -322,6 +416,45 @@ public final class ForeshadowReplay {
             }
             if (hit != null && hit.open()) resolved.add(hit);
         }
+    }
+
+    private static void collectUnverifiedResolutions(ChapterSummaryEntity summary, int chapterNo,
+                                                     List<MutableLine> lines,
+                                                     List<UnverifiedResolution> unverified) {
+        var result = summary.getForeshadowResult();
+        if (result == null || !result.appliesTo(summary.getManuscriptHash())) {
+            return;
+        }
+        List<MutableLine> open = null;
+        for (Decision decision : result.resolutions()) {
+            if (decision == null || decision.status() != cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Status.UNVERIFIED) {
+                continue;
+            }
+            MutableLine hit = unique(lines, line -> matches(line.planting, decision.foreshadowId(),
+                    decision.plantChapter(), decision.legacyContent()));
+            if (hit == null && StringUtils.isNotBlank(decision.claim())) {
+                Reference ref = Reference.parse(decision.claim());
+                if (ref.id() != null) {
+                    hit = unique(lines, line -> ref.id().equals(line.planting.foreshadowId()));
+                } else {
+                    if (open == null) {
+                        open = lines.stream().filter(MutableLine::open).toList();
+                    }
+                    hit = ref.resolve(open, line -> line.planting.legacyReference());
+                }
+            }
+            if (hit != null && hit.open()) {
+                unverified.add(new UnverifiedResolution(chapterNo, lineKey(hit.planting), decision.reason()));
+            }
+        }
+    }
+
+    private static String lineKey(Planting planting) {
+        String id = ForeshadowIds.canonicalId(planting.foreshadowId());
+        if (id != null) {
+            return "id:" + id;
+        }
+        return "legacy:" + planting.chapterNo() + "|" + ForeshadowSpanPolicy.normalize(planting.content());
     }
 
     private static void applyClosure(SettlementDecision decision, int chapterNo, List<MutableLine> lines) {

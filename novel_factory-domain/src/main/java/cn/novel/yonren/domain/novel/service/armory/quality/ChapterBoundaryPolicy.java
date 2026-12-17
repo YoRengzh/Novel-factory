@@ -55,6 +55,10 @@ public final class ChapterBoundaryPolicy {
             "窗外|微风|晚风|晨风|薄雾|阳光|月光|星光|灯影|天边|树影|炉火|雨声|风声");
     private static final Pattern AMBIENT_SOUND_OR_PROP_WORD = Pattern.compile(
             "收音机|广播|铃声|歌声|戏曲|钟声|日历|挂历|烟卷|茶香|饭菜香");
+    private static final Pattern ALNUM_ANCHOR_TOKEN = Pattern.compile("[A-Za-z0-9]{2,}");
+    private static final Pattern HAN_RUN = Pattern.compile("[\\p{IsHan}]+");
+    /** 用于过滤 2 字片段两端的纯语法结构虚字（非题材词表，仅防止“的/了/在”凑出伪 2-gram） */
+    private static final String GRAMMAR_EDGE_CHARS = "的了着过在是和与及将把被给对从到这那";
 
     private ChapterBoundaryPolicy() {
     }
@@ -123,8 +127,7 @@ public final class ChapterBoundaryPolicy {
 
             // 2. IMMEDIATE 模式下检查咬合锚实词落位
             if (StringUtils.isNotBlank(continuity.getCarryoverAnchor())) {
-                Set<String> candidates = buildAnchorCandidates(continuity.getCarryoverAnchor(), prev);
-                if (!candidates.isEmpty() && !containsAnyCandidate(firstThree, candidates)) {
+                if (!matchesCarryoverAnchor(firstThree, continuity.getCarryoverAnchor(), item, prev)) {
                     issues.add(ChapterIssueEntity.builder()
                             .dimension("continuity")
                             .severity("BLOCKING")
@@ -412,8 +415,10 @@ public final class ChapterBoundaryPolicy {
         }
         if (characters != null) {
             for (String ch : characters) {
-                if (StringUtils.isNotBlank(ch) && paragraph.contains(ch.trim())) {
-                    return false;
+                for (String alias : ContinuityRhythmPolicy.expandNameAliases(ch)) {
+                    if (paragraph.contains(alias)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -430,33 +435,148 @@ public final class ChapterBoundaryPolicy {
         };
     }
 
-    private static Set<String> buildAnchorCandidates(String carryoverAnchor, ChapterSummaryEntity prev) {
-        Set<String> tokens = new LinkedHashSet<>();
-        ContinuityRhythmPolicy.collectTokens(carryoverAnchor, tokens);
-        if (prev != null) {
-            if (prev.getCharacterStates() != null) {
-                for (var entry : prev.getCharacterStates()) {
-                    if (entry != null && StringUtils.isNotBlank(entry.getName())) {
-                        String name = entry.getName().trim();
-                        if (carryoverAnchor.contains(name)) {
-                            tokens.add(name);
-                            if (name.length() >= 3) {
-                                // 兼容中文名后两字简称（如“陆远山”→“远山”）
-                                tokens.add(name.substring(name.length() - 2));
-                            }
-                        }
-                    }
-                }
+    /**
+     * 校验正文前三段是否有效承接了 {@code carryoverAnchor}（纯结构化匹配，全题材通用）：
+     * 1. 上章物品名或英数字标识符精确命中；
+     * 2. 对无标点中文长锚点，剥离已知人物名后（防止“仅同主角但换无关场景”被放行），
+     *    检查锚点动作/物件片段与正文前三段是否存在 >=3 字连续汉字重合，或 >=2 个不重叠实义 2 字重合；
+     * 3. 极短锚点（剥离人名后剩余 2 字）要求完整命中该 2 字；纯人名锚点命中任一别名即放行。
+     */
+    private static boolean matchesCarryoverAnchor(String firstThree,
+                                                  String carryoverAnchor,
+                                                  ChapterPlanItemEntity item,
+                                                  ChapterSummaryEntity prev) {
+        if (StringUtils.isBlank(carryoverAnchor) || StringUtils.isBlank(firstThree)) {
+            return true;
+        }
+        String anchor = carryoverAnchor.trim();
+        if (firstThree.contains(anchor)) {
+            return true;
+        }
+        // 1. 英数字编号/专名快速通道（如 "Mission 7B" / "A03"）
+        Matcher alnum = ALNUM_ANCHOR_TOKEN.matcher(anchor);
+        while (alnum.find()) {
+            if (firstThree.contains(alnum.group())) {
+                return true;
             }
-            if (prev.getItemStates() != null) {
-                for (var entry : prev.getItemStates()) {
-                    if (entry != null && StringUtils.isNotBlank(entry.getName()) && carryoverAnchor.contains(entry.getName().trim())) {
-                        tokens.add(entry.getName().trim());
+        }
+        // 2. 上章物品名快速通道（若锚点显式点到某物品，正文前三段出现该物品名即承接）
+        if (prev != null && prev.getItemStates() != null) {
+            for (var entry : prev.getItemStates()) {
+                if (entry != null && StringUtils.isNotBlank(entry.getName())) {
+                    String itemName = entry.getName().trim();
+                    if (itemName.length() >= 2 && anchor.contains(itemName) && firstThree.contains(itemName)) {
+                        return true;
                     }
                 }
             }
         }
-        return tokens;
+
+        // 3. 收集上章与本章人物全名及别名（含西幻间隔号分段名与中式简称），从锚点中剥离后再比对动作/物件片段
+        Set<String> characterAliases = collectCharacterAliases(item, prev);
+        List<String> matchedAliasesInAnchor = new ArrayList<>();
+        for (String alias : characterAliases) {
+            if (alias.length() >= 2 && anchor.contains(alias)) {
+                matchedAliasesInAnchor.add(alias);
+            }
+        }
+        matchedAliasesInAnchor.sort((a, b) -> Integer.compare(b.length(), a.length()));
+
+        String stripped = anchor;
+        for (String alias : matchedAliasesInAnchor) {
+            stripped = stripped.replace(alias, " ");
+        }
+
+        List<String> hanSegments = new ArrayList<>();
+        int totalHanChars = 0;
+        Matcher hanMatcher = HAN_RUN.matcher(stripped);
+        while (hanMatcher.find()) {
+            String seg = hanMatcher.group();
+            if (seg.length() >= 2) {
+                hanSegments.add(seg);
+                totalHanChars += seg.length();
+            }
+        }
+
+        // 锚点去除已知人物名后已无 >=2 字中文片段（如纯人名锚点）→ 命中任一人物别名即可
+        if (hanSegments.isEmpty()) {
+            if (!matchedAliasesInAnchor.isEmpty()) {
+                for (String alias : matchedAliasesInAnchor) {
+                    if (firstThree.contains(alias)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            Set<String> fallbackTokens = new LinkedHashSet<>();
+            ContinuityRhythmPolicy.collectTokens(anchor, fallbackTokens);
+            return fallbackTokens.isEmpty() || containsAnyCandidate(firstThree, fallbackTokens);
+        }
+
+        // 极短动作/物件锚点（去人名后仅剩 2 字，如 "陆瑾瑜出门" -> "出门"）：要求该 2 字完整命中
+        if (totalHanChars == 2 && hanSegments.size() == 1) {
+            return firstThree.contains(hanSegments.get(0));
+        }
+
+        // 4. 连续汉字片段结构化重合：
+        //    - 任一 >=3 字连续公共子串（如 "任务厅"、"灰白粉末"、"入列牌"、"午时集合"、"集资传单"）直接判定命中；
+        //    - 或至少 2 个不重叠的实义 2 字连续子串命中（如 "掌心"+"灰白"、"收刀"+"转身"）。
+        int nonOverlappingTwoGramHits = 0;
+        Set<String> countedTwoGrams = new HashSet<>();
+        for (String seg : hanSegments) {
+            if (hasCommonSubstringOfLength(seg, firstThree, 3)) {
+                return true;
+            }
+            int i = 0;
+            while (i + 2 <= seg.length()) {
+                String gram = seg.substring(i, i + 2);
+                if (isSubstantiveTwoGram(gram) && firstThree.contains(gram) && countedTwoGrams.add(gram)) {
+                    nonOverlappingTwoGramHits++;
+                    if (nonOverlappingTwoGramHits >= 2) {
+                        return true;
+                    }
+                    i += 2;
+                } else {
+                    i++;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> collectCharacterAliases(ChapterPlanItemEntity item, ChapterSummaryEntity prev) {
+        Set<String> aliases = new LinkedHashSet<>();
+        if (item != null && item.getCharacters() != null) {
+            for (String ch : item.getCharacters()) {
+                aliases.addAll(ContinuityRhythmPolicy.expandNameAliases(ch));
+            }
+        }
+        if (prev != null && prev.getCharacterStates() != null) {
+            for (var entry : prev.getCharacterStates()) {
+                if (entry != null) {
+                    aliases.addAll(ContinuityRhythmPolicy.expandNameAliases(entry.getName()));
+                }
+            }
+        }
+        return aliases;
+    }
+
+    private static boolean hasCommonSubstringOfLength(String source, String target, int length) {
+        if (source.length() < length || target.length() < length) {
+            return false;
+        }
+        for (int i = 0; i + length <= source.length(); i++) {
+            if (target.contains(source.substring(i, i + length))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSubstantiveTwoGram(String gram) {
+        return gram.length() == 2
+                && GRAMMAR_EDGE_CHARS.indexOf(gram.charAt(0)) < 0
+                && GRAMMAR_EDGE_CHARS.indexOf(gram.charAt(1)) < 0;
     }
 
     private static boolean containsAnyCandidate(String text, Set<String> candidates) {

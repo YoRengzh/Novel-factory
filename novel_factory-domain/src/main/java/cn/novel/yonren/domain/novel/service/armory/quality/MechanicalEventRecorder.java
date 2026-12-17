@@ -1,6 +1,8 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeDiagnostic;
+import cn.novel.yonren.domain.novel.service.armory.memory.ChapterSummaryService;
 import com.alibaba.fastjson2.JSON;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -28,6 +30,8 @@ public class MechanicalEventRecorder {
     /** 事件类别：摘要模型只填了 foreshadowSeeds、漏填 foreshadowingNew，由机械层补齐 */
     public static final String TYPE_SEED_NEW_SYNC = "seed-new-sync";
 
+    public static final String TYPE_EVENT_EXTRACTION = "event-extraction";
+
     @Resource
     private IStoryRepository storyRepository;
 
@@ -53,6 +57,33 @@ public class MechanicalEventRecorder {
         } catch (Exception e) {
             log.warn("机械事件落盘失败（不影响生成）：type={}, {}", type, e.getMessage());
         }
+    }
+
+    /** 只存抽取计数、当章编号表和被拒候选。原始响应不入账，已通过的引文由正式帧保存。 */
+    public void recordEventExtraction(Path storyDir, ChapterSummaryService.SummaryResult result) {
+        var summary = result.summary();
+        var counts = result.characterDiagnostics();
+        var candidates = summary.getEventCandidates();
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("chapterNo", summary.getChapterNo());
+        fields.put("manuscriptHash", summary.getManuscriptHash());
+        fields.put("refs", summary.getEventReferenceTable());
+        fields.put("fieldPresent", counts.eventsFieldPresent());
+        fields.put("raw", counts.eventsRawCount());
+        fields.put("parseFailed", counts.eventsParseFailed());
+        fields.put("parsed", candidates == null ? 0 : candidates.size());
+        if (candidates != null && summary.getNarrativeDiagnostics() != null) {
+            Map<String, Object> rejected = new LinkedHashMap<>();
+            for (var d : summary.getNarrativeDiagnostics()) {
+                Integer ordinal = d.candidateOrdinal();
+                if (d.category() == NarrativeDiagnostic.Category.CANDIDATE_REJECTED
+                        && ordinal != null && ordinal > 0 && ordinal <= candidates.size()) {
+                    rejected.put(ordinal.toString(), candidates.get(ordinal - 1));
+                }
+            }
+            if (!rejected.isEmpty()) fields.put("rejected", rejected);
+        }
+        record(storyDir, TYPE_EVENT_EXTRACTION, fields);
     }
 
     /**

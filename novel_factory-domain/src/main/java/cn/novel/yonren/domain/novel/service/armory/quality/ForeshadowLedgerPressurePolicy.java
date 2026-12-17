@@ -59,9 +59,31 @@ public final class ForeshadowLedgerPressurePolicy {
         return ForeshadowSpanPolicy.pending(projection, latest).size();
     }
 
+    /**
+     * 确认待收伏笔数（扣除已有未核验回收候选与明确未到期的排期线），用于高压催收判定。
+     * 无排期（scheduledPayoffChapter == null）且无未核验回收候选的在途线仍计入确认待收压力。
+     */
+    public static int confirmedPendingCount(ForeshadowReplay.Projection projection, int asOfChapter) {
+        if (projection == null) {
+            return 0;
+        }
+        int count = 0;
+        for (ForeshadowSpanPolicy.Pending pending : ForeshadowSpanPolicy.pending(projection, asOfChapter)) {
+            if (projection.hasUnverifiedResolution(pending)) {
+                continue;
+            }
+            if (pending.scheduledPayoffChapter() != null && pending.scheduledPayoffChapter() > asOfChapter) {
+                continue;
+            }
+            count++;
+        }
+        return count;
+    }
+
     /** 是否处于高压期（账已满，应转收线优先） */
     public static boolean isHighPressure(List<ChapterSummaryEntity> summaries, Collection<String> voided) {
-        return pendingCount(summaries, voided) >= HIGH_PRESSURE_PENDING;
+        int latest = latestChapterNo(summaries);
+        return confirmedPendingCount(ForeshadowReplay.replay(summaries).excludingLegacyVoids(voided), latest) >= HIGH_PRESSURE_PENDING;
     }
 
     /**
@@ -83,13 +105,29 @@ public final class ForeshadowLedgerPressurePolicy {
 
     public static String renderFromProjection(List<ChapterSummaryEntity> summaries, ForeshadowReplay.Projection projection,
                                               int asOfChapter, int recentLookback) {
-        int pending = pendingCount(projection, asOfChapter);
-        if (pending < HIGH_PRESSURE_PENDING) {
+        List<ForeshadowSpanPolicy.Pending> allPending = ForeshadowSpanPolicy.pending(projection, asOfChapter);
+        int unverifiedPending = 0;
+        int futureScheduled = 0;
+        int confirmedPending = 0;
+        for (ForeshadowSpanPolicy.Pending p : allPending) {
+            if (projection.hasUnverifiedResolution(p)) {
+                unverifiedPending++;
+            } else if (p.scheduledPayoffChapter() != null && p.scheduledPayoffChapter() > asOfChapter) {
+                futureScheduled++;
+            } else {
+                confirmedPending++;
+            }
+        }
+        if (confirmedPending < HIGH_PRESSURE_PENDING) {
             return null;
         }
         StringBuilder sb = new StringBuilder("\n\n【伏笔账·压力预警】当前待回收伏笔 **")
-                .append(pending).append(" 条**，已超过健康水位 ").append(HIGH_PRESSURE_PENDING)
+                .append(confirmedPending).append(" 条**，已超过健康水位 ").append(HIGH_PRESSURE_PENDING)
                 .append(" 条——账太满时，读者感受到的不是「悬念多」，而是「作者到处挖坑不填」。");
+        if (unverifiedPending > 0 || futureScheduled > 0) {
+            sb.append("\n（另有待核验回收候选 ").append(unverifiedPending)
+                    .append(" 条、未到期排期 ").append(futureScheduled).append(" 条，已从催收中扣除，暂不安排补戏。）");
+        }
         if (recentLookback > 0) {
             NetGrowth growth = netGrowthFromProjection(summaries, recentLookback, projection, asOfChapter);
             if (growth.totalNew() > 0 || growth.totalResolved() > 0) {
@@ -166,12 +204,14 @@ public final class ForeshadowLedgerPressurePolicy {
     public static String validatePlanNetGrowth(List<ChapterPlanItemEntity> chapters,
                                                List<ChapterSummaryEntity> summaries,
                                                Collection<String> voided) {
-        return validatePlanNetGrowth(chapters, pendingCount(summaries, voided));
+        return validatePlanNetGrowth(chapters,
+                confirmedPendingCount(ForeshadowReplay.replay(summaries).excludingLegacyVoids(voided),
+                        latestChapterNo(summaries)));
     }
 
     public static String validatePlanNetGrowth(List<ChapterPlanItemEntity> chapters,
                                                ForeshadowReplay.Projection projection, int asOfChapter) {
-        return validatePlanNetGrowth(chapters, pendingCount(projection, asOfChapter));
+        return validatePlanNetGrowth(chapters, confirmedPendingCount(projection, asOfChapter));
     }
 
     private static String validatePlanNetGrowth(List<ChapterPlanItemEntity> chapters, int pending) {

@@ -241,4 +241,82 @@ class ChapterBoundaryPolicyTest {
         assertEquals("MINOR", issues.get(0).getSeverity());
         assertTrue(issues.get(0).getDescription().contains("第 1 章"));
     }
+
+    @Test
+    void checkOpeningContinuity_acceptsNaturalParaphraseOfLongAnchorsAndDotSeparatedNames() {
+        ChapterSummaryEntity prev = ChapterSummaryEntity.builder()
+                .chapterNo(5)
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("维尔纳·阿什福德", "掌心残留记录晶灰白粉末", "粉末")))
+                .storyClock(StoryClock.builder().elapsedDays(245).dayPhase(StoryClock.DayPhase.DAWN).climateOrSeason("春末，清晨偏凉").build())
+                .build();
+
+        // 1. 长无标点/逗号锚点自然改写（CH6 实测场景）：不得误判未承接
+        ChapterPlanItemEntity ch6 = ChapterPlanItemEntity.builder()
+                .chapterNo(6)
+                .characters(List.of("维尔纳·阿什福德", "埃蒙·凯恩"))
+                .continuity(ChapterContinuity.builder()
+                        .mode(ContinuityMode.IMMEDIATE).deltaDays(0).climateOrSeason("春末，清晨偏凉")
+                        .carryoverAnchor("维尔纳攥拳走出任务厅，掌心残留记录晶灰白粉末")
+                        .openingMove(OpeningMove.ACTION_IN_PROGRESS)
+                        .build())
+                .build();
+        String ch6Natural = "维尔纳攥着拳走下任务厅的石阶，指缝里那层灰白粉末被汗浸得发黏。";
+        assertTrue(ChapterBoundaryPolicy.checkOpeningContinuity(ch6, ch6Natural, List.of(prev)).isEmpty(),
+                "自然承接任务厅与灰白粉末不得误判 BLOCKING");
+
+        // 2. 仅出现主角名但完全切到无关场景（防放水）：必须依然拦截
+        String ch6OffTopic = "维尔纳坐在学院后山的长椅上晒着太阳，慢慢喝完了一整杯薄荷茶。";
+        List<ChapterIssueEntity> offTopicIssues = ChapterBoundaryPolicy.checkOpeningContinuity(ch6, ch6OffTopic, List.of(prev));
+        assertTrue(offTopicIssues.stream().anyMatch(i -> "BLOCKING".equals(i.getSeverity()) && i.getDescription().contains("前三段未承接")),
+                "仅含主角名但脱离动作与物件仍应拦截：" + offTopicIssues);
+
+        // 3. 19 字无标点长锚点 + 西幻简称首段（CH8 实测场景）：既不误判空镜，也不误判未承接
+        ChapterPlanItemEntity ch8 = ChapterPlanItemEntity.builder()
+                .chapterNo(8)
+                .characters(List.of("维尔纳·阿什福德", "埃蒙·凯恩"))
+                .continuity(ChapterContinuity.builder()
+                        .mode(ContinuityMode.IMMEDIATE).deltaDays(0).climateOrSeason("春末，清晨偏凉")
+                        .carryoverAnchor("维尔纳往北门走的脚步和第一下午时集合钟")
+                        .openingMove(OpeningMove.ACTION_IN_PROGRESS)
+                        .build())
+                .build();
+        String ch8DraftWithShortName = "档案区的门轴发出一声干涩的摩擦，维尔纳侧身挤进去时，带起一阵陈年纸张与灰尘混杂的气味，顺手把门掩回半寸。";
+        List<ChapterIssueEntity> ch8DraftIssues = ChapterBoundaryPolicy.checkOpeningContinuity(ch8, ch8DraftWithShortName, List.of(prev));
+        assertFalse(ch8DraftIssues.stream().anyMatch(i -> i.getDescription().contains("纯环境空镜")),
+                "首段已出现西幻人物简称“维尔纳”，不得误判纯环境空镜：" + ch8DraftIssues);
+        assertTrue(ch8DraftIssues.stream().anyMatch(i -> i.getDescription().contains("前三段未承接")),
+                "首三段未提北门脚步或午时集合钟，应准确拦截未承接");
+
+        String ch8Patched = "维尔纳往北门走的脚步还没有走出中庭，午时集合的第一下钟声仍在石墙间撞，第二下已经从钟楼方向滚了过来。";
+        assertTrue(ChapterBoundaryPolicy.checkOpeningContinuity(ch8, ch8Patched, List.of(prev)).isEmpty(),
+                "19字无标点锚点在自然改写承接后应通过验收");
+
+        // 4. 8 字动作物件锚点（CH9 实测场景）与真正漏接锚点（CH7 实测场景）
+        ChapterPlanItemEntity ch9 = ChapterPlanItemEntity.builder()
+                .chapterNo(9)
+                .characters(List.of("维尔纳·阿什福德", "派驻员"))
+                .continuity(ChapterContinuity.builder()
+                        .mode(ContinuityMode.IMMEDIATE).deltaDays(0).climateOrSeason("春末")
+                        .carryoverAnchor("维尔纳递出入列牌")
+                        .openingMove(OpeningMove.ACTION_IN_PROGRESS)
+                        .build())
+                .build();
+        String ch9Natural = "派驻员接过入列牌，拇指在牌面边缘刮了一下，抬头确认了编号。";
+        assertTrue(ChapterBoundaryPolicy.checkOpeningContinuity(ch9, ch9Natural, List.of(prev)).isEmpty(),
+                "紧承物件“入列牌”的动作不得误报");
+
+        ChapterPlanItemEntity ch7 = ChapterPlanItemEntity.builder()
+                .chapterNo(7)
+                .characters(List.of("维尔纳·阿什福德", "莫尔管事"))
+                .continuity(ChapterContinuity.builder()
+                        .mode(ContinuityMode.IMMEDIATE).deltaDays(0).climateOrSeason("春末")
+                        .carryoverAnchor("测绘副本候补签与午时归队")
+                        .openingMove(OpeningMove.ACTION_IN_PROGRESS)
+                        .build())
+                .build();
+        String ch7MissingAnchor = "莫尔管事站在林荫道中央，手里攥着一封盖着黑蜡印的家族信函，拦住了维尔纳的去路。";
+        List<ChapterIssueEntity> ch7Issues = ChapterBoundaryPolicy.checkOpeningContinuity(ch7, ch7MissingAnchor, List.of(prev));
+        assertTrue(ch7Issues.stream().anyMatch(i -> "BLOCKING".equals(i.getSeverity()) && i.getDescription().contains("前三段未承接")),
+                "真正漏接锚点仍须严格拦截");
+    }
 }

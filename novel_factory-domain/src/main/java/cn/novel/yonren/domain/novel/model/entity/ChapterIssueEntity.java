@@ -44,4 +44,8 @@ public class ChapterIssueEntity {
     /** 修改建议 */
     private String suggestion;
 
+
+    /** 进程内标志，仅由首审完成双引文校验后设置。 */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private transient boolean factEvidenceVerified;
 }

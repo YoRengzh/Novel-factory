@@ -21,6 +21,13 @@ class ParagraphStructurePolicyTest {
     }
 
     @Test
+    void stripsWriterEmphasisAndSceneBreaksButPreservesLiteralStars() {
+        String body = "*注意。* 他写下**日期**。\r\n***\r\n*登记表*——另附。\n2*3*4 与 A*B，张**，脚注*。";
+        assertEquals("注意。 他写下日期。\r\n\r\n登记表——另附。\n2*3*4 与 A*B，张**，脚注*。",
+                ParagraphStructurePolicy.stripStarMarkup(body));
+    }
+
+    @Test
     void singleBlob_isReparagraphed() {
         String raw = blob(200); // 200 * 26 ≈ 5200 字，0 换行
         assertEquals(1, raw.split("\n").length);

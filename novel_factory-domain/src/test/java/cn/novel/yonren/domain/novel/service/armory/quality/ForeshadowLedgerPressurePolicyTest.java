@@ -254,6 +254,46 @@ class ForeshadowLedgerPressurePolicyTest {
 
     // ---- 移植用例的辅助构造 ----
 
+    @Test
+    @DisplayName("未核验候选与重复候选扣除：45 条在途含 10 条 UNVERIFIED/DISABLED 时不触发高压催收")
+    void unverifiedDisabledResolutionsAreExcludedFromHighPressureAndDeduplicated() {
+        List<ChapterSummaryEntity> summaries = new ArrayList<>();
+        List<String> newItems = new ArrayList<>();
+        List<ChapterSummaryEntity.SeedEntry> seeds = new ArrayList<>();
+        for (int i = 0; i < 45; i++) {
+            String desc = "伏笔" + i + "的完整描述文本";
+            newItems.add(desc);
+            var seed = new ChapterSummaryEntity.SeedEntry(desc, "原文" + i, 3);
+            seed.setForeshadowId("F1-" + (i + 1));
+            seed.setResolvable(true);
+            seeds.add(seed);
+        }
+        summaries.add(ChapterSummaryEntity.builder()
+                .chapterNo(1).summary("剧情。").foreshadowingNew(newItems).foreshadowSeeds(seeds).build());
+
+        List<cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Decision> decisions = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String id = "F1-" + (i + 1);
+            var d = new cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Decision(
+                    id, id, null, 1, "伏笔" + i + "的完整描述文本",
+                    cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Status.UNVERIFIED,
+                    cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.Source.NONE,
+                    null, "DISABLED");
+            decisions.add(d);
+            decisions.add(d);
+        }
+        summaries.add(ChapterSummaryEntity.builder()
+                .chapterNo(2).summary("剧情。").manuscriptHash("h2")
+                .foreshadowResult(new cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult(
+                        cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult.CURRENT_VERSION,
+                        "h2", List.of(), decisions))
+                .build());
+
+        assertEquals(45, ForeshadowLedgerPressurePolicy.pendingCount(summaries, List.of()));
+        assertFalse(ForeshadowLedgerPressurePolicy.isHighPressure(summaries, List.of()));
+        assertNull(ForeshadowLedgerPressurePolicy.render(summaries, List.of(), 5));
+    }
+
     /** 造高压期历史（45 条在途 > 40 高压线） */
     private static List<ChapterSummaryEntity> highPressureSummaries() {
         List<ChapterSummaryEntity> summaries = new ArrayList<>();

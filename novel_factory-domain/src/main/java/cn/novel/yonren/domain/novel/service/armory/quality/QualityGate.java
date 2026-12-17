@@ -80,6 +80,15 @@ public class QualityGate {
         return storyProperties != null && storyProperties.getAudit().isEnabled();
     }
 
+    /** 只观察最终采纳稿，不改变 GateResult、修订决策或质量债。 */
+    public static void observeDialogueOverload(int chapterNo, String content, String genreCode,
+                                               ChapterTextMetrics metrics) {
+        for (ChapterIssueEntity issue : DialogueRatioPolicy.checkDialogueOverload(content, genreCode, metrics)) {
+            log.info("第 {} 章风格观测（{}）：{}；{}", chapterNo, issue.getSeverity(), issue.getEvidence(),
+                    issue.getSuggestion());
+        }
+    }
+
     /**
      * 审校 → 修订（若启用）→ 修订稿复审的闭环自愈链（四期）：生成正文后、风格统计合并前调用。
      * 首审发现 BLOCKING 且修订启用时，逐轮"修订 → 采纳闸门 → 复审"，复审干净即闭环；
@@ -394,15 +403,21 @@ public class QualityGate {
         ChapterPlanItemEntity reviewItem = hydratedFacts != null && hydratedFacts.resolvedItem() != null
                 ? hydratedFacts.resolvedItem() : item;
         String sceneCoverageHint = sceneCoverageHint(item, manuscript);
-        String auditGuard = joinBlocks(joinBlocks(joinBlocks(adherenceHint, chapterRefHint), sceneCoverageHint), registerContract);
+        String characterBoundaryHint = renderCharacterExpressionBoundaries(storyContext, item, globalNo);
+        if (StringUtils.isBlank(characterBoundaryHint)) {
+            characterBoundaryHint = renderFallbackAgeBoundaryForAudit(storyContext, history);
+        }
+        String auditGuard = joinBlocks(joinBlocks(joinBlocks(joinBlocks(adherenceHint, chapterRefHint),
+                sceneCoverageHint), registerContract), characterBoundaryHint);
         AuditEvidence auditEvidence = new AuditEvidence(authorFacts(storyContext, corrections), timeAnchor,
                 historyFacts, WriterContextSupport.recentSynopsis(history, globalNo),
                 secrecyGuard.promptBlock(), secrecyGuard.keywords(), supersededFacts, mechanismDue == null ? null
-                        : StringUtils.defaultIfBlank(story.getFeatures().getCheatMechanismName(), "本书设定中的核心能力"))
+                        : StringUtils.defaultIfBlank(ConsistencyIndexService.mechanismName(story), "本书设定中的核心能力"))
                 .withVerifiedPlan(hydratedFacts);
         boolean scoped = writerContext != null && writerContext.scope() != RewriteContext.Scope.LEGACY;
-        String reviseForeshadowing = scoped ? registerContract
-                : joinBlocks(joinBlocks(foreshadowing, secrecyGuard.promptBlock()), registerContract);
+        String reviseForeshadowing = scoped ? joinBlocks(registerContract, characterBoundaryHint)
+                : joinBlocks(joinBlocks(joinBlocks(foreshadowing, secrecyGuard.promptBlock()),
+                        registerContract), characterBoundaryHint);
 
         // 审校调用在 try 之外：解析/重试均失败时 AppException 直接终止本批
         List<ChapterIssueEntity> currentMechanicalBlocking = new java.util.ArrayList<>(mechanicalBlocking);
@@ -434,7 +449,8 @@ public class QualityGate {
             currentSemanticBlocking.addAll(blockingOf(auditResult));
             currentSemanticBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
             mechanismReview = bindMechanismReview(mechanismDue, chapterContent,
-                    auditResult == null ? null : auditResult.getMechanismUsage());
+                    auditResult == null ? null : auditResult.getMechanismUsage(),
+                    auditResult == null ? null : auditResult.getMechanismUsageEvidence());
             addConfirmedMechanismIssue(currentSemanticBlocking, mechanismDue, mechanismReview, globalNo);
             minorCount = minorOf(auditResult);
             // P2 审校反馈回灌：语义 MINOR 清单随 GateResult 传出（验证化复审不产出新 MINOR，以首审为准）
@@ -720,7 +736,8 @@ public class QualityGate {
         }
         blocking.addAll(DeliveryReviewPolicy.blockingIssues(delivery));
         MechanismUsageReview usage = bindMechanismReview(mechanismDue, chapter,
-                degraded ? null : verification.mechanismUsage());
+                degraded ? null : verification.mechanismUsage(),
+                degraded ? null : verification.mechanismUsageEvidence());
         addConfirmedMechanismIssue(blocking, mechanismDue, usage, chapterNo);
         return new RevisionReview(delivery, blocking, degraded ? List.of() : verification.explanationIssues(),
                 degraded, planIntegrityFailed, verification != null && verification.introducedFactConflict(),
@@ -728,8 +745,8 @@ public class QualityGate {
     }
 
     private static MechanismUsageReview bindMechanismReview(ChapterIssueEntity due, ChapterContentEntity chapter,
-                                                          MechanismUsageReview.Status status) {
-        return due == null ? null : MechanismUsageReview.bind(ChapterManuscript.of(chapter), status);
+                                                          MechanismUsageReview.Status status, String evidence) {
+        return due == null ? null : MechanismUsageReview.bind(ChapterManuscript.of(chapter), status, evidence);
     }
 
     private static void addConfirmedMechanismIssue(List<ChapterIssueEntity> blocking, ChapterIssueEntity due,
@@ -998,6 +1015,7 @@ public class QualityGate {
         return ChapterIssueEntity.builder().dimension(issue.getDimension()).severity(issue.getSeverity())
                 .evidence(redactSecrecy(issue.getEvidence(), hidden))
                 .contextEvidence(redactSecrecy(issue.getContextEvidence(), hidden))
+                .factEvidenceVerified(issue.isFactEvidenceVerified())
                 .factEvidence(redactSecrecy(issue.getFactEvidence(), hidden))
                 .planEvidence(redactSecrecy(issue.getPlanEvidence(), hidden))
                 .description(redactSecrecy(issue.getDescription(), hidden))
@@ -1386,5 +1404,98 @@ public class QualityGate {
         return issues.stream()
                 .filter(issue -> issue != null && !"BLOCKING".equalsIgnoreCase(issue.getSeverity()))
                 .toList();
+    }
+
+    /** 仅提取当前阶段已声明外在表达边界的出场人物，作为审校与修订对照，不充当已发生事实。 */
+    static String renderCharacterExpressionBoundaries(StoryContextEntity storyContext,
+                                                      ChapterPlanItemEntity item, int chapterNo) {
+        if (storyContext == null
+                || !cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings.applies(storyContext)) {
+            return "";
+        }
+        var profileSet = storyContext.getCharacterDecisionProfiles();
+        if (profileSet == null || profileSet.profiles() == null || profileSet.profiles().isEmpty()
+                || profileSet.effectiveFromChapter() == null || profileSet.effectiveFromChapter() > chapterNo) {
+            return "";
+        }
+        java.util.Set<String> cast = new java.util.LinkedHashSet<>();
+        if (item != null) {
+            if (item.getCharacters() != null) {
+                item.getCharacters().stream().filter(StringUtils::isNotBlank)
+                        .map(cn.novel.yonren.domain.novel.service.armory.character.CharacterProfilePlanningService::stripProtagonistPrefix)
+                        .forEach(cast::add);
+            }
+            if (item.getScenes() != null) {
+                item.getScenes().stream().filter(java.util.Objects::nonNull)
+                        .filter(scene -> scene.characters() != null)
+                        .flatMap(scene -> scene.characters().stream())
+                        .filter(StringUtils::isNotBlank)
+                        .map(cn.novel.yonren.domain.novel.service.armory.character.CharacterProfilePlanningService::stripProtagonistPrefix)
+                        .forEach(cast::add);
+            }
+        }
+        java.util.Map<String, java.util.List<cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile>> groups =
+                new java.util.LinkedHashMap<>();
+        for (var profile : profileSet.profiles()) {
+            if (profile == null || StringUtils.isBlank(profile.displayName())) {
+                continue;
+            }
+            String name = cn.novel.yonren.domain.novel.service.armory.character.CharacterProfilePlanningService
+                    .stripProtagonistPrefix(profile.displayName());
+            if (!cast.isEmpty() && !cast.contains(name) && !cast.contains(profile.characterId())) {
+                continue;
+            }
+            groups.computeIfAbsent(name, ignored -> new java.util.ArrayList<>()).add(profile);
+        }
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        int chars = 0;
+        for (var entry : groups.entrySet()) {
+            String name = entry.getKey();
+            var group = entry.getValue();
+            group.sort(java.util.Comparator
+                    .comparing((cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile p) -> !Boolean.TRUE.equals(p.locked()))
+                    .thenComparing(p -> p.adoption() != cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile.Adoption.AUTHOR_CONFIRMED)
+                    .thenComparing(p -> !java.util.Objects.equals(p.displayName(), name)));
+            String boundary = group.stream()
+                    .map(cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile::expressionBoundary)
+                    .filter(StringUtils::isNotBlank)
+                    .map(String::strip)
+                    .findFirst()
+                    .orElse("");
+            if (boundary.isEmpty()) {
+                continue;
+            }
+            String line = "- " + name + "：" + boundary;
+            if (chars + line.length() > 400 && !lines.isEmpty()) {
+                break;
+            }
+            lines.add(line);
+            chars += line.length();
+        }
+        if (lines.isEmpty()) {
+            return "";
+        }
+        return "【出场人物外在表达与行动边界·审校对照】仅核对外在言行、口语词汇/条理及旁人反应是否越界，不以此削弱设定允许的内在认知：\n"
+                + String.join("\n", lines);
+    }
+
+    /**
+     * 未启用人物决策卡（默认 OFF 或尚未建档）时的通用年龄与外在表达边界审校兜底：
+     * 复用历史已确立年龄事实或开篇设定起始年龄锚点，让审校与修订在默认模式下同样能核对明显越界的对外言行与旁人反应。
+     */
+    static String renderFallbackAgeBoundaryForAudit(StoryContextEntity storyContext,
+                                                    List<ChapterSummaryEntity> history) {
+        String anchor = ConsistencyIndexService.renderWriterTimeAnchor(history);
+        if (StringUtils.isBlank(anchor) || !anchor.contains("年龄=")) {
+            anchor = storyContext == null ? ""
+                    : ConsistencyIndexService.renderWriterSettingsAgeAnchor(
+                            storyContext.getWorldSetting(), storyContext.getProtagonist(), storyContext.getOutline());
+        }
+        if (StringUtils.isBlank(anchor)) {
+            return "";
+        }
+        return "【出场人物年龄与外在表达边界·审校对照】" + anchor.strip()
+                + "。须核对外在言行、口语词汇/句式条理、读写与体能行动、社交话语权是否超出当前年龄与身份壳子，"
+                + "且旁人面对明显超常言行须有合乎人设的真实反应（疑惑/追问/当胡闹打断等），严禁无波澜顺从配合；不以此削弱设定允许的内在认知。";
     }
 }

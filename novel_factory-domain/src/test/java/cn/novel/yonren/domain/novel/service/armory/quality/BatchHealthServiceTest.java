@@ -842,4 +842,32 @@ class BatchHealthServiceTest {
         assertEquals(BatchHealthReport.Level.OK, metric(directReport, "oversizedChapterShare").level());
         assertTrue(metric(directReport, "oversizedChapterShare").healthyLine().contains("3800"));
     }
+
+    @Test
+    @DisplayName("已到期但存在 UNVERIFIED/DISABLED 回收候选的伏笔不计入漏收数")
+    void unverifiedDisabledOverdueForeshadowDoesNotCountAsMissed() {
+        List<ChapterSummaryEntity> history = healthyChapters(6);
+        String content = "密室钥匙的归属";
+        var seed = new ChapterSummaryEntity.SeedEntry(content, "他在桌上摸到冰凉钥匙。", 3);
+        seed.setForeshadowId("F1-1");
+        seed.setResolvable(true);
+        seed.setScheduledPayoffChapter(4);
+        history.get(0).setForeshadowingNew(List.of(content));
+        history.get(0).setForeshadowSeeds(List.of(seed));
+
+        var unverified = new ForeshadowChapterResult.Decision("F1-1", "F1-1", null, 1, content,
+                ForeshadowChapterResult.Status.UNVERIFIED, ForeshadowChapterResult.Source.NONE, null, "DISABLED");
+        history.get(4).setManuscriptHash("h5");
+        history.get(4).setForeshadowResult(new ForeshadowChapterResult(
+                ForeshadowChapterResult.CURRENT_VERSION, "h5", List.of(), List.of(unverified)));
+
+        BatchHealthReport report = service.assess(history, List.of(), List.of());
+
+        assertEquals(0.0, metric(report, "foreshadowMissed").value());
+        assertTrue(metric(report, "foreshadowMissed").detail().contains("待核验回收候选"),
+                metric(report, "foreshadowMissed").detail());
+        assertTrue(metric(report, "foreshadowPending").detail().contains("待核验回收 1 条"),
+                metric(report, "foreshadowPending").detail());
+        assertTrue(report.recommendations().stream().anyMatch(r -> r.contains("伏笔灰区裁决未启用")));
+    }
 }

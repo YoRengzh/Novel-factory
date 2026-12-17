@@ -11,10 +11,11 @@ import java.util.regex.Pattern;
 
 public final class DialogueRatioPolicy {
 
-    // ---------- 行级占比（全局线：实测两题材几乎无差异，不为题材感知而硬套） ----------
-    // 各题材行级对白占比均值差异不显著，采用统一参考线
+    // 下限观测用统一参考线；上限为风格提醒，给对话驱动题材留出更多空间。
     private static final double RATIO_OK = 0.28;
     private static final double RATIO_DEGRADED = 0.16;
+    public static final double RATIO_HIGH = 0.68;
+    public static final double RATIO_HIGH_DIALOGUE_DRIVEN = 0.75;
     // ---------- 轮次密度（每千**有效字**）（题材差异显著，故分线） ----------
     // 常规叙事题材与强对话驱动题材的轮次密度分线
     private static final double DENSITY_OK = 9.0;
@@ -61,6 +62,34 @@ public final class DialogueRatioPolicy {
     /** 行级占比的劣化线（全局） */
     public static double ratioDegraded() {
         return RATIO_DEGRADED;
+    }
+
+    public static boolean ratioTooHigh(double ratio, String genreCode) {
+        return ratio > ratioUpperReference(genreCode);
+    }
+
+    private static double ratioUpperReference(String genreCode) {
+        return isDialogueDriven(genreCode) ? RATIO_HIGH_DIALOGUE_DRIVEN : RATIO_HIGH;
+    }
+
+    /** 只供风格观测；不进入审校返工、候选触发或质量债。 */
+    public static List<ChapterIssueEntity> checkDialogueOverload(String content, String genreCode,
+                                                                 ChapterTextMetrics metrics) {
+        if (metrics.effectiveChars(content) < FORMAT_COLLAPSE_MIN_CHARS) {
+            return List.of();
+        }
+        double ratio = metrics.dialogueRatio(ParagraphStructurePolicy.reparagraph(content));
+        if (!ratioTooHigh(ratio, genreCode)) {
+            return List.of();
+        }
+        ChapterIssueEntity issue = new ChapterIssueEntity();
+        issue.setDimension("aesthetic");
+        issue.setSeverity("MINOR");
+        issue.setEvidence("对白行占比 " + Math.round(ratio * 100) + "%（题材参考上沿 "
+                + Math.round(ratioUpperReference(genreCode) * 100) + "%）");
+        issue.setDescription("对白行占比偏高，叙事可能退化成台词本");
+        issue.setSuggestion("保留贴身判断、场景体感和人物没有说出口的潜台词，不为降低比例而注水。");
+        return List.of(issue);
     }
 
     public static double densityOk(String genreCode) {

@@ -64,6 +64,24 @@ class DialogueRatioPolicyTest {
     }
 
     @Test
+    void overloadUsesLineRatioAndAllowsDialogueDrivenGenresMoreRoom() {
+        assertFalse(DialogueRatioPolicy.ratioTooHigh(0.68, "fantasy"));
+        assertTrue(DialogueRatioPolicy.ratioTooHigh(0.70, "fantasy"));
+        assertFalse(DialogueRatioPolicy.ratioTooHigh(0.75, "romance"));
+        assertTrue(DialogueRatioPolicy.ratioTooHigh(0.76, "romance"));
+
+        String spoken = "「钥匙已经送到库房，等卷宗归档后才能去领，不必在窗前空等。」\n".repeat(35);
+        String narration = "石阶后的回声隔了一层厚墙，灯芯一闪，暖色落在钥匙上。\n".repeat(15);
+        var metrics = new ChapterTextMetrics();
+        List<ChapterIssueEntity> issues = DialogueRatioPolicy.checkDialogueOverload(spoken + narration, "fantasy", metrics);
+        assertEquals(1, issues.size());
+        assertEquals("MINOR", issues.get(0).getSeverity());
+        assertTrue(issues.get(0).getEvidence().contains("70%"));
+        assertTrue(DialogueRatioPolicy.checkDialogueOverload(spoken + narration, "romance", metrics).isEmpty());
+        assertTrue(DialogueRatioPolicy.checkDialogueOverload("短句。", "fantasy", metrics).isEmpty());
+    }
+
+    @Test
     void formatCollapse_zeroQuotesLongChapter_flags() {
         String content = "他沿着长廊一直走，没有说话。".repeat(120);
         List<ChapterIssueEntity> issues = DialogueRatioPolicy.checkFormatCollapse(content, "normal");

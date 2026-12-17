@@ -257,8 +257,8 @@ public class BatchHealthService {
         var projection = ForeshadowReplay.through(foreshadowHistory, settlements, currentChapter);
         var foreshadow = ForeshadowSpanPolicy.analyze(projection, currentChapter);
         addForeshadowSpan(metrics, recommendations, ForeshadowSpanPolicy.unlabeledRate(projection), foreshadow.spans());
-        addForeshadowPending(metrics, recommendations, foreshadow.pending());
-        addForeshadowMissed(metrics, recommendations, currentChapter, foreshadow.pending());
+        addForeshadowPending(metrics, recommendations, foreshadow.pending(), projection);
+        addForeshadowMissed(metrics, recommendations, currentChapter, foreshadow.pending(), projection);
         addSettlementAudit(metrics, recommendations, settlements);
         // 主观质量评分（唯一的 LLM 打分通道）与"评分-机械背离"：读数与自检，不作门禁
         addQualityReview(metrics, recommendations,
@@ -474,7 +474,8 @@ public class BatchHealthService {
 
     private void addForeshadowPending(List<BatchHealthReport.Metric> metrics,
                                       List<String> recommendations,
-                                      List<ForeshadowSpanPolicy.Pending> pending) {
+                                      List<ForeshadowSpanPolicy.Pending> pending,
+                                      ForeshadowReplay.Projection projection) {
         if (pending.isEmpty()) {
             return;
         }
@@ -482,7 +483,13 @@ public class BatchHealthService {
         long stale = pending.stream()
                 .filter(p -> p.ageChapters() >= FORESHADOW_PENDING_STALE)
                 .count();
+        long unverifiedCount = projection == null ? 0
+                : pending.stream().filter(projection::hasUnverifiedResolution).count();
         BatchHealthReport.Level level = lowerIsBetter(median, FORESHADOW_PENDING_OK, FORESHADOW_PENDING_DEGRADED);
+        String detail = "在途 " + pending.size() + " 条 / 滞留 ≥" + FORESHADOW_PENDING_STALE + " 章 " + stale + " 条";
+        if (unverifiedCount > 0) {
+            detail += "（其中待核验回收 " + unverifiedCount + " 条）";
+        }
         metrics.add(new BatchHealthReport.Metric("foreshadowPending", "在途伏笔滞留中位数",
                 median, "章",
                 "≤" + BatchHealthReport.format(FORESHADOW_PENDING_OK) + " 章（埋了未收的伏笔已滞留多久；"
@@ -490,8 +497,7 @@ public class BatchHealthService {
                         + "⚠️ 与 foreshadowSpan 是互补指标：本项偏高说明长线在养，也可能是线被忘了，"
                         + "须配合卷末清账裁决判断；仅统计声明兑现义务的伏笔）",
                 BatchHealthReport.Direction.LOWER_IS_BETTER, level,
-                "在途 " + pending.size() + " 条 / 滞留 ≥" + FORESHADOW_PENDING_STALE
-                        + " 章 " + stale + " 条"));
+                detail));
         if (level != BatchHealthReport.Level.OK) {
             recommendations.add("在途伏笔滞留偏长：中位数 " + BatchHealthReport.format(median)
                     + " 章、滞留 ≥" + FORESHADOW_PENDING_STALE + " 章的有 " + stale
@@ -504,28 +510,48 @@ public class BatchHealthService {
     private void addForeshadowMissed(List<BatchHealthReport.Metric> metrics,
                                      List<String> recommendations,
                                      int current,
-                                     List<ForeshadowSpanPolicy.Pending> inFlight) {
+                                     List<ForeshadowSpanPolicy.Pending> inFlight,
+                                     ForeshadowReplay.Projection projection) {
         long scheduled = 0;
         long missed = 0;
+        long unverifiedOverdue = 0;
         for (ForeshadowSpanPolicy.Pending p : inFlight) {
             if (!p.parked() && p.scheduledPayoffChapter() != null) {
                 scheduled++;
-                if (p.overdueAt(current)) missed++;
+                if (p.overdueAt(current)) {
+                    if (projection != null && projection.hasUnverifiedResolution(p)) {
+                        unverifiedOverdue++;
+                    } else {
+                        missed++;
+                    }
+                }
             }
         }
         if (scheduled == 0) {
             return;
         }
         BatchHealthReport.Level level = lowerIsBetter(missed, FORESHADOW_MISSED_OK, FORESHADOW_MISSED_DEGRADED);
+        String detail = "已排期在途 " + scheduled + " 条 / 其中逾期 " + missed + " 条";
+        if (unverifiedOverdue > 0) {
+            detail += "（另有 " + unverifiedOverdue + " 条已有待核验回收候选，未计入漏收）";
+        }
         metrics.add(new BatchHealthReport.Metric("foreshadowMissed", "漏收伏笔数",
                 missed, "条",
                 "≤" + BatchHealthReport.format(FORESHADOW_MISSED_OK)
                         + " 条（已过计划回收章仍未回收；这是「有意养的长线」与「被写忘了的线」的分界线）",
                 BatchHealthReport.Direction.LOWER_IS_BETTER, level,
-                "已排期在途 " + scheduled + " 条 / 其中逾期 " + missed + " 条"));
+                detail));
         if (level != BatchHealthReport.Level.OK) {
             recommendations.add("漏收伏笔 " + missed + " 条：这些线当初被明确排进了兑现计划、到期却没收。"
                     + "核对规划层是否收到「本段内必须兑现」注入；若注入后仍未收，说明段计划没有把排期当硬约束");
+        }
+        if (unverifiedOverdue > 0 && projection != null) {
+            var stats = projection.unverifiedInRange(1, current);
+            if (stats.allDisabledOrNoModel()) {
+                recommendations.add("有 " + unverifiedOverdue
+                        + " 条已到期伏笔存在回收候选但尚未核验（当前伏笔灰区裁决未启用），"
+                        + "已暂从漏收计数扣除；开启伏笔灰区裁决后可完成核销。");
+            }
         }
     }
 

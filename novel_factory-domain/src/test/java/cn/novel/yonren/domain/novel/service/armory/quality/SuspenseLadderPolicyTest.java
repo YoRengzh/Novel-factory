@@ -7,6 +7,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -153,13 +154,65 @@ class SuspenseLadderPolicyTest {
     }
 
     @Test
-    @DisplayName("容忍模型写法：序号前缀、档位原文后补说明")
+    @DisplayName("序号前缀与纯章号尾注属于格式噪声")
     void toleratesModelFormatting() {
         List<SuspenseLadderPolicy.Beat> beats = List.of(
                 beat(1, "1. " + LADDER.get(0), false),
-                beat(2, LADDER.get(1) + "（角色癸在课桌上敲出了节奏）", false));
+                beat(2, LADDER.get(1) + "（第2章）", false));
 
         assertTrue(SuspenseLadderPolicy.violations(beats, LADDER).isEmpty());
+    }
+
+    @Test
+    void longerExactRungWinsOverEarlierPrefixAndRemainsDistinctForProgressChecks() {
+        List<String> ladder = List.of("一方起疑", "一方起疑并留下物证", "公开摊牌");
+        String later = ladder.get(1);
+        assertEquals(1, SuspenseLadderPolicy.resolveIndex(later, ladder));
+        assertEquals(later, SuspenseLadderPolicy.canonicalBeat(later, ladder));
+        assertEquals(1, SuspenseLadderPolicy.resolveIndex("“一方 起疑并留下物证。”", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("一方起疑并留下", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("起疑并留下物证", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("一方起疑并留住物证", ladder));
+
+        var beats = List.of(beat(1, later, false), beat(2, ladder.get(0), false));
+        var issues = SuspenseLadderPolicy.violations(beats, ladder);
+        assertEquals(1, issues.size());
+        assertTrue(issues.get(0).contains("档位倒退"));
+        assertEquals(1, SuspenseLadderPolicy.maxHold(beats, ladder).length());
+        assertTrue(SuspenseLadderPolicy.duplicateBeatViolations(beats).isEmpty());
+    }
+
+    @Test
+    void canonicalBeatReturnsOriginalRungForFormattingOnlyVariants() {
+        String rung = "档位2：主角核对「账页 A」，认出旧印。";
+        List<String> ladder = List.of("主角收到来信", rung);
+        String formatted = "　（２） “主角核对 ＂账页　Ａ＂。\n认出旧印”［第１１—１５章］！";
+        assertEquals(rung, SuspenseLadderPolicy.canonicalBeat(formatted, ladder));
+        assertEquals(rung, SuspenseLadderPolicy.canonicalBeat("第 二 档：主角核对账页A认出旧印（第十一章至第十五章）", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("主角核对账页A（第11章）认出旧印", ladder));
+    }
+
+    @Test
+    void uniqueLiteralMatchWinsOverFormatCollisionButNeitherKindOfTieIsGuessed() {
+        List<String> ladder = List.of("证物入账", "证物入账！");
+        assertEquals(1, SuspenseLadderPolicy.resolveIndex("证物入账！", ladder));
+        assertEquals("证物入账！", SuspenseLadderPolicy.canonicalBeat("证物入账！", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("“证物 入账”", ladder));
+        assertEquals(-1, SuspenseLadderPolicy.resolveIndex("证物入账", List.of("证物入账", "证物入账")));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("\n　", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("证物入账", null));
+    }
+
+    @Test
+    void preservesLeadingStoryNumbersAndNumericSeparators() {
+        List<String> ladder = List.of("1999年案卷入库", "2000年案卷入库", "案卷入库", "1.5万元入账");
+        assertEquals(ladder.get(0), SuspenseLadderPolicy.canonicalBeat("２． １９９９ 年案卷入库", ladder));
+        assertEquals(ladder.get(0), SuspenseLadderPolicy.canonicalBeat("２、１９９９年案卷入库", ladder));
+        assertEquals(ladder.get(1), SuspenseLadderPolicy.canonicalBeat("２０００年，案卷入库", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("1999. 案卷入库", ladder));
+        assertNull(SuspenseLadderPolicy.canonicalBeat("15万元入账", ladder));
+        assertTrue(SuspenseLadderPolicy.duplicateBeatViolations(List.of(
+                beat(1, "1999. 案卷入库", false), beat(2, "2000. 案卷入库", false))).isEmpty());
     }
 
     @Test
@@ -248,14 +301,15 @@ class SuspenseLadderPolicyTest {
     }
 
     @Test
-    void appendedBeatTextDoesNotQualifyAsVerifiedFineProgress() {
+    void appendedSubstantiveBeatTextIsNeitherAValidRungNorFineProgress() {
         List<SuspenseLadderPolicy.Beat> beats = List.of(
                 beat(1, LADDER.get(1) + "（本章补充一句甲）", false),
                 beat(2, LADDER.get(1) + "（本章补充一句乙）", false),
                 beat(3, LADDER.get(1) + "（本章补充一句丙）", false));
 
-        assertTrue(SuspenseLadderPolicy.violations(beats, LADDER).stream()
-                .anyMatch(issue -> issue.contains("主线原地")));
+        List<String> issues = SuspenseLadderPolicy.violations(beats, LADDER);
+        assertEquals(3, issues.size());
+        assertTrue(issues.stream().allMatch(issue -> issue.contains("不是档位表原文")));
     }
 
     // ==================== 相邻章档位描述去重 ====================
@@ -279,27 +333,27 @@ class SuspenseLadderPolicyTest {
         assertTrue(issues.get(0).contains("逐字相同"), "违规描述须点明「逐字相同」：" + issues.get(0));
     }
 
-    /** 括注与序号是格式噪声，去掉后若仍相同同样算重复 */
+    /** 定档与相邻去重使用同一格式口径，不能通过改标点、序号或章号尾注绕过。 */
     @Test
-    @DisplayName("duplicateBeat：仅括注/序号不同视为重复")
-    void duplicateBeat_ignoresOrdinalAndAnnotation() {
+    void duplicateBeatAndHoldChecksShareFormattingEquality() {
         List<SuspenseLadderPolicy.Beat> beats = List.of(
                 beat(11, "1. 一方起疑并留下物证（第11-15章）", false),
-                beat(12, "2. 一方起疑并留下物证", false));
+                beat(12, "档位２：『一方起疑\n并留下物证！』", false),
+                beat(13, LADDER.get(1) + "【第十三章】", false));
 
         assertEquals(1, SuspenseLadderPolicy.duplicateBeatViolations(beats).size());
+        var issues = SuspenseLadderPolicy.violations(beats, LADDER);
+        assertEquals(1, issues.size());
+        assertTrue(issues.get(0).contains("主线原地"));
     }
 
-    /** 同档位但写出了各章独有推进 ——不违规（这是修复后期望的形态） */
     @Test
-    @DisplayName("duplicateBeat：同档但描述不同不违规")
-    void duplicateBeat_sameRungDifferentTextPasses() {
+    void duplicateBeatKeepsSubstantiveNotesEvenIfTheyEndInChapterCharacter() {
         List<SuspenseLadderPolicy.Beat> beats = List.of(
-                beat(11, "一方起疑并留下物证——角色戊注意到凭证被翻动（第11章）", false),
-                beat(12, "一方起疑并留下物证——角色辰开始记录孩子的异常（第12章）", false));
+                beat(11, LADDER.get(1) + "（记号指向末章）", false),
+                beat(12, LADDER.get(1) + "（存证补录于序章）", false));
 
-        assertTrue(SuspenseLadderPolicy.duplicateBeatViolations(beats).isEmpty(),
-                "同档位下写清各章差异的不应被判重复");
+        assertTrue(SuspenseLadderPolicy.duplicateBeatViolations(beats).isEmpty());
     }
 
     /** 空数组/单章/全空描述不得抛异常 */

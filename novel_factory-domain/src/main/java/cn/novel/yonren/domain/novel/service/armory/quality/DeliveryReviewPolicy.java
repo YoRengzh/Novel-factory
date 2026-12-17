@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
 import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
@@ -87,6 +88,10 @@ public final class DeliveryReviewPolicy {
             }
         }
         if (targets.isEmpty()) diagnostics.add("DELIVERY_PLAN_EMPTY: 没有可核验的权威场景或关键事件");
+        if (EffectiveRoutePolicy.hasRoute(item) && StringUtils.isNotBlank(item.getMainLineAdvance())) {
+            addTarget(targets, diagnostics, new Target("route:" + item.getChapterNo(), null,
+                    Map.of("mainLineAdvance", item.getMainLineAdvance())));
+        }
         return new Contract(ChapterManuscript.digest(JSON.toJSONString(item)),
                 scenes ? DeliveryReview.Scope.SCENES : DeliveryReview.Scope.EVENTS, targets, diagnostics);
     }

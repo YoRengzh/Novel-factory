@@ -49,15 +49,6 @@ public final class ForeshadowIds {
     /** 非包含近似匹配较长文本覆盖率下限 */
     private static final double MIN_APPROX_LONG_RATIO = 0.60;
 
-    /** 中性正反疑问前缀：检测否定极性前先剥离，避免把「是否归还」误判成否定句 */
-    private static final Pattern NEUTRAL_QUESTION_PATTERN =
-            Pattern.compile("是否|能否|有无|会不会|能不能|是不是|有没有");
-
-    /** 否定极性词：排除「不过/未来/没想到/无意识」等常见非否定搭配 */
-    private static final Pattern NEGATION_PATTERN = Pattern.compile(
-            "尚未|并未|未曾|未能|未获|未归|未完|未成|没有|没能|不再|不会|不能|不得|不可|不曾|不是|并非|绝非"
-                    + "|否认|拒绝|放弃|取消|失败|落空|作废|(?<![是能会])不(?![过仅但如])|未(?!来)|没(?!想到)|无(?!意识|意|论|怪)");
-
     /** 通用相反动作对（仅用于拦截明显语义对立的事件，不含具体小说特例） */
     private static final List<OppositePair> OPPOSITE_ACTION_PAIRS = List.of(
             new OppositePair(
@@ -154,16 +145,8 @@ public final class ForeshadowIds {
         return matcher.matches() ? matcher.group(1).toUpperCase(Locale.ROOT) : null;
     }
 
-    private static boolean hasNegation(String text) {
-        if (StringUtils.isEmpty(text)) {
-            return false;
-        }
-        String stripped = NEUTRAL_QUESTION_PATTERN.matcher(text).replaceAll("");
-        return NEGATION_PATTERN.matcher(stripped).find();
-    }
-
     private static boolean hasSemanticConflict(String a, String b) {
-        if (hasNegation(a) != hasNegation(b)) {
+        if (EvidenceMatch.hasNegation(a) != EvidenceMatch.hasNegation(b)) {
             return true;
         }
         for (OppositePair pair : OPPOSITE_ACTION_PAIRS) {

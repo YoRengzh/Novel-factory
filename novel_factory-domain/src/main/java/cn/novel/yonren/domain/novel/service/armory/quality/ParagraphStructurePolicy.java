@@ -5,9 +5,22 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 
 public final class ParagraphStructurePolicy {
+
+    private static final Pattern STAR_DIVIDER =
+            Pattern.compile("(?m)^\\h*(?:\\*\\h*){3,}$");
+    private static final Pattern STAR_EMPHASIS =
+            Pattern.compile("(?<![\\\\*a-zA-Z0-9])(\\*{1,3})(?!\\s)([^*\\r\\n]+?)(?<!\\s)\\1(?![*a-zA-Z0-9])");
+
+    /** 整理模型生成的纯文本，保留分场空行及未配对符号。 */
+    public static String stripStarMarkup(String text) {
+        if (text == null) return null;
+        String prose = STAR_DIVIDER.matcher(text).replaceAll("");
+        return STAR_EMPHASIS.matcher(prose).replaceAll("$2");
+    }
 
     private ParagraphStructurePolicy() {
     }

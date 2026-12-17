@@ -2,11 +2,29 @@ package cn.novel.yonren.domain.novel.service.armory.quality;
 
 import org.apache.commons.lang3.StringUtils;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
-
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class SuspenseLadderPolicy {
+
+    private static final Pattern WIDTH_FORMS = Pattern.compile("\\p{InHalfwidthAndFullwidthForms}+");
+    private static final Pattern WHITESPACE = Pattern.compile("(?U)\\s+");
+    // 数字之间的标点可能是小数点或日期分隔符，不当作装饰剥离。
+    private static final Pattern DECORATIVE_PUNCTUATION = Pattern.compile("(?<![0-9])\\p{P}|\\p{P}(?![0-9])");
+    private static final String NUMBER = "[0-9零〇一二两三四五六七八九十百千万]+";
+    // 裸数字只有短序号加明确分隔符才剥离；带标签的序号不受位数限制。
+    private static final String LIST_NUMBER = "(?:[0-9]{1,2}|[一二三四五六七八九十]{1,3})";
+    private static final Pattern ORDINAL_PREFIX = Pattern.compile(
+            "^[\\s\"'“”‘’「」『』]*(?:(?:档位\\s*" + NUMBER + "|第\\s*" + NUMBER + "\\s*档(?:位)?)\\s*[:.、)]"
+                    + "|\\(\\s*" + LIST_NUMBER + "\\s*\\)|\\[\\s*" + LIST_NUMBER + "\\s*\\]"
+                    + "|" + LIST_NUMBER + "\\s*(?:[、。)]|[.:](?![0-9])))", Pattern.UNICODE_CHARACTER_CLASS);
+    private static final String CHAPTER_NUMBER = "第?" + NUMBER;
+    private static final String CHAPTER_SPAN = CHAPTER_NUMBER + "(?:章?(?:[-–—]+|[~〜至到])" + CHAPTER_NUMBER + ")?章";
+    private static final Pattern CHAPTER_NOTE = Pattern.compile(
+            "(?:\\(" + CHAPTER_SPAN + "\\)|\\[" + CHAPTER_SPAN + "\\]|【" + CHAPTER_SPAN + "】)\\p{P}*$");
 
     /** 缺少可核验章级细推进时的同档停留门槛；不是语义停滞判据。 */
     public static final int HOLD_LIMIT = 3;
@@ -129,34 +147,29 @@ public final class SuspenseLadderPolicy {
         return longest;
     }
 
-    /**
-     * 把章计划回填的档位解析成档位表下标；无法**唯一定位**时返回 -1。
-     * 容忍模型常见的"1. 档位原文""档位原文（补一句解释）"，但出现歧义宁可判不通过——
-     * 静默归错档会让校验失去意义。
-     */
+    /** 先全表查唯一精确命中，再查唯一格式等价命中；不按前缀或包含关系猜档。 */
     public static int resolveIndex(String rawBeat, List<String> ladder) {
         if (StringUtils.isBlank(rawBeat) || ladder == null) {
             return -1;
         }
-        String normalized = rawBeat.trim().replaceAll("^[0-9]+\\s*[.、)）:：]?\\s*", "");
+        int hit = -1;
+        for (int i = 0; i < ladder.size(); i++) {
+            if (rawBeat.equals(ladder.get(i))) {
+                if (hit >= 0) {
+                    return -1;
+                }
+                hit = i;
+            }
+        }
+        if (hit >= 0) {
+            return hit;
+        }
+        String normalized = normalizeBeat(rawBeat);
         if (normalized.isEmpty()) {
             return -1;
         }
-        // 精确 / 前缀命中优先
         for (int i = 0; i < ladder.size(); i++) {
-            String entry = trimmed(ladder.get(i));
-            if (!entry.isEmpty() && (normalized.equals(entry) || normalized.startsWith(entry))) {
-                return i;
-            }
-        }
-        // 退一步：唯一包含关系
-        int hit = -1;
-        for (int i = 0; i < ladder.size(); i++) {
-            String entry = trimmed(ladder.get(i));
-            if (entry.isEmpty()) {
-                continue;
-            }
-            if (normalized.contains(entry) || entry.contains(normalized)) {
+            if (normalized.equals(normalizeBeat(ladder.get(i)))) {
                 if (hit >= 0) {
                     return -1;
                 }
@@ -164,6 +177,12 @@ public final class SuspenseLadderPolicy {
             }
         }
         return hit;
+    }
+
+    /** 唯一定位时返回档位表原文（包括其格式），否则返回 null。 */
+    public static String canonicalBeat(String rawBeat, List<String> ladder) {
+        int index = resolveIndex(rawBeat, ladder);
+        return index < 0 ? null : ladder.get(index);
     }
 
     private static String trimmed(String value) {
@@ -186,7 +205,7 @@ public final class SuspenseLadderPolicy {
             if (beat == null) {
                 continue;
             }
-            String current = normalizeForDuplicate(beat.rawBeat());
+            String current = normalizeBeat(beat.rawBeat());
             if (current.isEmpty()) {
                 prev = null;
                 prevNo = 0;
@@ -200,7 +219,7 @@ public final class SuspenseLadderPolicy {
                 runVerified &= beat.verifiedMainLineAdvance();
                 // 已核验的独有细推进允许复用粗档原文；缺证据后仍须恢复告警。
                 if (run >= 2 && !runVerified && !runFlagged) {
-                    issues.add("第 " + prevNo + "–" + beat.chapterNo() + " 章的 suspenseBeat **逐字相同**"
+                    issues.add("第 " + prevNo + "–" + beat.chapterNo() + " 章的 suspenseBeat 去格式后**逐字相同**"
                             + "（「" + brief(current) + "」），且没有可核验的独有细推进。"
                             + "不同推进应写入 mainLineAdvance 并逐字取自蓝图，不要给 suspenseBeat 追加文字绕过去重");
                     runFlagged = true;
@@ -216,16 +235,17 @@ public final class SuspenseLadderPolicy {
         return issues;
     }
 
-    /** 去格式噪声后用于逐字比较：空白 / 行首序号 / 含"章"的括注都不算描述差异 */
-    private static String normalizeForDuplicate(String rawBeat) {
-        String text = trimmed(rawBeat);
-        if (text.isEmpty()) {
+    /** 定档和相邻去重共用；仅去格式噪声，不剥正文数字或带内容的括注。 */
+    private static String normalizeBeat(String rawBeat) {
+        if (rawBeat == null) {
             return "";
         }
-        return text
-                .replaceAll("[\\s\u3000]", "")
-                .replaceAll("^[0-9]+\\s*[.、)）:：]?", "")
-                .replaceAll("[（(][^）)]*章[）)]", "");
+        String text = WIDTH_FORMS.matcher(rawBeat).replaceAll(match -> Matcher.quoteReplacement(
+                Normalizer.normalize(match.group(), Normalizer.Form.NFKC)));
+        text = ORDINAL_PREFIX.matcher(text).replaceFirst("");
+        text = WHITESPACE.matcher(text).replaceAll("");
+        text = CHAPTER_NOTE.matcher(text).replaceFirst("");
+        return DECORATIVE_PUNCTUATION.matcher(text).replaceAll("");
     }
 
     /** 档位条目是"可观察表述"，可能较长，违规信息里截断以便阅读 */
