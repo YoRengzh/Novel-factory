@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
@@ -198,7 +199,7 @@ public class StoryGenerateService {
                     "STORY_BIBLE_AMBIGUOUS: 设定字段边界存在歧义 " + parsed.diagnostics());
         }
         StoryBibleParser.Snapshot settings = parsed.snapshot();
-        restoreStoryFeatures(command, settings);
+        StoryCommandAssembler.restoreStoryFeatures(command.getStoryVO(), settings);
         restoreCharacterProfiles(command, settings);
 
         storyRepository.recoverChapterCommit(storyDir);
@@ -247,6 +248,7 @@ public class StoryGenerateService {
         ForeshadowReplay.restoreClosures(history, schedules, settlements);
         dynamicContext.setForeshadowSettlements(settlements);
         dynamicContext.setForeshadowSchedules(schedules);
+        NarrativeEvidenceRange.invalidateStale(dynamicContext.getStageBlueprints(), dynamicContext.getVolumes(), history);
         dynamicContext.setChapterSummaries(new ArrayList<>(history));
         int chapterOffset = history.stream()
                 .mapToInt(s -> s.getChapterNo() == null ? 0 : s.getChapterNo())
@@ -269,7 +271,7 @@ public class StoryGenerateService {
     }
 
     /**
-     * 续写时从 bible **强制回填**人物档案（与 {@link #restoreStoryFeatures} 同款理由：bible 是唯一权威）。
+     * 续写时从 bible **强制回填**人物档案。
      *
      * 为什么必须由后端回填、而不是依赖前端把该字段原样带回来：漏带不会报错，只会表现为
      * "人物代词与既定事实悄悄消失"——而它正是防代词/班级写错的那道锚。
@@ -283,20 +285,6 @@ public class StoryGenerateService {
         if (profiles != null && !profiles.isBlank()) {
             command.getStoryContextEntity().setCharacterProfiles(profiles);
         }
-    }
-
-    private void restoreStoryFeatures(ArmoryCommandEntity command, StoryBibleParser.Snapshot settings) {
-        if (command == null || command.getStoryVO() == null || command.getStoryVO().getFeatures() != null
-                || settings == null) return;
-        // 三态：null = bible 未声明金手指（老故事）→ 不恢复，保持 features 为 null
-        if (settings.hasCheatMechanism() == null) return;
-        cn.novel.yonren.domain.novel.model.valobj.StoryVO.StoryFeatures features =
-                new cn.novel.yonren.domain.novel.model.valobj.StoryVO.StoryFeatures();
-        features.setHasCheatMechanism(settings.hasCheatMechanism());
-        features.setCheatMechanismName(settings.mechanismIdentifier());
-        // 未写/无法解析时沿用原默认间隔 3
-        features.setCheatUsageInterval(settings.cheatUsageInterval() != null ? settings.cheatUsageInterval() : 3);
-        command.getStoryVO().setFeatures(features);
     }
 
     /**

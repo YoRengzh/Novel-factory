@@ -146,7 +146,7 @@ public class ChapterRebaseService {
                 // 只更新人物/因果依据的补丁不能冒充新的场景落点；沿用原场景承诺。
                 ScenePlan updated = new ScenePlan(scene.id(), scene.characters(), scene.intention(),
                         scene.resistance(), scene.entryStates(), scene.outcome(), scene.function(),
-                        scene.milestoneRefs(), scene.location(), scene.time(), patch.causality());
+                        scene.milestoneRefs(), scene.location(), scene.time(), patch.causality(), scene.subtext());
                 diff(scene, updated, patch, changes);
                 patched.add(updated);
                 continue;
@@ -159,11 +159,11 @@ public class ChapterRebaseService {
             SceneCausality nextCausality = patch.causality() != null ? patch.causality() : scene.causality();
             ScenePlan updated = new ScenePlan(scene.id(), scene.characters(), patch.intention(),
                     StringUtils.defaultString(patch.resistance()), scene.entryStates(), patch.outcome(),
-                    patch.function(), scene.milestoneRefs(), scene.location(), scene.time(), nextCausality);
+                    patch.function(), scene.milestoneRefs(), scene.location(), scene.time(), nextCausality, scene.subtext());
             diff(scene, updated, patch, changes);
             patched.add(updated);
         }
-        ChapterPlanItemEntity candidate = copyWithScenes(original, patched);
+        ChapterPlanItemEntity candidate = ScenePlanPolicy.copyWithScenes(original, patched);
         ScenePlanPolicy.normalize(candidate);
         problems.addAll(invariantViolations(original, candidate, references));
         problems.addAll(ScenePlanPolicy.violations(candidate));
@@ -264,24 +264,6 @@ public class ChapterRebaseService {
         if (Objects.equals(StringUtils.defaultString(before), StringUtils.defaultString(after))) return;
         changes.add(new RebaseRecord.Change(sceneId, field, StringUtils.defaultString(before),
                 StringUtils.defaultString(after), StringUtils.defaultString(reason)));
-    }
-
-    private ChapterPlanItemEntity copyWithScenes(ChapterPlanItemEntity original, List<ScenePlan> scenes) {
-        return ChapterPlanItemEntity.builder()
-                .chapterNo(original.getChapterNo())
-                .title(original.getTitle())
-                .goal(original.getGoal())
-                .characters(original.getCharacters())
-                .keyEvents(original.getKeyEvents())
-                .dialogueScenes(original.getDialogueScenes())
-                .endingHook(original.getEndingHook())
-                .timeAdvance(original.getTimeAdvance())
-                .chapterType(original.getChapterType())
-                .suspenseBeat(original.getSuspenseBeat())
-                .mainLineAdvance(original.getMainLineAdvance())
-                .schemaVersion(original.getSchemaVersion())
-                .scenes(scenes)
-                .build();
     }
 
     private RebaseReferenceTable references(ChapterPlanItemEntity item, List<ChapterSummaryEntity> summaries,

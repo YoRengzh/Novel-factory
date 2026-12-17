@@ -8,12 +8,9 @@ import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptRule;
 import cn.novel.yonren.types.enums.PromptScene;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.springframework.test.util.ReflectionTestUtils;
 
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -289,50 +286,13 @@ class GenreMaterialStrategyTest {
                 names(strategy.load(PromptScene.CHAPTER_PLAN, context)));
     }
 
-    @ParameterizedTest
-    @CsvSource({
-            "修仙, fantasy",
-            "魔法, magic",
-            "异能, ability",
-            "悬疑刑侦, suspense",
-            "现代言情, romance",
-            "末世, apocalypse",
-            "无限流, infinite-flow",
-            "电竞, gaming",
-            "武侠, wuxia",
-            "历史, history",
-            "篮球, sports",
-            "校园, school",
-            "娱乐圈, performing-arts",
-            "职场, workplace",
-            "探险, adventure",
-            "都市重生, urban",
-            "科幻末世, apocalypse",
-            "星际科幻, default",
-            "信件体小品, default"
-    })
-    void directWriterModeLoadsOnlyTheBundledStyleAnchor(String theme, String genre, @TempDir Path assetRoot) {
-        PromptRuleFileLoader classpathLoader = new PromptRuleFileLoader();
-        ReflectionTestUtils.invokeMethod(classpathLoader, "overrideUserAssetRootForTest", assetRoot);
-        GenreMaterialStrategy bundled = new GenreMaterialStrategy(classpathLoader, new ReferenceUsagePolicy());
-        var context = PromptContext.builder().theme(theme).style("冷峻白描").chapterBrief("排队领例钱")
-                .directWriterMode(true).build();
-
-        List<PromptRule> rules = bundled.load(PromptScene.CHAPTER_CONTENT, context);
-
-        assertEquals(List.of("style-anchor-" + genre), names(rules));
-        assertFalse(rules.get(0).getContent().isBlank());
-        assertEquals(classpathLoader.load("styles/anchors/" + genre + ".md"), rules.get(0).getContent());
-        assertEquals(PromptRule.InjectPosition.USER_TAIL, rules.get(0).getInjectPosition());
-    }
-
     @Test
-    void directWriterModeWithoutAnAnchorDoesNotLoadTheLongGenrePack() {
-        stubFantasy();
-        when(fileLoader.load("styles/anchors/fantasy.md")).thenReturn("  ");
-        var context = PromptContext.builder().theme("玄幻").chapterBrief("排队领例钱").directWriterMode(true).build();
-
-        assertTrue(strategy.load(PromptScene.CHAPTER_CONTENT, context).isEmpty());
+    void directWriterNeverFetchesBundledExamplesOrGenreFallbacks() {
+        for (String theme : List.of("玄幻", "混合题材", "")) {
+            var context = PromptContext.builder().theme(theme).style("冷峻白描").directWriterMode(true).build();
+            assertTrue(strategy.load(PromptScene.CHAPTER_CONTENT, context).isEmpty());
+        }
+        org.mockito.Mockito.verifyNoInteractions(fileLoader);
     }
 
     private void stubFantasy() {

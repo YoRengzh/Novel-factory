@@ -16,6 +16,7 @@ import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.ParagraphStructurePolicy;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
 import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
@@ -453,7 +454,7 @@ public class ChapterCandidateService {
                 log.warn("第 {} 章候选第 {}/2 次生成异常：{}", globalNo, attempt, e.getMessage());
             }
         }
-        String content = JsonRepair.extractStringField(lastRaw, "content");
+        String content = ParagraphStructurePolicy.stripStarMarkup(JsonRepair.extractStringField(lastRaw, "content"));
         if (StringUtils.isNotBlank(content)) {
             log.warn("第 {} 章候选解析失败，已抢救正文主体（标题取自章节计划）", globalNo);
             return challenger(ChapterContentEntity.builder()
@@ -680,7 +681,9 @@ public class ChapterCandidateService {
             return null;
         }
         try {
-            return CONTENT_CONVERTER.convert(raw);
+            ChapterContentEntity chapter = CONTENT_CONVERTER.convert(raw);
+            if (chapter != null) chapter.setContent(ParagraphStructurePolicy.stripStarMarkup(chapter.getContent()));
+            return chapter;
         } catch (Exception e) {
             return null;
         }

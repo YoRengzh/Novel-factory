@@ -95,14 +95,16 @@ class AntiAiToneStrategyTest {
     }
 
     @Test
-    @DisplayName("DIRECT 写正文同样加载 writer-prose-guide，保留否定转折/明喻/计时等具体行文约束")
+    @DisplayName("DIRECT 使用无示范台词和固定动作的行文指引")
     void directWriterModeLoadsWriterProseGuide() {
         PromptContext direct = PromptContext.builder().directWriterMode(true).build();
         List<PromptRule> rules = strategy.load(PromptScene.CHAPTER_CONTENT, direct);
 
         assertEquals(1, rules.size());
         String content = rules.get(0).getContent();
-        assertTrue(content.contains("省去“不是A，而是/只是/是B”"));
-        assertTrue(content.contains("相邻几段避免连用明喻"));
+        assertTrue(content.contains("人物此时的认知边界"));
+        assertTrue(content.contains("内心活动"));
+        assertFalse(content.contains("“"));
+        assertFalse(content.contains("话赶话"));
     }
 }

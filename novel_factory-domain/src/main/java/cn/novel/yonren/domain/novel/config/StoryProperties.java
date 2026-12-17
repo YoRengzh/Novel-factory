@@ -63,6 +63,9 @@ public class StoryProperties {
     /** 只删不扩的去解释精修刀（后置刮油，默认 false 不改变既有单测行为） */
     private ProseScalpelProperties proseScalpel = new ProseScalpelProperties();
 
+    /** 叙事证据抽取与动态路线配置：默认 OFF，保持既有行为与提示词零变化。 */
+    private volatile NarrativeProperties narrative = new NarrativeProperties();
+
     public StoryVO toStoryVO() {
         StoryVO storyVO = new StoryVO();
         storyVO.setDefaults(defaults);
@@ -279,6 +282,33 @@ public class StoryProperties {
         private int maxPatches = 6;
         /** 仅在初稿命中机械风格或 AI 味信号时才触发（Java 默认 false 兼容单测，yml 开启） */
         private boolean gateBySignals = false;
+    }
+
+    /** 叙事证据抽取与动态调整配置：默认 OFF，不影响旧故事与现有摘要调用。 */
+    @Data
+    public static class NarrativeProperties {
+        public enum Mode { OFF, OBSERVE, APPLY }
+        public enum StageTransitionMode { OBSERVE, APPLY }
+        public enum AutoScope { NONE, L1, L2, L3 }
+
+        /** 总开关：OFF=不改动提示词且不额外调用；OBSERVE=旁路观测不修改正式摘要；APPLY=主摘要抽取并正式绑定 */
+        private Mode mode = Mode.OFF;
+        /** 自动采纳上限：NONE=只观察冻结不自动改动；L1=允许场景防重演/Rebase补丁；L2=允许受控单章重排；L3=预留路线切换 */
+        private AutoScope maxAutoScope = AutoScope.NONE;
+        /** 阶段多态切换模式：OBSERVE=仅记录影子裁决不改蓝图；APPLY=经后续门禁放开后才允许自动切换 */
+        private StageTransitionMode stageTransition = StageTransitionMode.OBSERVE;
+        /** 是否启用 CharacterStateProjector v1 强支持绑定（EXPLICIT_NARRATION + 完整连续句上下文） */
+        private boolean strictCharacterSupport = false;
+        /** 单章 characterEffects 抽取条数上限（控制 summary 4096 token 预算） */
+        private int maxCharacterEffects = 6;
+        /** 单章 characterBeats 抽取条数上限 */
+        private int maxCharacterBeats = 4;
+        /** 同一失效原因在同章内触发单章重排的上限次数 */
+        private int maxReplansPerCause = 1;
+        /** 同一事件连续选中且无进展触发停滞复查的阈值 */
+        private int stallReviewAfterTouches = 2;
+        /** 叙事帧与决策策略版本号 */
+        private String policyVersion = "narrative-v1";
     }
 
 }

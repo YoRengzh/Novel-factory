@@ -861,4 +861,62 @@ class StoryManageServiceTest {
         assertTrue(result.deleted());
         verify(storyRepository).deleteStory(STORY_DIR);
     }
+
+    @Test
+    void workbenchProjectsNarrativeEventsStageDecisionAndDiagnostics() throws Exception {
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "chapterMemoryService",
+                new cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService(
+                        new cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService()));
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1));
+        String body = "第1章 高息单\n\n周秀兰决定明日先去查问集资单据。";
+        var ch1 = new ChapterContentEntity(1, "高息单", body);
+        var ms1 = cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(ch1);
+        when(storyRepository.readChapter(STORY_DIR, 1)).thenReturn(ch1);
+
+        var s1 = ChapterSummaryEntity.builder()
+                .chapterNo(1).title("高息单").manuscriptHash(ms1.hash())
+                .eventCandidates(List.of(
+                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventCandidate(
+                                null, cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.OPEN,
+                                "集资单据是否合规", "周秀兰决定明日先去查问集资单据。",
+                                "EXPLICIT_NARRATION", "决定明日先去查问集资单据",
+                                null, null, null, null, null, null),
+                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventCandidate(
+                                null, cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.OPEN,
+                                "无效候选", "正文中不存在这句话",
+                                "EXPLICIT_NARRATION", "不存在", null, null, null, null, null, null)))
+                .build();
+        var prior = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(List.of(), 0);
+        var bound = cn.novel.yonren.domain.novel.service.armory.narrative.EventEvidenceBinder.bind(List.of(), prior, s1, ms1);
+        var dec = new cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision(
+                cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.STAGE,
+                "stage-1", 1, 1, ms1.hash(),
+                cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Verdict.CONTINUE,
+                null, List.of(), List.of(), List.of(), "CARRY_ACROSS_WINDOW", null, "dk-1",
+                true, null, null, false, "STAGE_TRANSITION_OBSERVE");
+        s1.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.build(
+                prior, s1, ms1, bound.definitions(), bound.changes(), List.of(dec), "narrative-v1"));
+
+        var stage = cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity.builder().stageNo(1).startChapter(1).endChapter(10)
+                .stageGoal("核实集资风险").exitConditions(List.of("周秀兰完成核实")).stageDecision(dec).build();
+        when(storyRepository.readChapterSummaries(STORY_DIR)).thenReturn(List.of(s1));
+        when(storyRepository.readStageBlueprints(STORY_DIR)).thenReturn(List.of(stage));
+        when(storyRepository.readQualityDebts(STORY_DIR)).thenReturn(List.of());
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn("书名：《测试书》\n故事概述：测试");
+
+        cn.novel.yonren.api.dto.StoryWorkbenchDTO wb = service.workbench(DIR);
+        org.junit.jupiter.api.Assertions.assertNotNull(wb.getNarrative());
+        assertEquals(1, wb.getNarrative().getFramedChapterCount());
+        assertEquals(1, wb.getNarrative().getOpenEventCount());
+        assertFalse(wb.getNarrative().isHasHistoryCorruption());
+        assertEquals(1, wb.getNarrative().getEvents().size());
+        assertEquals("集资单据是否合规", wb.getNarrative().getEvents().get(0).question());
+        assertEquals(1, wb.getNarrative().getDiagnostics().size());
+        assertEquals("CANDIDATE_REJECTED", wb.getNarrative().getDiagnostics().get(0).category());
+        org.junit.jupiter.api.Assertions.assertNotNull(wb.getNarrative().getStage());
+        org.junit.jupiter.api.Assertions.assertNotNull(wb.getNarrative().getStage().getLatestDecision());
+        assertEquals("CONTINUE", wb.getNarrative().getStage().getLatestDecision().verdict());
+        assertEquals("STAGE_TRANSITION_OBSERVE", wb.getNarrative().getStage().getLatestDecision().executionBlockedReason());
+    }
 }

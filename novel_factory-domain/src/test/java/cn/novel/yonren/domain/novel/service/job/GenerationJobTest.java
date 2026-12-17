@@ -15,6 +15,44 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class GenerationJobTest {
 
     @Test
+    void disabledThinkingWarningRequiresTwoSignificantComparableReportsAndFiresOncePerJob() {
+        GenerationJob job = new GenerationJob("job-1");
+        assertFalse(job.observeDisabledThinking("route-a", false, 128L, 256L));
+        assertFalse(job.observeDisabledThinking("route-b", false, 128L, 256L), "换路重开序列");
+        assertTrue(job.observeDisabledThinking("route-b", false, 128L, 256L));
+        assertFalse(job.observeDisabledThinking("route-b", false, 128L, 256L));
+        assertFalse(job.observeDisabledThinking("route-a", false, 300L, 500L));
+        assertFalse(job.observeDisabledThinking("route-a", false, 300L, 500L));
+        assertEquals(0L, job.getTokensUsed(), "观测不记账");
+
+        GenerationJob next = new GenerationJob("job-2");
+        assertFalse(next.observeDisabledThinking("route-b", false, 128L, 256L));
+        assertTrue(next.observeDisabledThinking("route-b", false, 128L, 256L));
+    }
+
+    @Test
+    void disabledThinkingWarningBreaksOnUnknownEnabledLowMissingIncomparableOrFailedSample() {
+        record Sample(String route, Boolean thinking, Long reasoning, Long completion) { }
+        for (Sample sample : java.util.List.of(
+                new Sample("route", null, 128L, 256L),
+                new Sample("route", true, 128L, 256L),
+                new Sample("route", false, 127L, 128L),
+                new Sample("route", false, 128L, 257L),
+                new Sample("route", false, null, 256L),
+                new Sample("route", false, 0L, 256L),
+                new Sample("route", false, 128L, null),
+                new Sample("route", false, 128L, 127L),
+                new Sample(null, null, null, null))) {
+            GenerationJob job = new GenerationJob("job");
+            assertFalse(job.observeDisabledThinking("route", false, 128L, 256L));
+            assertFalse(job.observeDisabledThinking(sample.route(), sample.thinking(),
+                    sample.reasoning(), sample.completion()), sample.toString());
+            assertFalse(job.observeDisabledThinking("route", false, 128L, 256L), sample.toString());
+            assertTrue(job.observeDisabledThinking("route", false, 128L, 256L));
+        }
+    }
+
+    @Test
     void markRunning_onlyFromCreated() {
         GenerationJob job = new GenerationJob("job-1");
         assertTrue(job.markRunning());

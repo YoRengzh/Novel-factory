@@ -446,7 +446,7 @@ class ChapterReviseServiceTest {
         String original = "事件A发生。他坐下了。事件B随后发生。他抬起头。";
         // 故意倒序给出：套用必须按"在原稿中的位置"，与 JSON 里的顺序无关
         String json = "{\"patches\":["
-                + "{\"anchor\":\"他抬起头。\",\"replacement\":\"他抬起头，看向门口。\"},"
+                + "{\"anchor\":\"他抬起头。\",\"replacement\":\"他抬起头，*看向门口*。\"},"
                 + "{\"anchor\":\"他坐下了。\",\"replacement\":\"他坐下了，手按在剑柄上。\"}]}";
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(json);
 
@@ -687,16 +687,20 @@ class ChapterReviseServiceTest {
     }
 
     @Test
-    void rewritePrompt_keepsCompleteSceneContract() {
+    void rewritePrompt_keepsCompleteSceneContractWithoutRawSubtext() {
         ChapterPlanItemEntity item = planItem();
+        String privateCue = "此人知道密信的未揭晓来历";
         item.setScenes(List.of(new ScenePlan("scene-wait", List.of("小陈"), "等信", "",
-                List.of(), "", "余韵：仍未决", List.of("pending"), "旧屋", "清晨")));
+                List.of(), "", "余韵：仍未决", List.of("pending"), "旧屋", "清晨", null,
+                "内心｜小陈｜" + privateCue)));
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(REWRITE_JSON);
         service.revise(storyVO(), item, PATCH_ORIGINAL, List.of(blockingIssue()), null, null,
                 emptyStyleStat(), 1, null);
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(llmGateway).complete(any(), captor.capture());
-        assertTrue(captor.getValue().getUserPrompt().contains(ScenePlanPolicy.renderCompact(item.getScenes())));
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains(ScenePlanPolicy.renderCompact(item.getScenes())));
+        assertFalse(prompt.contains(privateCue));
     }
 
     @Test
@@ -711,6 +715,9 @@ class ChapterReviseServiceTest {
         ChapterPlanItemEntity item = planItem();
         item.setSuspenseBeat(planSecret);
         item.setKeyEvents(List.of("事件A", planSecret));
+        String subtextSecret = "小陈其实知道柜中物件的来历";
+        item.setScenes(List.of(new ScenePlan("safe", List.of("小陈"), "查看木柜", "未拿到钥匙", List.of(),
+                "等掌柜回来", "余韵", List.of(), "当铺", null, null, "内心｜小陈｜" + subtextSecret)));
         RewriteContext context = RewriteContext.scoped("【写手可见章纲】" + revealLimit + "\n【冻结设定】" + frozenFact,
                 writerOutputRule, new ChapterManuscript(1, "测试章", original), null, false);
         // QualityGate 决定反馈与事实的可见范围；修订按收到的安全文本渲染，不补回原始章纲或审校账本。
@@ -740,6 +747,7 @@ class ChapterReviseServiceTest {
             assertTrue(call.getSystemPrompt().contains("审校修订员"));
             assertFalse(fullRequest.contains(writerOutputRule));
             assertFalse(fullRequest.contains(planSecret));
+            assertFalse(fullRequest.contains(subtextSecret));
             assertFalse(fullRequest.contains(auditSecret));
             assertTrue(prompt.contains(context.writerUserPrompt()));
             assertTrue(prompt.contains(original));

@@ -38,6 +38,7 @@ public class GenerationJob {
     }
 
     public static final String PLAN_ADJUSTMENT_REQUIRED = "PLAN_ADJUSTMENT_REQUIRED";
+    public static final String FACT_CONFLICT_UNRESOLVED = "FACT_CONFLICT_UNRESOLVED";
     public static final String DELIVERY_REVIEW_FAILED = "DELIVERY_REVIEW_FAILED";
     public static final String DELIVERY_REVIEW_UNAVAILABLE = "DELIVERY_REVIEW_UNAVAILABLE";
 
@@ -67,6 +68,24 @@ public class GenerationJob {
 
     private Map<String, Long> chapterDurations;
 
+    /** 按「章号:硬冲突原因哈希」记录已消耗的 L2 单章重排次数，随 job-status.json 落盘防恢复后重复重排 */
+    private Map<String, Integer> replanAttemptsByCause;
+
+    public synchronized Map<String, Integer> snapshotReplanAttempts() {
+        return replanAttemptsByCause == null || replanAttemptsByCause.isEmpty()
+                ? new HashMap<>() : new HashMap<>(replanAttemptsByCause);
+    }
+
+    public synchronized void recordReplanAttempts(Map<String, Integer> attempts) {
+        if (attempts == null || attempts.isEmpty()) {
+            return;
+        }
+        if (replanAttemptsByCause == null) {
+            replanAttemptsByCause = new HashMap<>();
+        }
+        replanAttemptsByCause.putAll(attempts);
+    }
+
     /** 协作取消信号：worker 每章迭代开头检查，当前章完成后停 */
     private volatile boolean cancelRequested;
 
@@ -91,6 +110,34 @@ public class GenerationJob {
         if (budgetWarningLogged) return false;
         budgetWarningLogged = true;
         return true;
+    }
+
+    @Getter(lombok.AccessLevel.NONE)
+    @Setter(lombok.AccessLevel.NONE)
+    private transient String lastSignificantDisabledThinkingRoute;
+    @Getter(lombok.AccessLevel.NONE)
+    @Setter(lombok.AccessLevel.NONE)
+    private transient boolean disabledThinkingWarningLogged;
+
+    /** 连续两次可比的显著推理才提示；不可用/失败的观察以 null 传入并断开连续性。 */
+    public synchronized boolean observeDisabledThinking(String routeKey, Boolean enableThinking,
+                                                        Long reasoningTokens, Long completionTokens) {
+        if (disabledThinkingWarningLogged || isTerminal()) {
+            return false;
+        }
+        if (routeKey == null || !Boolean.FALSE.equals(enableThinking)
+                || reasoningTokens == null || completionTokens == null || reasoningTokens < 128
+                || reasoningTokens > completionTokens || reasoningTokens < completionTokens - reasoningTokens) {
+            lastSignificantDisabledThinkingRoute = null;
+            return false;
+        }
+        if (routeKey.equals(lastSignificantDisabledThinkingRoute)) {
+            lastSignificantDisabledThinkingRoute = null;
+            disabledThinkingWarningLogged = true;
+            return true;
+        }
+        lastSignificantDisabledThinkingRoute = routeKey;
+        return false;
     }
 
     /**

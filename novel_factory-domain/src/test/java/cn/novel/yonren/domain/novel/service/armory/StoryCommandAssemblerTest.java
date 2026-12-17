@@ -82,4 +82,32 @@ class StoryCommandAssemblerTest {
         assertEquals("法则解析仪", command.getStoryVO().getFeatures().getCheatMechanismName());
         assertEquals(4, command.getStoryVO().getFeatures().getCheatUsageInterval());
     }
+
+    @Test
+    void toCommand_keepsPartialMechanismDeclarationUnknownAndIntervalUnspecified() {
+        var request = new StoryGenerateRequestDTO();
+        request.setResumeStoryDir("20260831-story-0001");
+        request.setCheatMechanismName(" 回声之钥\n仅在夜里生效 ");
+
+        var features = StoryCommandAssembler.toCommand(request, properties).getStoryVO().getFeatures();
+
+        assertNotNull(features);
+        assertNull(features.getHasCheatMechanism());
+        assertNull(features.getCheatUsageInterval());
+        assertEquals("回声之钥\n仅在夜里生效", features.getCheatMechanismName());
+    }
+
+    @Test
+    void toCommand_preservesExplicitFalseAndNormalizesOnlyProvidedInterval() {
+        var request = new StoryGenerateRequestDTO();
+        request.setHasCheatMechanism(false);
+
+        var withoutInterval = StoryCommandAssembler.toCommand(request, properties).getStoryVO().getFeatures();
+        assertEquals(Boolean.FALSE, withoutInterval.getHasCheatMechanism());
+        assertNull(withoutInterval.getCheatUsageInterval());
+
+        request.setCheatUsageInterval(0);
+        var withInterval = StoryCommandAssembler.toCommand(request, properties).getStoryVO().getFeatures();
+        assertEquals(1, withInterval.getCheatUsageInterval());
+    }
 }

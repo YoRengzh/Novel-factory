@@ -54,6 +54,22 @@ class WriterContextAssemblerTest {
     }
 
     @Test
+    void skipsOnlyAnEndingThatExactlyRepeatsTheLastOutcome() {
+        var chapter = item(scene("a", "甲地", "起因", "先决条件改变"),
+                scene("b", "乙地", "新选择", "结果已确认"));
+        chapter.setEndingHook(" 结果已确认 ");
+        String once = WriterContextAssembler.assemble(chapter, List.of()).sections().get(0).render();
+        assertTrue(once.contains("本场落点：结果已确认"));
+        assertFalse(once.contains("本章结尾备选落点"));
+        chapter.setEndingHook("结果已确认，先决条件改变的原因仍待查明");
+        String distinct = WriterContextAssembler.assemble(chapter, List.of()).sections().get(0).render();
+        assertTrue(distinct.contains(chapter.getEndingHook()));
+        chapter.setEndingHook("先决条件改变");
+        assertTrue(WriterContextAssembler.assemble(chapter, List.of()).sections().get(0).render()
+                .contains("本章结尾备选落点"));
+    }
+
+    @Test
     void rendersScenesVerbatimWithoutIdsOrHashes() {
         var plan = WriterContextAssembler.assemble(item(
                 scene("s-1", "药铺", "沈砚要借钥匙", "管事说没带")), List.of());
@@ -87,6 +103,28 @@ class WriterContextAssemblerTest {
         assertEquals(2, plan.sections().size(), "超预算时在换场处断开");
         assertTrue(plan.sections().get(0).render().contains("借钥匙"));
         assertFalse(plan.sections().get(0).render().contains("发现账本"));
+    }
+
+    @Test
+    void directPayoffAppearsOnceWithLatestSupportingSceneWithoutChangingBrief() {
+        String label = "【本章读者回报】";
+        var item = item(scene("s-1", "药铺", "索回押金", "掌柜同意退回押金", "沈砚"),
+                scene("s-2", "账房", "取押金", "账房退回押金，交割结束", "沈砚"),
+                scene("s-3", "后巷", "离开药铺", "沈砚扣上木匣", "沈砚"));
+        var baseline = WriterContextAssembler.assemble(item, List.of(), 40);
+        item.setChapterPayoff("退回押金");
+
+        var sections = WriterContextAssembler.assemble(item, List.of(), 40).sections();
+
+        assertEquals(3, sections.size());
+        assertFalse(sections.get(0).render().contains(label));
+        String resultSection = sections.get(1).render();
+        assertTrue(resultSection.contains("本场落点：账房退回押金，交割结束\n" + label));
+        assertTrue(resultSection.contains("已经呈现就不再解释或复述"));
+        assertTrue(resultSection.contains("不是已发生事实或新增交付项"));
+        assertFalse(sections.get(2).render().contains(label));
+        assertEquals(baseline.sections().stream().map(ChapterWritingPlan.Section::brief).toList(),
+                sections.stream().map(ChapterWritingPlan.Section::brief).toList());
     }
 
     @Test
@@ -299,6 +337,46 @@ class WriterContextAssemblerTest {
     }
 
     @Test
+    void directSubtextRequiresTrustedInScenePovAndFiltersUnrevealedWords() {
+        String ownCue = "想用还价探对方底线";
+        String otherCue = "暂时不愿承认误拿";
+        String forbidden = "暗押凭条";
+        var ownScene = new ScenePlan("s-1", List.of("黎恩", "周贵"), "交接药签", "不肯明价", List.of(),
+                "暂不成交", "交涉", List.of(), "值房", null, null,
+                "内心｜黎恩｜" + ownCue + "\n内心｜周贵｜" + otherCue);
+        var otherScene = new ScenePlan("s-2", List.of("周贵"), "检查旧账", "光线太暗", List.of(),
+                "看清抬头", "核对", List.of(), "后巷", null, null, "内心｜黎恩｜并未在场的盘算");
+        var guardedScene = new ScenePlan("s-3", List.of("黎恩"), "核对人数", "来客未齐", List.of(),
+                "人数确认", "核对", List.of(), "厅堂", null, null, "内心｜黎恩｜想起" + forbidden);
+        var item = item(ownScene, otherScene, guardedScene);
+        var context = new WriterChapterContext(java.util.Set.of(), "", "", "", "", "", "", "", "", "",
+                "黎恩", List.of(forbidden));
+        var section = WriterContextAssembler.assemble(item, List.of(), context, 0).sections().get(0);
+
+        assertTrue(section.render().contains("台面下心思与信息差：黎恩的盘算：" + ownCue));
+        assertTrue(section.render().contains("不把规划句子原样写成台词"));
+        assertFalse(section.render().contains(otherCue));
+        assertFalse(section.render().contains("并未在场的盘算"));
+        assertFalse(section.render().contains(forbidden));
+        assertFalse(section.brief().contains(ownCue));
+        assertFalse(WriterContextAssembler.assemble(item, List.of(), WriterChapterContext.empty(), 0)
+                .sections().get(0).render().contains("台面下心思与信息差"));
+    }
+
+    @Test
+    void directOutcomeAndBriefKeepDialogueButOmitInternalRecoveryMarker() {
+        String dialogue = "沈砚说：“【本章回收 F7-2】只是旁人的记号。”";
+        var scene = scene("s-1", "药铺", "查验字条", dialogue + "\n【本章回收 F7-2】", "沈砚");
+        var section = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0);
+
+        for (String text : List.of(section.render(), section.brief())) {
+            assertTrue(text.contains(dialogue));
+            assertFalse(text.lines().anyMatch("【本章回收 F7-2】"::equals));
+        }
+        assertTrue(scene.outcome().endsWith("\n【本章回收 F7-2】"));
+    }
+
+    @Test
     void keepsSpecificVoiceCuesThatMentionReportingPhrases() {
         assertEquals("不只说重点还爱讲来龙去脉，简短交代撤防口令后反问",
                 WriterContextAssembler.sanitizeVoiceAndTics(
@@ -342,5 +420,45 @@ class WriterContextAssemblerTest {
         assertTrue(text.contains("已核实入场事实：沈砚：右腕带伤"), text);
         assertTrue(text.contains("已核实的行动限制：铁箱：在沈砚手中"), text);
         assertFalse(text.contains(hash1), "渲染进写手的正文材料不应带 hash");
+    }
+
+    @Test
+    void directWriterFiltersCompletedActionReplayAndProjectsForbiddenConstraints() throws Exception {
+        var repo = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        var storyDir = java.nio.file.Path.of("conflict-story");
+        var chapter1 = ChapterContentEntity.builder().chapterNo(1).title("交割")
+                .content("沈砚当场把旧密函交给了掌柜。").build();
+        var hash1 = ChapterManuscript.of(chapter1).hash();
+        org.mockito.Mockito.when(repo.readChapter(storyDir, 1)).thenReturn(chapter1);
+        var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧密函", "已交付给掌柜", "沈砚当场把旧密函交给了掌柜")))
+                .build();
+        var entryFact = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
+                "ITEM", null, null, "旧密函", "已交付给掌柜", null);
+        var replayStep = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
+                "沈砚", "再次把旧密函交付给掌柜", "掌柜", "接过密函", null, null);
+        var inspectStep = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
+                "沈砚", "核对旧密函的回执印章", "掌柜", "亮出回执", null, null);
+        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                null, List.of(replayStep, inspectStep,
+                        new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
+                                "掌柜", "将旧密函退还沈砚", "沈砚", "收下", null, null)), null, null, null,
+                List.of("不得假定密函仍在沈砚怀中"));
+        var scene = new ScenePlan("s-1", List.of("沈砚", "掌柜"), "查验回执", "掌柜推诿",
+                List.of(entryFact), "拿到回执编号", "内部审计备注：不进写手", List.of(), "药铺", null, causality);
+
+        var hydrated = cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource.hydrateForWriting(
+                item(scene), List.of(summary1), 2, repo, storyDir);
+        var context = new WriterChapterContext(hydrated.verifiedReferences(), "", "", "", "", "", "", "", "", "",
+                "沈砚", List.of());
+
+        String text = WriterContextAssembler.assemble(hydrated.resolvedItem(), List.of(summary1), context, 0)
+                .sections().get(0).render();
+
+        assertFalse(text.contains("再次把旧密函交付给掌柜"), text);
+        assertTrue(text.contains("将旧密函退还沈砚"), text);
+        assertTrue(text.contains("核对旧密函的回执印章"), text);
+        assertTrue(text.contains("不可重演限制：不得假定密函仍在沈砚怀中；「旧密函」已处于「已交付给掌柜」，不得重演该动作"), text);
+        assertFalse(text.contains("内部审计备注"), text);
     }
 }

@@ -12,9 +12,12 @@ import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.prompt.WritingContractPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterTextMetrics;
+import cn.novel.yonren.domain.novel.service.armory.quality.DialogueRatioPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.ParagraphStructurePolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.PatchIntegrityPolicy;
+import cn.novel.yonren.types.enums.GenreType;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
@@ -42,6 +45,7 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class ProseScalpelService {
 
+    private static final int SHORT_CHAPTER_CHARS = 1800;
     private static final double MIN_KEEP_RATIO = 0.80;
     private static final double MAX_KEEP_RATIO = 1.08;
     private static final double MAX_PATCH_GROWTH_RATIO = 1.08;
@@ -58,6 +62,11 @@ public class ProseScalpelService {
                     + "|(?i)\\b(?:somehow|actually|basically|literally|until|however)\\b");
     private static final Pattern ANY_QUOTE_SPAN = Pattern.compile(
             "“[^”\\r\\n]*”|「[^」\\r\\n]*」|『[^』\\r\\n]*』|‘[^’\\r\\n]*’|\"[^\"\\r\\n]*\"");
+    private static final Pattern INTERIOR_OR_SUBTEXT = Pattern.compile(
+            "心[里底头中下]|内心|脑海|暗自|暗想|盘算|权衡|琢磨|想[到起]|以为|料到|意识到|明白|察觉|记得|回[想忆]"
+                    + "|后怕|后悔|愧疚|不甘|委屈|迟疑|犹豫|忍住|才敢|说不清|想不通|拿不准"
+                    + "|话到嘴边|咽(?:了)?回|(?:没[有能]?|不敢|不肯)说(?:出口|出来)|不[愿敢]承认"
+                    + "|质疑|问的不是|为什么|为何|怎么会|难道|凭什么|[？?]");
     private static final Pattern LONG_QUOTE_SPAN = Pattern.compile("“[^”\\r\\n]{6,}”|「[^」\\r\\n]{6,}」|\"[^\"\\r\\n]{6,}\"");
     private static final Pattern SENTENCE_SPLIT = Pattern.compile("(?<=[。！？!?])|\\r?\\n+");
     private static final Pattern REACTION_SILENCE_PATTERN = Pattern.compile("没吭声|没接话|没说话|没再问|没应声|不说话了|不再说话");
@@ -87,16 +96,20 @@ public class ProseScalpelService {
     public String trim(StoryVO.Module module, ChapterPlanItemEntity item, String content, int chapterNo,
                        StoryContextEntity story) {
         var props = storyProperties == null ? null : storyProperties.getProseScalpel();
-        if (props == null || !props.isEnabled() || StringUtils.isBlank(content)) {
+        if (props == null || !props.isEnabled()) {
             return null;
         }
+        var metrics = new ChapterTextMetrics();
         int maxPatches = Math.max(1, props.getMaxPatches());
         try {
+            if (!shouldAttemptTrim(content, metrics, props.isGateBySignals())) {
+                return null;
+            }
             String raw = llmGateway.complete(module, LlmCall.builder()
                     .scene(ModelScene.PARAGRAPH_AUDIT)
                     .temperature(SCALPEL_TEMPERATURE)
                     .label("prose-scalpel-第" + chapterNo + "章")
-                    .userPrompt(buildPrompt(content, maxPatches, story, chapterNo))
+                    .userPrompt(buildPrompt(content, maxPatches, story, chapterNo, metrics))
                     .build());
             PatchEnvelope envelope = JsonParseFallback.parse(raw, this::readEnvelope);
             if (envelope == null || envelope.getPatches() == null || envelope.getPatches().isEmpty()) {
@@ -108,16 +121,17 @@ public class ProseScalpelService {
             }
             List<String> keyEvents = item == null ? null : item.getKeyEvents();
             List<String> anchors = buildAnchors(item, content);
-            String patched = applySafely(content, validPatches, keyEvents, anchors, chapterNo);
+            String genreCode = story == null ? null : GenreType.match(story.getTheme(), story.getStyle()).getCode();
+            String patched = applySafely(content, validPatches, keyEvents, anchors, genreCode, chapterNo);
             if (patched == null || patched.equals(content)) {
                 return null;
             }
             String normalized = patched.replaceAll("\n{3,}", "\n\n").strip();
-            // 保留无对白破坏的轻量排空收益，同时守住实词完整性与长度红线。
-            if (!normalized.equals(patched) && preservesDialoguePresence(content, normalized)) {
+            // 排空也可能改变重排后的对白占比，先验再采纳；不安全则保留已通过的补丁稿。
+            if (!normalized.equals(patched) && passesMechanicalGuard(patched, normalized, genreCode)) {
                 patched = normalized;
             }
-            if (!preservesDialoguePresence(content, patched)
+            if (!passesMechanicalGuard(content, patched, genreCode)
                     || !passesIntegrityAndLength(content, patched, keyEvents, anchors, chapterNo)) {
                 return null;
             }
@@ -132,9 +146,9 @@ public class ProseScalpelService {
         }
     }
 
-    /** 门控：仅当命中机械超标问题、典型解释腔、机械反应套话扎堆、邻近段落动作复读或碎段连发时才调用刮油刀。 */
+    /** 旧信号探针：保留仅凭典型解释腔触发的行为，不在此处做篇幅门控。 */
     public static boolean shouldTrim(String content) {
-        return shouldTrim(content, new ChapterTextMetrics());
+        return shouldTrim(content, null);
     }
 
     public static boolean shouldTrim(String content, ChapterTextMetrics sharedMetrics) {
@@ -142,25 +156,35 @@ public class ProseScalpelService {
             return false;
         }
         ChapterTextMetrics metrics = sharedMetrics == null ? new ChapterTextMetrics() : sharedMetrics;
-        if (!metrics.narrative(content).issues(metrics.effectiveChars(content)).isEmpty()) {
-            return true;
+        return !metrics.narrative(content).issues(metrics.effectiveChars(content)).isEmpty()
+                || SCALPEL_SIGNAL_PATTERN.matcher(content).find()
+                || hasRepeatedMechanicalSignals(content);
+    }
+
+    /** 短章优先保住篇幅；无论是否开启常规信号门控，都只因机械写法确实扎堆才试剪。 */
+    public static boolean shouldAttemptTrim(String content, ChapterTextMetrics sharedMetrics, boolean gateBySignals) {
+        if (StringUtils.isBlank(content)) {
+            return false;
         }
-        if (SCALPEL_SIGNAL_PATTERN.matcher(content).find()) {
-            return true;
+        ChapterTextMetrics metrics = sharedMetrics == null ? new ChapterTextMetrics() : sharedMetrics;
+        int effectiveChars = metrics.effectiveChars(content);
+        if (effectiveChars >= SHORT_CHAPTER_CHARS) {
+            return !gateBySignals || shouldTrim(content, metrics);
         }
-        if (!detectMechanicalReactionOveruse(content).isEmpty()) {
-            return true;
-        }
-        if (!findAdjacentParagraphActionReplays(content).isEmpty()) {
-            return true;
-        }
-        if (NarrativeStylePolicy.countActionLeadDialogueStreak(content) >= 3) {
-            return true;
-        }
-        if (NarrativeStylePolicy.countInlineAsideDashes(content) >= 4) {
-            return true;
-        }
-        return hasStructuralAiSignals(content);
+        var narrative = metrics.narrative(content);
+        // 叙述策略对首次旁白小结也提示复核；这只是一处词面候选，不算短章机械超阈。
+        boolean singleSummaryCue = narrative.summaryCues().size() == 1;
+        return narrative.issues(effectiveChars).stream()
+                .anyMatch(issue -> !singleSummaryCue || !issue.getDescription().startsWith("旁白小结"))
+                || hasRepeatedMechanicalSignals(content);
+    }
+
+    private static boolean hasRepeatedMechanicalSignals(String content) {
+        return !detectMechanicalReactionOveruse(content).isEmpty()
+                || !findAdjacentParagraphActionReplays(content).isEmpty()
+                || NarrativeStylePolicy.countActionLeadDialogueStreak(content) >= 3
+                || NarrativeStylePolicy.countInlineAsideDashes(content) >= 4
+                || hasStructuralAiSignals(content);
     }
 
     /** 信号 A：识别非对白叙述中扎堆出现的机械反应过渡套话（沉默回避 / 愣顿停顿 / 嘴角眉头）。 */
@@ -172,18 +196,15 @@ public class ProseScalpelService {
         int pauseCount = 0;
         int faceCount = 0;
         LinkedHashSet<String> samples = new LinkedHashSet<>();
-        for (String rawSentence : SENTENCE_SPLIT.split(content)) {
+        // 先剔除引号内文本，否则对白句末标点会拆散引号，误把台词中的词计作叙述反应。
+        for (String rawSentence : SENTENCE_SPLIT.split(ANY_QUOTE_SPAN.matcher(content).replaceAll(" "))) {
             String sentence = rawSentence.strip();
             if (sentence.isEmpty()) {
                 continue;
             }
-            String narrationOnly = ANY_QUOTE_SPAN.matcher(sentence).replaceAll("");
-            if (narrationOnly.isBlank()) {
-                continue;
-            }
-            int sHits = countMatches(REACTION_SILENCE_PATTERN, narrationOnly);
-            int pHits = countMatches(REACTION_PAUSE_PATTERN, narrationOnly);
-            int fHits = countMatches(REACTION_FACE_PATTERN, narrationOnly);
+            int sHits = countMatches(REACTION_SILENCE_PATTERN, sentence);
+            int pHits = countMatches(REACTION_PAUSE_PATTERN, sentence);
+            int fHits = countMatches(REACTION_FACE_PATTERN, sentence);
             if (sHits > 0 || pHits > 0 || fHits > 0) {
                 silenceCount += sHits;
                 pauseCount += pHits;
@@ -281,8 +302,9 @@ public class ProseScalpelService {
                 continue;
             }
             String anchor = patch.getAnchor();
-            String replacement = patch.getReplacement();
-            if (anchor.equals(replacement)) {
+            String replacement = ParagraphStructurePolicy.stripStarMarkup(patch.getReplacement());
+            if (anchor.equals(replacement) || anchor.contains("\n") || anchor.contains("\r")
+                    || replacement.contains("\n") || replacement.contains("\r")) {
                 continue;
             }
             int maxAllowed = Math.min(anchor.length() + MAX_PATCH_GROWTH_CHARS,
@@ -290,6 +312,7 @@ public class ProseScalpelService {
             if (replacement.length() > maxAllowed) {
                 continue;
             }
+            patch.setReplacement(replacement);
             result.add(patch);
             if (result.size() >= maxPatches) {
                 break;
@@ -315,11 +338,42 @@ public class ProseScalpelService {
         return spans;
     }
 
+    /** 批量、逐条及终稿共用；保守保护疑似心理段，且不以删叙述把对白占比推过上限或继续推高。 */
+    private static boolean passesMechanicalGuard(String before, String after, String genreCode) {
+        if (!preservesDialoguePresence(before, after) || !preservesInteriorParagraphs(before, after)) {
+            return false;
+        }
+        var original = before.lines().filter(line -> !line.isBlank()).iterator();
+        for (String line : after.lines().filter(s -> !s.isBlank()).toList()) {
+            if (!original.hasNext()) return false;
+            String prior = original.next().stripTrailing();
+            // 轻修不得把正常收束的段落截在引出下文的标点上。
+            String edited = line.stripTrailing();
+            if ("—：:；;".indexOf(edited.charAt(edited.length() - 1)) >= 0
+                    && !prior.endsWith(edited.substring(edited.length() - 1))) return false;
+        }
+        return !original.hasNext() && preservesDialogueRatio(before, after, genreCode);
+    }
+
+    static boolean preservesDialogueRatio(String before, String after, String genreCode) {
+        double afterRatio = DialogueRatioPolicy.ratioOf(ParagraphStructurePolicy.reparagraph(after));
+        return !DialogueRatioPolicy.ratioTooHigh(afterRatio, genreCode)
+                || afterRatio <= DialogueRatioPolicy.ratioOf(ParagraphStructurePolicy.reparagraph(before));
+    }
+
+    private static boolean preservesInteriorParagraphs(String before, String after) {
+        // 只在叙述部分找心理/认知/潜台词线索；命中即保留整段，而不是让一个新写的同类词抵消删段。
+        var remaining = new ArrayList<>(after.lines().map(String::strip).toList());
+        return before.lines().map(String::strip)
+                .filter(line -> INTERIOR_OR_SUBTEXT.matcher(ANY_QUOTE_SPAN.matcher(line).replaceAll(" ")).find())
+                .allMatch(remaining::remove);
+    }
+
     /** 锁 2：优先批量套用；不通过时逐条试套并累计校验长度底线，避免末条越线牵连整批作废。 */
     private String applySafely(String content, List<ChapterReviseService.Patch> validPatches,
-                               List<String> keyEvents, List<String> anchors, int chapterNo) {
+                               List<String> keyEvents, List<String> anchors, String genreCode, int chapterNo) {
         ChapterReviseService.PatchOutcome batch = ChapterReviseService.applyPatchesKeepingParagraphs(content, validPatches);
-        if (batch.applied() && preservesDialoguePresence(content, batch.content())
+        if (batch.applied() && passesMechanicalGuard(content, batch.content(), genreCode)
                 && !introducesBrokenDurationClause(content, batch.content())
                 && PatchIntegrityPolicy.check(content, batch.content(), keyEvents, anchors, 0, 0).acceptable()
                 && passesLengthBounds(content, batch.content(), chapterNo, false)) {
@@ -332,7 +386,7 @@ public class ProseScalpelService {
                 continue;
             }
             ChapterReviseService.PatchOutcome single = ChapterReviseService.applyPatchesKeepingParagraphs(current, List.of(patch));
-            if (!single.applied() || !preservesDialoguePresence(current, single.content())) {
+            if (!single.applied() || !passesMechanicalGuard(current, single.content(), genreCode)) {
                 continue;
             }
             String candidate = single.content();
@@ -424,25 +478,27 @@ public class ProseScalpelService {
         return count;
     }
 
-    private static String buildPrompt(String content, int maxPatches, StoryContextEntity story, int chapterNo) {
-        String mechanicalHint = renderMechanicalStyleHint(content);
+    private static String buildPrompt(String content, int maxPatches, StoryContextEntity story, int chapterNo,
+                                      ChapterTextMetrics metrics) {
+        String mechanicalHint = renderMechanicalStyleHint(content, metrics);
         return """
                 你是资深网文主编，只做一件事：在不改变剧情、人物立场、人名数字与已发生事实的前提下，用精炼删除或微调理顺正文里残余的“AI解释腔与机械节奏套话”。
                 %s%s
 
                 每条补丁先做删除与必要性测试：连读改处前后。若删减会损失事实、证据、人物声口、关键停顿、伏笔或必要衔接，保留原文。
                 并做具体性测试：若某处空泛概括只用空词解释空词、不对应具体事实/动作/后果，可按删冗处理，绝不凭空编造新事件或新设定。
+                贴身心理、记忆与认知反差、情绪余波、潜台词和配角的真实质疑不是解释腔。即使用了否定转折、因果词或破折号也要保留，不把内心权衡改成台词。拿不准是否冗余，就保留原稿，不出补丁。
 
                 聚焦清理以下核心靶点（最多给出 %d 条补丁）：
-                1. 上帝旁白与破折号注解（——……—— / 括号补充动机）：删去出戏的事后科普与“替读者划重点”的破折号插叙；若某处确系首次交代的唯一用途或伏笔来源，才予以保留。
+                1. 上帝旁白与破折号注解（——……—— / 括号补充动机）：只删出戏的事后科普与“替读者划重点”的破折号插叙，保留唯一用途、伏笔和贴身心理。
                 2. 人物自我解释动机与否定转折套话：
-                   - 引号外“不是A，而是B / 并非A，而是B / 不再是A，而是B”“是A，而不是B”“不像A，更像B”“没有立刻A，而是B”：删去虚设的否定前半句，直写肯定句。
-                   - 删去“这是因为/意味着/归根结底”等事后复盘，以及动作或对白已经交代过的重复用意说明（紧接着对白复述同一原理的亦一并精简）。有新决策或情绪余波的句子保留。
+                   - 引号外“不是A，而是B / 并非A，而是B / 不再是A，而是B”“是A，而不是B”“不像A，更像B”“没有立刻A，而是B”：只有否定项是虚设、转折不承载真实判断时，才去掉虚设项，保留肯定句。
+                   - 删去“这是因为/意味着/归根结底”等只复述已知的事后复盘，以及动作或对白已交代过的旁白说明（紧接对白、只复述同一原理的旁白可精简）。有新决策或情绪余波的句子保留。
                 3. 连续机械动作引导与扎堆微动作套话（如反复“没吭声/愣了一下/顿了顿/嘴角一扯”）：可删改引号外多余的动作垫步，或理顺情绪承接，严禁改动任何引号内的对白文字。
                 4. 明喻扎堆、静态档案插播与孤立英文虚词：删去配角出场百科简历、重叠明喻喻体分句以及 somehow/actually/until 等中文叙述中的杂词，保留现场交易与冲突。
 
                 铁律：
-                - 只做必要删除或微调顺句（全章及单条均不允许扩写，禁止改变剧情走向或吞掉伏笔）。
+                - 只在段内做必要删除或微调顺句，不得跨段、清空整段或留下悬空的引导语（全章及单条均不允许扩写，禁止改变剧情走向或吞掉伏笔）。
                 - 保留所有出场人名、关键数字、物件位置与因果事件，严禁修改或删空任何引号内的对白内容。
                 - anchor 必须逐字复制原稿中唯一出现的连续原文（含标点），允许温和顺句或删减为更干净的表达（或 ""）。
                 - 删去计时词（如“两息”“半晌”）或修饰词时须保持前后语法完整，严禁删成“缓了，”“等了，”“停了，”这类缺少补语的残句。
@@ -456,10 +512,9 @@ public class ProseScalpelService {
                         StoryAuthoringService.renderGuidance(story, chapterNo, chapterNo), maxPatches, mechanicalHint) + content;
     }
 
-    private static String renderMechanicalStyleHint(String content) {
-        NarrativeStylePolicy.Observations obs = NarrativeStylePolicy.inspect(content);
-        int effectiveChars = ChapterLengthPolicy.effectiveCharacterCount(content);
-        List<ChapterIssueEntity> styleIssues = obs.issues(effectiveChars);
+    private static String renderMechanicalStyleHint(String content, ChapterTextMetrics metrics) {
+        NarrativeStylePolicy.Observations obs = metrics.narrative(content);
+        List<ChapterIssueEntity> styleIssues = obs.issues(metrics.effectiveChars(content));
         List<String> reactionOveruse = detectMechanicalReactionOveruse(content);
         List<String> adjacentReplays = findAdjacentParagraphActionReplays(content);
         int actionDialogueStreak = NarrativeStylePolicy.countActionLeadDialogueStreak(content);
@@ -539,7 +594,7 @@ public class ProseScalpelService {
             sb.append("- 超标按“息”计时：保留真正影响行动/冷却/倒计时的明确时限，普通停顿/等待中的“站了五息/停了半息”删去多余计时词；\n");
         }
         if (overNegativeTurn) {
-            sb.append("- 超标否定转折：对照第 1 类规则逐处删去虚设否定前半句；\n");
+            sb.append("- 超标否定转折：对照第 2 类规则，只删不承载真实判断的虚设否定项；\n");
         }
         if (overSummaryCue) {
             sb.append("- 超标旁白小结：删除重复读者已知结论的总结句，保留带来新信息或情绪落点的句子。\n");

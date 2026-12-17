@@ -87,6 +87,8 @@ public class DefaultArmoryFactory {
         private StoryContextEntity storyContextEntity;
         // 构建好的故事上下文文本
         private String storyContext;
+        // 规划固定区的书级核心锚，不含随章节变化的大纲窗口
+        private String corePremiseAnchor;
         // 章节计划聚合根
         private ChapterPlanAggregate chapterPlanAggregate;
         // 逐章生成的正文
@@ -129,6 +131,8 @@ public class DefaultArmoryFactory {
         private List<ForeshadowScheduleEntity> foreshadowSchedules;
         // 当前生效的阶段蓝图（阶段未跨过时复用上一版），随记忆前缀注入规划 prompt；无则为 null
         private StageBlueprintEntity stageBlueprint;
+        // 续排失败的窗口只在本批让过一次，避免逐章重复请求相同范围。
+        private int mainLineSkippedThrough;
         // 跨阶段批次的计划分段：按阶段蓝图把批次切成若干段逐段规划后合并；单段批次为 null
         private List<RollingOutlineService.StageSegment> planSegments;
         // 惰性分段规划：已规划覆盖的末章号（首发单段=批次末章；跨段批次随生成推进逐段更新）。
@@ -142,6 +146,8 @@ public class DefaultArmoryFactory {
          * 段规划时写入，逐章消费；为空表示本段计划干净。
          */
         private String planResidualViolations;
+        // 采纳计划中仍有节奏或章末落点风险的章号与写手建议；跨段替换。
+        private Map<Integer, String> plotStagnationNotices;
         // 与 planSegments 逐一下标对齐的逐段 prompt；仅分段批次非空
         private List<String> planSegmentPrompts;
         // 装配好的 prompt

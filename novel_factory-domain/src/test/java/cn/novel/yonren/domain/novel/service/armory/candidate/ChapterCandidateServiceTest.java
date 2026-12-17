@@ -717,7 +717,7 @@ class ChapterCandidateServiceTest {
 
     private void stubDeliveryChallengerWins() {
         when(llmInvokeService.invokeWithScene(any(), any(), any(), anyString(), any(), any(), anyString(), any()))
-                .thenReturn("{\"chapterNo\":1,\"title\":\"挑战稿\",\"content\":\"" + DELIVERY_CHALLENGER_CONTENT + "\"}");
+                .thenReturn("{\"chapterNo\":1,\"title\":\"挑战稿\",\"content\":\"*" + DELIVERY_CHALLENGER_CONTENT + "*\"}");
         when(llmGateway.complete(any(), any())).thenAnswer(inv -> {
             cn.novel.yonren.domain.novel.model.valobj.LlmCall call = inv.getArgument(1);
             String prompt = call.getUserPrompt();

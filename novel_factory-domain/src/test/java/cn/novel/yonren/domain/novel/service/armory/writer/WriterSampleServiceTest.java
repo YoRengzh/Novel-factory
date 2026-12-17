@@ -42,7 +42,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 @ExtendWith(MockitoExtension.class)
 class WriterSampleServiceTest {
 
-    private static final Path STORY_DIR = Path.of("story-sample-test");
+    private static final Path STORY_DIR = Path.of("sample-story");
     private final ChapterPlanItemEntity item = ChapterPlanItemEntity.builder().chapterNo(1)
             .title("交接").keyEvents(List.of("交付药签")).build();
     private final ChapterContentEntity content = ChapterContentEntity.builder().chapterNo(1).title("交接")
@@ -70,6 +70,8 @@ class WriterSampleServiceTest {
 
         JSONObject sample = recordedSample();
         assertEquals("sample-story", sample.getString("storyId"));
+        assertEquals("run-1", sample.getString("runId"));
+        assertEquals(ChapterManuscript.of(content).hash(), sample.getString("manuscriptHash"));
         assertEquals("完整正文 prompt", sample.getString("prompt"));
         assertEquals("system prompt", sample.getString("systemPrompt"));
         assertEquals(content.getContent(), sample.getString("output"));
@@ -204,8 +206,8 @@ class WriterSampleServiceTest {
     @Test
     void missingDirectoryOrGate_doesNotWrite() {
         properties(Mode.OFF);
-        service.record(null, "sample-story", 1, "prompt", null,
-                content, GateResult.of(List.of(), 0, 0), "normal");
+        service.record(null, null, ChapterManuscript.of(content), "prompt", null,
+                GateResult.of(List.of(), 0, 0), "normal");
         record(null);
 
         verifyNoInteractions(storyRepository);
@@ -236,8 +238,42 @@ class WriterSampleServiceTest {
         return review;
     }
 
+    @Test
+    void unchangedDraftAndRevertedCandidateWriteOnlyOneCopy() throws Exception {
+        ChapterManuscript first = ChapterManuscript.of(content);
+        service.recordDraft(STORY_DIR, Path.of("run-1"), first, ChapterManuscript.of(content));
+        service.recordCandidateChange(STORY_DIR, Path.of("run-1"), first, ChapterManuscript.of(content));
+        var lines = ArgumentCaptor.forClass(String.class);
+        verify(storyRepository).appendDraftReview(eq(STORY_DIR), lines.capture());
+        JSONObject draft = JSON.parseObject(lines.getValue());
+        assertEquals("draft", draft.getString("type"));
+        assertEquals(first.hash(), draft.getString("writerHash"));
+        assertEquals(first.hash(), draft.getString("manuscriptHash"));
+    }
+
+    @Test
+    void changedVersionsCanBeReconstructedSeparately() throws Exception {
+        var run = Path.of("run-1");
+        var first = new ChapterManuscript(1, "标题", "首稿");
+        var trimmed = new ChapterManuscript(1, "标题", "精修稿");
+        var revised = new ChapterManuscript(1, "标题", "修订稿");
+        service.recordDraft(STORY_DIR, run, first, trimmed);
+        service.recordCandidateChange(STORY_DIR, run, revised, ChapterManuscript.of(content));
+        var lines = ArgumentCaptor.forClass(String.class);
+        verify(storyRepository, org.mockito.Mockito.times(3)).appendDraftReview(eq(STORY_DIR), lines.capture());
+        var versions = lines.getAllValues().stream().map(JSON::parseObject).toList();
+        assertEquals(List.of("writer_before_trim", "draft", "before_candidate"),
+                versions.stream().map(v -> v.getString("type")).toList());
+        assertEquals(first.hash(), versions.get(1).getString("writerHash"));
+        assertEquals(List.of(first.hash(), trimmed.hash(), revised.hash()),
+                versions.stream().map(v -> v.getString("manuscriptHash")).toList());
+        assertEquals(List.of("首稿", "精修稿", "修订稿"),
+                versions.stream().map(v -> v.getJSONObject("data").getString("content")).toList());
+        assertTrue(versions.stream().allMatch(v -> "run-1".equals(v.getString("runId"))));
+    }
+
     private void record(GateResult gate) {
-        service.record(STORY_DIR, "sample-story", 1, "完整正文 prompt", "system prompt", content, gate, "normal");
+        service.record(STORY_DIR, Path.of("run-1"), ChapterManuscript.of(content), "完整正文 prompt", "system prompt", gate, "normal");
     }
 
     private JSONObject recordedSample() throws Exception {

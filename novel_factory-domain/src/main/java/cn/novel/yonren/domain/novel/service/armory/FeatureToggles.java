@@ -117,6 +117,12 @@ public class FeatureToggles {
             }
         }
         log.info("功能开关静态快照：{}", staticSnapshot);
+        var narrative = storyProperties == null ? null : storyProperties.getNarrative();
+        if (narrative != null) {
+            log.info("叙事配置生效快照：mode={}, maxAutoScope={}, stageTransition={}, policyVersion={}",
+                    narrative.getMode(), narrative.getMaxAutoScope(),
+                    narrative.getStageTransition(), narrative.getPolicyVersion());
+        }
     }
 
     /** 应用覆盖到各配置 bean（保存覆盖后调用；启动时也调一次以恢复上次的覆盖） */

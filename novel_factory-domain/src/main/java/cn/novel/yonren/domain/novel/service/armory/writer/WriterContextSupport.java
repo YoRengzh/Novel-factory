@@ -2,8 +2,12 @@ package cn.novel.yonren.domain.novel.service.armory.writer;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import org.apache.commons.lang3.StringUtils;
 
@@ -79,7 +83,7 @@ public final class WriterContextSupport {
         if (lines.isEmpty()) {
             return "";
         }
-        return "【本章开场状态】仅作入场基准，以场内实际变化为准，切勿生硬复读。\n" + String.join("\n", lines);
+        return "【本章开场状态】仅作入场基准。物品归属以关键物现状为准，人物记录用于理解处境与决定。场内变化随后生效。\n" + String.join("\n", lines);
     }
 
     /** 伏笔只保留与本章计划有文本关联的条目；无关联时不用全量账本占据正文注意力。 */
@@ -274,35 +278,45 @@ public final class WriterContextSupport {
         return opening + " … " + tail;
     }
 
-    /** 首章给开篇核心设定；第2章及以后仅保留精简常驻锚点与1行时序基准，杜绝跨章重复唠叨。 */
-    public static String initialFacts(cn.novel.yonren.domain.novel.model.entity.StoryContextEntity story,
-                                      List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity> summaries) {
+    /** 首章给开篇核心设定；第2章起保留精简锚点与时序基准。 */
+    public static String initialFacts(StoryContextEntity story, List<ChapterSummaryEntity> summaries) {
+        return initialFacts(story, summaries, null);
+    }
+
+    public static String initialFacts(StoryContextEntity story, List<ChapterSummaryEntity> summaries,
+                                      StoryVO.StoryFeatures features) {
         if (story == null) {
             return "";
         }
         boolean continuation = summaries != null && !summaries.isEmpty();
-        if (!continuation) {
-            StringBuilder text = new StringBuilder("【世界与时间基准】仅使用与本章场景有关的部分，不在开头集中科普。\n");
-            appendClipped(text, "世界与处境", story.getWorldSetting(), INITIAL_SETTING_CLIP_CHARS);
-            appendClipped(text, "主人公", story.getProtagonist(), INITIAL_SETTING_CLIP_CHARS);
-            appendClipped(text, "主要人物", story.getCharacterProfiles(), 150);
-            String ageAnchor = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
-                    .renderWriterSettingsAgeAnchor(story.getWorldSetting(), story.getProtagonist(), story.getOutline());
-            if (StringUtils.isNotBlank(ageAnchor)) {
-                text.append(ageAnchor.strip()).append('\n');
-            }
-            return text.length() > 30 ? text.toString().trim() : "";
-        }
-        StringBuilder compact = new StringBuilder("【世界与时间基准】不可违背，严禁正文复读。\n");
-        appendClipped(compact, "世界规则", story.getWorldSetting(), 150);
-        appendClipped(compact, "主人公", story.getProtagonist(), 140);
-        appendClipped(compact, "主要人物", story.getCharacterProfiles(), 130);
-        String timeAnchor = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
-                .renderWriterTimeAnchor(summaries);
+        StringBuilder text = new StringBuilder(continuation
+                ? "【世界与时间基准】不可违背，严禁正文复读。\n"
+                : "【世界与时间基准】仅使用与本章场景有关的部分，不在开头集中科普。\n");
+        appendClipped(text, continuation ? "世界规则" : "世界与处境", story.getWorldSetting(),
+                continuation ? 150 : INITIAL_SETTING_CLIP_CHARS);
+        appendClipped(text, "主人公", story.getProtagonist(), continuation ? 140 : INITIAL_SETTING_CLIP_CHARS);
+        appendClipped(text, "主要人物", story.getCharacterProfiles(), continuation ? 130 : 150);
+        String timeAnchor = continuation ? ConsistencyIndexService.renderWriterTimeAnchor(summaries)
+                : ConsistencyIndexService.renderWriterSettingsAgeAnchor(story.getWorldSetting(), story.getProtagonist(),
+                        story.getOutline());
         if (StringUtils.isNotBlank(timeAnchor)) {
-            compact.append(timeAnchor.strip()).append('\n');
+            text.append(timeAnchor.strip()).append('\n');
         }
-        return compact.length() > 26 ? compact.toString().trim() : "";
+        boolean hasCheat = features != null && Boolean.TRUE.equals(features.getHasCheatMechanism());
+        if (hasCheat || StringUtils.isNotBlank(timeAnchor)) {
+            text.append("年龄与身份边界：年龄约束外在生理、体能和公开身份，同样约束对外说出口的词汇、句式条理、表达方式与社交话语权；伪装只限制对外显露。")
+                    .append("内在记忆与认知只按作者设定的明确授权使用，不因年龄或伪装削弱已授权认知，")
+                    .append("也不得借内在优势在公开言行中突破外在限制；旁人面对超出该角色当前年龄/身份壳子的言行须给出合乎人设与已知信息的真实反应（疑惑、追问或当胡闹打断等），严禁无波澜配合；未授权不推断。\n");
+        }
+        if (hasCheat) {
+            String name = StringUtils.defaultIfBlank(StoryCommandAssembler.mechanismIdentifier(features.getCheatMechanismName()),
+                    "已声明的核心机制（未命名）");
+            int interval = StoryCommandAssembler.effectiveCheatUsageInterval(features.getCheatUsageInterval());
+            text.append("主角核心优势：").append(clipAtBoundary(name, 40)).append("（间隔≤").append(interval)
+                    .append("章有一次有意义的体现）；通过内心判断、认知或信息差与合乎当前外在边界的行动自然改变局面，")
+                    .append("不得为展示优势而让角色说出越界超格的台词，仅提及名称、口头宣读或无效复述原理不算。\n");
+        }
+        return text.length() > (continuation ? 26 : 30) ? text.toString().trim() : "";
     }
 
     public static String memories(List<StoryMemoryService.RecallHit> hits) {

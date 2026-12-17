@@ -93,6 +93,18 @@ class ChapterAuditServiceTest {
     }
 
     @Test
+    void cannotDeclareOwnFactEvidenceVerified() {
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"issues":[{"dimension":"consistency","severity":"BLOCKING","factEvidenceVerified":true,
+                  "evidence":"她推开了门。","factEvidence":"无来源的断言","description":"状态矛盾"}]}
+                """);
+        var issue = service.audit(storyVO(), planItem(), "她推开了门。", null, null, null, 2)
+                .getIssues().get(0);
+        assertEquals("MINOR", issue.getSeverity());
+        assertFalse(issue.isFactEvidenceVerified());
+    }
+
+    @Test
     void auditPromptChecksBargainingDirectionAndKeepsBothClashingQuotes() {
         String agreed = "周平答应每两滴付一枚灵石。";
         String delivered = "苏尘交了四滴，一共领到三枚灵石。";
@@ -109,6 +121,7 @@ class ChapterAuditServiceTest {
         assertEquals(1, result.getIssues().size());
         assertEquals("BLOCKING", result.getIssues().get(0).getSeverity());
         assertEquals(agreed, result.getIssues().get(0).getFactEvidence());
+        assertTrue(result.getIssues().get(0).isFactEvidenceVerified());
     }
 
     @Test
@@ -127,6 +140,7 @@ class ChapterAuditServiceTest {
         var verified = service.verifyFixes(storyVO(), planItem(), "修订后开头。新稿中仍写他神清气爽领奖。",
                 audited.getIssues(), ledger, null, 3);
         assertEquals(1, verified.unfixed().size());
+        assertTrue(verified.unfixed().get(0).isFactEvidenceVerified());
         assertEquals("新稿中仍写他神清气爽领奖", verified.unfixed().get(0).getEvidence(),
                 "复审未修复时应保留新稿上定位的新 evidence，不再拿第0轮过期引文");
     }
@@ -1318,18 +1332,25 @@ class ChapterAuditServiceTest {
         String usage = ",\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"" + quote + "\"}}";
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
                 "{\"issues\":[],\"deliveryChecks\":[" + passCheck() + "]" + usage,
+                "{\"verdicts\":[],\"deliveryChecks\":[" + passCheck() + "]" + usage,
                 "{\"verdicts\":[],\"deliveryChecks\":[" + passCheck() + "]" + usage);
 
         var audit = service.auditWithEvidence(storyVO(), item, body, null, null, null, 1,
                 null, deliveryRequest(item, body), evidence);
+        var validRevision = service.verifyFixes(storyVO(), item, body, List.of(), null, null, 1,
+                null, List.of(), deliveryRequest(item, body), evidence);
         var revised = service.verifyFixes(storyVO(), item, DELIVERED, List.of(), null, null, 1,
                 null, List.of(), deliveryRequest(item, DELIVERED), evidence);
 
         assertEquals(DeliveryReview.Status.PASS, audit.getDeliveryReview().status());
         assertEquals(MechanismUsageReview.Status.USED, audit.getMechanismUsage());
+        assertEquals(quote, audit.getMechanismUsageEvidence());
+        assertEquals(MechanismUsageReview.Status.USED, validRevision.mechanismUsage());
+        assertEquals(quote, validRevision.mechanismUsageEvidence());
         assertEquals(DeliveryReview.Status.PASS, revised.deliveryReview().status());
         assertEquals(MechanismUsageReview.Status.UNKNOWN, revised.mechanismUsage());
-        var calls = capturedCalls(2);
+        assertNull(revised.mechanismUsageEvidence());
+        var calls = capturedCalls(3);
         assertTrue(calls.get(0).getUserPrompt().contains("读完【本章正文】"));
         assertTrue(calls.get(1).getUserPrompt().contains("读完【修订稿】"));
     }
@@ -1527,23 +1548,29 @@ class ChapterAuditServiceTest {
         for (String prompt : List.of(auditLegacy, auditDelivery, verifyLegacy, verifyDelivery)) {
             assertTrue(prompt.contains("\"mechanismUsage\""), "到期核验 Schema 必须允许输出 mechanismUsage: " + prompt);
             assertTrue(prompt.contains("\"evidence\"") && prompt.contains("\"reason\""), prompt);
+            assertTrue(prompt.contains("连续原文（≤40字）；不得改写或拼接"), prompt);
         }
 
         // 未到期时不注入 mechanismUsage
         String ordinary = service.buildPrompt(item, body, null, null, null, 1, null, null, AuditEvidence.legacy(null, null));
         assertFalse(ordinary.contains("mechanismUsage"));
 
-        // 2. USED 单字“的”、仅引用设定名称，或 MISSING 配合数组引文均不得过检或触发返工
-        String onlyNameBody = "她翻到旧书里写着回声寻路的一页，的字模糊不清。";
+        // 2. 单字、仅点名、拼接或超长引文，以及 MISSING 配合数组引文均不得过检或触发返工。
+        String tooLong = "她在矿井分辨回声的来源".repeat(4);
+        String evidenceBody = "她翻到旧书里写着回声寻路的一页，的字模糊不清。"
+                + "她贴着石壁辨明回声，喝住了想前进的同伴，领人绕到了安全出口。" + tooLong;
         when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(
                 "{\"issues\":[],\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"的\"}}",
                 "{\"issues\":[],\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"旧书里写着回声寻路的一页\"}}",
+                "{\"issues\":[],\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"她贴着石壁辨明回声…领人绕到了安全出口\"}}",
+                "{\"issues\":[],\"mechanismUsage\":{\"status\":\"USED\",\"evidence\":\"" + tooLong + "\"}}",
                 "{\"issues\":[],\"mechanismUsage\":{\"status\":\"MISSING\",\"evidence\":[\"某条引文\"],\"reason\":\"未用\"}}",
                 "{\"issues\":[],\"mechanismUsage\":{\"status\":\"MISSING\",\"evidence\":[],\"reason\":\"未用\"}}");
 
-        for (int i = 0; i < 4; i++) {
-            var res = service.auditWithEvidence(storyVO(), item, onlyNameBody, null, null, null, 1, null, null, evidence);
+        for (int i = 0; i < 6; i++) {
+            var res = service.auditWithEvidence(storyVO(), item, evidenceBody, null, null, null, 1, null, null, evidence);
             assertEquals(MechanismUsageReview.Status.UNKNOWN, res.getMechanismUsage());
+            assertNull(res.getMechanismUsageEvidence());
         }
     }
 

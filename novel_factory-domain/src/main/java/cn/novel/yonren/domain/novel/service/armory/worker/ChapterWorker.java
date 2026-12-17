@@ -1,5 +1,13 @@
 package cn.novel.yonren.domain.novel.service.armory.worker;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService;
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective;
+import cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder;
+import cn.novel.yonren.domain.novel.service.armory.narrative.EventEvidenceBinder;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
@@ -18,12 +26,14 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
+import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
 import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterTextMetrics;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeStylePolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.ParagraphStructurePolicy;
 import cn.novel.yonren.domain.novel.model.entity.StyleStatEntity;
 import cn.novel.yonren.domain.novel.model.valobj.contract.ChapterContract;
 import cn.novel.yonren.domain.novel.model.valobj.contract.GenerationMode;
@@ -56,6 +66,7 @@ import cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
 import cn.novel.yonren.domain.novel.service.armory.plan.ChapterPlanPromptService;
 import cn.novel.yonren.domain.novel.service.armory.plan.ChapterPlanSegmentPlanner;
+import cn.novel.yonren.domain.novel.service.armory.node.BuildStageBlueprintNode;
 import cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource;
 import cn.novel.yonren.domain.novel.service.armory.plan.TimeAdvanceChecks;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard;
@@ -152,6 +163,11 @@ public class ChapterWorker {
     @Resource
     private ChapterPlanSegmentPlanner planSegmentPlanner;
 
+    // 装配树的上游节点。仅在已提交阶段末章、即将规划下一段时取用。
+    @Resource
+    @org.springframework.context.annotation.Lazy
+    private BuildStageBlueprintNode buildStageBlueprintNode;
+
     @Resource
     private StageExitReviewService stageExitReviewService;
 
@@ -237,6 +253,9 @@ public class ChapterWorker {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService proseScalpelService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService effectivePlanService;
+
     /**
      * 执行整批逐章生成，完成后把正文/摘要/质量债/风格统计回写 DynamicContext，
      * 树尾持久化节点据此统一落盘
@@ -283,8 +302,7 @@ public class ChapterWorker {
 
         List<ChapterContentEntity> chapterContents = new ArrayList<>();
         List<String> pendingConflicts = dynamicContext.getPendingConflicts();
-        // 上章审校反馈（P2）：语义 MINOR 的人类可读摘要，本章审校结论产出、下一章 prompt 消费
-        //（批内滚动；跨批的同类问题走质量债通道）
+        // 仅 LEGACY 批内滚动传递上章审校意见。
         String reviewFeedback = null;
         // 质量债：续写时预载历史债务，批内滚动追加（审校确认未修复的 BLOCKING 问题），逐章验证自动核销
         List<QualityDebtEntity> qualityDebts = ( dynamicContext.getQualityDebts() != null
@@ -317,11 +335,13 @@ public class ChapterWorker {
         int olderBreathTimings = NarrativeStylePolicy.inspect(olderProse).breathTimings().size();
         int lastBreathTimings = NarrativeStylePolicy.inspect(lastProse).breathTimings().size();
         // 惰性分段规划：分段蓝图与边界由规划节点计算，生成推进到未规划段时才用最新记忆规划该段
-        List<RollingOutlineService.StageSegment> segments = dynamicContext.getPlanSegments();
+        List<RollingOutlineService.StageSegment> segments = dynamicContext.getPlanSegments() == null
+                ? null : new ArrayList<>(dynamicContext.getPlanSegments());
         int batchEnd = offset + (storyContext.getChapterCount() == null ? 0 : storyContext.getChapterCount());
         // null=未分段（整批已规划）：局部变量取 MAX_VALUE 让"是否需要补规划"的判断恒为否
         Integer plannedEndStored = dynamicContext.getPlannedSegmentEnd();
         int plannedSegmentEnd = plannedEndStored != null ? plannedEndStored : Integer.MAX_VALUE;
+        Map<String, Integer> replanAttemptsByCause = restoreReplanAttempts(dynamicContext, job);
 
         int idx = 0;
         while (true) {
@@ -361,6 +381,20 @@ public class ChapterWorker {
 
             LedgerSnapshot ledger = chapterMemoryService.ledgerBefore(summaries, globalNo).forStory(storyContext);
             List<ChapterSummaryEntity> history = ledger.history();
+            var narrativeProps = storyProperties == null ? null : storyProperties.getNarrative();
+            var effectivePlan = prepareEffectivePlan(
+                    requestParameter, dynamicContext, storyContext, item, history, globalNo,
+                    batchEnd, offset, totalChapters, replanAttemptsByCause, job, narrativeProps);
+            if (effectivePlan.isBlocked()) {
+                break;
+            }
+            if (effectivePlan.effectiveItem() != null && effectivePlan.effectiveItem() != item) {
+                item = effectivePlan.effectiveItem();
+                List<ChapterPlanItemEntity> mutableChapters = new ArrayList<>(chapterPlan.getChapters());
+                mutableChapters.set(idx, item);
+                chapterPlan.setChapters(mutableChapters);
+                cn.novel.yonren.domain.novel.service.armory.character.CharacterProfileReferences.validate(storyContext, item);
+            }
             // 底层记忆：阶段蓝图（方向锚定）+ 近章摘要 + 三账本 + 伏笔账 + 上章偏差警示 + 上一章结尾
             // 跨批首章取服务层预载的原目录最后一章结尾，批内取上一章结尾
             String prevTail = chapterContents.isEmpty()
@@ -384,7 +418,8 @@ public class ChapterWorker {
                             storyProperties.getWriterContextMode() == StoryProperties.WriterContextMode.DIRECT
                                     ? Math.max(1, globalNo - 2) : recallMinChapterNo(history),
                             storyContext.getWorldId());
-            List<StoryMemoryService.RecallHit> recallHits = recall.hits();
+            List<StoryMemoryService.RecallHit> recallHits = EffectiveRoutePolicy.recall(recall.hits(),
+                    EffectiveRoutePolicy.hasRoute(item));
             // 机械层风格警示：跨章逐字重复句 + 疲劳词超频（纯代码统计）
             String styleWarning = styleStatService.renderWarning(styleStat);
             int recentBreathTimings = olderBreathTimings + lastBreathTimings;
@@ -402,9 +437,24 @@ public class ChapterWorker {
                 proseStyleWarning = recentBreathTimings >= 4 ? "近两章已有 " + recentBreathTimings
                         + " 处用呼吸次数交代时长。普通停顿可直接接下一件事，涉及具体时限时保留计时。" : null;
             }
+            if (StringUtils.isNotBlank(effectivePlan.eventStagnationNotice())) {
+                String reminder = "【本章节奏提醒（事件级）】" + effectivePlan.eventStagnationNotice();
+                proseStyleWarning = StringUtils.isBlank(proseStyleWarning)
+                        ? reminder : proseStyleWarning + "\n" + reminder;
+            } else {
+                Map<Integer, String> pacingNotices = dynamicContext.getPlotStagnationNotices();
+                String pacingNotice = pacingNotices == null ? null : pacingNotices.get(globalNo);
+                if (StringUtils.isNotBlank(pacingNotice)) {
+                    String reminder = "【本章节奏提醒】" + pacingNotice;
+                    proseStyleWarning = StringUtils.isBlank(proseStyleWarning)
+                            ? reminder : proseStyleWarning + "\n" + reminder;
+                }
+            }
             var secrecyGuard = chapterMemoryService.buildSecrecyGuard(history, item);
-            // 观察式重基：默认 OFF；开启时只落候选与差异，返回值不参与本方法后续任何分支。
-            if (chapterRebaseRunner != null && chapterRebaseRunner.enabled()) {
+            // 观察式重基：默认 OFF；若 EffectivePlanService 本章已采纳 L1/L2 则不重复提议，否则保持原观察路径。
+            boolean alreadyAdjusted = effectivePlan.status() == cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.ResolutionStatus.PATCHED_L1
+                    || effectivePlan.status() == cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.ResolutionStatus.REPLANNED_L2;
+            if (!alreadyAdjusted && chapterRebaseRunner != null && chapterRebaseRunner.enabled()) {
                 try {
                     chapterRebaseRunner.proposeOnly(requestParameter.getStoryVO(), item, history, storyContext,
                             storyDir, dynamicContext.getRunDir());
@@ -426,7 +476,8 @@ public class ChapterWorker {
                 // LEGACY 保留完整规划前缀：它由中间整理模型消费，不直接发送给正文模型。
                 List<PromptBudgetGuard.Block> memoryBlocks = new ArrayList<>(chapterMemoryService.buildMemoryBlocks(
                         history, prevTail, pendingConflicts, qualityDebts,
-                        currentStageBlueprint(dynamicContext.getStageBlueprints(), globalNo),
+                        ChapterMemoryService.chapterDirection(
+                                currentStageBlueprint(dynamicContext.getStageBlueprints(), globalNo), globalNo),
                         rollingOutlineService.volumeAt(dynamicContext.getVolumes(), globalNo), recallHits,
                         item.getTimeAdvance(), ledger));
                 chapterMemoryService.prependSettingsAnchorIfNoSummaries(memoryBlocks, history,
@@ -487,7 +538,7 @@ public class ChapterWorker {
             };
             ChapterWritingPlan writingPlan = prepareWritingPlan(requestParameter.getStoryVO(), writingItem, globalNo,
                     planningContext, secrecyGuard, storyContext, verifiedReferences,
-                    recallHits, prevTail, renderDirectExtraFeedback(item, reviewFeedback, qualityDebts, dynamicContext.getCreativeNotes()),
+                    recallHits, prevTail, renderDirectExtraFeedback(item, qualityDebts, dynamicContext.getCreativeNotes()),
                     ledger, directCharacterGuidance);
             boolean sectioned = writingPlan.sections().size() > 1;
             GenerationMode mode = GenerationMode.decide(contract);
@@ -501,17 +552,15 @@ public class ChapterWorker {
             ChapterDraft draft = writeDraft(requestParameter, item, storyContext, globalNo, offset + totalChapters,
                     writingPlan, proseStyleWarning, dynamicContext.getUsedPromptMap(), checkWriting);
             ChapterContentEntity chapterContent = draft.chapter();
+            ChapterManuscript firstDraft = ChapterManuscript.of(chapterContent);
             ChapterTextMetrics textMetrics = new ChapterTextMetrics();
-            // 润色必须在冻结初稿和审校前完成；开启信号门控时仅命中风格超标或解释腔信号才发起刮油，省掉干净初稿的 LLM 调用。
+            // 短章保护独立于风格信号开关，避免强制刮油把紧凑的稿件越修越薄。
             var scalpelProps = storyProperties.getProseScalpel();
-            boolean allowScalpel = scalpelProps == null || !scalpelProps.isGateBySignals()
-                    || (chapterContent != null
-                            && cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService
-                                    .shouldTrim(chapterContent.getContent(), textMetrics));
             if (storyProperties.getWriterContextMode() == StoryProperties.WriterContextMode.DIRECT
                     && proseScalpelService != null && chapterContent != null
                     && !textMetrics.isCollapsed(chapterContent.getContent())
-                    && allowScalpel) {
+                    && cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.shouldAttemptTrim(
+                            chapterContent.getContent(), textMetrics, scalpelProps != null && scalpelProps.isGateBySignals())) {
                 checkWriting.run();
                 String trimmed = proseScalpelService.trim(module, item, chapterContent.getContent(), globalNo, storyContext);
                 if (StringUtils.isNotBlank(trimmed)) {
@@ -521,7 +570,7 @@ public class ChapterWorker {
             ChapterManuscript initialDraft = ChapterManuscript.of(chapterContent);
             RewriteContext writerContext = draft.rewriteContext(initialDraft, checkWriting);
             if (writerSampleService != null) {
-                writerSampleService.recordDraft(storyDir, dynamicContext.getRunDir(), initialDraft);
+                writerSampleService.recordDraft(storyDir, dynamicContext.getRunDir(), firstDraft, initialDraft);
             }
             GateResult gateResult = qualityGate.auditAndReviseIfEnabled(
                     requestParameter, item, chapterContent, history, styleStat, globalNo, storyDir, writerContext,
@@ -529,12 +578,17 @@ public class ChapterWorker {
             if (deliveryMode != Mode.OFF) {
                 gateResult = bindDeliveryReview(gateResult, item, chapterContent, deliveryEnforced);
             }
+            ChapterManuscript beforeCandidate = ChapterManuscript.of(chapterContent);
             // 候选选优（六期）：低置信通过（MINOR 残留/修订过）时第二模型族重写候选，
             // UNKNOWN 是未完成核验，不是低置信通过；不得追加候选成本或为其生产合格样本。
             if (!sectioned && !gateResult.planAdjustmentRequired()
                     && (deliveryMode == Mode.OFF || !gateResult.deliveryReview().unknown())) {
                 gateResult = chapterCandidateService.challengeWriting(requestParameter, item, draft.promptContext(), draft.writingPrompt(),
                         chapterContent, gateResult, history, styleStat, globalNo, storyDir, ledger, textMetrics);
+            }
+            ChapterManuscript manuscript = ChapterManuscript.of(chapterContent);
+            if (writerSampleService != null) {
+                writerSampleService.recordCandidateChange(storyDir, dynamicContext.getRunDir(), beforeCandidate, manuscript);
             }
             if (deliveryMode != Mode.OFF) {
                 // 候选会原地换稿；必须对最终稿/当前计划重新核对身份，旧报告绝不能授权新正文。
@@ -548,6 +602,15 @@ public class ChapterWorker {
                 }
                 recordDeliveryReview(dynamicContext, item, chapterContent, gateResult);
             }
+            if (narrativeProps != null && narrativeProps.getMode() == StoryProperties.NarrativeProperties.Mode.APPLY
+                    && gateResult.unresolvedBlocking() != null
+                    && gateResult.unresolvedBlocking().stream().anyMatch(issue -> issue != null
+                            && issue.isFactEvidenceVerified() && "BLOCKING".equalsIgnoreCase(issue.getSeverity()))) {
+                dynamicContext.setChapterContents(new ArrayList<>(chapterContents));
+                throw preserveBlockedDraft(dynamicContext, item, manuscript, gateResult,
+                        offset + chapterPlan.getChapters().size(), GenerationJob.FACT_CONFLICT_UNRESOLVED,
+                        "仍有经双引文核验的事实冲突未修复");
+            }
             boolean deliveryUnknown = deliveryMode != Mode.OFF && gateResult.deliveryReview().unknown();
             boolean deliveryPassed = deliveryMode == Mode.OFF || gateResult.deliveryReview().passed();
             // 只有交付策略已允许的稿件才进入树尾待写集合。
@@ -556,17 +619,14 @@ public class ChapterWorker {
             olderProse = lastProse;
             lastProse = chapterContent.getContent();
             lastBreathTimings = textMetrics.narrative(lastProse).breathTimings().size();
-            // 写手样本（训练数据水龙头）：完整最终 prompt 取自 usedPromptMap 的 chapter-N:user/system
-            // （LlmInvokeService 已存含规则尾注的版本），正文取过完审校/修订/盲评的最终采纳稿；
+            // 采纳样本保留写手输入与最终稿，首稿另查同一次运行的 draft-reviews。
             // OBSERVE 的 ISSUE/UNKNOWN 独立留交付诊断，不得冒充合格范文。
             if (writerSampleService != null && deliveryPassed && !sectioned) {
                 Map<String, String> usedPrompts = dynamicContext.getUsedPromptMap();
-                writerSampleService.record(storyDir,
-                        storyDir == null ? null : storyDir.getFileName().toString(),
-                        globalNo,
+                writerSampleService.record(storyDir, dynamicContext.getRunDir(), manuscript,
                         usedPrompts != null ? usedPrompts.get("chapter-" + globalNo + ":user") : null,
                         usedPrompts != null ? usedPrompts.get("chapter-" + globalNo + ":system") : null,
-                        chapterContent, gateResult, mode.getLabel());
+                        gateResult, mode.getLabel());
             }
             List<ChapterIssueEntity> unresolvedIssues = gateResult.unresolvedBlocking();
             // 计划与可信事实冲突：不是写作缺陷，不能当普通质量债继续推进后续章节。
@@ -607,13 +667,11 @@ public class ChapterWorker {
                         .resolved(false)
                         .build());
             }
-            // 上章审校反馈（P2）：语义 MINOR（人设/审美等）本章起产生行动通道——压缩要点，
-            // 下一章 prompt 的「审校反馈」块消费。此前清单被丢弃：审校每章报 7-9 条却无人行动
-            reviewFeedback = deliveryUnknown ? null : renderReviewFeedback(GateFeedbackPolicy.feedbackMinorsFor(gateResult,
-                    cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(chapterContent)).stream()
-                    .filter(issue -> storyProperties.getWriterContextMode() != StoryProperties.WriterContextMode.DIRECT
-                            || !("aesthetic".equalsIgnoreCase(issue.getDimension()) || "style".equalsIgnoreCase(issue.getDimension())))
-                    .toList());
+            // 仅旧版前缀消费上章审校意见。DIRECT 通过正式状态与未解决的硬伤承接前情。
+            if (storyProperties.getWriterContextMode() != StoryProperties.WriterContextMode.DIRECT) {
+                reviewFeedback = deliveryUnknown ? null : renderReviewFeedback(
+                        GateFeedbackPolicy.feedbackMinorsFor(gateResult, manuscript));
+            }
             // 文风指纹库：仅首轮全票通过且已确认交付的章节提取高信息密度句入库（滚动上限 50）
             if (deliveryPassed && gateResult.grade() == GateResult.PassGrade.CLEAN_PASS) {
                 List<String> additions = styleStatService.extractFingerprints(chapterContent.getContent());
@@ -626,7 +684,7 @@ public class ChapterWorker {
             // 题材随调用传入：重复意象清单按题材分组取用（{@code repetition-watchlist.txt}），
             // 题材取自故事设定（与摘要落盘的 storyGenre 同一来源，口径一致）
             styleStatService.merge(styleStat, globalNo,
-                    cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(chapterContent).hash(),
+                    manuscript.hash(),
                     chapterContent.getContent(),
                     GenreType.match(storyContext == null ? null : storyContext.getTheme(),
                             storyContext == null ? null : storyContext.getStyle()).getCode());
@@ -639,13 +697,10 @@ public class ChapterWorker {
                     : Math.max(1, foreshadowConfig.getCandidateLimit());
             var pendingCandidates = chapterMemoryService.foreshadowContext(history, candidateLimit);
             List<String> pendingForeshadowing = pendingCandidates.stream().map(ChapterMemoryService::renderWithId).toList();
-            String plantInstructions = foreshadowScheduleService.plantInstructions(dynamicContext.getForeshadowSchedules(),
-                    globalNo, candidateLimit);
-            if (StringUtils.isNotBlank(plantInstructions)) ledgerPrompt = StringUtils.defaultString(ledgerPrompt) + plantInstructions;
             if (ledger.realmDisabled()) ledgerPrompt = StringUtils.defaultString(ledgerPrompt) + "\n本书明确无升级体系，cultivationRealm 填 null。";
             var summaryResult = chapterSummaryService.summarizeWithDiagnostics(
                     requestParameter.getStoryVO(), item, chapterContent.getContent(), globalNo,
-                    ledgerPrompt, pendingForeshadowing, history);
+                    ledgerPrompt, pendingForeshadowing, history, narrativeProps);
             ChapterSummaryEntity summary = summaryResult.summary();
             if (ledger.realmDisabled()) summary.setCultivationRealm(null);
             // 种子补 new 留痕：模型偶尔只填 foreshadowSeeds 漏填 foreshadowingNew，
@@ -656,8 +711,13 @@ public class ChapterWorker {
                 mechanicalEventRecorder.recordSeedNewSync(storyDir, globalNo,
                         seedNewSync.addedCount(), seedNewSync.added());
             }
-            var manuscript = ChapterManuscript.of(chapterContent);
             summary.setManuscriptHash(manuscript.hash());
+            if (StringUtils.isNotBlank(manuscript.title())) {
+                summary.setTitle(manuscript.title());
+            }
+            if (item != null && StringUtils.isNotBlank(item.getTitle())) {
+                summary.setPlannedTitle(item.getTitle().trim());
+            }
             if (job == null || !job.isBudgetExceeded()) {
                 try {
                     ledgerAdjudicateService.adjudicate(requestParameter.getStoryVO(), summary, manuscript.content());
@@ -680,6 +740,7 @@ public class ChapterWorker {
             }
             // 密度信号机械入账（非模型输出）：规划层据此判断"计划供给是否太稀"，短章不回炉、下章加料
             summary.setValidChars(textMetrics.effectiveChars(chapterContent.getContent()));
+            summary.setContentLength(chapterContent.getContent() == null ? 0 : chapterContent.getContent().length());
             // 检索降级标记落进摘要：只在日志里 WARN 的话，体检读不到"本批几章是裸跑的"；
             // 落盘后健康判停那条读盘重算的路径也能看到（与 generationMode 同一理由）
             summary.setRecallDegraded(recall.degraded());
@@ -687,15 +748,13 @@ public class ChapterWorker {
             // 否则"验证没跑成"除了翻日志无从发现
             summary.setAuditVerifyDegraded(gateResult.auditVerifyDegraded());
             summary.setKeyEventCount(item.getKeyEvents() == null ? 0 : item.getKeyEvents().size());
-            // 对白行占比机械入账（非模型输出）："零角色互动"的可观测代理——
-            // 新书实测坍缩至旧书的 1/4（11.1% vs 45.6%）而此前不可见；不落摘要则体检跨批无从统计
-            summary.setDialogueRatio(textMetrics.dialogueRatio(chapterContent.getContent()));
-            // 对白轮次（机械入账）：与行级占比互补——占比合格但轮次稀疏是恋爱/智斗题材的典型失手
+            // 定稿的对白与题材统计：用同一行占比口径。上沿只记风格观测，不写入质量债。
+            String genreCode = GenreType.match(storyContext == null ? null : storyContext.getTheme(),
+                    storyContext == null ? null : storyContext.getStyle()).getCode();
+            summary.setDialogueRatio(textMetrics.dialogueRatio(ParagraphStructurePolicy.reparagraph(chapterContent.getContent())));
             summary.setDialogueUtterances(textMetrics.utteranceCount(chapterContent.getContent()));
-            // 题材机械入账：体检据此切换"对话驱动题材"的阈值（批末日志与 /health 共用同一份数据）
-            summary.setStoryGenre(cn.novel.yonren.types.enums.GenreType.match(
-                    storyContext == null ? null : storyContext.getTheme(),
-                    storyContext == null ? null : storyContext.getStyle()).getCode());
+            summary.setStoryGenre(genreCode);
+            QualityGate.observeDialogueOverload(globalNo, chapterContent.getContent(), genreCode, textMetrics);
             // 章型机械入账（非模型输出）：规划层密度反馈据此豁免过渡章——
             // 不落摘要的话，反馈只能看到"字少事件少"，把有意安排的过渡章误判成供给不足
             summary.setChapterType(item.getChapterType() == null ? null : item.getChapterType().getCode());
@@ -713,9 +772,7 @@ public class ChapterWorker {
                             : contract != null && StringUtils.isNotBlank(contract.knowledgeBoundary()));
             // 悬念档位也落盘：体检要统计"主线是否原地打转"（读盘重算那条路看不到内存里的计划）
             summary.setSuspenseBeat(item.getSuspenseBeat());
-            if (gateResult.mechanismUsageReview() != null) {
-                summary.setCheatMechanismUsed(gateResult.mechanismUsageReview().usedFor(manuscript));
-            }
+            ChapterSummaryService.finalizeMechanismUsage(summary, manuscript, gateResult.mechanismUsageReview());
             if (!"OFF".equals(depthMode)) {
                 summary.setCharacterDesignMode(depthMode);
                 summary.setCharacterDesignRevision(storyContext.getCharacterDecisionProfiles() == null
@@ -730,10 +787,9 @@ public class ChapterWorker {
             }
             // 证据与身份由代码重算：模型给的人物、事项、取值、证据保留，characterId/factId/effectId/
             // 章号/哈希一律以本地正文为准。定位不到证据或状态迁移非法的条目转 pending，不进权威状态。
-            cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector.bind(
-                    summary, manuscript, summaries);
-            cn.novel.yonren.domain.novel.service.armory.memory.CharacterBeatEvidencePolicy.bind(
-                    summary, manuscript, summaries);
+            boolean strictCharacterSupport = narrativeProps != null && narrativeProps.isStrictCharacterSupport();
+            cn.novel.yonren.domain.novel.service.armory.memory.CharacterEvidenceBinder.bind(
+                    summary, manuscript, summaries, strictCharacterSupport);
             summary.setCharacterDepthReview(cn.novel.yonren.domain.novel.service.armory.memory.CharacterDepthFeedbackProjector
                     .observe(storyContext, item, manuscript, summary, summaries));
             summaries.add(summary);
@@ -774,12 +830,18 @@ public class ChapterWorker {
 
             // 阶段收束钩子（阶段末章）：机械节奏报告写回蓝图 + 退出条件外部审计 + 卷末清账
             //（清账结果：VOID 出账、RECOVER 随结算文件注入下一段规划 prompt）
+            NarrativeEvidenceRange.invalidateStale(dynamicContext.getStageBlueprints(), dynamicContext.getVolumes(), summaries);
             StageBlueprintEntity stageBlueprint = currentStageBlueprint(dynamicContext.getStageBlueprints(), globalNo);
             if (stageBlueprint != null && java.util.Objects.equals(stageBlueprint.getEndChapter(), globalNo)) {
+                List<ChapterContentEntity> stageContents = loadStageContents(
+                        stageBlueprint, summaries, chapterContents, storyDir);
+                stageBlueprint.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(
+                        stageBlueprint.getStartChapter(), globalNo, summaries));
                 stageBlueprint.setStageReport(stageReportService.buildStageReport(
-                        stageBlueprint, summaries, chapterContents));
+                        stageBlueprint, summaries, stageContents));
                 try {
-                    if (job == null || !job.isBudgetExceeded()) {
+                    if ((job == null || !job.isBudgetExceeded()) && !(StageDecisionSupport.applying(narrativeProps)
+                            && StageDecisionSupport.authorized(stageBlueprint))) {
                         reviewStageExitConditions(module, stageBlueprint, summaries, chapterContents, dynamicContext);
                     }
                     if (job == null || !job.isBudgetExceeded()) {
@@ -790,6 +852,9 @@ public class ChapterWorker {
                     log.info("第 {} 章跳过可选阶段核验，保留本章提交", globalNo);
                 }
             }
+            applyNarrativeDecisionAndFrame(
+                    narrativeProps, module, stageBlueprint, globalNo, manuscript, summary,
+                    summaries, chapterContents, dynamicContext, job);
 
             // 逐章同步上下文：惰性分段规划依赖最新记忆（下一段规划在章间触发）
             dynamicContext.setChapterSummaries(summaries);
@@ -809,6 +874,9 @@ public class ChapterWorker {
                     log.error("第 {} 章提交失败，本批终止", globalNo, e);
                     throw new AppException(ResponseCode.UN_ERROR.getCode(),
                             "第 " + globalNo + " 章提交失败，请续写以恢复未完成的提交：" + e.getMessage(), e);
+                }
+                if (summaryResult.characterDiagnostics().extractionPrompted()) {
+                    mechanicalEventRecorder.recordEventExtraction(storyDir, summaryResult);
                 }
                 // 向量索引可从已提交记忆补建，不占用章节事务。
                 try {
@@ -1218,16 +1286,15 @@ public class ChapterWorker {
         return latest - ChapterMemoryService.RECENT_SUMMARY_COUNT + 1;
     }
 
-    /** 当前章号命中的阶段蓝图（覆盖区间匹配，链上无覆盖时回退最新一版），供记忆前缀做方向锚定 */
+    /** 按实际覆盖区间找当前阶段；缺口不借用其他阶段的方向锚。 */
     private static StageBlueprintEntity currentStageBlueprint(List<StageBlueprintEntity> blueprints, int chapterNo) {
         if (blueprints == null || blueprints.isEmpty()) {
             return null;
         }
         return blueprints.stream()
-                .filter(b -> b.getStartChapter() != null && b.getEndChapter() != null
+                .filter(b -> b != null && b.getStartChapter() != null && b.getEndChapter() != null
                         && chapterNo >= b.getStartChapter() && chapterNo <= b.getEndChapter())
-                .findFirst()
-                .orElse(blueprints.get(blueprints.size() - 1));
+                .findFirst().orElse(null);
     }
 
     /**
@@ -1283,6 +1350,12 @@ public class ChapterWorker {
         if (planJob != null) {
             planJob.checkActive();
         }
+        var previous = currentStageBlueprint(dynamicContext.getStageBlueprints(), plannedSegmentEnd);
+        if (previous != null && previous.getEndChapter() == plannedSegmentEnd) {
+            var next = buildStageBlueprintNode.prepareStageAt(requestParameter, dynamicContext, plannedSegmentEnd);
+            bindPendingSegments(segments, plannedSegmentEnd, next);
+            dynamicContext.setPlanSegments(segments);
+        }
         RollingOutlineService.StageSegment segment = segments.stream()
                 .filter(s -> s.startChapter() > plannedSegmentEnd)
                 .findFirst()
@@ -1292,11 +1365,13 @@ public class ChapterWorker {
                 requestParameter.getStoryVO() == null ? null : requestParameter.getStoryVO().getModule();
         if (characterStageProfileService != null) characterStageProfileService.ensure(requestParameter, dynamicContext,
                 segment.blueprint(), segment.startChapter());
+        var segmentNarrative = storyProperties == null ? null : storyProperties.getNarrative();
+        planPromptService.ensureMainLineWindow(requestParameter, dynamicContext, segment);
         String prompt = planPromptService.buildPlanPrompt(dynamicContext,
                 segment.startChapter(), segment.endChapter(), segment.blueprint(),
                 segment.endChapter() >= batchEnd, module,
                 requestParameter.getStoryContextEntity().getWorldId());
-        String unmetBlock = renderUnmetExitConditions(dynamicContext.getStageBlueprints(), segment.startChapter());
+        String unmetBlock = renderUnmetExitConditions(dynamicContext.getStageBlueprints(), segment.startChapter(), summaries);
         if (unmetBlock != null) {
             prompt = prompt + unmetBlock;
         }
@@ -1322,6 +1397,9 @@ public class ChapterWorker {
                 segment.startChapter(), segment.endChapter(), segment.blueprint(), rosterNames,
                 dynamicContext.getUsedPromptMap(),
                 summaries, dynamicContext.getForeshadowSettlements(), planJob, dynamicContext.getStoryDir());
+        EffectiveRoutePolicy.pruneInactiveRouteBindings(
+                dynamicContext.getStageBlueprints(), segment.blueprint(), summaries,
+                planned.plan().getChapters(), segmentNarrative);
 
         ChapterPlanAggregate aggregate = dynamicContext.getChapterPlanAggregate();
         if (aggregate.getChapters() == null) {
@@ -1329,12 +1407,82 @@ public class ChapterWorker {
         }
         aggregate.getChapters().addAll(planned.plan().getChapters());
         dynamicContext.setPlannedSegmentEnd(segment.endChapter());
-        // 遗留违规随段规划落进上下文，逐章注入正文 prompt（见 buildChapterPrompt 的调用方）
+        // 两类余留反馈随段替换；节奏观察用独立章号映射，不把重规划指令给写手。
         dynamicContext.setPlanResidualViolations(planned.residualGateIssues());
+        dynamicContext.setPlotStagnationNotices(planned.plotStagnationNotices());
         log.info("惰性分段规划：第 {}-{} 章段已规划（{} 章），规划记忆更新至第 {} 章",
                 segment.startChapter(), segment.endChapter(), planned.plan().getChapters().size(),
                 summaries.isEmpty() ? "-" : summaries.get(summaries.size() - 1).getChapterNo());
         return segment.endChapter();
+    }
+
+    /** 未写区间先占位。新阶段定稿后保留单章粒度，整段模式只在实际阶段末章切开。 */
+    static void bindPendingSegments(List<RollingOutlineService.StageSegment> segments, int through,
+                                    StageBlueprintEntity next) {
+        for (int i = 0; i < segments.size(); i++) {
+            var segment = segments.get(i);
+            if (segment.startChapter() <= through) continue;
+            if (next != null && segment.startChapter() > next.getEndChapter()) break;
+            int end = next == null ? segment.endChapter() : Math.min(segment.endChapter(), next.getEndChapter());
+            segments.set(i, new RollingOutlineService.StageSegment(segment.startChapter(), end, next));
+            if (end < segment.endChapter()) {
+                segments.add(i + 1, new RollingOutlineService.StageSegment(end + 1, segment.endChapter(), null));
+                break;
+            }
+        }
+    }
+
+    /**
+     * 补齐跨批阶段报告所需的历史正文：本批正文优先（按章号去重），
+     * 仅对摘要缺 {@code contentLength} 的前序章节按需从仓储回读。
+     */
+    private List<ChapterContentEntity> loadStageContents(StageBlueprintEntity stage,
+                                                       List<ChapterSummaryEntity> summaries,
+                                                       List<ChapterContentEntity> batchContents,
+                                                       Path storyDir) {
+        return loadStageContents(stage, summaries, batchContents, storyDir, false);
+    }
+
+    private List<ChapterContentEntity> loadStageContents(StageBlueprintEntity stage,
+                                                        List<ChapterSummaryEntity> summaries,
+                                                        List<ChapterContentEntity> batchContents,
+                                                        Path storyDir, boolean evidenceRequired) {
+        if (stage == null || stage.getStartChapter() == null || stage.getEndChapter() == null) {
+            return batchContents == null ? List.of() : batchContents;
+        }
+        int start = stage.getStartChapter();
+        int end = stage.getEndChapter();
+        Map<Integer, ChapterContentEntity> byChapter = new java.util.TreeMap<>();
+        if (batchContents != null) {
+            for (ChapterContentEntity content : batchContents) {
+                if (content != null && content.getChapterNo() != null
+                        && content.getChapterNo() >= start && content.getChapterNo() <= end) {
+                    byChapter.put(content.getChapterNo(), content);
+                }
+            }
+        }
+        if (summaries != null && storyDir != null && storyRepository != null) {
+            for (ChapterSummaryEntity summary : summaries) {
+                if (summary == null || summary.getChapterNo() == null) {
+                    continue;
+                }
+                int chNo = summary.getChapterNo();
+                if (chNo < start || chNo > end || byChapter.containsKey(chNo)
+                        || !evidenceRequired && summary.getContentLength() != null) {
+                    continue;
+                }
+                try {
+                    ChapterContentEntity fromDisk = storyRepository.readChapter(storyDir, chNo);
+                    if (fromDisk != null && fromDisk.getContent() != null) {
+                        byChapter.put(chNo, fromDisk);
+                    }
+                } catch (Exception e) {
+                    LlmErrorClassifier.rethrowControlSignal(e);
+                    log.warn("阶段报告补读第 {} 章历史正文失败，跳过该章补读：{}", chNo, e.getMessage());
+                }
+            }
+        }
+        return new ArrayList<>(byChapter.values());
     }
 
     /**
@@ -1416,6 +1564,393 @@ public class ChapterWorker {
     }
 
     /**
+     * 阶段多态影子裁决 + 卷级出口观察 + 本章增量帧签发：
+     * <ul>
+     *     <li>{@code mode == OFF}：零抽取；已有合法帧链的书续写时仅签发空 {@code PAUSED} 帧续接哈希链；</li>
+     *     <li>{@code mode == OBSERVE}：只做内存影子判定并打日志，不写入蓝图或诊断；已有合法帧链的书同样签发空 {@code PAUSED} 帧续接哈希链；</li>
+     *     <li>{@code mode == APPLY}：写入阶段/卷多态裁决（按 stageTransition 保留 shadowOnly 标记），
+     *     并签发单份增量帧。获授权的多态裁决同步生成兼容的退出条件结果。</li>
+     * </ul>
+     */
+    private void applyNarrativeDecisionAndFrame(StoryProperties.NarrativeProperties narrativeProps,
+                                                cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module module,
+                                                StageBlueprintEntity stageBlueprint,
+                                                int globalNo,
+                                                cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript manuscript,
+                                                ChapterSummaryEntity summary,
+                                                List<ChapterSummaryEntity> summaries,
+                                                List<ChapterContentEntity> inMemoryContents,
+                                                DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                GenerationJob job) {
+        if (narrativeProps == null || narrativeProps.getMode() == null) return;
+        boolean applyMode = narrativeProps.getMode() == StoryProperties.NarrativeProperties.Mode.APPLY;
+        int stallThreshold = Math.max(1, narrativeProps.getStallReviewAfterTouches());
+        List<ChapterSummaryEntity> priorSummaries = summaries.size() > 1
+                ? summaries.subList(0, summaries.size() - 1)
+                : List.of();
+        cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.NarrativeView priorView =
+                cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(
+                        priorSummaries, globalNo - 1, stallThreshold);
+        if (!applyMode && !priorSummaries.isEmpty()) {
+            // 仅当前序帧链合法且前章已建帧时，才签发空 PAUSED 帧续接哈希；未启用旧书不主动建帧，已损坏链不伪装健康。
+            var previous = priorSummaries.get(priorSummaries.size() - 1).getNarrativeFrame();
+            if (previous != null && !priorView.hasHistoryCorruption()
+                    && !cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame.GENESIS_HASH.equals(priorView.lastFrameHash())) {
+                summary.setNarrativeFrame(NarrativeFrameBuilder.paused(priorView.lastFrameHash(), manuscript,
+                        narrativeProps.getPolicyVersion()));
+            }
+        }
+        if (narrativeProps.getMode() == StoryProperties.NarrativeProperties.Mode.OFF) return;
+        boolean shadowDecision = !StageDecisionSupport.applying(narrativeProps);
+
+        var prevDiagnostics = summary.getNarrativeDiagnostics();
+        var bound = EventEvidenceBinder.bind(priorSummaries, priorView, summary, manuscript);
+        if (!applyMode) {
+            summary.setNarrativeDiagnostics(prevDiagnostics);
+        }
+        var currentView = priorView;
+        if (applyMode) {
+            var preview = ChapterSummaryEntity.builder().chapterNo(globalNo).manuscriptHash(manuscript.hash())
+                    .narrativePending(summary.getNarrativePending())
+                    .narrativeDiagnostics(summary.getNarrativeDiagnostics())
+                    .narrativeFrame(NarrativeFrameBuilder.build(priorView, summary, manuscript, bound.definitions(),
+                            bound.changes(), List.of(), narrativeProps.getPolicyVersion())).build();
+            var prefix = new ArrayList<>(priorSummaries);
+            prefix.add(preview);
+            currentView = NarrativeReplay.through(prefix, globalNo, stallThreshold);
+        }
+        List<cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision> decisions = new ArrayList<>();
+        // 补兑现章后仅复查原问题。临时窗口不改原阶段、卷边界或新阶段的正式蓝图。
+        var pending = EffectiveRoutePolicy.at(stageBlueprint, globalNo);
+        if (pending != null && StageDecisionSupport.applying(narrativeProps)
+                && pending.verdict() != cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Verdict.ADVANCE
+                && pending.verdict() != cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Verdict.BLOCKED
+                && !java.util.Objects.equals(stageBlueprint.getEndChapter(), globalNo)) {
+            var source = EffectiveRoutePolicy.previous(dynamicContext.getStageBlueprints(), stageBlueprint);
+            if (source != null && source.getStageObjective() != null
+                    && pending.objectiveFingerprint().equals(EffectiveRoutePolicy.fingerprint(source.getStageObjective()))) {
+                stageBlueprint = StageBlueprintEntity.builder().stageNo(source.getStageNo()).volumeNo(source.getVolumeNo())
+                        .startChapter(source.getStartChapter()).endChapter(globalNo).stageObjective(source.getStageObjective())
+                        .evidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(source.getStartChapter(), globalNo, summaries))
+                        .build();
+            }
+        }
+        if (stageBlueprint != null && java.util.Objects.equals(stageBlueprint.getEndChapter(), globalNo)) {
+            boolean explicit = applyMode && StageDecisionSupport.hasExplicitRoutes(stageBlueprint);
+            var objective = explicit ? stageBlueprint.getStageObjective() : StageObjective.fromLegacyStage(stageBlueprint);
+            var evals = StageExitReviewService.fromLegacyResults(objective, stageBlueprint.getExitResults(), summaries);
+            boolean serviceUnavailable = stageBlueprint.getExitConditions() != null
+                    && !stageBlueprint.getExitConditions().isEmpty() && stageBlueprint.getExitResults() == null;
+            if (explicit && StageDecisionSupport.reusable(stageBlueprint, objective)) {
+                evals = stageBlueprint.getStageDecision().conditionResults();
+                serviceUnavailable = false;
+            } else if (explicit) {
+                evals = List.of();
+                serviceUnavailable = true;
+                if (job == null || !job.isBudgetExceeded()) {
+                    var texts = new java.util.LinkedHashMap<Integer,String>();
+                    for (var content : loadStageContents(stageBlueprint, summaries, inMemoryContents, dynamicContext.getStoryDir(), true)) {
+                        if (content == null || content.getChapterNo() == null || content.getContent() == null) continue;
+                        String hash = ChapterManuscript.of(content).hash();
+                        if (summaries.stream().anyMatch(s -> s != null && content.getChapterNo().equals(s.getChapterNo())
+                                && hash.equals(s.getManuscriptHash()))) texts.put(content.getChapterNo(), content.getContent());
+                    }
+                    try {
+                        var review = stageExitReviewService.reviewPolymorphic(module,
+                                StageDecisionSupport.evidenceWindow(objective, globalNo), summaries, texts, new HashMap<>());
+                        if (review != null) {
+                            evals = StageDecisionSupport.verified(review.evaluations(), texts);
+                            serviceUnavailable = review.serviceUnavailable();
+                        }
+                    } catch (GenerationJob.BudgetExceededException budget) {
+                        log.info("阶段多态复核受预算限制，保留正式稿");
+                    }
+                }
+            }
+            boolean entryReady = !explicit || StageDecisionSupport.entryReady(objective, evals);
+            var seen = StageDecisionSupport.seen(priorSummaries, objective);
+            boolean finaleWindow = Boolean.TRUE.equals(stageBlueprint.getFinalVolumeDeclared());
+            // 先依据正式稿与作者硬约束做客观阶段判断，再独立检查自动执行授权与门控，避免未授权路线扭曲影子建议
+            var rawDecision = cn.novel.yonren.domain.novel.service.armory.narrative.StageTransitionPolicy.evaluate(
+                    new cn.novel.yonren.domain.novel.service.armory.narrative.StageTransitionPolicy.EvaluationContext(
+                            objective, evals, currentView, globalNo, manuscript.hash(),
+                            cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.STAGE,
+                            finaleWindow, entryReady, serviceUnavailable, shadowDecision, seen));
+            boolean unauthorizedRoutesPresent = explicit && rawDecision.routeId() == null
+                    && StageDecisionSupport.hasUnauthorizedCompatibleRoutes(stageBlueprint);
+            boolean routeAuthorized = explicit && (rawDecision.routeId() != null
+                    ? StageDecisionSupport.isRouteAuthorized(stageBlueprint, rawDecision.routeId())
+                    : StageDecisionSupport.authorized(stageBlueprint) && !unauthorizedRoutesPresent);
+            boolean objectiveTrusted = currentView.isObjectiveTrusted(objective.objectiveId(), globalNo);
+            String blockedReason = null;
+            if (!StageDecisionSupport.applying(narrativeProps)) {
+                blockedReason = narrativeProps.getStageTransition() != StoryProperties.NarrativeProperties.StageTransitionMode.APPLY
+                        ? "STAGE_TRANSITION_OBSERVE" : "SCOPE_BELOW_L3";
+            } else if (!explicit) {
+                blockedReason = "NO_EXPLICIT_ROUTES";
+            } else if (unauthorizedRoutesPresent) {
+                blockedReason = "UNAPPROVED_ROUTES_PRESENT";
+            } else if (!routeAuthorized) {
+                blockedReason = "ROUTE_NOT_AUTHORIZED";
+            } else if (!objectiveTrusted) {
+                blockedReason = "HISTORY_OR_OBJECTIVE_UNTRUSTED";
+            } else if (stageBlueprint.getEvidenceRangeFingerprint() == null) {
+                blockedReason = "MISSING_EVIDENCE_FINGERPRINT";
+            } else if (serviceUnavailable) {
+                blockedReason = "REVIEW_SERVICE_UNAVAILABLE";
+            } else if (finaleWindow) {
+                blockedReason = "FINALE_WINDOW";
+            }
+            boolean finalShadow = shadowDecision || blockedReason != null;
+            // 仅最终获准的路线可以替换旧出口。选中未授权路线时补回前面暂缓的旧核验。
+            if (explicit && !finalShadow) {
+                stageBlueprint.setExitResults(evals.stream().map(e -> {
+                    var ref = e.evidenceRefs() == null || e.evidenceRefs().isEmpty() ? null : e.evidenceRefs().get(0);
+                    return new StageBlueprintEntity.ExitConditionResult(e.description(),
+                            e.verdict() == cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
+                            ref == null ? null : ref.chapterNo(), ref == null ? null : ref.quote(), e.reason());
+                }).toList());
+            } else if (explicit && StageDecisionSupport.applying(narrativeProps)
+                    && StageDecisionSupport.authorized(stageBlueprint) && (job == null || !job.isBudgetExceeded())) {
+                try {
+                    reviewStageExitConditions(module, stageBlueprint, summaries, inMemoryContents, dynamicContext);
+                } catch (GenerationJob.BudgetExceededException budget) {
+                    log.info("第 {} 章预算不足，跳过旧出口复核，保留本章提交", globalNo);
+                }
+            }
+            var decision = rawDecision.withExecutionControl(finalShadow, routeAuthorized, blockedReason);
+            log.info("阶段多态裁决（mode={}, shadowOnly={}, authorized={}, blockedReason={}）：stageNo={}, verdict={}, routeId={}, reasonCode={}, effectiveFrom={}",
+                    narrativeProps.getMode(), finalShadow, routeAuthorized, blockedReason, stageBlueprint.getStageNo(),
+                    decision.verdict(), decision.routeId(), decision.reasonCode(), decision.effectiveFrom());
+            if (applyMode) {
+                decision = decision.withEvidenceRange(stageBlueprint.getEvidenceRangeFingerprint());
+                if (explicit) decision = decision.withObjectiveFingerprint(EffectiveRoutePolicy.fingerprint(objective));
+                stageBlueprint.setStageDecision(decision);
+                decisions.add(decision);
+            }
+        }
+
+        if (applyMode && stageBlueprint != null && decisions.isEmpty()
+                && !Boolean.TRUE.equals(stageBlueprint.getFinalVolumeDeclared())) {
+            var early = StageDecisionSupport.earlyObservation(stageBlueprint.getStageObjective(), summary,
+                    currentView, priorSummaries, NarrativeEvidenceRange.fingerprint(
+                            stageBlueprint.getStartChapter(), globalNo, summaries));
+            if (early != null) decisions.add(early);
+        }
+
+        if (applyMode) {
+            VolumeBlueprintEntity volume = rollingOutlineService == null ? null
+                    : rollingOutlineService.volumeAt(dynamicContext.getVolumes(), globalNo);
+            if (volume != null && java.util.Objects.equals(volume.getEndChapter(), globalNo)
+                    && volume.getVolumeExitResults() == null
+                    && volume.getVolumeExitConditions() != null && !volume.getVolumeExitConditions().isEmpty()
+                    && (job == null || !job.isBudgetExceeded())) {
+                try {
+                    Map<Integer, String> volumeTexts = collectVolumeChapterTexts(
+                            volume, summaries, inMemoryContents, dynamicContext.getStoryDir());
+                    Map<String, String> polyPrompts = new HashMap<>();
+                    var volumeReview = stageExitReviewService.reviewVolumeExitConditions(
+                            module, volume, summaries, volumeTexts, polyPrompts);
+                    volume.setVolumeExitResults(volumeReview.legacyResults());
+                    var volumeObjective = cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.fromLegacyVolume(volume);
+                    var volumeDecision = cn.novel.yonren.domain.novel.service.armory.narrative.StageTransitionPolicy.evaluate(
+                            new cn.novel.yonren.domain.novel.service.armory.narrative.StageTransitionPolicy.EvaluationContext(
+                                    volumeObjective, volumeReview.evaluations(), currentView, globalNo, manuscript.hash(),
+                                    cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.VOLUME,
+                                    false, true, volumeReview.serviceUnavailable(), true, java.util.Set.of()));
+                    volume.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(
+                            volume.getStartChapter(), globalNo, summaries));
+                    volumeDecision = volumeDecision.withEvidenceRange(volume.getEvidenceRangeFingerprint());
+                    volume.setVolumeDecision(volumeDecision);
+                    decisions.add(volumeDecision);
+                    log.info("卷末出口观察完成：volumeNo={}, verdict={}, reasonCode={}",
+                            volume.getVolumeNo(), volumeDecision.verdict(), volumeDecision.reasonCode());
+                } catch (GenerationJob.BudgetExceededException budget) {
+                    log.info("第 {} 章跳过可选卷出口观察，保留本章提交", globalNo);
+                } catch (Exception e) {
+                    LlmErrorClassifier.rethrowControlSignal(e);
+                    log.warn("卷末出口观察失败（fail-soft，不阻塞提交），volume={}: {}",
+                            volume.getVolumeNo(), e.getMessage());
+                }
+            }
+            var frame = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.build(
+                    priorView, summary, manuscript, bound.definitions(), bound.changes(), decisions,
+                    narrativeProps.getPolicyVersion());
+            summary.setNarrativeFrame(frame);
+            var next = currentStageBlueprint(dynamicContext.getStageBlueprints(), globalNo + 1);
+            EffectiveRoutePolicy.project(dynamicContext.getStageBlueprints(), next, summaries, globalNo,
+                    dynamicContext.getMaxChapterCount(), dynamicContext.getForeshadowSchedules(), narrativeProps);
+        }
+    }
+
+    /**
+     * 写前统一生效计划准备：位于 recallQuery / secrecyGuard / contract / 事实水合之前，
+     * 确保所有写前及交付审校组件消费同一份冻结生效计划；遇不可解硬冲突时安全止损。
+     */
+    private cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.PrepareResult prepareEffectivePlan(
+            ArmoryCommandEntity requestParameter,
+            DefaultArmoryFactory.DynamicContext dynamicContext,
+            StoryContextEntity storyContext,
+            ChapterPlanItemEntity item,
+            List<ChapterSummaryEntity> history,
+            int globalNo,
+            int batchEnd,
+            int offset,
+            int totalChapters,
+            Map<String, Integer> replanAttemptsByCause,
+            GenerationJob job, StoryProperties.NarrativeProperties narrativeProps) {
+        StageBlueprintEntity stage = currentStageBlueprint(dynamicContext.getStageBlueprints(), globalNo);
+        String sourceIssue = EffectiveRoutePolicy.verifySource(dynamicContext.getStageBlueprints(), stage, globalNo, history);
+        if (sourceIssue == null && (narrativeProps == null
+                || narrativeProps.getMode() != StoryProperties.NarrativeProperties.Mode.APPLY)) {
+            return new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.PrepareResult(
+                    cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.ResolutionStatus.UNCHANGED,
+                    item,
+                    cn.novel.yonren.domain.novel.service.armory.narrative.PlanImpactPolicy.ImpactReport.empty(),
+                    null, null, null);
+        }
+        var plannerService = effectivePlanService != null
+                ? effectivePlanService
+                : new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService(null);
+        EffectivePlanService.SingleChapterReplanner replanner =
+                (orig, report, guidance) -> replanSingleChapter(
+                        requestParameter, dynamicContext, storyContext, orig, history, stage,
+                        globalNo, batchEnd, guidance, job, narrativeProps);
+        Map<String, Integer> attemptsBefore = replanAttemptsByCause == null ? Map.of() : new HashMap<>(replanAttemptsByCause);
+        var result = sourceIssue == null ? plannerService.prepare(
+                new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.PrepareRequest(
+                        requestParameter.getStoryVO(),
+                        storyContext,
+                        item,
+                        history,
+                        stage,
+                        dynamicContext.getStoryDir(),
+                        dynamicContext.getRunDir(),
+                        narrativeProps,
+                        false,
+                        replanAttemptsByCause,
+                        replanner),
+                FactReferenceSource.planReviewer(history, globalNo, storyRepository, dynamicContext.getStoryDir()))
+                : new EffectivePlanService.PrepareResult(EffectivePlanService.ResolutionStatus.BLOCKED, item,
+                        cn.novel.yonren.domain.novel.service.armory.narrative.PlanImpactPolicy.ImpactReport.empty(),
+                        null, null, sourceIssue);
+        boolean attemptsChanged = replanAttemptsByCause != null && !replanAttemptsByCause.equals(attemptsBefore);
+        if (attemptsChanged && job != null) {
+            job.recordReplanAttempts(replanAttemptsByCause);
+            persistJobStatus(dynamicContext);
+        }
+        if (result.isBlocked()) {
+            int effectiveBatchEnd = batchEnd > offset ? batchEnd : offset + totalChapters;
+            if (job != null) {
+                Path storyDir = dynamicContext.getStoryDir();
+                job.requirePlanAdjustment(globalNo, effectiveBatchEnd,
+                        storyDir == null ? null : storyDir.getFileName().toString(),
+                        result.blockReason());
+                persistJobStatus(dynamicContext);
+            }
+            log.warn("第 {} 章写前生效计划被阻断止损（PLAN_ADJUSTMENT_REQUIRED）：{}",
+                    globalNo, result.blockReason());
+        } else if (result.appliedPatch() != null) {
+            log.info("第 {} 章写前已采纳受控调整：scope={}, patchId={}",
+                    globalNo, result.appliedPatch().scope(), result.appliedPatch().patchId());
+        }
+        return result;
+    }
+
+    private ChapterPlanItemEntity replanSingleChapter(ArmoryCommandEntity requestParameter,
+                                                      DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                      StoryContextEntity storyContext,
+                                                      ChapterPlanItemEntity original,
+                                                      List<ChapterSummaryEntity> history,
+                                                      StageBlueprintEntity stage,
+                                                      int globalNo,
+                                                      int batchEnd,
+                                                      String guidance,
+                                                      GenerationJob job,
+                                                      StoryProperties.NarrativeProperties narrativeProps) throws Exception {
+        if (planPromptService == null || planSegmentPlanner == null) {
+            return null;
+        }
+        cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module module =
+                requestParameter.getStoryVO() == null ? null : requestParameter.getStoryVO().getModule();
+        String prompt = planPromptService.buildPlanPrompt(dynamicContext, globalNo, globalNo,
+                stage, globalNo >= batchEnd, module, storyContext.getWorldId(), narrativeProps);
+        if (StringUtils.isNotBlank(guidance)) {
+            prompt = StringUtils.defaultString(prompt) + "\n\n" + guidance;
+        }
+        PromptContext planCtx = PromptContext.builder()
+                .theme(storyContext.getTheme())
+                .style(storyContext.getStyle())
+                .chapterNo(globalNo)
+                .totalChapters(storyContext.getChapterCount())
+                .chapterBrief(StringUtils.trimToNull(guidance))
+                .build();
+        List<String> rosterNames = chapterMemoryService.characterRoster(history);
+        java.util.Set<String> preferredPremiseIds = new java.util.LinkedHashSet<>();
+        if (original != null && original.getPlanBinding() != null && original.getPlanBinding().dependsOn() != null) {
+            for (var dep : original.getPlanBinding().dependsOn()) {
+                if (dep != null && StringUtils.isNotBlank(dep.targetId())
+                        && (dep.kind() == cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding.DependencyKind.REQUIRES_OPEN
+                        || dep.kind() == cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding.DependencyKind.REQUIRES_STATE
+                        || dep.kind() == cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding.DependencyKind.SOFT_MOTIVE)) {
+                    preferredPremiseIds.add(dep.targetId());
+                }
+            }
+        }
+        ChapterPlanSegmentPlanner.PlannedSegment planned = planSegmentPlanner.planSegment(
+                requestParameter.getStoryVO(), planCtx, prompt,
+                globalNo, globalNo, stage, rosterNames,
+                dynamicContext.getUsedPromptMap(),
+                history, dynamicContext.getForeshadowSettlements(), job, dynamicContext.getStoryDir(),
+                narrativeProps, preferredPremiseIds, dynamicContext.getStageBlueprints());
+        if (planned == null || planned.plan() == null || planned.plan().getChapters() == null
+                || planned.plan().getChapters().isEmpty()) {
+            return null;
+        }
+        var replacement = planned.plan().getChapters().get(0);
+        return replacement == null ? null : EffectivePlanService.withAuthorBasis(replacement, storyContext);
+    }
+
+    private Map<Integer, String> collectVolumeChapterTexts(VolumeBlueprintEntity volume,
+                                                             List<ChapterSummaryEntity> summaries,
+                                                             List<ChapterContentEntity> inMemoryContents,
+                                                             Path storyDir) {
+        Map<Integer, String> chapterTextByNo = new java.util.LinkedHashMap<>();
+        Integer start = volume.getStartChapter();
+        Integer end = volume.getEndChapter();
+        if (inMemoryContents != null) {
+            for (ChapterContentEntity c : inMemoryContents) {
+                if (c != null && c.getChapterNo() != null && StringUtils.isNotBlank(c.getContent())) {
+                    int chNo = c.getChapterNo();
+                    if ((start == null || chNo >= start) && (end == null || chNo <= end)) {
+                        chapterTextByNo.put(chNo, c.getContent());
+                    }
+                }
+            }
+        }
+        if (summaries != null && storyDir != null && storyRepository != null) {
+            for (ChapterSummaryEntity s : summaries) {
+                if (s == null || s.getChapterNo() == null) {
+                    continue;
+                }
+                int chNo = s.getChapterNo();
+                if ((start != null && chNo < start) || (end != null && chNo > end) || chapterTextByNo.containsKey(chNo)) {
+                    continue;
+                }
+                try {
+                    ChapterContentEntity fromDisk = storyRepository.readChapter(storyDir, chNo);
+                    if (fromDisk != null && StringUtils.isNotBlank(fromDisk.getContent())) {
+                        chapterTextByNo.put(chNo, fromDisk.getContent());
+                    }
+                } catch (Exception e) {
+                    log.debug("卷末复核回读第 {} 章失败，回退摘要记忆：{}", chNo, e.getMessage());
+                }
+            }
+        }
+        return chapterTextByNo;
+    }
+
+    /**
      * 卷末清账（阶段末章完成后）：对本阶段出口长期未填的伏笔逐条 LLM 裁决——
      * VOID 弃置出账（从伏笔账剔除，随检查点落盘；结算文件留审计痕），RECOVER 结转限期回收
      * （结算清单随 DynamicContext 流转，下一段规划 prompt 注入回收指令）。
@@ -1476,10 +2011,13 @@ public class ChapterWorker {
     }
 
     /** 上一阶段（结束于 beforeChapter-1）未达成的退出条件块；无则返回 null */
-    private String renderUnmetExitConditions(List<StageBlueprintEntity> blueprints, int beforeChapter) {
+    private String renderUnmetExitConditions(List<StageBlueprintEntity> blueprints, int beforeChapter,
+                                             List<ChapterSummaryEntity> summaries) {
         if (blueprints == null) {
             return null;
         }
+        if (EffectiveRoutePolicy.activeAt(blueprints, currentStageBlueprint(blueprints, beforeChapter),
+                beforeChapter, summaries) != null) return null;
         StageBlueprintEntity prevStage = blueprints.stream()
                 .filter(b -> b.getEndChapter() != null && b.getEndChapter() == beforeChapter - 1
                         && b.getExitResults() != null)
@@ -1621,7 +2159,8 @@ public class ChapterWorker {
                     authorGuidance,
                     recalledMemories,
                     directTail,
-                    cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport.initialFacts(story, summaries),
+                    cn.novel.yonren.domain.novel.service.armory.writer.WriterContextSupport.initialFacts(
+                            story, summaries, storyVO == null ? null : storyVO.getFeatures()),
                     resolveDirectPovCharacter(story, item), secrecyGuard == null ? List.of() : secrecyGuard.keywords());
             // 此阶段只验证整章材料直通，不按字数切段冒充知识隔离。
             // 逐场作者权限、知识时序和工作态要由后续场景执行器统一维护。
@@ -1643,7 +2182,7 @@ public class ChapterWorker {
                 secrecyGuard == null ? List.of() : secrecyGuard.keywords());
     }
 
-    static String renderDirectExtraFeedback(ChapterPlanItemEntity item, String reviewFeedback,
+    static String renderDirectExtraFeedback(ChapterPlanItemEntity item,
                                             List<QualityDebtEntity> qualityDebts, String creativeNotes) {
         StringBuilder sb = new StringBuilder();
         String normalizedNotes = CreativeNotes.normalize(creativeNotes);
@@ -1652,10 +2191,6 @@ public class ChapterWorker {
         }
         if (item != null && StringUtils.isNotBlank(item.getTimeAdvance())) {
             sb.append("【本章时间跨度】").append(item.getTimeAdvance().strip()).append('\n');
-        }
-        if (StringUtils.isNotBlank(reviewFeedback)) {
-            // 渲染端已经限制条数与预算；逐行截断会丢失适用条件、原文与可选建议。
-            sb.append(reviewFeedback).append('\n');
         }
         if (qualityDebts != null && !qualityDebts.isEmpty()) {
             List<String> unresolved = new ArrayList<>();
@@ -1761,7 +2296,6 @@ public class ChapterWorker {
             context = PromptContext.builder().theme(story.getTheme()).style(story.getStyle())
                     .chapterNo(chapterNo).totalChapters(totalChapters).chapterType(item.getChapterType())
                     .chapterBrief(section.brief()).directWriterMode(directMode)
-                    .openingMove(item.getContinuity() == null ? null : item.getContinuity().getOpeningMove())
                     .skipDynamicReferences(directMode).build();
             String tail = chapterMemoryService.tailByParagraph(text.toString(), ChapterMemoryService.DEFAULT_PREV_TAIL_LENGTH);
             writingPrompt = buildWritingInput(story, language, chapterNo, section, tail, styleWarning, sections > 1,
@@ -1810,7 +2344,7 @@ public class ChapterWorker {
         if (directMode) {
             return new ChapterWritingPrompt(buildDirectWritingContext(story, language, chapterNo, section, tail,
                     styleWarning, sectioned, last),
-                    "\n\n直接输出纯文本，第一行写章节标题（纯标题文字，不要加“第X章”或标点装饰），空一行后直接写正文。不要输出 JSON、代码块或任何解释说明。");
+                    "\n\n直接输出纯文本，第一行写章节标题（纯标题文字，不要加“第X章”或标点装饰），空一行后直接写正文。分场留空行，不用 Markdown 标记。不要输出 JSON、代码块或任何解释说明。");
         }
         String taskAndContext = "请按下面的材料写第 " + chapterNo + " 章" + (sectioned ? "的当前一段。\n" : "。\n")
                 + "类型：" + StringUtils.defaultString(story.getTheme())
@@ -1837,7 +2371,6 @@ public class ChapterWorker {
     private String buildDirectWritingContext(StoryContextEntity story, String language, int chapterNo,
                                              ChapterWritingPlan.Section section, String tail, String styleWarning,
                                              boolean sectioned, boolean last) {
-        GenreType genre = GenreType.match(story.getTheme(), story.getStyle());
         StringBuilder sb = new StringBuilder();
         sb.append("类型：").append(StringUtils.defaultString(story.getTheme()))
                 .append("。格调：").append(StringUtils.defaultString(story.getStyle()))
@@ -1849,15 +2382,11 @@ public class ChapterWorker {
         sb.append("\n\n【写作提示】")
                 .append("\n1. 保持上章结尾人、物、伤势、位置、核心能力状态与信息边界连续；")
                 .append(WritingContractPolicy.renderCompactPerspective(story.getPerspective()))
-                .append("\n2. ")
-                .append(renderDirectRegisterNote(story, genre));
+                .append("\n2. 叙述用语贴合本书的时代和视角，人物的措辞、联想取自各自的经历与认知。");
         if (!sectioned) {
-            sb.append("整章篇幅随情节推进自然展开，写透核心冲突并在本章结尾落点处收笔，")
-                    .append("不要抢跑提前演完后续章节才会发生的阶段交割；情绪与立场随局面流动，")
-                    .append("对话直接顺着语境与话赶话推着走，")
-                    .append("不留 Markdown 标记；根据本章需要以具体结果、未决变化或余韵收尾。");
+            sb.append("篇幅随情节自然展开，写到本章落点即收，不要抢跑提前演完后续章节才会发生的阶段交割。");
         } else if (!last) {
-            sb.append("对话顺着当下交锋自然推进，写到本段事件完成即收，不留 Markdown 标记，无需章末总结或下场预告。");
+            sb.append("写到本段事件完成即收，无需章末总结或下场预告。");
         }
         if (last && (perspectiveMode == WritingContractPolicy.PerspectiveMode.FIRST_PERSON
                 || perspectiveMode == WritingContractPolicy.PerspectiveMode.FIXED_LIMITED)) {
@@ -1873,33 +2402,6 @@ public class ChapterWorker {
             sb.append("\n").append(styleWarning.strip());
         }
         return sb.toString();
-    }
-
-    static String renderDirectRegisterNote(StoryContextEntity story, GenreType genre) {
-        String themeAndStyle = (StringUtils.defaultString(story == null ? null : story.getTheme()) + "\n"
-                + StringUtils.defaultString(story == null ? null : story.getStyle())).toLowerCase(java.util.Locale.ROOT);
-        boolean classicalGenre = genre == GenreType.FANTASY || genre == GenreType.WUXIA || genre == GenreType.HISTORY
-                || containsAny(themeAndStyle, "古言", "古风", "古代", "仙侠", "修仙", "修真", "武侠");
-        String settingText = (themeAndStyle + "\n"
-                + StringUtils.defaultString(story == null ? null : story.getWorldSetting()) + "\n"
-                + StringUtils.defaultString(story == null ? null : story.getProtagonist())).toLowerCase(java.util.Locale.ROOT);
-        boolean transmigrationOrSystem = containsAny(settingText, "穿越", "穿书", "系统", "现代灵魂", "现代人", "魂穿");
-        if (classicalGenre && !transmigrationOrSystem) {
-            return "古风/古代语境：叙述比喻与人物口语贴合古人生活与认知，使用自然纯粹的传统语汇，不夹杂现代工业日化、网络热梗或现代工程术语。";
-        }
-        if (classicalGenre) {
-            return "古风穿越/系统语境：旁白与本土人物保持古风认知，穿越者内心吐槽或系统元素可自然保留符合其出身的现代用语。";
-        }
-        return "现代/对应时代语境：自然使用符合该时代与行业的生活口语、器物与专业词汇；若属特定年代背景，避免超出当年时间线的晚近网络热梗。";
-    }
-
-    private static boolean containsAny(String text, String... keywords) {
-        for (String keyword : keywords) {
-            if (text.contains(keyword)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -1921,9 +2423,13 @@ public class ChapterWorker {
                     chapter = readPlainTextChapterResponse(raw, item);
                 }
                 if (chapter != null) {
-                    // 正文实体以全局章节号为准（落盘文件名/续写衔接均依赖），不信任模型输出的编号
-                    chapter.setChapterNo(globalNo);
-                    return new WrittenChapter(chapter, completion);
+                    String body = ParagraphStructurePolicy.stripStarMarkup(chapter.getContent());
+                    if (StringUtils.isNotBlank(body)) {
+                        // 文件名及续写用全局章节号。
+                        chapter.setChapterNo(globalNo);
+                        chapter.setContent(body);
+                        return new WrittenChapter(chapter, completion);
+                    }
                 }
                 log.warn("第 {} 章正文第 {}/2 次输出无法解析", globalNo, attempt);
             } catch (Exception e) {
@@ -2088,8 +2594,14 @@ public class ChapterWorker {
         DeliveryReview review = gateResult.deliveryReview();
         String stage = review.unknown() ? GenerationJob.DELIVERY_REVIEW_UNAVAILABLE
                 : GenerationJob.DELIVERY_REVIEW_FAILED;
-        String reason = stage + "：第 " + manuscript.chapterNo() + " 章未获交付许可；"
-                + deliveryDiagnostics(review);
+        return preserveBlockedDraft(dynamicContext, item, manuscript, gateResult, totalChapters, stage,
+                deliveryDiagnostics(review));
+    }
+
+    private AppException preserveBlockedDraft(DefaultArmoryFactory.DynamicContext dynamicContext,
+                                               ChapterPlanItemEntity item, ChapterManuscript manuscript,
+                                               GateResult gateResult, int totalChapters, String stage, String details) {
+        String reason = stage + "：第 " + manuscript.chapterNo() + " 章未获交付许可，" + details;
         GenerationJob job = dynamicContext.getJob();
         Path storyDir = dynamicContext.getStoryDir();
         Path runDir = dynamicContext.getRunDir();
@@ -2152,6 +2664,32 @@ public class ChapterWorker {
             }
         }
         return details.toString();
+    }
+
+    /**
+     * 恢复先前作业已记录的「章号:硬冲突原因哈希 -> 已用重排次数」，避免中断恢复后同因重复消耗 L2 重排配额。
+     */
+    private Map<String, Integer> restoreReplanAttempts(DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                       GenerationJob job) {
+        Map<String, Integer> restored = new HashMap<>();
+        Path storyDir = dynamicContext == null ? null : dynamicContext.getStoryDir();
+        if (storyRepository != null && storyDir != null) {
+            try {
+                GenerationJob prior = storyRepository.readJobStatus(storyDir);
+                if (prior != null) {
+                    restored.putAll(prior.snapshotReplanAttempts());
+                }
+            } catch (Exception e) {
+                log.debug("读取历史 job-status 重排计数失败（忽略继续）：{}", e.getMessage());
+            }
+        }
+        if (job != null) {
+            restored.putAll(job.snapshotReplanAttempts());
+            if (!restored.isEmpty()) {
+                job.recordReplanAttempts(restored);
+            }
+        }
+        return restored;
     }
 
     private void persistJobStatus(DefaultArmoryFactory.DynamicContext dynamicContext) {
@@ -2255,9 +2793,7 @@ public class ChapterWorker {
                     if (desc.contains("按息计时")) {
                         hasLastBreathIssue = true;
                     }
-                    String ev = StringUtils.isBlank(issue.getEvidence())
-                            ? "" : "（例：" + StringUtils.abbreviate(issue.getEvidence().strip(), 40) + "）";
-                    items.add(desc + ev);
+                    items.add(desc);
                 }
                 if (!items.isEmpty()) {
                     parts.add("【上章机械文风警示】上章出现以下高频句式：" + String.join("；", items)

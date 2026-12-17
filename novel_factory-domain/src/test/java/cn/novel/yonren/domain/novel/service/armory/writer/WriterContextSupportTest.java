@@ -2,7 +2,9 @@ package cn.novel.yonren.domain.novel.service.armory.writer;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
@@ -36,7 +38,7 @@ class WriterContextSupportTest {
         assertTrue(direct.contains("常规地点切换可利落剪接转场"));
         assertFalse(direct.contains("账本末态红线"));
         assertTrue(ledger.startsWith("==== 以下为账本末态红线"));
-        assertEquals(List.of("- 时间与地点：昨夜，药铺外间", "- 主角境界：炼气三层", "- 持有关键物：青铜钥匙（沈砚持有）"),
+        assertEquals(List.of("- 时间与地点：昨夜，药铺外间", "- 主角境界：炼气三层", "- 关键物现状：青铜钥匙（沈砚持有）"),
                 direct.lines().skip(1).toList());
         assertEquals(ledger.lines().skip(1).toList(), direct.lines().skip(1).toList());
     }
@@ -109,14 +111,79 @@ class WriterContextSupportTest {
     }
 
     @Test
+    void initialFactsKeepsDeclaredAdvantageInFirstAndLaterChapters() {
+        var story = StoryContextEntity.builder()
+                .worldSetting("主角在2002年以4岁幼童的身份苏醒。" + "街巷里的摊位依市集轮换。".repeat(30))
+                .protagonist("许临，保有作者明确授权的旧世记忆。")
+                .build();
+        var features = new StoryVO.StoryFeatures();
+        features.setHasCheatMechanism(true);
+        features.setCheatMechanismName(" 观隙印  \r\n不进入短锚的操作说明");
+        features.setCheatUsageInterval(5);
+        var summary = ChapterSummaryEntity.builder().chapterNo(1).timePoint("次日清晨").build();
+
+        String first = WriterContextSupport.initialFacts(story, List.of(), features);
+        String next = WriterContextSupport.initialFacts(story, List.of(summary), features);
+
+        assertTrue(first.contains("起始年龄=4岁"));
+        assertTrue(next.contains("次日清晨"));
+        for (String text : List.of(first, next)) {
+            assertTrue(text.contains("主角核心优势：观隙印（间隔≤5章"));
+            assertTrue(text.contains("年龄约束外在生理、体能和公开身份"));
+            assertTrue(text.contains("词汇、句式条理、表达方式与社交话语权"));
+            assertTrue(text.contains("旁人面对超出该角色当前年龄/身份壳子的言行须给出合乎人设与已知信息的真实反应"));
+            assertTrue(text.contains("不得为展示优势而让角色说出越界超格的台词"));
+            assertTrue(text.contains("不因年龄或伪装削弱已授权认知"));
+            assertTrue(text.contains("仅提及名称、口头宣读或无效复述原理不算"));
+            assertFalse(text.contains("不进入短锚的操作说明"));
+        }
+    }
+
+    @Test
+    void initialFactsDoesNotInferUnknownOrExplicitlyDisabledMechanisms() {
+        var story = StoryContextEntity.builder().worldSetting("传说有人凭系统预知未来。")
+                .protagonist("主角从不信这一套。")
+                .build();
+        var features = new StoryVO.StoryFeatures();
+        features.setCheatMechanismName("未声明的传闻");
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).summary("传闻尚未证实。").build());
+
+        for (var summaries : List.of(List.<ChapterSummaryEntity>of(), history)) {
+            features.setHasCheatMechanism(null);
+            String unknown = WriterContextSupport.initialFacts(story, summaries, features);
+            features.setHasCheatMechanism(false);
+            assertEquals(unknown, WriterContextSupport.initialFacts(story, summaries, features));
+            assertEquals(unknown, WriterContextSupport.initialFacts(story, summaries));
+            assertFalse(unknown.contains("主角核心优势"));
+            assertFalse(unknown.contains("未声明的传闻"));
+        }
+    }
+
+    @Test
+    void initialFactsUsesDefaultIntervalWithoutMakingUpAnUndeclaredName() {
+        var story = StoryContextEntity.builder().build();
+        var features = new StoryVO.StoryFeatures();
+        features.setHasCheatMechanism(true);
+        features.setCheatUsageInterval(null);
+
+        String text = WriterContextSupport.initialFacts(story, List.of(), features);
+
+        assertTrue(text.contains("主角核心优势：已声明的核心机制（未命名）"));
+        assertTrue(text.contains("间隔≤3章"));
+        assertNull(features.getCheatMechanismName());
+        assertNull(features.getCheatUsageInterval());
+    }
+
+    @Test
     void mergedOpeningStateAndEarlierSynopsisDeduplicatePreviousChapter() {
         String merged = WriterContextSupport.mergedOpeningState(
-                "- 时间与地点：2002年3月2日傍晚\n- 持有关键物：铁盒",
+                "- 时间与地点：2002年3月2日傍晚\n- 关键物现状：铁盒",
                 "【本章开场前的在场人物状态】说明\n- 陆瑾瑜：手里攥着糖纸",
                 "- 此前选择参考：把钱存进铁盒");
         assertTrue(merged.contains("【本章开场状态】"));
+        assertTrue(merged.contains("物品归属以关键物现状为准"));
         assertFalse(merged.contains("- 时间与地点："), "时间与地点已在【世界与时间基准】提供，不得在开场状态重复");
-        assertTrue(merged.contains("- 持有关键物：铁盒"));
+        assertTrue(merged.contains("- 关键物现状：铁盒"));
         assertTrue(merged.contains("- 陆瑾瑜：手里攥着糖纸"));
         assertTrue(merged.contains("- 此前选择参考：把钱存进铁盒"));
 

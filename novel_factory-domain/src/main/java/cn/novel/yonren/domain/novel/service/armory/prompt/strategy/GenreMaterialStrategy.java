@@ -36,10 +36,11 @@ public class GenreMaterialStrategy implements PromptRuleStrategy {
 
     @Override
     public List<PromptRule> load(PromptScene scene, PromptContext ctx) {
-        List<GenreType> genres = GenreType.matching(ctx.getTheme(), ctx.getStyle());
+        // 正文使用作者提供的格调和本书材料，不自动引入其他故事的段落。
         if (PromptContext.isDirectWriter(scene, ctx)) {
-            return loadDirectStyleAnchor(genres);
+            return List.of();
         }
+        List<GenreType> genres = GenreType.matching(ctx.getTheme(), ctx.getStyle());
         GenreType primary = genres.isEmpty() ? GenreType.DEFAULT : genres.get(0);
         List<PromptRule> rules = new ArrayList<>();
         PromptRule styleRule = loadStyle(scene, ctx, primary);
@@ -76,20 +77,6 @@ public class GenreMaterialStrategy implements PromptRuleStrategy {
             }
         }
         return rules;
-    }
-
-    /** DIRECT 正文只使用一份短语感参考，不回退到长文风或题材范例。 */
-    private List<PromptRule> loadDirectStyleAnchor(List<GenreType> genres) {
-        List<GenreType> candidates = new ArrayList<>(genres);
-        candidates.add(GenreType.DEFAULT);
-        for (GenreType genre : candidates) {
-            String code = genre.getCode();
-            String anchor = fileLoader.load("styles/anchors/" + code + ".md");
-            if (anchor != null && !anchor.isBlank()) {
-                return List.of(new PromptRule("style-anchor-" + code, anchor, PromptRule.InjectPosition.USER_TAIL));
-            }
-        }
-        return List.of();
     }
 
     private PromptRule loadStyle(PromptScene scene, PromptContext ctx, GenreType primary) {

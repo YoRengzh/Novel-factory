@@ -102,6 +102,29 @@ class ChapterEditServiceTest {
     }
 
     @Test
+    void reflow_restoresDeclaredMechanismFromBibleBeforeResummarizing() throws Exception {
+        var doc = manuscript(1, "她借回声之钥听见了门外的脚步，放下本就要推开的门闩。");
+        stubStory(List.of(doc), List.of(summary(doc)), new PendingChapterEdit(1, false));
+        when(repository.readStoryBible(storyDir)).thenReturn("""
+                存在金手指: true
+                金手指名称: 回声之钥
+                这里是机制的补充说明。
+                金手指使用间隔: 6
+                """);
+
+        assertTrue(service.reflow(storyDir, 1, doc.content()).summaryUpdated());
+
+        var story = ArgumentCaptor.forClass(StoryVO.class);
+        verify(chapterSummaryService).summarize(story.capture(), any(), eq(doc.content()), eq(1),
+                nullable(String.class), anyList(), anyList());
+        var features = story.getValue().getFeatures();
+        assertNotNull(features);
+        assertEquals(Boolean.TRUE, features.getHasCheatMechanism());
+        assertEquals("回声之钥", features.getCheatMechanismName());
+        assertEquals(6, features.getCheatUsageInterval());
+    }
+
+    @Test
     void reflow_legacySameManuscriptUsesPersistedPaidWithoutUpgradingChapterDecision() throws Exception {
         var first = manuscript(1, SEED);
         var last = manuscript(2, PAYOFF);
@@ -361,5 +384,216 @@ class ChapterEditServiceTest {
                 ForeshadowScheduleEntity.ScheduleItem.builder().scheduleId(SID).foreshadowId(ID).intent(SEED)
                         .plantChapter(1).payoffChapter(2).actualPlantChapter(1).actualPayoffChapter(2)
                         .status(ForeshadowScheduleEntity.STATUS_PAID).build())).build();
+    }
+
+    @Test
+    void reflow_bindsCharacterEffectsAndBeatFieldObservationsConsistently() throws Exception {
+        var doc = manuscript(1, "沈砚决定先查清库房旧账。");
+        var old = summary(doc);
+        old.setManuscriptHash("stale-hash");
+        stubStory(List.of(doc), List.of(old), new PendingChapterEdit(1, false));
+
+        var effect = new cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect(
+                "沈砚",
+                cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.Kind.DECISION,
+                "查库房旧账",
+                cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.State.ESTABLISHED,
+                "先查清库房旧账",
+                "沈砚决定先查清库房旧账。",
+                "正文明确描写",
+                null);
+        var unverifiedBeat = new ChapterSummaryEntity.CharacterBeat(
+                "周贵", null, "捏造的决定", null, null, null, "旧引文");
+        unverifiedBeat.setSchemaVersion(cn.novel.yonren.domain.novel.service.armory.memory.CharacterBeatEvidencePolicy.SCHEMA_VERSION);
+        when(chapterSummaryService.summarize(any(), any(), eq(doc.content()), eq(1),
+                nullable(String.class), anyList(), anyList()))
+                .thenReturn(ChapterSummaryEntity.builder()
+                        .chapterNo(1).summary("沈砚决定先查清库房旧账。")
+                        .characterEffects(List.of(effect))
+                        .characterBeats(List.of(unverifiedBeat))
+                        .build());
+
+        var reflow = service.reflow(storyDir, 1, doc.content());
+
+        assertTrue(reflow.summaryUpdated());
+        var saved = committed().summaries().get(0);
+        assertEquals(1, saved.getCharacterEffects().size());
+        assertEquals(doc.hash(), saved.getCharacterEffects().get(0).manuscriptHash());
+        assertNotNull(saved.getCharacterBeats().get(0).getPendingFields(),
+                "编辑回流必须与正常生成共用 CharacterEvidenceBinder，对无字段级证据的 beat 隔离至 pendingFields");
+        assertNull(saved.getCharacterBeats().get(0).getDecision());
+    }
+
+    @Test
+    void reflow_rebuildsNarrativeFrameInApplyModeWithoutMutatingBlueprints() throws Exception {
+        var config = new StoryProperties();
+        config.setDefaults(new StoryVO.Defaults());
+        config.setModule(new StoryVO.Module());
+        config.setConstraints(new StoryVO.Constraints());
+        config.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
+        var applyService = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService,
+                storyMemoryService, config, new ConsistencyIndexService(),
+                new ForeshadowScheduleService(), ledgerAdjudicateService);
+
+        var doc1 = manuscript(1, "林默在早章修改了抉择。");
+        var staleSummary = summary(doc1);
+        staleSummary.setManuscriptHash("old-hash");
+        stubStory(List.of(doc1), List.of(staleSummary), new PendingChapterEdit(1, false));
+
+        var reflow = applyService.reflow(storyDir, 1, doc1.content());
+
+        assertTrue(reflow.summaryUpdated());
+        var saved = committed().summaries().get(0);
+        assertNotNull(saved.getNarrativeFrame(), "APPLY 模式下编辑回流应重签 narrativeFrame");
+        assertEquals(doc1.hash(), saved.getNarrativeFrame().manuscriptHash());
+        assertEquals(1, saved.getNarrativeFrame().chapterNo());
+        verify(repository, never()).writeStageBlueprints(any(), anyList());
+        verify(repository, never()).writeVolumes(any(), anyList());
+    }
+
+    @Test
+    void reflow_preservesUnchangedSuffixChapterEventsAndRechainsHashChain() throws Exception {
+        var config = new StoryProperties();
+        config.setDefaults(new StoryVO.Defaults());
+        config.setModule(new StoryVO.Module());
+        config.setConstraints(new StoryVO.Constraints());
+        config.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
+        var applyService = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService,
+                storyMemoryService, config, new ConsistencyIndexService(),
+                new ForeshadowScheduleService(), ledgerAdjudicateService);
+
+        var doc1New = manuscript(1, "林默在第1章改写了立场。");
+        var doc2Same = manuscript(2, "第2章林默立下公开承诺。");
+
+        var oldSum1 = summary(doc1New);
+        oldSum1.setManuscriptHash("old-ch1-hash");
+        var oldSum2 = summary(doc2Same);
+        // 第 2 章原本在旧分支下已经记录了事件定义、OPEN 变更和旧的阶段裁决
+        var def2 = new cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent(
+                "evt-0001", "MAIN", List.of("林默"), "是否兑现承诺", "信任",
+                List.of("RESOLVED"), cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent.Origin.CHARACTER_CHOICE,
+                List.of(), List.of());
+        var chg2 = new cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange(
+                "old-chg", "evt-0001",
+                cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.OPEN,
+                null, 2,
+                List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef(
+                        2, doc2Same.hash(),
+                        cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef.SourceType.MANUSCRIPT,
+                        "ch2", 0, 8, "第2章林默立下", "EXPLICIT_NARRATION", null)),
+                null, null, null, null, null, null, null);
+        var oldDec2 = new cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision(
+                cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.STAGE,
+                "stage-1", 1, 2, doc2Same.hash(),
+                cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Verdict.ADVANCE,
+                "DEFAULT", List.of(), List.of(), List.of(), "OLD", 3, "dk", true);
+        oldSum2.setNarrativeFrame(new cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame(
+                1, 2, doc2Same.hash(), "old-frame1-hash", "old-frame2-hash", null, "narrative-v1",
+                List.of(def2), List.of(chg2), List.of(oldDec2), "ADVANCE"));
+
+        oldSum2.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeHashSupport
+                .withComputedFrameHash(oldSum2.getNarrativeFrame()));
+        stubStory(List.of(doc1New, doc2Same), List.of(oldSum1, oldSum2), new PendingChapterEdit(1, false));
+
+        var reflow = applyService.reflow(storyDir, 1, doc1New.content());
+
+        assertTrue(reflow.summaryUpdated());
+        var savedSummaries = committed().summaries();
+        var frame1 = savedSummaries.get(0).getNarrativeFrame();
+        var frame2 = savedSummaries.get(1).getNarrativeFrame();
+        assertNotNull(frame1);
+        assertNotNull(frame2);
+        assertEquals(frame1.frameHash(), frame2.previousHash(), "未改稿第2章应衔接第1章的新帧哈希");
+        assertEquals(1, frame2.newDefinitions().size(), "应保留第2章原本的 newDefinitions");
+        assertEquals(1, frame2.changes().size(), "应保留第2章原本的 event changes");
+        assertTrue(frame2.stageDecisions().isEmpty(), "应清空可能因早章修改而失效的旧 stageDecisions");
+
+        var replayed = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(savedSummaries, 2);
+        assertFalse(replayed.hasPendingVerifications(), "回流重签后的整条帧链应无任何断链或哈希冲突");
+        assertEquals(List.of("evt-0001"), replayed.openEventIds());
+    }
+
+    @Test
+    void reflow_backfillsPausedChapterInApplyMode() throws Exception {
+        var doc1 = manuscript(1, "林默在第1章定下计划。");
+        var doc2 = manuscript(2, "林默决定查清旧账。");
+
+        var sum1 = summary(doc1);
+        var f1 = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.build(
+                cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(List.of(), 0),
+                sum1, doc1, List.of(), List.of(), List.of(), "narrative-v1");
+        sum1.setNarrativeFrame(f1);
+
+        var sum2Paused = summary(doc2);
+        sum2Paused.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder
+                .paused(f1.frameHash(), doc2, "narrative-v1"));
+
+        var applyConfig = new StoryProperties();
+        applyConfig.setDefaults(new StoryVO.Defaults());
+        applyConfig.setModule(new StoryVO.Module());
+        applyConfig.setConstraints(new StoryVO.Constraints());
+        applyConfig.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
+        var applyService = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService,
+                storyMemoryService, applyConfig, new ConsistencyIndexService(),
+                new ForeshadowScheduleService(), ledgerAdjudicateService);
+
+        stubStory(List.of(doc1, doc2), List.of(sum1, sum2Paused), new PendingChapterEdit(2, false));
+        when(chapterSummaryService.summarize(any(), any(), eq(doc2.content()), eq(2),
+                nullable(String.class), anyList(), anyList()))
+                .thenReturn(ChapterSummaryEntity.builder().chapterNo(2).summary("查清旧账")
+                        .eventCandidates(List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.EventCandidate(
+                                null, cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.OPEN,
+                                "旧账是否造假", doc2.content(), "EXPLICIT_NARRATION", null,
+                                null, null, null, null, null, null)))
+                        .build());
+
+        var applyReflow = applyService.reflow(storyDir, 2, doc2.content());
+        assertTrue(applyReflow.summaryUpdated());
+        var afterApply = committed().summaries();
+        assertNotEquals("PAUSED", afterApply.get(1).getNarrativeFrame().nextDirective(),
+                "APPLY 下回流暂停章应补提取并转为正式帧，而非继续保留空 PAUSED 帧");
+        var applyView = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(afterApply, 2);
+        assertFalse(applyView.hasHistoryCorruption());
+        assertEquals(1, applyView.openEventIds().size(), "暂停章中的关键转折应通过正式回流补提取入账");
+    }
+
+    @Test
+    void reflow_rehashesPausedChapterInOffModeWithoutBreakingChain() throws Exception {
+        var doc1 = manuscript(1, "林默在第1章定下计划。");
+        var doc2Old = manuscript(2, "林默决定查清旧账。");
+        var doc2Edited = manuscript(2, "林默决定今晚就查清旧账。");
+
+        var sum1 = summary(doc1);
+        var f1 = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.build(
+                cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(List.of(), 0),
+                sum1, doc1, List.of(), List.of(), List.of(), "narrative-v1");
+        sum1.setNarrativeFrame(f1);
+
+        var sum2Paused = summary(doc2Old);
+        sum2Paused.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder
+                .paused(f1.frameHash(), doc2Old, "narrative-v1"));
+
+        var offConfig = new StoryProperties();
+        offConfig.setDefaults(new StoryVO.Defaults());
+        offConfig.setModule(new StoryVO.Module());
+        offConfig.setConstraints(new StoryVO.Constraints());
+        offConfig.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.OFF);
+        var offService = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService,
+                storyMemoryService, offConfig, new ConsistencyIndexService(),
+                new ForeshadowScheduleService(), ledgerAdjudicateService);
+
+        stubStory(List.of(doc1, doc2Edited), List.of(sum1, sum2Paused), new PendingChapterEdit(2, false));
+        when(chapterSummaryService.summarize(any(), any(), eq(doc2Edited.content()), eq(2),
+                nullable(String.class), anyList(), anyList()))
+                .thenReturn(ChapterSummaryEntity.builder().chapterNo(2).summary("编辑后的第2章").build());
+
+        var offReflow = offService.reflow(storyDir, 2, doc2Edited.content());
+        assertTrue(offReflow.summaryUpdated());
+        var afterOff = committed().summaries();
+        assertEquals("PAUSED", afterOff.get(1).getNarrativeFrame().nextDirective());
+        assertEquals(doc2Edited.hash(), afterOff.get(1).getNarrativeFrame().manuscriptHash(),
+                "OFF 下编辑暂停章必须用新稿哈希重签 PAUSED 帧");
+        assertFalse(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay
+                .through(afterOff, 2).hasHistoryCorruption(), "重签后切回 APPLY 不得断链");
     }
 }

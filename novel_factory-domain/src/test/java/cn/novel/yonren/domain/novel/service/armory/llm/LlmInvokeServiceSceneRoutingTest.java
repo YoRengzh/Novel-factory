@@ -168,13 +168,13 @@ class LlmInvokeServiceSceneRoutingTest {
     }
 
     @Test
-    void directWriterWithSkipDynamicUsesConciseStyleDemoBanner() {
+    void directWriterDoesNotRecastOtherRulesAsDialogueExamples() {
         PromptBuilder promptBuilder = mock(PromptBuilder.class);
         LlmGateway gateway = mock(LlmGateway.class);
         DynamicReferenceService references = mock(DynamicReferenceService.class);
         when(promptBuilder.collectRules(any(), any())).thenReturn(List.of(
                 new cn.novel.yonren.domain.novel.model.valobj.prompt.PromptRule(
-                        "style-anchor-magic", "语感切片示范", PromptRulePosition.USER_TAIL)));
+                        "explicit-context", "作者提供的补充要求", PromptRulePosition.USER_TAIL)));
         when(gateway.complete(any(), any())).thenReturn("标题\n\n正文。");
 
         LlmInvokeService service = new LlmInvokeService(promptBuilder, gateway, references);
@@ -190,8 +190,8 @@ class LlmInvokeServiceSceneRoutingTest {
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(gateway).complete(any(), captor.capture());
         String sent = captor.getValue().getUserPrompt();
-        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("语感与对白节奏示范"));
-        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("语感切片示范"));
-        org.junit.jupiter.api.Assertions.assertFalse(sent.contains("交付与事实约束优先"));
+        org.junit.jupiter.api.Assertions.assertFalse(sent.contains("语感与对白节奏示范"));
+        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("作者提供的补充要求"));
+        org.junit.jupiter.api.Assertions.assertTrue(sent.contains("交付与事实约束优先"));
     }
 }

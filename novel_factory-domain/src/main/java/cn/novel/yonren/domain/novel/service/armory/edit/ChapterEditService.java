@@ -1,18 +1,22 @@
 package cn.novel.yonren.domain.novel.service.armory.edit;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.EventEvidenceBinder;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterSummaryService;
-import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
+import cn.novel.yonren.domain.novel.service.armory.memory.CharacterEvidenceBinder;
 import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowScheduleService;
 import cn.novel.yonren.domain.novel.service.armory.memory.LedgerAdjudicateService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay;
 import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
@@ -80,8 +84,9 @@ public class ChapterEditService {
                 storyRepository.writePendingChapterEdit(storyDir, pending);
             }
             StoryVO storyVO = storyProperties.toStoryVO();
-            String worldId = StoryBibleParser.parse(storyRepository.readStoryBible(storyDir)).worldId();
-            boolean indexed = rebuildRange(storyDir, pending, summaries, storyVO, worldId, manuscript);
+            var settings = StoryBibleParser.parse(storyRepository.readStoryBible(storyDir));
+            StoryCommandAssembler.restoreStoryFeatures(storyVO, settings);
+            boolean indexed = rebuildRange(storyDir, pending, summaries, storyVO, settings.worldId(), manuscript);
             return new ReflowResult(true, false, indexed ? null : INDEX_WARNING);
         } catch (PartialSummary e) {
             return new ReflowResult(false, true, e.getMessage());
@@ -140,19 +145,53 @@ public class ChapterEditService {
         for (var manuscript : manuscripts.values()) {
             int no = manuscript.chapterNo();
             var previous = summaries.get(no - 1);
+            var narrativeProps = storyProperties == null ? null : storyProperties.getNarrative();
             foreshadows.restoreHistory(rebuilt);
             var choices = chapterMemoryService.foreshadowContext(rebuilt, candidateLimit);
             var pendingText = choices.stream().map(ChapterMemoryService::renderWithId).toList();
-            // 对账/后继回流需要看到新前缀；人工请求也只使用这一版已落盘稿。
+            // 对账/后继回流需要看到新前缀；人工请求也只使用这一版已落盘稿，并与本章签帧共用同一配置快照。
             var summary = summarizeEdit(storyDir, manuscript, storyVO, rebuilt, pendingText,
-                    foreshadows, changed.contains(no), candidateLimit);
+                    foreshadows, changed.contains(no), candidateLimit, narrativeProps);
             if (summary.isPartial()) {
                 throw new PartialSummary("第 " + no + " 章回流只生成了残缺摘要，原记忆未覆盖，请重试");
             }
             summary.setChapterNo(no);
             summary.setTitle(manuscript.title());
             summary.setManuscriptHash(hashes.get(no));
-            CharacterStateProjector.bind(summary, manuscript, rebuilt);
+            summary.setContentLength(manuscript.content() == null ? 0 : manuscript.content().length());
+            boolean strictCharacterSupport = narrativeProps != null && narrativeProps.isStrictCharacterSupport();
+            CharacterEvidenceBinder.bind(summary, manuscript, rebuilt, strictCharacterSupport);
+            // 回流只按当前正式前缀重签本章增量帧，硬禁止在回流期间改写阶段或卷蓝图
+            var previousFrame = previous.getNarrativeFrame();
+            // 降级时不销毁历史，旧稿件由 replay 拒绝，不把它伪装成新稿证据。
+            summary.setNarrativeFrame(previousFrame);
+            boolean wasPausedFrame = previousFrame != null && "PAUSED".equals(previousFrame.nextDirective());
+            if (narrativeProps != null
+                    && narrativeProps.getMode() == StoryProperties.NarrativeProperties.Mode.APPLY) {
+                int stallThreshold = Math.max(1, narrativeProps.getStallReviewAfterTouches());
+                NarrativeReplay.NarrativeView priorView = NarrativeReplay.through(rebuilt, no - 1, stallThreshold);
+                // 暂停章（PAUSED）此前跳过了事件抽取，在 APPLY 下正式回流必须走 EventEvidenceBinder.bind 补提取并签正式帧；
+                // 仅未改稿的非暂停正式帧复用原事件并顺延哈希链。
+                boolean keepPreviousEvents = !changed.contains(no)
+                        && !wasPausedFrame
+                        && previousFrame != null
+                        && hashes.get(no).equals(previousFrame.manuscriptHash());
+                var bound = keepPreviousEvents
+                        ? EventEvidenceBinder.reusable(rebuilt, priorView, previousFrame, summary)
+                        : EventEvidenceBinder.bind(rebuilt, priorView, summary, manuscript);
+                String version = narrativeProps.getPolicyVersion();
+                summary.setNarrativeFrame(NarrativeFrameBuilder.build(priorView, summary, manuscript,
+                        bound.definitions(), bound.changes(), List.of(), version));
+            } else if (wasPausedFrame) {
+                // 非 APPLY 模式下编辑/回流暂停章：原 PAUSED 帧不含事件证据，按新稿件哈希重签 PAUSED 帧，避免后续断链。
+                int stallThreshold = narrativeProps == null ? 2 : Math.max(1, narrativeProps.getStallReviewAfterTouches());
+                NarrativeReplay.NarrativeView priorView = NarrativeReplay.through(rebuilt, no - 1, stallThreshold);
+                if (!priorView.hasHistoryCorruption()
+                        && !cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame.GENESIS_HASH.equals(priorView.lastFrameHash())) {
+                    String version = narrativeProps == null ? "narrative-v1" : narrativeProps.getPolicyVersion();
+                    summary.setNarrativeFrame(NarrativeFrameBuilder.paused(priorView.lastFrameHash(), manuscript, version));
+                }
+            }
             if (changed.contains(no)) {
                 summary.setForeshadowResult(null);
                 ChapterSummaryService.preserveForeshadowIds(previous, summary);
@@ -212,7 +251,8 @@ public class ChapterEditService {
     private ChapterSummaryEntity summarizeEdit(Path storyDir, ChapterManuscript manuscript, StoryVO storyVO,
                                                List<ChapterSummaryEntity> history, List<String> pendingForeshadowing,
                                                ChapterEditForeshadowState foreshadows, boolean checkForeshadows,
-                                               int candidateLimit) throws Exception {
+                                               int candidateLimit,
+                                               StoryProperties.NarrativeProperties narrativeProps) throws Exception {
         int chapterNo = manuscript.chapterNo();
         var plan = storyRepository.readChapterPlanItem(storyDir, chapterNo);
         if (plan == null) {
@@ -222,6 +262,11 @@ public class ChapterEditService {
         if (checkForeshadows) {
             String planting = foreshadowScheduleService.plantInstructions(foreshadows.schedules(), chapterNo, candidateLimit);
             if (!planting.isBlank()) ledger = (ledger == null ? "" : ledger) + planting;
+        }
+        var result = chapterSummaryService.summarizeWithDiagnostics(storyVO, plan, manuscript.content(), chapterNo,
+                ledger, pendingForeshadowing, List.copyOf(history), narrativeProps);
+        if (result != null && result.summary() != null) {
+            return result.summary();
         }
         return chapterSummaryService.summarize(storyVO, plan, manuscript.content(), chapterNo, ledger,
                 pendingForeshadowing, List.copyOf(history));

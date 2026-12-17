@@ -38,7 +38,7 @@ public class ChapterWritingPlanService {
                         .build());
                 ChapterWritingPlan plan = JsonParseFallback.parse(raw, this::read);
                 if (valid(plan, sceneCount(item), unrevealedKeywords)) {
-                    return plan;
+                    return withWriterHints(plan, item, unrevealedKeywords);
                 }
                 log.warn("第 {} 章正文材料第 {}/2 次未通过场景覆盖或禁泄检查", chapterNo, attempt);
             } catch (Exception e) {
@@ -48,6 +48,36 @@ public class ChapterWritingPlanService {
         }
         throw new AppException(ResponseCode.UN_ERROR.getCode(),
                 "第 " + chapterNo + " 章正文材料整理失败。此前已保存的章节可继续续写。");
+    }
+
+    /** 验证编号后附加可见戏底与已有场景支撑的回报提示，不信任模型生成的 POV 或额外任务。 */
+    private static ChapterWritingPlan withWriterHints(ChapterWritingPlan plan, ChapterPlanItemEntity item,
+                                                       List<String> unrevealedKeywords) {
+        if (!Integer.valueOf(2).equals(item.getSchemaVersion()) || item.getScenes() == null) {
+            return plan;
+        }
+        var cues = item.getScenes().stream().filter(Objects::nonNull)
+                .map(scene -> ScenePlanPolicy.projectWriterSubtext(scene, null, unrevealedKeywords)).toList();
+        var payoff = ScenePlanPolicy.projectWriterPayoff(item, unrevealedKeywords);
+        if (payoff == null && cues.stream().allMatch(String::isEmpty)) return plan;
+        var sections = plan.sections().stream().map(section -> {
+            // 自带 rendered 的旧材料不改写，以免补发此前未呈现的 entry/events。
+            if (StringUtils.isNotBlank(section.rendered())) return section;
+            var decorated = section.scenes().stream().map(scene -> {
+                String cue = cues.get(scene.number() - 1);
+                // 不从原规划补回整理模型按本段视角/揭晓时机筛掉的结果。
+                if (payoff != null && payoff.sceneNumber() == scene.number() && scene.events().contains(payoff.excerpt())) {
+                    cue = cue.isEmpty() ? payoff.guidance() : cue + "\n" + payoff.guidance();
+                }
+                return cue.isEmpty() ? scene : new ChapterWritingPlan.Scene(scene.number(), scene.events() + "\n" + cue);
+            }).toList();
+            if (decorated.equals(section.scenes())) return section;
+            String rendered = new ChapterWritingPlan.Section(section.viewpoint(), section.entry(), decorated).render();
+            // 提示只给写手；结构化场景和检索 brief 保持原样。
+            return new ChapterWritingPlan.Section(section.viewpoint(), section.entry(), section.scenes(), rendered, section.brief());
+        }).toList();
+        var enriched = new ChapterWritingPlan(sections, plan.knowledgeBoundarySupplied());
+        return valid(enriched, cues.size(), unrevealedKeywords) ? enriched : plan;
     }
 
     private ChapterWritingPlan read(String raw) {

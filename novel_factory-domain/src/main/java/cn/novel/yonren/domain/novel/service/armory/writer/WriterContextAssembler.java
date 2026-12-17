@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.writer;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
@@ -57,13 +58,17 @@ public final class WriterContextAssembler {
         if (scenes.isEmpty()) {
             return legacySections(item, summaries, safe);
         }
-        List<List<ScenePlan>> groups = packByBudget(groupByContinuity(scenes), item, summaries, safe, maxSectionChars);
+        var payoff = ScenePlanPolicy.projectWriterPayoff(item, safe.unrevealedKeywords());
+        List<List<ScenePlan>> groups = packByBudget(groupByContinuity(scenes), item, summaries, safe, payoff, maxSectionChars);
         List<ChapterWritingPlan.Section> sections = new ArrayList<>(groups.size());
+        int precedingScenes = 0;
         for (int i = 0; i < groups.size(); i++) {
             List<ScenePlan> group = groups.get(i);
             sections.add(new ChapterWritingPlan.Section(
-                    renderSection(item, summaries, safe, group, i + 1, groups.size(), i + 1 == groups.size()),
+                    renderSection(item, summaries, safe, group, payoff, precedingScenes,
+                            i + 1, groups.size(), i + 1 == groups.size()),
                     brief(group)));
+            precedingScenes += group.size();
         }
         boolean knowledgeSupplied = sections.stream().anyMatch(section ->
                 section.render().contains("【本章开始前的人物状态·场内新证据可以更新它】"));
@@ -101,7 +106,7 @@ public final class WriterContextAssembler {
 
     private static List<List<ScenePlan>> packByBudget(List<List<ScenePlan>> groups, ChapterPlanItemEntity item,
                                                       List<ChapterSummaryEntity> summaries, WriterChapterContext context,
-                                                      int maxSectionChars) {
+                                                      ScenePlanPolicy.WriterPayoff payoff, int maxSectionChars) {
         if (maxSectionChars <= 0) {
             return List.of(groups.stream().flatMap(List::stream).toList());
         }
@@ -111,8 +116,10 @@ public final class WriterContextAssembler {
         List<List<ScenePlan>> packed = new ArrayList<>();
         List<ScenePlan> current = new ArrayList<>();
         int currentChars = 0;
+        int precedingScenes = 0;
         for (List<ScenePlan> group : groups) {
-            int groupChars = renderSection(item, summaries, context, group, 1, 1, true).length();
+            int groupChars = renderSection(item, summaries, context, group, payoff, precedingScenes, 1, 1, true).length();
+            precedingScenes += group.size();
             if (!current.isEmpty() && currentChars + groupChars > maxSectionChars) {
                 packed.add(List.copyOf(current));
                 current = new ArrayList<>();
@@ -129,6 +136,7 @@ public final class WriterContextAssembler {
 
     private static String renderSection(ChapterPlanItemEntity item, List<ChapterSummaryEntity> summaries,
                                         WriterChapterContext context, List<ScenePlan> group,
+                                        ScenePlanPolicy.WriterPayoff payoff, int precedingScenes,
                                         int index, int total, boolean includeEnding) {
         Set<String> cast = new LinkedHashSet<>();
         for (ScenePlan scene : group) {
@@ -138,7 +146,9 @@ public final class WriterContextAssembler {
         if (total > 1) {
             text.append("【本段是第 ").append(index).append(" / ").append(total).append(" 段】\n");
         }
+        text.append("涉及已发生的事以实写前情为准，计划中的推测、转述和未履行决定不能当作既成结果。\n");
         appendLine(text, "本章要完成的事", item.getGoal());
+        if (EffectiveRoutePolicy.hasRoute(item)) appendLine(text, "选择带来的行动", item.getMainLineAdvance());
         // 全书层面的入场材料只给第一段；后续段以实际写出来的前文为准，避免旧状态覆盖场内变化。
         if (index == 1) {
             appendBlock(text, context.initialStoryFacts());
@@ -160,13 +170,19 @@ public final class WriterContextAssembler {
             text.append(state.replace("【人物当前状态·只写他确实知道的】",
                     "【本章开始前的人物状态·场内新证据可以更新它】")).append('\n');
         }
+        int sceneNumber = precedingScenes;
         for (ScenePlan scene : group) {
+            sceneNumber++;
             renderScene(text, scene, context);
+            if (payoff != null && payoff.sceneNumber() == sceneNumber) {
+                appendBlock(text, payoff.guidance());
+            }
         }
         // 禁泄是每一段都必须遵守的边界，不因第一段已经知道而省略。
         appendBlock(text, context.secrecyGuidance());
         if (includeEnding) {
-            appendLine(text, "本章结尾备选落点（仅交付作者视角允许呈现的部分）", item.getEndingHook());
+            appendIfAddsDetail(text, "本章结尾备选落点（仅交付作者视角允许呈现的部分）",
+                    item.getEndingHook(), sceneOutcome(group.get(group.size() - 1)));
         }
         return text.toString();
     }
@@ -245,7 +261,12 @@ public final class WriterContextAssembler {
         appendLine(text, "核心阻碍", scene.resistance());
         appendFacts(text, "已核实入场事实", scene.entryStates(), context.verifiedReferences());
         appendCausality(text, scene, context.verifiedReferences());
-        appendLine(text, "本场落点", StringUtils.defaultIfBlank(scene.outcome(), scene.function()));
+        appendBlock(text, ScenePlanPolicy.projectWriterSubtext(scene, context.povCharacter(), context.unrevealedKeywords()));
+        appendLine(text, "本场落点", sceneOutcome(scene));
+    }
+
+    private static String sceneOutcome(ScenePlan scene) {
+        return StringUtils.defaultIfBlank(ScenePlanPolicy.writerOutcome(scene), scene.function());
     }
 
     /** 只投影已回查正式正文的事实；未核验引用和 hash/evidence 不进写手材料。 */
@@ -269,17 +290,20 @@ public final class WriterContextAssembler {
         if (causality == null) {
             return;
         }
-        if (causality.steps() != null) {
-            for (var step : causality.steps()) {
-                if (step == null || StringUtils.isBlank(step.action())) continue;
-                String actor = StringUtils.defaultIfBlank(step.actor(), "人物");
-                StringBuilder line = new StringBuilder(actor).append("：").append(step.action().trim());
-                if (StringUtils.isNotBlank(step.response())) {
-                    String responder = StringUtils.defaultIfBlank(step.responder(), "对方");
-                    line.append(" → ").append(responder).append("：").append(step.response().trim());
-                }
-                appendLine(text, "关键推进", line.toString());
+        List<SceneCausality.CausalStep> steps = ScenePlanPolicy.projectWriterSteps(scene, verified);
+        for (var step : steps) {
+            if (step == null || StringUtils.isBlank(step.action())) continue;
+            String actor = StringUtils.defaultIfBlank(step.actor(), "人物");
+            StringBuilder line = new StringBuilder(actor).append("：").append(step.action().trim());
+            if (StringUtils.isNotBlank(step.response())) {
+                String responder = StringUtils.defaultIfBlank(step.responder(), "对方");
+                line.append(" → ").append(responder).append("：").append(step.response().trim());
             }
+            appendLine(text, "关键推进", line.toString());
+        }
+        List<String> forbidden = ScenePlanPolicy.projectWriterForbiddenActions(scene, verified);
+        if (!forbidden.isEmpty()) {
+            appendLine(text, "不可重演限制", String.join("；", forbidden));
         }
         var terms = causality.terms();
         if (terms != null) {
@@ -311,7 +335,8 @@ public final class WriterContextAssembler {
         return scenes.stream().map(scene -> {
             StringBuilder line = new StringBuilder(StringUtils.defaultString(scene.intention()));
             if (StringUtils.isNotBlank(scene.resistance())) line.append("；阻碍：").append(scene.resistance());
-            if (StringUtils.isNotBlank(scene.outcome())) line.append("；落点：").append(scene.outcome());
+            String outcome = ScenePlanPolicy.writerOutcome(scene);
+            if (StringUtils.isNotBlank(outcome)) line.append("；落点：").append(outcome);
             return line.toString();
         }).reduce((a, b) -> a + "\n" + b).orElse("");
     }
@@ -325,6 +350,7 @@ public final class WriterContextAssembler {
         }
         StringBuilder text = new StringBuilder();
         appendLine(text, "本章要完成的事", item.getGoal());
+        if (EffectiveRoutePolicy.hasRoute(item)) appendLine(text, "选择带来的行动", item.getMainLineAdvance());
         appendBlock(text, context.initialStoryFacts());
         appendBlock(text, context.edgeState());
         appendBlock(text, context.continuityGuidance());

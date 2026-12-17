@@ -538,6 +538,155 @@ public class StoryManageService {
         }
         metrics.setUnresolvedForeshadowCount(dto.getForeshadowing().size());
         dto.setMetrics(metrics);
+        dto.setNarrative(buildNarrativeWorkbench(summaries, blueprints, dto.getLatestChapterNo()));
+        return dto;
+    }
+
+    private StoryWorkbenchDTO.NarrativeWorkbenchDTO buildNarrativeWorkbench(
+            List<ChapterSummaryEntity> summaries,
+            List<StageBlueprintEntity> blueprints,
+            Integer latestChapterNo) {
+        var dto = new StoryWorkbenchDTO.NarrativeWorkbenchDTO();
+        var props = storyProperties == null ? null : storyProperties.getNarrative();
+        dto.setEffectiveMode(props == null || props.getMode() == null ? "OFF" : props.getMode().name());
+        dto.setEffectiveMaxAutoScope(props == null || props.getMaxAutoScope() == null ? "NONE" : props.getMaxAutoScope().name());
+        dto.setEffectiveStageTransition(props == null || props.getStageTransition() == null ? "OBSERVE" : props.getStageTransition().name());
+        dto.setPolicyVersion(props == null ? "narrative-v1" : props.getPolicyVersion());
+
+        int stallThreshold = props == null ? 2 : Math.max(1, props.getStallReviewAfterTouches());
+        int through = latestChapterNo != null ? latestChapterNo
+                : (summaries == null ? 0 : summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null)
+                .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0));
+        int framedCount = summaries == null ? 0 : (int) summaries.stream()
+                .filter(s -> s != null && s.getNarrativeFrame() != null).count();
+        dto.setFramedChapterCount(framedCount);
+        dto.setThroughChapter(through);
+
+        var view = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(
+                summaries, through, stallThreshold);
+        dto.setHasHistoryCorruption(view.hasHistoryCorruption());
+        dto.setFirstCorruptedChapter(view.firstCorruptedChapter());
+        dto.setRecoverableThroughChapter(view.recoverableThroughChapter());
+        dto.setOpenEventCount(view.openEventIds().size());
+        dto.setDormantEventCount(view.dormantEventIds().size());
+        dto.setClosedEventCount(view.closedEventIds().size());
+        dto.setStallReviewCount(view.stallReviewEventIds().size());
+        dto.setUnconsumedConsequenceCount(view.unconsumedConsequences().size());
+
+        var stallSet = new java.util.HashSet<>(view.stallReviewEventIds());
+        var dueSet = new java.util.HashSet<>(view.dueRecheckEventIds());
+        var unconsumedSet = new java.util.HashSet<>(view.unconsumedConsequences());
+        List<StoryWorkbenchDTO.NarrativeEventDTO> eventList = new ArrayList<>();
+        view.events().values().stream()
+                .sorted(java.util.Comparator
+                        .comparingInt((cn.novel.yonren.domain.novel.service.armory.narrative.EventLifecyclePolicy.EventState s) -> switch (s.status()) {
+                            case OPEN -> 0;
+                            case DORMANT -> 1;
+                            case CLOSED -> 2;
+                            default -> 3;
+                        })
+                        .thenComparing(java.util.Comparator.comparingInt(
+                                cn.novel.yonren.domain.novel.service.armory.narrative.EventLifecyclePolicy.EventState::lastChangedChapter).reversed())
+                        .thenComparing(s -> s.definition().eventId()))
+                .forEach(s -> {
+                    String id = s.definition().eventId();
+                    List<String> pendingCons = s.activeConsequences() == null ? List.of()
+                            : s.activeConsequences().stream().filter(unconsumedSet::contains).toList();
+                    eventList.add(new StoryWorkbenchDTO.NarrativeEventDTO(
+                            id,
+                            s.definition().question(),
+                            s.definition().origin() == null ? null : s.definition().origin().name(),
+                            s.status() == null ? null : s.status().name(),
+                            s.outcome() == null ? null : s.outcome().name(),
+                            s.definition().ownerIds() == null ? List.of() : s.definition().ownerIds(),
+                            s.lastChangedChapter(),
+                            s.stalledTouches(),
+                            stallSet.contains(id),
+                            dueSet.contains(id),
+                            s.wakeCondition(),
+                            view.isEventTrusted(id),
+                            pendingCons));
+                });
+        dto.setEvents(eventList);
+
+        StageBlueprintEntity latestStage = blueprints == null || blueprints.isEmpty()
+                ? null : blueprints.get(blueprints.size() - 1);
+        if (latestStage != null) {
+            var stageDto = new StoryWorkbenchDTO.NarrativeStageDTO();
+            stageDto.setStageNo(latestStage.getStageNo());
+            stageDto.setStartChapter(latestStage.getStartChapter());
+            stageDto.setEndChapter(latestStage.getEndChapter());
+            var objective = latestStage.getStageObjective() != null
+                    ? latestStage.getStageObjective()
+                    : cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.fromLegacyStage(latestStage);
+            if (objective != null) {
+                stageDto.setObjectiveId(objective.objectiveId());
+                stageDto.setQuestion(objective.question());
+                stageDto.setHasExplicitRoutes(
+                        cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport.hasExplicitRoutes(latestStage));
+                if (objective.authorizedRouteIds() != null) {
+                    stageDto.setAuthorizedRouteIds(new ArrayList<>(objective.authorizedRouteIds()));
+                }
+                if (objective.routes() != null) {
+                    List<StoryWorkbenchDTO.NarrativeRouteDTO> routeDtos = new ArrayList<>();
+                    for (var r : objective.routes()) {
+                        if (r == null) continue;
+                        routeDtos.add(new StoryWorkbenchDTO.NarrativeRouteDTO(
+                                r.routeId(), r.label(), r.nextTarget(), r.failureRoute(),
+                                r.compatibleWithAuthorLocks(),
+                                cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport
+                                        .isRouteAuthorized(latestStage, r.routeId())));
+                    }
+                    stageDto.setRoutes(routeDtos);
+                }
+                var decision = view.decisionFor(
+                        cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.STAGE,
+                        objective.objectiveId());
+                if (decision == null) {
+                    decision = latestStage.getStageDecision();
+                }
+                if (decision != null) {
+                    List<StoryWorkbenchDTO.NarrativeConditionResultDTO> condDtos = new ArrayList<>();
+                    if (decision.conditionResults() != null) {
+                        for (var c : decision.conditionResults()) {
+                            if (c == null) continue;
+                            var firstRef = c.evidenceRefs() == null || c.evidenceRefs().isEmpty() ? null : c.evidenceRefs().get(0);
+                            condDtos.add(new StoryWorkbenchDTO.NarrativeConditionResultDTO(
+                                    c.conditionId(),
+                                    c.kind() == null ? null : c.kind().name(),
+                                    c.description(),
+                                    c.verdict() == null ? null : c.verdict().name(),
+                                    c.reason(),
+                                    firstRef == null ? null : firstRef.chapterNo(),
+                                    firstRef == null ? null : firstRef.quote()));
+                        }
+                    }
+                    stageDto.setLatestDecision(new StoryWorkbenchDTO.NarrativeStageDecisionDTO(
+                            decision.chapterNo(),
+                            decision.verdict() == null ? null : decision.verdict().name(),
+                            decision.routeId(),
+                            decision.shadowOnly(),
+                            decision.executionAuthorized(),
+                            decision.executionBlockedReason(),
+                            decision.reasonCode(),
+                            decision.effectiveFrom(),
+                            decision.evidenceRangeFingerprint(),
+                            condDtos));
+                }
+            }
+            dto.setStage(stageDto);
+        }
+
+        List<StoryWorkbenchDTO.NarrativeDiagnosticDTO> diagDtos = new ArrayList<>();
+        for (var d : view.diagnostics()) {
+            if (d == null) continue;
+            diagDtos.add(new StoryWorkbenchDTO.NarrativeDiagnosticDTO(
+                    d.category() == null ? null : d.category().name(),
+                    d.chapterNo(), d.candidateOrdinal(), d.eventId(),
+                    d.dependencyId(), d.objectiveId(), d.reason()));
+        }
+        dto.setDiagnostics(diagDtos);
         return dto;
     }
 

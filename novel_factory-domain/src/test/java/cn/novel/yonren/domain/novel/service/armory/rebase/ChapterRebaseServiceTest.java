@@ -72,6 +72,9 @@ class ChapterRebaseServiceTest {
     void validPatchProducesProposalWithoutChangingOriginal() {
         var service = new ChapterRebaseService((module, call) -> patch("s2", "本人施法", "本人及格"), props(true));
         var original = item();
+        original.setContinuity(new cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity());
+        original.setPlanBinding(new cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding(
+                3, "base", "stage", 1, null, null, List.of(), List.of(), List.of("lock"), null, "v1"));
         RebaseRecord record = service.propose(story(), original, List.of(),
                 StoryContextEntity.builder().theme("玄幻").build(), "上章结尾");
 
@@ -81,6 +84,8 @@ class ChapterRebaseServiceTest {
         assertEquals("接受考校", original.getScenes().get(1).intention(), "原计划不得被就地改写");
         assertTrue(record.changes().stream().anyMatch(c -> c.field().equals("intention")));
         assertNotNull(record.candidatePlan());
+        assertTrue(record.candidatePlan().containsKey("continuity"));
+        assertTrue(record.candidatePlan().containsKey("planBinding"));
     }
 
     @Test
@@ -163,14 +168,20 @@ class ChapterRebaseServiceTest {
                 "{\"status\":\"PROPOSED\",\"patches\":[{\"sceneId\":\"s2\",\"causality\":{\"actors\":[]}}]}",
                 props(true));
         var original = item();
+        var scene = original.getScenes().get(1);
+        String subtext = "内心｜苏尘｜暂不抢话，先等主考开口";
+        original.setScenes(List.of(original.getScenes().get(0), new ScenePlan(scene.id(), scene.characters(),
+                scene.intention(), scene.resistance(), scene.entryStates(), scene.outcome(), scene.function(),
+                scene.milestoneRefs(), scene.location(), scene.time(), scene.causality(), subtext)));
         RebaseRecord record = service.propose(story(), original, List.of(), null, null);
 
         assertEquals("PROPOSED", record.status());
-        // 只给 causality 的补丁不得替换场景承诺：意图与落点都沿用原计划。
+        // 只给 causality 的补丁不得替换场景承诺：意图、落点与戏底都沿用原计划。
         assertTrue(record.changes().stream().noneMatch(c -> c.field().equals("intention")
                 || c.field().equals("outcome") || c.field().equals("function")));
         var candidate = (Map<String, Object>) ((List<Map<String, Object>>) record.candidatePlan().get("scenes")).get(1);
         assertEquals(original.getScenes().get(1).intention(), candidate.get("intention"));
+        assertEquals(subtext, candidate.get("subtext"));
         assertEquals(original.getScenes().get(1).outcome(), candidate.get("outcome"));
         assertTrue(record.changes().stream().anyMatch(c -> c.field().equals("causality")));
     }
@@ -219,12 +230,13 @@ class ChapterRebaseServiceTest {
         assertTrue(dupRecord.diagnostics().contains("REBASE_DUPLICATE_PATCH: s2"));
 
         var existingCausality = new SceneCausality(List.of(), List.of(), null, List.of());
+        String subtext = "内心｜苏尘｜留意考官如何接话";
         var original = ChapterPlanItemEntity.builder().chapterNo(3).title("资格牌前").schemaVersion(2)
                 .goal("取得大考资格").endingHook("拿牌")
                 .mainLineAdvance("【关系】取得资格")
                 .characters(List.of("苏尘", "林昭"))
                 .scenes(List.of(new ScenePlan("s1", List.of("苏尘", "林昭"), "旧意图", "阻力", List.of(),
-                        "旧结果", "推进", List.of(), "廊下", null, existingCausality)))
+                        "旧结果", "推进", List.of(), "廊下", null, existingCausality, subtext)))
                 .build();
         var preserveService = new ChapterRebaseService((module, call) ->
                 "{\"status\":\"PROPOSED\",\"patches\":[{\"sceneId\":\"s1\",\"intention\":\"新意图\","
@@ -233,8 +245,12 @@ class ChapterRebaseServiceTest {
         assertEquals("PROPOSED", proposed.status());
         assertTrue(proposed.changes().stream().noneMatch(c -> "causality".equals(c.field())));
         @SuppressWarnings("unchecked")
+        List<Map<String, Object>> scenes = (List<Map<String, Object>>) proposed.candidatePlan().get("scenes");
+        assertEquals(subtext, scenes.get(0).get("subtext"));
+        @SuppressWarnings("unchecked")
         List<String> keyEvents = (List<String>) proposed.candidatePlan().get("keyEvents");
         assertNotNull(keyEvents);
         assertTrue(keyEvents.get(0).contains("新意图"));
+        assertFalse(keyEvents.get(0).contains("留意考官如何接话"));
     }
 }

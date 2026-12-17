@@ -11,6 +11,7 @@ import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.domain.novel.service.armory.memory.StyleStatService;
+import cn.novel.yonren.domain.novel.service.armory.quality.ParagraphStructurePolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.PatchIntegrityPolicy;
 import cn.novel.yonren.domain.novel.service.armory.plan.ScenePlanPolicy;
 import cn.novel.yonren.domain.novel.model.valobj.contract.ChapterContract;
@@ -420,7 +421,8 @@ public class ChapterReviseService {
             }
             Patch patch = new Patch();
             patch.setAnchor(entry.path("anchor").textValue());
-            patch.setReplacement(normalizeMultiSpeakerPatchReplacement(entry.path("replacement").textValue()));
+            String replacement = ParagraphStructurePolicy.stripStarMarkup(entry.path("replacement").textValue());
+            patch.setReplacement(normalizeMultiSpeakerPatchReplacement(replacement));
             patches.add(patch);
         }
         PatchOutcome outcome = applyPatchesKeepingParagraphs(originalContent, patches);
@@ -591,7 +593,9 @@ public class ChapterReviseService {
             return null;
         }
         try {
-            return CONVERTER.convert(raw);
+            ChapterContentEntity chapter = CONVERTER.convert(raw);
+            if (chapter != null) chapter.setContent(ParagraphStructurePolicy.stripStarMarkup(chapter.getContent()));
+            return chapter;
         } catch (Exception e) {
             return null;
         }

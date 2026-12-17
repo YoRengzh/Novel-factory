@@ -189,7 +189,8 @@ public class StoryAuthoringManageService {
         // 请求里的身份、来源和采纳状态不是授权，永远由adoptAuthor重新绑定。
         return new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile(dto.getDisplayName(),
                 dto.getLocked(), dto.getWant(), dto.getNeed(), dto.getFearAndDefense(), dto.getValuePriorities(),
-                dto.getBoundaries(), dto.getIndependentConcerns(), dto.getDecisionPattern());
+                dto.getBoundaries(), dto.getIndependentConcerns(), dto.getDecisionPattern(),
+                dto.getExpressionBoundary());
     }
 
     private static cn.novel.yonren.api.dto.CharacterDecisionProfileDTO profileDTO(
@@ -199,6 +200,7 @@ public class StoryAuthoringManageService {
         dto.setWant(value.want()); dto.setNeed(value.need()); dto.setFearAndDefense(value.fearAndDefense());
         dto.setValuePriorities(value.valuePriorities()); dto.setBoundaries(value.boundaries());
         dto.setIndependentConcerns(value.independentConcerns()); dto.setDecisionPattern(value.decisionPattern());
+        dto.setExpressionBoundary(value.expressionBoundary());
         dto.setSource(value.source().name()); dto.setAdoption(value.adoption().name());
         return dto;
     }

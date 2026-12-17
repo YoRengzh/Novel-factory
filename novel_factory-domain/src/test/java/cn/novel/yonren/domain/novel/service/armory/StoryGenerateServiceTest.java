@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory;
 
+import cn.novel.yonren.api.dto.StoryGenerateRequestDTO;
 import cn.novel.yonren.domain.framework.StrategyHandler;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
@@ -32,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -482,6 +484,82 @@ class StoryGenerateServiceTest {
         assertTrue(new ConsistencyIndexService().describesMechanism(
                 "回声之钥的原理依靠既有结构传递信号并留下痕迹。" + "装置记录每次启用。".repeat(5),
                 command.getStoryVO()), "含换行的原始说明不能破坏原理检测");
+    }
+
+    @Test
+    void generate_resumeFillsMissingDeclarationAndIntervalOnNameOnlyRequest() throws Exception {
+        var features = resumeFeatures("""
+                存在金手指: true
+                金手指名称: 旧名称
+                金手指使用间隔: 7
+                """, request -> request.setCheatMechanismName("回声之钥\n作者补充说明"));
+
+        assertEquals(Boolean.TRUE, features.getHasCheatMechanism());
+        assertEquals("回声之钥", features.getCheatMechanismName());
+        assertEquals(7, features.getCheatUsageInterval());
+    }
+
+    @Test
+    void generate_resumeKeepsSuppliedIntervalAndRestoresMissingNameAndDeclaration() throws Exception {
+        var features = resumeFeatures("""
+                存在金手指: true
+                金手指名称: 星轨图
+                只能识别已观测星象。
+                金手指使用间隔: 7
+                """, request -> request.setCheatUsageInterval(2));
+
+        assertEquals(Boolean.TRUE, features.getHasCheatMechanism());
+        assertEquals("星轨图", features.getCheatMechanismName());
+        assertEquals(2, features.getCheatUsageInterval());
+    }
+
+    @Test
+    void generate_resumeDoesNotOverrideExplicitFalseOrBorrowActiveMechanismMetadata() throws Exception {
+        var features = resumeFeatures("""
+                存在金手指: true
+                金手指名称: 星轨图
+                金手指使用间隔: 7
+                """, request -> request.setHasCheatMechanism(false));
+
+        assertEquals(Boolean.FALSE, features.getHasCheatMechanism());
+        assertNull(features.getCheatMechanismName());
+        assertNull(features.getCheatUsageInterval());
+    }
+
+    @Test
+    void generate_resumeRestoresStoredFalseWithoutSynthesizingAnInterval() throws Exception {
+        var features = resumeFeatures("存在金手指: false", request -> {});
+
+        assertNotNull(features);
+        assertEquals(Boolean.FALSE, features.getHasCheatMechanism());
+        assertNull(features.getCheatUsageInterval());
+    }
+
+    @Test
+    void generate_resumeDoesNotInferAnOldBooksMechanismFromNameOrInterval() throws Exception {
+        String bible = "金手指名称: 遗留名称\n金手指使用间隔: 7";
+        assertNull(resumeFeatures(bible, request -> {}));
+
+        var features = resumeFeatures(bible, request -> request.setCheatUsageInterval(2));
+        assertNull(features.getHasCheatMechanism());
+        assertNull(features.getCheatMechanismName());
+        assertEquals(2, features.getCheatUsageInterval());
+    }
+
+    private StoryVO.StoryFeatures resumeFeatures(String bible, Consumer<StoryGenerateRequestDTO> configureRequest)
+            throws Exception {
+        Path storyDir = Path.of("docs/workspace/stories/20260831-story-0001");
+        var request = new StoryGenerateRequestDTO();
+        request.setResumeStoryDir(storyDir.getFileName().toString());
+        request.setChapterCount(1);
+        configureRequest.accept(request);
+        var command = StoryCommandAssembler.toCommand(request, new StoryProperties());
+        stubResumePreload(storyDir, 50);
+        when(storyRepository.readStoryBible(storyDir)).thenReturn(bible);
+        stubStrategyReturn();
+
+        storyGenerateService.generate(command);
+        return command.getStoryVO().getFeatures();
     }
 
     @Test

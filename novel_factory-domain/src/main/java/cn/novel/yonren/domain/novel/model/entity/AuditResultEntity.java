@@ -37,9 +37,12 @@ public class AuditResultEntity {
     @JsonIgnore
     private MechanismUsageReview.Status mechanismUsage;
 
+    @JsonIgnore
+    private String mechanismUsageEvidence;
+
     public AuditResultEntity(List<ChapterIssueEntity> issues, List<CausalVerdict> deliveryChecks,
                              DeliveryReview deliveryReview, boolean auditUnavailable) {
-        this(issues, deliveryChecks, deliveryReview, auditUnavailable, null);
+        this(issues, deliveryChecks, deliveryReview, auditUnavailable, null, null);
     }
 
     public AuditResultEntity(List<ChapterIssueEntity> issues) {
