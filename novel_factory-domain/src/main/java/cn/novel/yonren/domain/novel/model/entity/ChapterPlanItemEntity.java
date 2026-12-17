@@ -1,6 +1,9 @@
 package cn.novel.yonren.domain.novel.model.entity;
 
+import cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity;
+import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import cn.novel.yonren.types.enums.ChapterType;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -64,7 +67,7 @@ public class ChapterPlanItemEntity {
      * 与 {@link #suspenseBeat} 的分工（两个维度，不可互相替代）：
      *
      *   · {@code suspenseBeat}：纵向——"本章结束时核心悬念走到第几格"，须逐字取自档位表
-     *       （{@code SuspenseLadderPolicy.resolveIndex} 靠前缀匹配定位），故**不宜再往里塞附加文字**；
+     *       （{@code SuspenseLadderPolicy.resolveIndex} 先精确，再唯一格式等价），故**不宜再往里塞附加文字**；
      *   · {@code mainLineAdvance}：横向——"这一章主线做了什么"，逐字取自蓝图的章级推进。
      *
      *
@@ -87,12 +90,51 @@ public class ChapterPlanItemEntity {
      *
      * <p>旧计划该字段为 null，读取与执行沿用原事件清单语义。
      */
-    private List<cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan> scenes;
+    private List<ScenePlan> scenes;
 
     /**
      * 章间承接与开尾姿态契约（全题材通用）。
      * 旧计划为 null 时安全回退原有 {@link #timeAdvance} 逻辑。
      */
-    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity continuity;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private ChapterContinuity continuity;
+
+    /** 可选的章内读者回报；只在既有场景结果支持时供写手参考，不是事实或交付项。 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String chapterPayoff;
+
+    /** 写前冻结的生效计划绑定（事件依赖、基线指纹与采纳补丁追踪）；OFF 模式与旧计划为 null。 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding planBinding;
+
+    /** 模型响应中的短编号，只在计划解析阶段使用。 */
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+    private List<String> premiseRefs;
+
+    public ChapterPlanItemEntity(Integer chapterNo, String title, String goal, List<String> characters,
+                                 List<String> keyEvents, List<String> dialogueScenes, String endingHook,
+                                 String timeAdvance, ChapterType chapterType, String suspenseBeat, String mainLineAdvance,
+                                 Integer schemaVersion, List<ScenePlan> scenes, ChapterContinuity continuity,
+                                 String chapterPayoff, cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding planBinding) {
+        this(chapterNo, title, goal, characters, keyEvents, dialogueScenes, endingHook, timeAdvance, chapterType,
+                suspenseBeat, mainLineAdvance, schemaVersion, scenes, continuity, chapterPayoff, planBinding, null);
+    }
+
+    public ChapterPlanItemEntity(Integer chapterNo, String title, String goal, List<String> characters,
+                                 List<String> keyEvents, List<String> dialogueScenes, String endingHook,
+                                 String timeAdvance, ChapterType chapterType, String suspenseBeat, String mainLineAdvance,
+                                 Integer schemaVersion, List<ScenePlan> scenes, ChapterContinuity continuity) {
+        this(chapterNo, title, goal, characters, keyEvents, dialogueScenes, endingHook, timeAdvance, chapterType,
+                suspenseBeat, mainLineAdvance, schemaVersion, scenes, continuity, null, null);
+    }
+
+    public ChapterPlanItemEntity(Integer chapterNo, String title, String goal, List<String> characters,
+                                 List<String> keyEvents, List<String> dialogueScenes, String endingHook,
+                                 String timeAdvance, ChapterType chapterType, String suspenseBeat, String mainLineAdvance,
+                                 Integer schemaVersion, List<ScenePlan> scenes, ChapterContinuity continuity,
+                                 String chapterPayoff) {
+        this(chapterNo, title, goal, characters, keyEvents, dialogueScenes, endingHook, timeAdvance, chapterType,
+                suspenseBeat, mainLineAdvance, schemaVersion, scenes, continuity, chapterPayoff, null);
+    }
 }

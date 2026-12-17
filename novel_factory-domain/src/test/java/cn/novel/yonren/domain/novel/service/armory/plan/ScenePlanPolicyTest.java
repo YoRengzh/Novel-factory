@@ -28,18 +28,21 @@ class ScenePlanPolicyTest {
     @Test
     void oldConstructorAndExplicitNullKeepLegacyJsonAndHashes() throws Exception {
         ScenePlan oldConstructor = scene("archive", "独自整理旧信", null, null, "消化");
-        ScenePlan explicitNull = new ScenePlan("archive", List.of("江燃"), "独自整理旧信", null,
+        ScenePlan elevenArgs = new ScenePlan("archive", List.of("江燃"), "独自整理旧信", null,
                 List.of(), null, "消化", List.of(), "书房", "当晚", null);
+        ScenePlan explicitNull = new ScenePlan("archive", List.of("江燃"), "独自整理旧信", null,
+                List.of(), null, "消化", List.of(), "书房", "当晚", null, null);
         ObjectMapper mapper = new ObjectMapper();
         String explicitNullJson = LEGACY_JACKSON_JSON.substring(0, LEGACY_JACKSON_JSON.length() - 1)
-                + ",\"causality\":null}";
+                + ",\"causality\":null,\"subtext\":null}";
         assertEquals(oldConstructor, explicitNull);
-        for (ScenePlan scene : List.of(oldConstructor, explicitNull,
+        for (ScenePlan scene : List.of(oldConstructor, elevenArgs, explicitNull,
                 mapper.readValue(LEGACY_JACKSON_JSON, ScenePlan.class),
                 JSON.parseObject(LEGACY_FASTJSON_JSON, ScenePlan.class),
                 mapper.readValue(explicitNullJson, ScenePlan.class),
                 JSON.parseObject(explicitNullJson, ScenePlan.class))) {
             assertNull(scene.causality(), "缺省因果补充不能自动归一为空对象");
+            assertNull(scene.subtext(), "未给戏底不补空串");
             String jackson = mapper.writeValueAsString(scene);
             String fastjson = JSON.toJSONString(scene);
             assertEquals(LEGACY_JACKSON_JSON, jackson);
@@ -52,18 +55,108 @@ class ScenePlanPolicyTest {
     }
 
     @Test
-    void legacyChapterPlanHashStaysStableWithAnAbsentCausality() {
+    void legacyChapterPlanHashStaysStableWithoutCausalityOrPayoff() throws Exception {
         String oldPlanJson = "{\"chapterNo\":9,\"scenes\":[" + LEGACY_FASTJSON_JSON + "],\"schemaVersion\":2}";
-        ChapterPlanItemEntity restored = JSON.parseObject(oldPlanJson, ChapterPlanItemEntity.class);
-        ChapterPlanItemEntity constructed = v2(List.of(scene("archive", "独自整理旧信", null, null, "消化")));
-        constructed.setChapterNo(9);
-        assertEquals(constructed, restored);
-        for (ChapterPlanItemEntity plan : List.of(restored, constructed)) {
+        String explicitNull = "{\"chapterPayoff\":null," + oldPlanJson.substring(1);
+        var mapper = new ObjectMapper();
+        var oldConstructor = new ChapterPlanItemEntity(9, null, null, null, null, null, null, null, null, null, null,
+                2, List.of(scene("archive", "独自整理旧信", null, null, "消化")), null);
+        for (ChapterPlanItemEntity plan : List.of(oldConstructor, JSON.parseObject(oldPlanJson, ChapterPlanItemEntity.class),
+                JSON.parseObject(explicitNull, ChapterPlanItemEntity.class), mapper.readValue(oldPlanJson, ChapterPlanItemEntity.class),
+                mapper.readValue(explicitNull, ChapterPlanItemEntity.class))) {
+            assertEquals(oldConstructor, plan);
             assertNull(plan.getScenes().get(0).causality());
+            assertNull(plan.getChapterPayoff());
+            assertFalse(mapper.writeValueAsString(plan).contains("chapterPayoff"));
             String actual = JSON.toJSONString(plan);
             assertEquals(oldPlanJson, actual);
             assertEquals("d4a7e4224cd993474c6520d7928c5e231ce12c452373877c574de32a222f779b",
                     ChapterManuscript.digest(actual));
+        }
+    }
+
+    @Test
+    void optionalChapterPayoffRoundTripsInThePlanWithoutBecomingAnEvent() throws Exception {
+        String payoff = "江燃收回押金";
+        var item = ChapterPlanItemEntity.builder().chapterNo(3).schemaVersion(2).chapterPayoff(payoff)
+                .scenes(List.of(scene("escrow", "问押金", "缺收据", "江燃收回押金，退出柜台", "推进"))).build();
+        var mapper = new ObjectMapper();
+
+        assertEquals(item, JSON.parseObject(JSON.toJSONString(item), ChapterPlanItemEntity.class));
+        assertEquals(item, mapper.readValue(mapper.writeValueAsString(item), ChapterPlanItemEntity.class));
+        ScenePlanPolicy.normalize(item);
+        var events = List.copyOf(item.getKeyEvents());
+        item.setChapterPayoff(null);
+        ScenePlanPolicy.normalize(item);
+        assertEquals(events, item.getKeyEvents(), "回报只是一条写作提示，不新增派生事件");
+    }
+
+    @Test
+    void writerPayoffOmitsUnsupportedUnrevealedAndInternalOnlyExcerpts() {
+        String secret = "铜钟密约的真相";
+        String marker = "【本章回收 F7-2】";
+        var item = v2(List.of(scene("archive", "查看旧信", null, "确认" + secret + "\n" + marker, "核对")));
+        item.setChapterPayoff(secret);
+        assertNull(ScenePlanPolicy.projectWriterPayoff(item, List.of("铜钟密约")));
+        assertNull(ScenePlanPolicy.projectWriterPayoff(item, null));
+
+        for (String payoff : List.of(marker, "江燃当场取回抵押金", "确认\n" + secret)) {
+            item.setChapterPayoff(payoff);
+            assertNull(ScenePlanPolicy.projectWriterPayoff(item, List.of()), payoff);
+        }
+    }
+
+    @Test
+    void optionalSubtextRoundTripsWithoutBecomingAWriterFactOrLegacyEvent() throws Exception {
+        String subtext = "内心｜江燃｜先不表态\n可见｜江燃｜把信反扣在桌面";
+        var causality = new SceneCausality(null, null, null, null);
+        var scene = new ScenePlan("archive", List.of("江燃"), "整理旧信", null, List.of(), null,
+                "消化", List.of(), "书房", "当晚", causality, subtext);
+        var oldElevenArgs = new ScenePlan("archive", List.of("江燃"), "整理旧信", null, List.of(), null,
+                "消化", List.of(), "书房", "当晚", causality);
+        ObjectMapper mapper = new ObjectMapper();
+        assertEquals(scene, mapper.readValue(mapper.writeValueAsString(scene), ScenePlan.class));
+        assertEquals(scene, JSON.parseObject(JSON.toJSONString(scene), ScenePlan.class));
+        assertFalse(mapper.writeValueAsString(oldElevenArgs).contains("subtext"));
+        assertFalse(JSON.toJSONString(oldElevenArgs).contains("subtext"));
+        assertTrue(JSON.toJSONString(oldElevenArgs).contains("causality"));
+
+        var item = v2(List.of(scene));
+        ScenePlanPolicy.normalize(item);
+        assertEquals(subtext, item.getScenes().get(0).subtext());
+        assertFalse(item.getKeyEvents().get(0).contains("先不表态"));
+        assertFalse(ScenePlanPolicy.renderCompact(item.getScenes()).contains("先不表态"));
+        assertFalse(ScenePlanPolicy.renderForWriting(item).contains("先不表态"));
+    }
+
+    @Test
+    void writerOutcomeRemovesOnlyStandaloneRecoveryMarkersWithoutMutatingPlan() {
+        String dialogue = "江燃说：\"【本章回收 F7-2】只是纸面记号。\"";
+        String outcome = dialogue + "\r\n  【本章回收 F7-2】 \r\n【本章回收 F8-1】";
+        ScenePlan scene = scene("archive", "整理旧信", null, outcome, "消化");
+        var item = v2(List.of(scene));
+        String before = JSON.toJSONString(item);
+
+        assertEquals(dialogue, ScenePlanPolicy.writerOutcome(scene));
+        for (String projected : List.of(ScenePlanPolicy.renderForWriting(item),
+                ScenePlanPolicy.renderForWritingPreparation(item.getScenes(), List.of()))) {
+            assertTrue(projected.contains(dialogue));
+            assertFalse(projected.lines().map(String::strip).anyMatch("【本章回收 F7-2】"::equals));
+            assertFalse(projected.contains("F8-1"));
+        }
+        assertTrue(ScenePlanPolicy.render(item.getScenes()).contains(outcome));
+        assertEquals(before, JSON.toJSONString(item));
+    }
+
+    @Test
+    void malformedOrUnsupportedSubtextIsNotProjected() {
+        var causality = new SceneCausality(null, List.of(new SceneCausality.CausalStep(
+                "江燃", "掀开信封", null, null, null, null)), null, null);
+        for (String subtext : List.of("江燃暗想夺信", "可见｜江燃｜暗想夺信", "内心｜陌生人｜暗想夺信",
+                "内心｜江燃｜先不表态\n内心｜江燃｜暗想夺信\n内心｜江燃｜另作盘算")) {
+            var scene = new ScenePlan("s", List.of("江燃"), "开信", null, List.of(), null,
+                    "消化", List.of(), null, null, causality, subtext);
+            assertEquals("", ScenePlanPolicy.projectWriterSubtext(scene, "江燃", List.of()), subtext);
         }
     }
 
@@ -421,6 +514,29 @@ class ScenePlanPolicyTest {
         assertFalse(quiet.contains("替代边界"));
     }
 
+    @Test
+    void legacyRenderFiltersConflictingCompletedStepAndProjectsForbiddenActions() {
+        FactReference delivered = new FactReference("ITEM", 1, "hash-1", "旧押金收据", "已交付给掌柜", "沈砚交出旧押金收据给掌柜");
+        var replayStep = new SceneCausality.CausalStep("沈砚", "将旧押金收据交付给掌柜", "掌柜", "收下收据", null, null);
+        var validStep = new SceneCausality.CausalStep("沈砚", "核对已交付的旧押金收据编号", "掌柜", "报出编号", null, null);
+        var reverse = new SceneCausality.CausalStep("掌柜", "将旧押金收据归还沈砚", "沈砚", "收下", null, null);
+        var forward = new SceneCausality.CausalStep("掌柜", "把旧押金收据转交给伙计", "伙计", "签收", null, null);
+        var causality = new SceneCausality(null, List.of(replayStep, validStep, reverse, forward), null, null, null,
+                List.of("不得声称收据仍在沈砚手中(factId:F-9)"));
+        var scene = new ScenePlan("s-1", List.of("沈砚", "掌柜"), "确认账目", "掌柜态度冷淡",
+                List.of(delivered), "确认收据编号一致", "只给规划看的内部说明", List.of(), "药铺", null, causality);
+
+        String writing = ScenePlanPolicy.renderForWriting(v2(List.of(scene)), Set.of(delivered));
+
+        assertTrue(writing.contains(reverse.action()), writing);
+        assertTrue(writing.contains(forward.action()), writing);
+        assertFalse(writing.contains("将旧押金收据交付给掌柜"), "冲突的重复交付步骤应被过滤：" + writing);
+        assertTrue(writing.contains("核对已交付的旧押金收据编号"), "合法后续动作不应被误杀：" + writing);
+        assertTrue(writing.contains("不可重演限制：不得声称收据仍在沈砚手中；「旧押金收据」已处于「已交付给掌柜」，不得重演该动作"), writing);
+        assertFalse(writing.contains("factId"), "内部 ID 不应泄漏给写手：" + writing);
+        assertFalse(writing.contains("只给规划看的内部说明"), "outcome 非空时不泄露规划 function：" + writing);
+    }
+
     private static String renderReferences(FactReference fact) {
         ScenePlan scene = new ScenePlan("s1", List.of("江燃"), "整理旧信", null,
                 List.of(fact), null, "静场", null, null, null,
@@ -435,4 +551,16 @@ class ScenePlanPolicyTest {
     private static ScenePlan scene(String id, String intention, String resistance, String outcome, String function) {
         return new ScenePlan(id, List.of("江燃"), intention, resistance, null, outcome, function, null, "书房", "当晚");
     }
+
+    @Test
+    void differentSignerAndRecipientAreNotRepeatedActions() {
+        var signed = new FactReference("ITEM", 1, "h", "契约", "已签署", "甲签署契约");
+        var told = new FactReference("ITEM", 1, "h", "消息", "已告知", "甲将消息告知乙");
+        var steps = List.of(new SceneCausality.CausalStep("乙", "签署契约", null, null, null, null),
+                new SceneCausality.CausalStep("甲", "将消息告知丙", "丙", null, null, null));
+        var scene = new ScenePlan("s", List.of("甲", "乙", "丙"), "交接", "迟疑", List.of(signed, told),
+                "签署", "交接", List.of(), "门口", null, new SceneCausality(null, steps, null, null));
+        assertEquals(steps, ScenePlanPolicy.projectWriterSteps(scene, Set.of(signed, told)));
+    }
+
 }

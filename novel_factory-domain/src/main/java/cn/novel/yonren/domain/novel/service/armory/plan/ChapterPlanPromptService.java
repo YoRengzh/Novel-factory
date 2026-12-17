@@ -1,6 +1,11 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange;
+import cn.novel.yonren.domain.novel.service.armory.narrative.EventEvidenceBinder;
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
@@ -12,8 +17,12 @@ import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.CharacterStateProjector;
+import cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser;
+import cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService;
 import cn.novel.yonren.domain.novel.service.armory.memory.RollingOutlineService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard;
@@ -30,17 +39,24 @@ import cn.novel.yonren.domain.novel.service.armory.quality.RelationTrajectoryPol
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.types.enums.ChapterType;
 import cn.novel.yonren.types.enums.GenreType;
+import cn.novel.yonren.types.enums.PromptScene;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -61,7 +77,13 @@ public class ChapterPlanPromptService {
     private RollingOutlineService rollingOutlineService;
 
     @Resource
+    private LlmInvokeService llmInvokeService;
+
+    @Resource
     private StoryMemoryService storyMemoryService;
+
+    @Autowired(required = false)
+    private QualityReviewService qualityReviewService;
 
     @Resource
     private IStoryRepository storyRepository;
@@ -88,6 +110,13 @@ public class ChapterPlanPromptService {
     private static final int FACT_REFERENCE_LIMIT = 12;
     private static final int FACT_REFERENCE_PRIORITY = 3;
     private static final String CHARACTER_FACT_MARKER = "【人物状态】";
+    private static final int CORE_PREMISE_MAX_CHARS = 500;
+    /** 摘要 timePoint 的完整日期；不从只有年份、年月、相对表述或假想历法中补造日历日。 */
+    private static final Pattern EXECUTED_DATE = Pattern.compile(
+            "(?:([0-9]{4})\\s*年\\s*([0-9]{1,2})\\s*月\\s*([0-9]{1,2})\\s*[日号]"
+                    + "|([0-9]{4})-([0-9]{2})-([0-9]{2}))"
+                    + "(?:\\s*(?:凌晨|黎明|清晨|早晨|上午|正午|中午|午后|下午|傍晚|黄昏|晚间|入夜|夜间|深夜|午夜|"
+                    + "[子丑寅卯辰巳午未申酉戌亥]时))?");
 
     /** 低密度判定：有效字符低于该值视为"计划供给不足"（与全局 1500 参考线一致） */
     private static final int LOW_DENSITY_CHARS = 1500;
@@ -97,6 +126,68 @@ public class ChapterPlanPromptService {
     private static final int DIALOGUE_LOOKBACK = 5;
     /** 伏笔账压力块的净增统计窗口：与密度/对白反馈同窗口 */
     private static final int LEDGER_PRESSURE_LOOKBACK = 5;
+
+    /** 只在规划触及缺口时续排，保留已经确定的章号（含路线修订）。空表沿用旧书无排期模式。 */
+    public void ensureMainLineWindow(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext context,
+                                     RollingOutlineService.StageSegment segment) {
+        var stage = segment.blueprint();
+        if (stage == null || stage.getEndChapter() == null
+                || stage.getMainLineByChapter() == null || stage.getMainLineByChapter().isEmpty()) return;
+
+        var scheduled = new TreeSet<Integer>();
+        for (var beat : stage.getMainLineByChapter()) {
+            if (beat != null && beat.getChapterNo() != null && StringUtils.isNotBlank(beat.getAdvance())) {
+                scheduled.add(beat.getChapterNo());
+            }
+        }
+        int cursor = Math.max(segment.startChapter(), context.getMainLineSkippedThrough() + 1);
+        int stageEnd = stage.getEndChapter();
+        while (cursor <= Math.min(segment.endChapter(), stageEnd)) {
+            if (scheduled.contains(cursor)) {
+                cursor++;
+                continue;
+            }
+            int end = RollingOutlineService.mainLineWindowEnd(stage, cursor);
+            Integer next = scheduled.higher(cursor);
+            if (next != null) end = Math.min(end, next - 1);
+            if (context.getJob() != null) context.getJob().checkActive();
+            var patch = requestMainLineWindow(command, context, stage, cursor, end);
+            if (patch == null) {
+                context.setMainLineSkippedThrough(end);
+                log.warn("第 {}–{} 章主线续排不可用，本批该区间沿用阶段目标和场景校验", cursor, end);
+            } else {
+                var beats = new ArrayList<>(stage.getMainLineByChapter());
+                beats.removeIf(b -> b == null || b.getChapterNo() == null || StringUtils.isBlank(b.getAdvance()));
+                beats.addAll(patch.mainLineByChapter());
+                beats.sort(Comparator.comparingInt(StageBlueprintEntity.MainLineBeat::getChapterNo));
+                stage.setMainLineByChapter(beats);
+                log.info("第 {} 阶段主线续排完成，第 {}–{} 章", stage.getStageNo(), cursor, end);
+            }
+            cursor = end + 1;
+        }
+    }
+
+    private RollingOutlineService.MainLinePatch requestMainLineWindow(ArmoryCommandEntity command,
+            DefaultArmoryFactory.DynamicContext context, StageBlueprintEntity stage, int start, int end) {
+        var story = command.getStoryContextEntity();
+        String prompt = rollingOutlineService.buildMainLineWindowPrompt(story, stage,
+                context.getChapterSummaries(), start, end);
+        var ctx = PromptContext.builder().theme(story.getTheme()).style(story.getStyle())
+                .chapterNo(start).skipDynamicReferences(true).build();
+        var prompts = new LinkedHashMap<String, String>();
+        String raw;
+        try {
+            raw = llmInvokeService.invoke(command.getStoryVO(), PromptScene.STAGE_BLUEPRINT, ctx, prompt, prompts);
+        } catch (RuntimeException failure) {
+            LlmErrorClassifier.rethrowControlSignal(failure);
+            log.warn("主线续排调用失败，第 {}–{} 章：{}", start, end, failure.getMessage());
+            return null;
+        }
+        if (context.getUsedPromptMap() != null) {
+            prompts.forEach((key, value) -> context.getUsedPromptMap().put("mainline:" + start + "-" + end + ":" + key, value));
+        }
+        return rollingOutlineService.parseMainLinePatch(raw, start, end);
+    }
 
     /**
      * 组装规划 prompt（整批单段、沿用上下文默认蓝图与起始章号；包级可见供单测）
@@ -113,16 +204,36 @@ public class ChapterPlanPromptService {
     public String buildPlanPrompt(DefaultArmoryFactory.DynamicContext dynamicContext, int startNo, Integer endNo,
                            StageBlueprintEntity blueprint, boolean lastSegment, StoryVO.Module module,
                            String worldId) {
+        return buildPlanPrompt(dynamicContext, startNo, endNo, blueprint, lastSegment, module, worldId,
+                storyProperties == null ? null : storyProperties.getNarrative());
+    }
+
+    public String buildPlanPrompt(DefaultArmoryFactory.DynamicContext dynamicContext, int startNo, Integer endNo,
+                           StageBlueprintEntity blueprint, boolean lastSegment, StoryVO.Module module,
+                           String worldId, StoryProperties.NarrativeProperties narrativeOverride) {
         boolean rolling = endNo != null && endNo == startNo;
+        StringBuilder mainLineBlock = new StringBuilder();
+        appendMainLineBlock(mainLineBlock, blueprint, startNo, endNo == null ? startNo : endNo);
+        var direction = rolling ? ChapterMemoryService.chapterDirection(blueprint, startNo) : blueprint;
         String tail = dynamicContext.getPrevChapterTail();
         // 二期/三期/五期：相关性检索唤醒久远记忆（窗口外章节摘要 + 账本/设定 + 世界集合 bible）。
         // 失败语义：瞬时失败在服务内已有界重试，重试耗尽/确定性失败降级为空召回并 WARN 留痕
         //（RECALL_DEGRADED），不终止作业
         List<StoryMemoryService.RecallHit> recallHits = storyMemoryService.retrieve(
                 module, dynamicContext.getStoryDir(),
-                storyMemoryService.buildPlanQuery(dynamicContext.getStoryContext(), blueprint),
+                storyMemoryService.buildPlanQuery(dynamicContext.getStoryContext(), direction),
                 recallMinChapterNo(dynamicContext.getChapterSummaries()),
                 worldId);
+        String handoff = EffectiveRoutePolicy.prompt(dynamicContext.getStageBlueprints(), blueprint,
+                dynamicContext.getChapterSummaries(), startNo, endNo);
+        var route = EffectiveRoutePolicy.activeAt(dynamicContext.getStageBlueprints(), blueprint, startNo,
+                dynamicContext.getChapterSummaries());
+        if (route != null && route.verdict() == cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Verdict.CONTINUE) {
+            var view = NarrativeReplay.through(dynamicContext.getChapterSummaries(), route.evidenceChapter());
+            if (view.isObjectiveTrusted(route.objectiveId(), route.evidenceChapter())) handoff += EffectiveRoutePolicy.remaining(view.decisionFor(
+                    cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.STAGE, route.objectiveId()));
+        }
+        recallHits = EffectiveRoutePolicy.recall(recallHits, !handoff.isBlank());
         // 上章质量债与正文层同源注入：规划层必须看到审校确认的问题，
         // 才能在"编排那一刻"绕开已被标记的劣质模式
         // 防御性拷贝：档案块要追加进列表，不依赖 buildMemoryBlocks 返回可变集合
@@ -131,7 +242,7 @@ public class ChapterPlanPromptService {
                 rolling ? "" : tail,
                 dynamicContext.getPendingConflicts(),
                 dynamicContext.getQualityDebts(),
-                blueprint,
+                direction,
                 // 卷方向锚：按段起点取所属卷（批次跨卷边界时不泄下一卷方向），卷 > 弧 > 章
                 rollingOutlineService.volumeAt(dynamicContext.getVolumes(), startNo),
                 recallHits,
@@ -155,6 +266,18 @@ public class ChapterPlanPromptService {
         // 导演通道：作者创作要点置于 prompt 最顶部（不可裁剪，优先级高于一切规划约束）
         sb.append(cn.novel.yonren.domain.novel.service.armory.CreativeNotes
                 .block(dynamicContext.getCreativeNotes()));
+        // 稳定设定是固定契约，而非可整块淘汰的输入（即使标成不可截断，预算不足也会整块丢弃）。
+        String corePremise = boundedContractText(dynamicContext.getCorePremiseAnchor(), CORE_PREMISE_MAX_CHARS);
+        if (!corePremise.isEmpty()) {
+            sb.append("【核心立意与主角优势锚】\n").append(corePremise).append("\n\n");
+        }
+        appendOpeningContract(sb, startNo, endNo);
+        if (qualityReviewService != null && dynamicContext.getStoryDir() != null) {
+            String feedback = qualityReviewService.planningFeedback(dynamicContext.getStoryDir(), startNo);
+            if (StringUtils.isNotBlank(feedback)) {
+                sb.append("【盲评反馈·规划参考，不是既成事实】\n").append(feedback).append("\n\n");
+            }
+        }
         // 输入段总量守门：故事设定 + 记忆前缀随连载增长，固定要求与 schema 段不裁——那是规划契约。
         List<PromptBudgetGuard.Block> planBlocks = new ArrayList<>();
         if (rolling && startNo > 1) {
@@ -168,8 +291,17 @@ public class ChapterPlanPromptService {
         if (storyRepository != null && dynamicContext.getStoryDir() != null
                 && dynamicContext.getChapterSummaries() != null && !dynamicContext.getChapterSummaries().isEmpty()) {
             List<FactReference> compactFacts = FactReferenceSource.select(
-                    dynamicContext.getChapterSummaries(), startNo, storyRepository, dynamicContext.getStoryDir(), 10);
-            String catalog = FactReferenceSource.renderCompactCatalog(compactFacts, 10);
+                    dynamicContext.getChapterSummaries(), startNo, storyRepository, dynamicContext.getStoryDir(),
+                    FactReferenceSource.COMPACT_CATALOG_LIMIT);
+            int stageStart = blueprint == null || blueprint.getStartChapter() == null
+                    ? 1 : Math.max(1, blueprint.getStartChapter() - 1);
+            String progress = FactReferenceSource.renderProgressExcerpts(dynamicContext.getChapterSummaries(),
+                    startNo, stageStart, storyRepository, dynamicContext.getStoryDir());
+            if (!progress.isBlank()) {
+                planBlocks.add(new PromptBudgetGuard.Block("里程碑正文依据", FACT_REFERENCE_PRIORITY, true,
+                        "【里程碑正文依据】下列是前序章实写片段，逐条区分已经完成、仅有线索、尚未发生。\n" + progress));
+            }
+            String catalog = FactReferenceSource.renderCompactCatalog(compactFacts, FactReferenceSource.COMPACT_CATALOG_LIMIT);
             if (!catalog.isEmpty()) {
                 planBlocks.add(new PromptBudgetGuard.Block("可引用事实目录", FACT_REFERENCE_PRIORITY, true, catalog));
             }
@@ -216,7 +348,10 @@ public class ChapterPlanPromptService {
                         || "EPILOGUE".equalsIgnoreCase(blueprint.getStoryPhase()))
                         ? "只有收官卷的最后一章才标 finale；remainingFinaleBeats 必须在正文中全部完成"
                         : "本段末章不得因批次结束而标 finale；全书至少一个 climax")
-                .append("\n8. 既成事实与能力限制高于预想情节；人物行动从已知信息、目标与关系出发，不要求每场转折或付出代价，也不设句长或互动配额。");
+                .append("\n8. 既成事实与能力限制高于预想情节；人物行动从已知信息、目标与关系出发，不要求每场转折或付出代价，也不设句长或互动配额。")
+                .append("人物在场景中的对外发言、体能行动与话语权不得越过当前阶段已确立的外在表达与行动边界；")
+                .append("若角色受年龄、生理、身份或伪装约束，须安排符合其当前外壳的迂回推进方式（如借势他人、物证契机或私下行动），")
+                .append("并将核心优势优先落在内心判断、信息差选点与合乎外壳的行动上，不得强行指派超格发言、越级主导议事或让旁人无波澜配合。");
         if (ChapterPlanChecks.hasUsableLadder(blueprint)) {
             sb.append("\n8.1 ⚠️ suspenseBeat——**粗档位校验字段**：每章必须回填")
                     .append("「本章结束时核心悬念所处的档位」的**原文**，逐字取自下方【悬念推进锚】的档位表。")
@@ -229,24 +364,22 @@ public class ChapterPlanPromptService {
                     .append("不要为了机械换档提前揭谜，也不要原地循环。");
         }
         // 粗档位用于排序，章级主线原文用于追溯；两者均不替代场景的实际行动和结果。
-        if (blueprint != null && blueprint.getMainLineByChapter() != null
-                && !blueprint.getMainLineByChapter().isEmpty()) {
+        if (!mainLineBlock.isEmpty()) {
             sb.append("\n").append(MAINLINE_REQUIREMENT_MARKER).append("——**蓝图原文追溯**：")
-                    .append("**逐字取自**下方【章级主线推进】块中对应章号的原文。")
+                    .append("**逐字取自**下方【章级主线推进】块中对应章号的原文。未列章号省略此字段。")
                     .append("不得改写、替换或追加解释；去掉章号/线名/档位等标签后，各章不得重复——")
-                    .append("缺章或雷同会被机械驳回并要求重新规划。")
+                    .append("漏填已列章号或推进雷同会被驳回并要求重新规划。")
                     .append(ChapterPlanChecks.MAIN_LINE_SCENE_GUIDANCE);
         }
         sb.append("\n9. 不要输出 Markdown，不要输出解释文字");
         if (blueprint != null && blueprint.getEntryConstraints() != null && !blueprint.getEntryConstraints().isEmpty()) {
-            // 阶段进入护栏：本阶段开始时应已成立的局面约束，规划必须先补齐过渡再推进后续剧情
-            sb.append("\n\n【阶段进入护栏】本阶段开始时应已成立以下局面（事实性约束）:");
+            sb.append("\n\n【阶段进入护栏】以下为蓝图预期，须与实写前情核对：");
             for (String constraint : blueprint.getEntryConstraints()) {
                 sb.append("\n- ").append(constraint);
             }
-            sb.append("\n若当前前情尚未满足某条护栏,本段最前 1-2 章必须先安排过渡补齐,")
-                    .append("严禁无视护栏直接跳进后续剧情。");
+            sb.append("\n必要且仍可达成的前提可在场内用过渡补齐。若人物选择已改变路径，沿实际结果调整目标，禁止倒填历史。");
         }
+        appendConfirmedHandoff(sb, dynamicContext, blueprint, startNo);
         if (ChapterPlanChecks.hasUsableLadder(blueprint)) {
             sb.append("\n\n【悬念推进锚】本书核心悬念：")
                     .append(blueprint.getCoreSuspense() == null ? "（蓝图未给出）" : blueprint.getCoreSuspense());
@@ -263,10 +396,14 @@ public class ChapterPlanPromptService {
         }
         // 章级主线推进块：与档位锚并列。档位锚给"纵向的格子"，本块给"横向的动作"。
         // 只渲染本段用得到的那几章——蓝图可能覆盖 15 章而本段只有 5 章，多渲染纯占预算。
-        if (endNo != null) {
-            appendMainLineBlock(sb, blueprint, startNo, endNo);
+        sb.append(mainLineBlock);
+        if (rolling && !mainLineBlock.isEmpty()) {
+            sb.append("\n只安排本章范围内的变化，不用后续安排反推过去发生了什么，也不提前兑现后段里程碑。");
+        } else if (endNo != null) {
+            appendReservedMilestones(sb, blueprint, endNo);
         }
         var summaries = dynamicContext.getChapterSummaries();
+        appendOutlinePacing(sb, planStoryContext, startNo, endNo, blueprint, summaries);
         var settlements = dynamicContext.getForeshadowSettlements();
         var foreshadows = ForeshadowReplay.through(summaries, settlements, startNo - 1);
         // 结算只催仍在途且未在养的同一条线；排期块按身份让位，不吞同名的另一条线。
@@ -278,6 +415,7 @@ public class ChapterPlanPromptService {
             appendForeshadowScheduleBlock(sb, dynamicContext.getForeshadowSchedules(), startNo, endNo,
                     Set.of(), foreshadows, listed);
         }
+        appendCoreForeshadowIds(sb, foreshadows);
         // 伏笔寿命和账本压力消费相同的投影，不再读取摘要的候选回收字符串。
         appendForeshadowSpanFeedbackFromSamples(sb, ForeshadowSpanPolicy.feedbackSpansFromProjection(foreshadows));
         String ledgerPressure = ForeshadowLedgerPressurePolicy.renderFromProjection(
@@ -307,15 +445,27 @@ public class ChapterPlanPromptService {
             sb.append(usedPatterns);
         }
         if (dynamicContext.getChapterOffset() > 0) {
-            sb.append("\n9. 这是续写批次;以上前情记忆即为已有剧情，新章必须无缝承接其人物状态与悬念,严禁另起炉灶或重讲已有剧情");
+            sb.append("\n9. 这是续写批次，承接已写正文中的人物状态与悬念，严禁另起炉灶或重讲已有剧情。");
         }
         sb.append("\n\n【场景编排】scenes 是唯一生成源，禁止双份独立生成，不设固定场数、事件条数或对白配额；多方冲突的出场顺序、信息差与时间差按情境决定。")
                 .append("按场景重要性展开起因、行动、回应和结果，不为场景数量、轮次或通用字数目标制造内容。")
-                .append("每场提供 id、characters、intention（此刻目标）、resistance（实际阻力，静场可用过渡/消化/余韵/静场或 TRANSITION/DIGESTION/AFTERGLOW/QUIET 标注在 function）、")
-                .append("outcome（本场真实结果/新认识，不写空泛点题）、function（叙事作用）、location/time（同建筑换房间或楼层时写清子空间，characters 只列实际在场人），")
+                .append("每场提供 id、characters、intention（人物依据当时所知想达成什么）、resistance（实际阻力，静场可用过渡/消化/余韵/静场或 TRANSITION/DIGESTION/AFTERGLOW/QUIET 标注在 function）、")
+                .append("outcome（本场实际改变的处境、认识或后续选择）、function（叙事作用）、location/time（同建筑换房间或楼层时写清子空间，characters 只列实际在场人），")
                 .append("以及精简 causality.steps（只写决定性行动 actor/action 与回应 responder/response）。")
-                .append("\n铁律：只定事件因果、冲突转折与落点，禁止替写手预写比喻台词、固定小动作（如反复敲桌/揉眉/蹭脚）或大段自我解释说辞；")
-                .append("禁止重复上章已完结的道具收放或原地打转，引用事实时只需填 ledger/subject/status（禁止手编 hash/evidence），无实际引用或核验任务时 entryStates=[]、milestoneRefs=[]。");
+                .append("人物的选择应有当时可知的依据，必要时交代取舍。按发生顺序区分入场事实与场内新知，同一事实的时点、数量和归属在各字段保持一致。")
+                .append("\n若场景必须依赖前章已经发生的变化，在 causality.constraints 中直接填【可引用事实目录】短编号（如 [\"F1\"]，也兼容 ledger/subject/chapterNo），不改写状态。无目录依据时不要编造引用。")
+                .append("核对隐含前提，区分已作决定与实际履行、人物说法与客观结果。无依据时保留未知、改从现状行动或在场内取得证据，不能只删引用却沿用结论。")
+                .append("\n确实揭晓已埋、未结案的伏笔时，先在该场 outcome 写可观察的兑现结果，")
+                .append("再另起一行标记【本章回收 F7-2】（示例，换成该线的真实 F 编号）。每行一个，")
+                .append("标记不进正文。同章提及、猜测、否定或仅推进不加标记，不提前兑现有章号上限的伏笔。")
+                .append("\n可选 subtext：最多两行，用全角｜分隔。内心｜在场原名｜角色此刻已知信息上的盘算，")
+                .append("只给当前视角；可见｜在场原名｜与该角色本场 action 或 response 逐字相同的当场反应。")
+                .append("没有合适内容则省略，不填秘密答案、未来知识、新事实或可直接复述的台词。")
+                .append("\nnormal / climax 章给出可选 chapterPayoff：直接摘用本章某个场景 outcome 中读者可感知的一小段结果，")
+                .append("可以是实得收益、破局、认知变化或关系推进，不新添事件或提前开谜底。endingHook 单独描述收束落点，")
+                .append("容许安静余波，收束点不另造事件。")
+                .append("\n铁律：只定事件因果、冲突转折与落点，禁止替写手预写比喻台词、固定小动作或大段自我解释说辞；")
+                .append("承接已完成的变化，避免重复演绎同一过程，引用事实时直接填【可引用事实目录】短编号（如 [\"F1\"]）或 ledger/subject/chapterNo（禁止手编 hash/evidence），无实际引用或核验任务时 entryStates=[]、milestoneRefs=[]。");
         Integer latestAnchorYear = StoryPacing.latestAnchorYear(dynamicContext.getChapterSummaries());
         boolean pacingCaughtUp = blueprint != null && blueprint.getPacingBudgetStartYear() != null
                 && latestAnchorYear != null && latestAnchorYear >= blueprint.getPacingBudgetStartYear();
@@ -330,6 +480,8 @@ public class ChapterPlanPromptService {
         } else {
             sb.append("\n\ntimeAdvance 仅作兼容字段（以 continuity 为准）：同日可留空；跨时间再填展示时间，不得与已确立时间线矛盾。");
         }
+        sb.append(EventEvidenceBinder.planningCue(dynamicContext.getChapterSummaries(), startNo, narrativeOverride));
+        sb.append(handoff);
         sb.append(ContinuityRhythmPolicy.renderPlanningGuidance(dynamicContext.getChapterSummaries(), hardJump));
         sb.append("\n\n【章间承接与开尾规范（全题材通用）】")
                 .append("\n- 每章必填 continuity 对象：")
@@ -345,17 +497,184 @@ public class ChapterPlanPromptService {
                 .append("\"scenes\":[{\"id\":\"ch-").append(startNo).append("-scene-1\",\"characters\":[\"角色A\"],")
                 .append("\"intention\":\"人物此刻要做什么\",\"resistance\":\"实际阻力或人物内心的不确定性\",")
                 .append("\"entryStates\":[],\"outcome\":\"场景结束的具体状态\",\"function\":\"该场的叙事作用\",")
-                .append("\"milestoneRefs\":[],\"location\":\"\",\"time\":\"\",")
-                .append("\"causality\":{\"steps\":[{\"actor\":\"角色A\",\"action\":\"决定性行动\",\"responder\":\"角色B\",\"response\":\"当场回应\"}]}}],")
+                .append("\"milestoneRefs\":[],\"location\":\"\",\"time\":\"\",\"subtext\":\"内心｜角色A｜先听对方怎么解释，不急着表态\",")
+                .append("\"causality\":{\"constraints\":[],\"steps\":[{\"actor\":\"角色A\",\"action\":\"决定性行动\",\"responder\":\"角色B\",\"response\":\"当场回应\"}]}}],")
                 .append("\"continuity\":{\"mode\":\"IMMEDIATE|SAME_DAY|TIME_SKIP\",\"deltaDays\":0,\"startPhase\":\"DAWN|MORNING|NOON|AFTERNOON|EVENING|NIGHT|UNSPECIFIED\",\"endPhase\":\"DAWN|MORNING|NOON|AFTERNOON|EVENING|NIGHT|UNSPECIFIED\",\"climateOrSeason\":\"当前气候或季节锚\",\"displayTime\":\"世界内展示时间\",\"carryoverAnchor\":\"直接承接上章结尾的人/物/未完动作\",\"openingMove\":\"ACTION_IN_PROGRESS|DIALOGUE_FIRST|REACTION_CONSEQUENCE|SCENE_ATMOSPHERE|TIME_BRIDGE\",\"closingMove\":\"CLIFFHANGER_ACTION|UNRESOLVED_DIALOGUE|CONCRETE_DECISION|REVEAL_OR_SHIFT|AMBIENT_AFTERGLOW\"},")
-                .append("\"timeAdvance\":\"\",\"endingHook\":\"结尾悬念\",")
+                .append("\"timeAdvance\":\"\",\"chapterPayoff\":\"场景结束的具体状态\",\"endingHook\":\"结尾悬念\",")
                 .append("\"chapterType\":\"normal\",\"suspenseBeat\":\"档位表原文之一\"");
-        if (blueprint != null && blueprint.getMainLineByChapter() != null
-                && !blueprint.getMainLineByChapter().isEmpty()) {
+        if (!mainLineBlock.isEmpty()) {
             sb.append(",\"mainLineAdvance\":\"【章级主线推进】块中本章的原文\"");
         }
         sb.append("}]}");
         return sb.toString();
+    }
+
+    private static void appendOpeningContract(StringBuilder sb, int startNo, Integer endNo) {
+        int openingEnd = endNo == null ? 3 : Math.min(endNo, 3);
+        if (startNo < 1 || startNo > openingEnd) return;
+        sb.append("【开篇黄金三章契约】仅适用本段的第 ").append(startNo);
+        if (openingEnd > startNo) sb.append('–').append(openingEnd);
+        sb.append(" 章。\n");
+        if (startNo == 1) {
+            sb.append("- 第 1 章：围绕本书核心设定与主角已具备的优势，建立关系到切身命运、生计或尊严的反差与第一轮破局。")
+                    .append("不要把微末琐事当开篇主冲突，不临场发明优势。\n");
+        }
+        if (openingEnd >= 2) {
+            sb.append("- 第 2–3 章：最迟第 3 章交付首章承诺的第一份实质回报（收益、破局、认知或关系变化），")
+                    .append("再打开更高一层的局面；已经兑现的部分只写新后果，不反复确认同一件事。\n");
+        }
+        sb.append('\n');
+    }
+
+    private static void appendCoreForeshadowIds(StringBuilder sb, ForeshadowReplay.Projection foreshadows) {
+        var active = foreshadows.lines().stream()
+                .filter(line -> line.open() && !line.parked())
+                .map(ForeshadowReplay.Line::planting)
+                .filter(p -> ForeshadowIds.canonicalId(p.foreshadowId()) != null
+                        && p.importance() != null && p.importance() >= 4 && !Boolean.FALSE.equals(p.resolvable()))
+                .sorted(Comparator.comparingInt(ForeshadowReplay.Planting::chapterNo).reversed())
+                .limit(8).toList();
+        if (active.isEmpty()) return;
+        sb.append("\n\n【核心伏笔编号】仅供指向同一条已埋伏笔，列出不代表本段可揭晓。\n");
+        for (var planting : active) {
+            sb.append("- ").append(ForeshadowIds.canonicalId(planting.foreshadowId())).append("：")
+                    .append(brief(planting.content())).append("（第 ").append(planting.chapterNo()).append(" 章埋");
+            if (planting.scheduledPayoffChapter() != null) {
+                sb.append("，不可早于第 ").append(planting.scheduledPayoffChapter()).append(" 章兑现");
+            }
+            sb.append("）\n");
+        }
+    }
+
+    private static String boundedContractText(String text, int maxChars) {
+        if (StringUtils.isBlank(text)) {
+            return "";
+        }
+        String value = text.strip();
+        if (value.length() <= maxChars) {
+            return value;
+        }
+        int end = maxChars - 1;
+        if (Character.isHighSurrogate(value.charAt(end - 1))) {
+            end--;
+        }
+        return value.substring(0, end) + "…";
+    }
+
+    private static void appendOutlinePacing(StringBuilder sb, StoryContextEntity story,
+                                            int startNo, Integer endNo, StageBlueprintEntity blueprint,
+                                            List<ChapterSummaryEntity> summaries) {
+        sb.append("\n\n【大纲节奏刻度】\n本次规划从第 ").append(startNo).append(" 章起");
+        if (endNo != null) {
+            sb.append("，止于第 ").append(endNo).append(" 章");
+        }
+        sb.append('。');
+        if (blueprint != null && blueprint.getStartChapter() != null && blueprint.getEndChapter() != null
+                && blueprint.getStartChapter() <= startNo && startNo <= blueprint.getEndChapter()) {
+            sb.append(" 当前阶段蓝图覆盖第 ").append(blueprint.getStartChapter()).append('–')
+                    .append(blueprint.getEndChapter()).append(" 章。");
+            String goal = boundedContractText(StringUtils.normalizeSpace(blueprint.getStageGoal()), 100);
+            if (!goal.isEmpty()) {
+                sb.append("阶段目标：").append(goal).append('\n');
+            }
+        }
+        var segment = story == null ? null : OutlineSegmentParser.parse(story.getChapterGoal()).segmentFor(startNo);
+        if (segment != null && segment.startChapter() > 0 && segment.endChapter() >= segment.startChapter()) {
+            sb.append("\n起章所在大纲段：第 ").append(segment.startChapter()).append('–')
+                    .append(segment.endChapter()).append(" 章");
+            String timeLabel = boundedContractText(StringUtils.normalizeSpace(segment.timeLabel()), 80);
+            if (!timeLabel.isEmpty()) {
+                sb.append("（大纲时间标记：").append(timeLabel).append('）');
+            }
+            TreeMap<Integer, ChapterSummaryEntity> executed = new TreeMap<>();
+            if (summaries != null) {
+                for (ChapterSummaryEntity summary : summaries) {
+                    Integer no = summary == null ? null : summary.getChapterNo();
+                    if (no != null && no >= segment.startChapter() && no < startNo) {
+                        // 同章多版本只算一章，其日期来源不唯一，不用作时间证据。
+                        executed.put(no, executed.containsKey(no) ? null : summary);
+                    }
+                }
+            }
+            int total = segment.endChapter() - segment.startChapter() + 1;
+            sb.append("；已有实写摘要 ").append(executed.size()).append('/').append(total)
+                    .append(" 章（").append(Math.round(executed.size() * 100.0 / total)).append("%）。");
+            Long days = elapsedExecutedDays(executed, segment.startChapter(), startNo - 1);
+            if (days != null) {
+                sb.append(" 第 ").append(executed.firstKey()).append(" 章末至第 ")
+                        .append(executed.lastKey()).append(" 章末实推 ").append(days).append(" 天。");
+            }
+        }
+        sb.append("\n刻度只用来对照本段里程碑，不按章数线性分摊故事时间，不要求跳日或硬换场。")
+                .append("同一日、同一地点可以连续写；若连续两章只围绕同一未决小事反复筹备或等候，优先承接实际落点，")
+                .append("让场内发生可见的结果、判断改变或实质新冲突，不把能完成的一件小事继续拆章等待。\n");
+    }
+
+    private static Long elapsedExecutedDays(TreeMap<Integer, ChapterSummaryEntity> executed, int first, int last) {
+        if (last <= first || executed.size() != last - first + 1) {
+            return null;
+        }
+        LocalDate start = executedDate(executed.get(first));
+        LocalDate end = executedDate(executed.get(last));
+        if (start == null || end == null) {
+            return null;
+        }
+        LocalDate previous = start;
+        for (ChapterSummaryEntity summary : executed.values()) {
+            if (summary == null) {
+                return null; // 同一章存在多个摘要版本，无法确认这段时间证据。
+            }
+            LocalDate date = executedDate(summary);
+            if (date != null) {
+                if (date.isBefore(previous)) {
+                    return null;
+                }
+                previous = date;
+            }
+        }
+        return ChronoUnit.DAYS.between(start, end);
+    }
+
+    private static LocalDate executedDate(ChapterSummaryEntity summary) {
+        if (summary == null || summary.isPartial() || StringUtils.isBlank(summary.getTimePoint())) {
+            return null;
+        }
+        var date = EXECUTED_DATE.matcher(summary.getTimePoint().strip());
+        if (!date.matches()) {
+            return null;
+        }
+        int group = date.group(1) == null ? 4 : 1;
+        int year = Integer.parseInt(date.group(group));
+        if (year == 0) {
+            return null;
+        }
+        try {
+            return LocalDate.of(year, Integer.parseInt(date.group(group + 1)), Integer.parseInt(date.group(group + 2)));
+        } catch (DateTimeException invalidDate) {
+            return null;
+        }
+    }
+
+    /** 只展示相邻、实写且证据仍有效的结果，兼容已持久化的旧预排。 */
+    static void appendConfirmedHandoff(StringBuilder sb, DefaultArmoryFactory.DynamicContext context,
+                                       StageBlueprintEntity stage, int start) {
+        var prior = EffectiveRoutePolicy.previous(context.getStageBlueprints(), stage);
+        if (prior == null || prior.getEndChapter() >= start || prior.getExitResults() == null
+                || prior.getEvidenceRangeFingerprint() == null
+                || !prior.getEvidenceRangeFingerprint().equals(NarrativeEvidenceRange.fingerprint(
+                        prior.getStartChapter(), prior.getEndChapter(), context.getChapterSummaries()))) return;
+        boolean header = false;
+        for (var result : prior.getExitResults()) {
+            if (result == null || !Boolean.TRUE.equals(result.getMet()) || StringUtils.isBlank(result.getEvidence())
+                    || result.getChapterNo() == null || result.getChapterNo() < prior.getStartChapter()
+                    || result.getChapterNo() > prior.getEndChapter()) continue;
+            if (!header) {
+                sb.append("\n【上阶段已核验结果】若旧排期或结转仍要求完成同一行动，承接其后果，不重演。后续变化以最新实写为准。\n");
+                header = true;
+            }
+            sb.append("- 第").append(result.getChapterNo()).append("章：").append(result.getCondition())
+                    .append("「").append(result.getEvidence()).append("」\n");
+        }
     }
 
     static PromptContext referenceContext(PromptContext context, StageBlueprintEntity blueprint,
@@ -381,7 +700,7 @@ public class ChapterPlanPromptService {
             String goal = StringUtils.defaultIfBlank(direction, blueprint.getStageGoal());
             if (StringUtils.isNotBlank(goal)) {
                 if (!brief.isEmpty()) brief.append('\n');
-                brief.append("当前待推进：").append(StringUtils.left(goal.strip(), 320));
+                brief.append("本段蓝图拟议方向：").append(StringUtils.left(goal.strip(), 320));
             }
         }
         return context.toBuilder().chapterNo(start)
@@ -583,12 +902,30 @@ public class ChapterPlanPromptService {
             return;
         }
         sb.append("\n\n【章级主线推进】（第 ").append(startNo).append("-").append(endNo)
-                .append(" 章——每章必须回填 mainLineAdvance，**逐字取自下表**）：");
+                .append(" 章——表内章号必须回填 mainLineAdvance，**逐字取自下表**）：");
         for (String line : lines) {
             sb.append("\n").append(line);
         }
         sb.append("\n规则：**逐字照抄**，不得改写、替换或追加解释；去掉章号/线名/档位等标签后各章不得雷同——")
                 .append("违反会被机械驳回并要求重新规划。");
+    }
+
+    private static void appendReservedMilestones(StringBuilder sb, StageBlueprintEntity blueprint, int endNo) {
+        if (blueprint == null || blueprint.getMainLineByChapter() == null) return;
+        var reserved = blueprint.getMainLineByChapter().stream()
+                .filter(java.util.Objects::nonNull)
+                .filter(beat -> beat.getChapterNo() != null && beat.getChapterNo() > endNo
+                        && StringUtils.isNotBlank(beat.getAdvance()))
+                .sorted(Comparator.comparing(StageBlueprintEntity.MainLineBeat::getChapterNo))
+                .limit(6).toList();
+        if (reserved.isEmpty()) return;
+
+        sb.append("\n\n【后段里程碑】以下是本次范围之后的安排。当前章可以建立条件、呈现已经发生的线索及其影响，")
+                .append("尚未交付的核心行动和结论留到各自的规划窗口。不要将下列内容写进本段的场景结果或章末悬念。");
+        for (var beat : reserved) {
+            sb.append("\n- 第").append(beat.getChapterNo()).append("章：")
+                    .append(boundedContractText(beat.getAdvance(), 120));
+        }
     }
 
     /** 排期块注入条数上限（与限期回收同款：超出部分留在排期表，后续段各自注入，避免吃掉前缀预算） */
@@ -694,8 +1031,10 @@ public class ChapterPlanPromptService {
                         + " 章必须埋下，" + (item.getPayoffChapter() > endNo
                         ? "**本段不得兑现**" : "按明确排期在第 " + item.getPayoffChapter() + " 章兑现"));
             } else if (ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())) {
+                String id = ForeshadowIds.canonicalId(line == null ? item.getForeshadowId() : line.planting().foreshadowId());
+                String reference = "  - 《" + brief(item.getIntent()) + "》" + (id == null ? "" : "[" + id + "]");
                 if (item.getPayoffChapter() >= startNo && item.getPayoffChapter() <= endNo) {
-                    mustPay.add("  - 《" + brief(item.getIntent()) + "》（第" + item.getActualPlantChapter()
+                    mustPay.add(reference + "（第" + item.getActualPlantChapter()
                             + "章埋 → 计划第" + item.getPayoffChapter() + "章收）：本段第 "
                             + item.getPayoffChapter() + " 章必须安排回收");
                 } else if (item.getPayoffChapter() < startNo) {
@@ -706,7 +1045,7 @@ public class ChapterPlanPromptService {
                         suspended.add("  - 《" + brief(item.getIntent()) + "》（原计划第"
                                 + item.getPayoffChapter() + "章收，**已逾期 " + overdueBy + " 章**）");
                     } else {
-                        overdue.add("  - 《" + brief(item.getIntent()) + "》（原计划第" + item.getPayoffChapter()
+                        overdue.add(reference + "（原计划第" + item.getPayoffChapter()
                                 + "章收，**已逾期**）：本段必须补收，不要再往后拖");
                     }
                 }
@@ -864,12 +1203,17 @@ public class ChapterPlanPromptService {
                 sb.append("；连接点：").append(decision.getReason());
             }
             sb.append("）");
+            String id = ForeshadowIds.canonicalId(decision.getForeshadowId());
+            if (id != null) {
+                sb.append(" [").append(id).append("]");
+            }
         }
         if (sorted.size() > injected.size()) {
             sb.append("\n- 另有 ").append(sorted.size() - injected.size())
                     .append(" 条经裁决可自然兑现的未填伏笔本段暂不安排，留待后续阶段出口继续裁决");
         }
-        sb.append("\n把上述伏笔的回收列入本段最前 1/3 章的关键事件，并注明来源（如\"回收第N章埋设的XX\"）；")
+        sb.append("\n优先在本段最前 1/3 章安排上述伏笔的实际兑现，并按场景 outcome 契约登记真实 F 编号；")
+                .append("无编号旧项注明来源（如\"回收第N章埋设的XX\"）。")
                 .append("严禁为清账强行编排无关剧情——个别确实无法自然融入的，在该段末章 goal 末尾注明")
                 .append("（无法自然回收：一句理由），由后续阶段继续承接。");
     }

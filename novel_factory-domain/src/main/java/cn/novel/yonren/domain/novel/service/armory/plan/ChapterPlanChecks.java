@@ -5,6 +5,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
+import cn.novel.yonren.domain.novel.service.armory.quality.PlotStagnationPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.SuspenseLadderPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeProgressionPolicy;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
@@ -29,6 +30,45 @@ import java.util.regex.Pattern;
 public final class ChapterPlanChecks {
 
     private ChapterPlanChecks() {
+    }
+
+    private static final Pattern ADMINISTRATIVE_HOOK = Pattern.compile(
+            "^(?:(?:约好|约定|商定|决定|打算|准备|说好)\\s*)?(?:"
+                    + "(?:等|到)?(?:明天|明早|明日|明晚|次日|翌日|今晚|今夜|改天|回头)(?:一早|早上|晚上)?"
+                    + "(?:再|先|去|才|就|要|得)*"
+                    + "(?:问|打听|核实|核对|点清|清点|盘点|确认|看情况|看看|说|议|办|处理|回去|休息|睡下|碰面|商量)[^。！？!?；;\\r\\n]*"
+                    + "|(?:众人|两人|大家|二人)?(?:便|就|都)?(?:各自)?(?:(?:回|进)(?:屋|房|家))?(?:睡下|歇下|歇息|休息|睡觉))$");
+    private static final Pattern HOOK_TENSION = Pattern.compile(
+            "却|但|偏偏|谁知|突然|忽然|意外|没想到|风险|最后|期限|截止|否则|不然|一旦|"
+                    + "再也|来不及|代价|赌注|暴露|变故|失踪|生死|失败|威胁|证据|异常|暗示|不安|退路");
+
+    /** 只提醒纯日程落点：含风险、情绪暗涌或新变量时宁可漏报，不否定安静收尾。 */
+    static List<Integer> administrativeHooks(List<ChapterPlanItemEntity> chapters) {
+        if (chapters == null) return List.of();
+        return chapters.stream().filter(java.util.Objects::nonNull)
+                .filter(item -> item.getChapterNo() != null && item.getChapterType() != null)
+                .filter(item -> "normal".equals(item.getChapterType().getCode()) || "climax".equals(item.getChapterType().getCode()))
+                .filter(item -> {
+                    String hook = StringUtils.stripToEmpty(item.getEndingHook()).replaceFirst("[。!！；;\\s]+$", "");
+                    return hook.length() <= 48 && !HOOK_TENSION.matcher(hook).find() && ADMINISTRATIVE_HOOK.matcher(hook).matches();
+                })
+                .map(ChapterPlanItemEntity::getChapterNo).toList();
+    }
+
+    static String administrativeHookFeedback(List<Integer> chapters) {
+        return chapters.isEmpty() ? "" : "\n\n【章末落点纠偏】第 " + String.join("、", chapters.stream().map(String::valueOf).toList())
+                + " 章的 endingHook 只有普通日程或散场。保留原场景因果；让结尾出现实质决定、新变量、"
+                + "关系转折或可感知的余波，不靠推迟到明天制造悬念。\n";
+    }
+
+    /** 只改本次生成的计划文本；历史摘要仍按原文参与校验。 */
+    static void canonicalizeSuspenseBeats(List<ChapterPlanItemEntity> chapters, List<String> ladder) {
+        if (chapters == null || !SuspenseLadderPolicy.usable(ladder)) return;
+        for (ChapterPlanItemEntity item : chapters) {
+            if (item == null) continue;
+            String canonical = SuspenseLadderPolicy.canonicalBeat(item.getSuspenseBeat(), ladder);
+            if (canonical != null) item.setSuspenseBeat(canonical);
+        }
     }
 
     /**
@@ -133,6 +173,23 @@ public final class ChapterPlanChecks {
         }
     }
 
+    static List<PlotStagnationPolicy.Finding> validatePlotStagnation(List<ChapterPlanItemEntity> chapters,
+                                                                     List<ChapterSummaryEntity> history) {
+        return PlotStagnationPolicy.checkStagnation(history, chapters);
+    }
+
+    /** 仅供规划重试；正文使用每章单独的简短建议。 */
+    static String plotStagnationFeedback(List<PlotStagnationPolicy.Finding> findings) {
+        if (findings.isEmpty()) {
+            return "";
+        }
+        StringBuilder feedback = new StringBuilder("\n\n【微观事务停滞·规划纠偏】");
+        findings.stream().limit(3).forEach(finding -> feedback.append("\n- ").append(finding.description()));
+        return feedback.append("\n仅修正重复的筹备、查问或等待：承接已写事实，优先在开场或首个相关场景写出这项事务的可见结果、")
+                .append("实质变化或转入新的冲突。不得只替换措辞、换地点或跳日期；不得擅自提前揭谜。其余合规安排保留，输出完整计划。")
+                .toString();
+    }
+
     /** 旧入口没有蓝图证据，保留原有门禁，不能仅因 mainLineAdvance 非空就放行。 */
     public static String validateSuspenseAdvance(List<ChapterPlanItemEntity> chapters, List<String> ladder) {
         return validateSuspenseAdvance(chapters, ladder, Set.of());
@@ -163,7 +220,9 @@ public final class ChapterPlanChecks {
             }
             for (int no = start - 1; no >= Math.max(1, start - SuspenseLadderPolicy.HOLD_LIMIT + 1); no--) {
                 ChapterSummaryEntity summary = history.get(no);
-                if (summary == null) {
+                // 历史正文不可重规划。老摘要带正文附注或无法唯一定位时不拿它当连续档位证据。
+                if (summary == null || (SuspenseLadderPolicy.usable(ladder)
+                        && SuspenseLadderPolicy.resolveIndex(summary.getSuspenseBeat(), ladder) < 0)) {
                     break;
                 }
                 String want = expected.get(no);
@@ -253,7 +312,8 @@ public final class ChapterPlanChecks {
     }
 
     static final String MAIN_LINE_SCENE_GUIDANCE = "mainLineAdvance 只作蓝图原文追溯，不代表事件已经发生。"
-            + "实际推进以 scenes 为准：若蓝图细目与已发生事实、人物认知或能力冲突，不重演旧事件，不推翻既成事实；"
+            + "实际推进以 scenes 为准。蓝图细目与已发生事实、人物认知或能力冲突时，用正文重定本章目标。已经兑现的从人物选择和结果的后果出发；"
+            + "只得到线索的延续尚未完成的部分，并保留知情边界；尚未发生的按当前条件推进，禁止为凑推进提前兑现后段里程碑。"
             + "在 intention/resistance/outcome 写清承接后的行动、阻力和结果，"
             + "用 function 或 causality.steps[].because 交代调整依据，不新增字段。";
 
@@ -261,7 +321,7 @@ public final class ChapterPlanChecks {
         return "\n\n【上一版计划被机械驳回】以下问题必须修正（其余部分可保留）：\n- " + issue
                 + "\n\n修正要求（逐条执行，**不得只换措辞**）："
                 + "\n1. suspenseBeat 只填本章结束时的档位表原文，不得缺失或倒退；"
-                + "\n2. mainLineAdvance 必须**逐字取自**蓝图对应章号的原文，去掉章号/线名/档位等标签后"
+                + "\n2. 已排期章的 mainLineAdvance 必须**逐字取自**蓝图对应章号的原文，去掉章号/线名/档位等标签后"
                 + "仍须非空且不重复。" + MAIN_LINE_SCENE_GUIDANCE + "不要给 suspenseBeat 追加文字绕过校验；"
                 + "\n3. 只有上述细推进已通过蓝图对表和去重，才允许连续多章使用同一粗档及同一句 suspenseBeat。"
                 + "无蓝图、缺字段、不匹配或雷同均不享受豁免，保留原同档门禁；不要为换档提前揭谜；"
@@ -324,9 +384,11 @@ public final class ChapterPlanChecks {
             String want = expected.get(no);
             String got = normalizeAdvance(item.getMainLineAdvance());
 
-            if (StringUtils.isBlank(got)) {
-                issues.add("第 " + no + " 章未回填 mainLineAdvance"
-                        + (want == null ? "" : "（应逐字取自蓝图：" + brief(want) + "）"));
+            // 续排缺失时没有可回填的原文。空值不参与细推进豁免，擅填仍须校验。
+            if (got.isBlank()) {
+                if (want != null) {
+                    issues.add("第 " + no + " 章未回填 mainLineAdvance（应逐字取自蓝图：" + brief(want) + "）");
+                }
                 continue;
             }
             if (want == null) {
@@ -606,7 +668,7 @@ public final class ChapterPlanChecks {
     public static String mainLineFeedback(String issue) {
         return "\n\n【上一版计划的章级主线推进被机械驳回】以下问题必须修正：\n- " + issue
                 + "\n\n修正要求（逐条执行）："
-                + "\n1. 每一章的 mainLineAdvance 必须**逐字取自**上方【章级主线推进】块中该章的原文，"
+                + "\n1. 表中已排期各章的 mainLineAdvance 必须**逐字取自**上方【章级主线推进】块中该章的原文，"
                 + "不得改写、替换或追加解释；"
                 + "\n2. " + MAIN_LINE_SCENE_GUIDANCE
                 + "\n3. 各章 mainLineAdvance 去掉章号/线名/档位等标签后不得重复；"
@@ -696,6 +758,16 @@ public final class ChapterPlanChecks {
     private static final int HISTORY_PROP_LOOKBACK = 2;
     private static final Pattern STATIC_PROP_ACTION_PATTERN = Pattern.compile(
             "折好|夹进|夹在|压在|压回|压到|塞进|塞回|收进|收入|放回|放到|画圈|画了个圈|描了一笔|摊平|抽出");
+    /** 道具虽出现收放/抽出动词，但若同一道具直接参与真实交接、损毁、新发现或决策改变，则属于推进新后果而非静态死循环 */
+    private static final Pattern PROP_ACTIVE_OUTCOME_PATTERN = Pattern.compile(
+            "交出|交给|交还|转交|退还|归还|出示给|递给|撕毁|烧毁|弄丢|被抢|被偷|发现.{0,12}(?:缺|伪|假|破绽|异常|编号|公章)|揭穿|逼出|改口|拒交|报案|查问|核对|核实|定下|签字|签合同|盖章");
+    /** 否定或未发生意向前缀：如“谁都没签字”“打算交给”绝不能豁免道具静态收放 */
+    private static final Pattern NEGATED_OR_INTENT_PREFIX = Pattern.compile(
+            "(?:没|没有|未|并未|并不|不曾|无人|谁都没|谁也没有|没人|拒不|打算|准备|计划|想要|试图|企图|扬言|准备明天|打算明天|准备明早|打算明早).{0,8}$");
+    /** 下一分句中明确回指前句道具的指代词 */
+    private static final Pattern PROP_BACKREF_PATTERN = Pattern.compile(
+            "(?:把|将|拿|用|向|给|对)?(?:它|其|这[张本份件块枚条封页]|那[张本份件块枚条封页]|此[物纸单书])");
+    private static final Pattern CLAUSE_SPLIT_PATTERN = Pattern.compile("[，,。；;！？!\\n]+");
     private static final Pattern PROP_BEFORE_ACTION_PATTERN = Pattern.compile(
             "(?:把|将|拿出|取出|抽出|打开|翻开|拿着)(?:那[张只本块枚封页条]|[这该])?([\\p{IsHan}]{2,6}?)(?:折好|夹进|夹在|压在|压回|压到|塞进|塞回|收进|收入|放回|放到|摊平|抽出|上画|外画)");
     private static final Set<String> GENERIC_PROP_STOPWORDS = Set.of(
@@ -739,18 +811,29 @@ public final class ChapterPlanChecks {
                     && STATIC_PROP_ACTION_PATTERN.matcher(historyRaw).find()) {
                 List<String> props = extractPropCandidates(summary, historyRaw, chapter.getCharacters());
                 for (String prop : props) {
-                    boolean hookHits = hookText.contains(prop)
-                            && STATIC_PROP_ACTION_PATTERN.matcher(hookText).find();
+                    String hookAction = findPureStaticPropAction(hookText, prop);
+                    boolean hookHits = hookAction != null;
                     int keyEventHits = 0;
+                    String firstEventAction = null;
+                    String firstEventSnippet = null;
                     for (String ev : eventList) {
-                        if (StringUtils.isNotBlank(ev) && ev.contains(prop)
-                                && STATIC_PROP_ACTION_PATTERN.matcher(ev).find()) {
+                        String evAction = findPureStaticPropAction(ev, prop);
+                        if (evAction != null) {
                             keyEventHits++;
+                            if (firstEventAction == null) {
+                                firstEventAction = evAction;
+                                firstEventSnippet = ev;
+                            }
                         }
                     }
                     if (hookHits || keyEventHits >= 2) {
+                        String hitAction = hookHits ? hookAction : firstEventAction;
+                        String hitSource = hookHits ? "结尾钩子" : "关键事件×" + keyEventHits;
+                        String hitSnippet = StringUtils.abbreviate(
+                                StringUtils.trimToEmpty(hookHits ? hookText : firstEventSnippet), 60);
                         issues.add("第 " + currentNo + " 章与第 " + summary.getChapterNo()
-                                + " 章重复同一道具「" + prop + "」的静态收放/涂写动作——"
+                                + " 章重复同一道具「" + prop + "」的静态收放/涂写动作（" + hitSource
+                                + "命中「" + hitAction + "」：「" + hitSnippet + "」）——"
                                 + "前章已收好或标记的物件不得跨章反复折/夹/压/画圈，请直接从既成状态推进新冲突");
                         reportedPropLoop = true;
                         break;
@@ -761,6 +844,51 @@ public final class ChapterPlanChecks {
                 break;
             }
         }
+    }
+
+    private static String findPureStaticPropAction(String text, String prop) {
+        if (StringUtils.isBlank(text) || StringUtils.isBlank(prop) || !text.contains(prop)) {
+            return null;
+        }
+        String[] clauses = CLAUSE_SPLIT_PATTERN.split(text);
+        for (int i = 0; i < clauses.length; i++) {
+            String clause = clauses[i] == null ? "" : clauses[i].trim();
+            if (!clause.contains(prop)) {
+                continue;
+            }
+            java.util.regex.Matcher staticMatcher = STATIC_PROP_ACTION_PATTERN.matcher(clause);
+            if (!staticMatcher.find()) {
+                continue;
+            }
+            // 同分句中若有针对该道具的真实活跃后果（非否定/非意向）则豁免
+            if (hasRealActiveOutcome(clause)) {
+                return null;
+            }
+            // 若紧邻后一分句明确包含该道具或回指代词，且存在非否定/非意向的真实活跃后果，则豁免
+            if (i + 1 < clauses.length) {
+                String next = clauses[i + 1] == null ? "" : clauses[i + 1].trim();
+                if ((next.contains(prop) || PROP_BACKREF_PATTERN.matcher(next).find())
+                        && hasRealActiveOutcome(next)) {
+                    return null;
+                }
+            }
+            return staticMatcher.group();
+        }
+        return null;
+    }
+
+    private static boolean hasRealActiveOutcome(String clause) {
+        if (StringUtils.isBlank(clause)) {
+            return false;
+        }
+        java.util.regex.Matcher m = PROP_ACTIVE_OUTCOME_PATTERN.matcher(clause);
+        while (m.find()) {
+            String prefix = clause.substring(0, m.start());
+            if (!NEGATED_OR_INTENT_PREFIX.matcher(prefix).find()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String sceneAndHookFingerprint(ChapterPlanItemEntity item) {
@@ -915,14 +1043,9 @@ public final class ChapterPlanChecks {
      * 剥离仅在 {@code resolveIndex >= 0} 时生效；关键事件侧不豁免真实重复动作。
      */
     private static String advanceFingerprint(ChapterPlanItemEntity item, List<String> suspenseLadder) {
-        String beat = normalizeAdvance(item.getSuspenseBeat());
-        int ladderIndex = SuspenseLadderPolicy.resolveIndex(item.getSuspenseBeat(), suspenseLadder);
-        if (ladderIndex >= 0) {
-            String entry = normalizeAdvance(suspenseLadder.get(ladderIndex));
-            if (!entry.isEmpty() && beat.startsWith(entry)) {
-                beat = beat.substring(entry.length());
-            }
-        }
+        // 唯一格式等价的档位只携带档位本身，不把标点差异留作细推进。
+        String beat = SuspenseLadderPolicy.resolveIndex(item.getSuspenseBeat(), suspenseLadder) >= 0
+                ? "" : normalizeAdvance(item.getSuspenseBeat());
         return beat + normalizeAdvance(item.getMainLineAdvance());
     }
 
@@ -943,7 +1066,7 @@ public final class ChapterPlanChecks {
                 + "要么合并到前章，要么让后章直接从「已完成收放/确认」的状态向前推进新冲突与新局面；"
                 + "\n2. 把重复的动作或结果改在 scenes 内，不另写 keyEvents；" + MAIN_LINE_SCENE_GUIDANCE
                 + "\n3. 在档位原文之后**追加一句话**并不能让两章变成不同的推进——"
-                + "suspenseBeat 可在细推进通过核验后复用粗档原文；mainLineAdvance 仍逐字取自蓝图，"
+                + "suspenseBeat 可在细推进通过核验后复用粗档原文；已排期章的 mainLineAdvance 仍逐字取自蓝图，"
                 + "不要改写档位或追加文字冒充差异，也不要仅因同粗档就提前揭谜；"
                 + "\n4. 重新输出**完整**计划（章数不变）。";
     }

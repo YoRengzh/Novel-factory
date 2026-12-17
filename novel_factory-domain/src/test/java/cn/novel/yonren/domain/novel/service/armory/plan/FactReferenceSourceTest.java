@@ -105,20 +105,25 @@ class FactReferenceSourceTest {
         // 简写引用（仅填 ledger/subject/status，无 hash/evidence）+ 伪造状态引用
         FactReference shortValidItem = new FactReference("ITEM", null, null, "旧木牌", "在甲手中", null);
         FactReference inventedItem = new FactReference("ITEM", null, null, "旧木牌", "已烧毁", null);
+        String subtext = "内心｜甲｜先核对刻痕，再决定是否开口";
         var sceneWithShortConstraint = new ScenePlan("s-1", List.of("甲"), "检查木牌", null, List.of(),
                 "核对无误", "检查", null, null, null,
-                new SceneCausality(null, null, null, List.of(shortValidItem, inventedItem)));
+                new SceneCausality(null, null, null, List.of(shortValidItem, inventedItem)), subtext);
         var plan = ChapterPlanItemEntity.builder().chapterNo(2).schemaVersion(2)
-                .scenes(List.of(sceneWithShortConstraint)).build();
+                .scenes(List.of(sceneWithShortConstraint)).chapterPayoff("核对无误").build();
 
         var hydrated = FactReferenceSource.hydrateForWriting(plan, List.of(summary1), 2, repository, story);
 
+        assertNotSame(plan, hydrated.resolvedItem());
+        assertEquals("核对无误", hydrated.resolvedItem().getChapterPayoff());
         // 原始 plan 保持不变，不破坏 planHash
         assertTrue(plan.getScenes().get(0).entryStates().isEmpty(), "原计划 entryStates 不得被原地修改");
         assertEquals(2, plan.getScenes().get(0).causality().constraints().size());
 
         // 简写有效引用被确定性补全 6 字段，伪造状态被剔除，且在场人物“甲”自动绑定进 entryStates
         var resolvedScene = hydrated.resolvedItem().getScenes().get(0);
+        assertNotSame(sceneWithShortConstraint, resolvedScene);
+        assertEquals(subtext, resolvedScene.subtext(), "水化重建场景不能丢失戏底");
         assertEquals(1, resolvedScene.entryStates().size());
         assertEquals("甲", resolvedScene.entryStates().get(0).subject());
         assertEquals(hash, resolvedScene.entryStates().get(0).manuscriptHash());
@@ -127,10 +132,113 @@ class FactReferenceSourceTest {
         assertEquals(hash, resolvedScene.causality().constraints().get(0).manuscriptHash());
         assertEquals(2, hydrated.verifiedReferences().size());
 
+        var reviewer = FactReferenceSource.planReviewer(List.of(summary1), 2, repository, story);
+        assertTrue(FactReferenceSource.unsupportedPremise(List.of(plan), reviewer).contains("s-1"));
+        var byChapter = new FactReference("ITEM", 1, null, "旧木牌", null, null);
+        var scene = new ScenePlan("s-2", List.of("甲"), "核查来源", null, List.of(inventedItem),
+                "确认来历", "核对", null, null, null,
+                new SceneCausality(null, null, null, List.of(byChapter)), null);
+        var candidate = ChapterPlanItemEntity.builder().chapterNo(2).schemaVersion(2).scenes(List.of(scene)).build();
+        assertNull(FactReferenceSource.unsupportedPremise(List.of(candidate), reviewer),
+                "目录章号能定位原文，选填入场状态不可核实不应阻塞");
+        assertTrue(FactReferenceSource.unsupportedPremise(List.of(candidate),
+                FactReferenceSource.planReviewer(List.of(summary1), 1, repository, story)).contains("s-2"));
         String catalog = FactReferenceSource.renderCompactCatalog(
                 FactReferenceSource.select(List.of(summary1), 2, repository, story, 10), 10);
         assertTrue(catalog.contains("【可引用事实目录】"));
         assertTrue(catalog.contains("[CHARACTER] 甲：已收信（第1章）"));
         assertFalse(catalog.contains(hash), "紧凑目录不应泄露完整 hash");
+    }
+
+    @Test
+    void parsesTrailingChapterNoteInEntryStateStatusWithoutRelaxingVerification() throws Exception {
+        var repository = mock(IStoryRepository.class);
+        var story = Path.of("story");
+        var ch1 = ChapterContentEntity.builder().chapterNo(1).title("立账").content("工资信封未拆封，被收回抽屉。").build();
+        var hash1 = ChapterManuscript.of(ch1).hash();
+        when(repository.readChapter(story, 1)).thenReturn(ch1);
+
+        var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("工资信封", "未拆封，被收回抽屉", "工资信封未拆封，被收回抽屉。")))
+                .build();
+
+        FactReference withTrailingChapter = new FactReference("ITEM", null, null, "工资信封", "未拆封，被收回抽屉（第1章）", null);
+        FactReference wrongChapter = new FactReference("ITEM", null, null, "工资信封", "未拆封，被收回抽屉（第2章）", null);
+        var scene = new ScenePlan("s-1", List.of(), "核对信封", null,
+                List.of(withTrailingChapter, wrongChapter), "确认状态", "核对", null, null, null, null, null);
+        var plan = ChapterPlanItemEntity.builder().chapterNo(2).schemaVersion(2).scenes(List.of(scene)).build();
+
+        var hydrated = FactReferenceSource.planReviewer(List.of(summary1), 2, repository, story).apply(plan);
+        assertEquals(1, hydrated.verifiedReferences().size(), "合法的（第1章）尾注应提取章号并核验通过，伪造（第2章）必须拦截");
+        FactReference verified = hydrated.verifiedReferences().iterator().next();
+        assertEquals(1, verified.chapterNo());
+        assertEquals(hash1, verified.manuscriptHash());
+        assertEquals("未拆封，被收回抽屉", verified.status());
+    }
+
+    @Test
+    void shortCodeCatalogSelectionResolvesAndExpandsWithoutDrift() throws Exception {
+        var repository = mock(IStoryRepository.class);
+        var ch1 = ChapterContentEntity.builder().chapterNo(1).title("立账")
+                .content("甲收到旧信。乙将铜钥匙锁进抽屉。").build();
+        var hash1 = ChapterManuscript.of(ch1).hash();
+        when(repository.readChapter(story, 1)).thenReturn(ch1);
+
+        var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("甲", "已收信", "甲收到旧信")))
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("铜钥匙", "锁进抽屉", "乙将铜钥匙锁进抽屉")))
+                .build();
+        var selected = FactReferenceSource.select(List.of(summary1), 2, repository, story, FactReferenceSource.COMPACT_CATALOG_LIMIT);
+        String catalog = FactReferenceSource.renderCompactCatalog(selected, FactReferenceSource.COMPACT_CATALOG_LIMIT);
+        assertTrue(catalog.contains("- F1 [CHARACTER] 甲：已收信（第1章）"));
+        assertTrue(catalog.contains("- F2 [ITEM] 铜钥匙：锁进抽屉（第1章）"));
+
+        String rawPlanJson = """
+                {"chapters":[
+                  {"chapterNo":2,"schemaVersion":2,"title":"第二章","goal":"核对","endingHook":"余波","chapterType":"normal",
+                   "scenes":[{"id":"s-2-1","characters":["甲"],"intention":"查看抽屉","resistance":"上锁",
+                              "entryStates":["F1","F99",{"subject":"F1","status":"伪造状态"}],
+                              "outcome":"确认钥匙在","function":"推进","milestoneRefs":[],
+                              "causality":{"constraints":["F2"],"steps":[{"actor":"甲","action":"试钥匙"}]}}]},
+                  {"chapterNo":3,"schemaVersion":2,"title":"第三章","goal":"取件","endingHook":"转折","chapterType":"normal",
+                   "scenes":[{"id":"s-3-1","characters":["甲"],"intention":"凭信行事","resistance":"疑虑",
+                              "entryStates":["f1"],"outcome":"动身","function":"推进","milestoneRefs":[],
+                              "causality":{"constraints":["F2"],"steps":[{"actor":"甲","action":"带走信件"}]}}]}
+                ]}
+                """;
+        var parsed = ChapterPlanChecks.parseLenient(rawPlanJson);
+        assertNotNull(parsed);
+        var chapters = parsed.getChapters();
+
+        var reviewer = FactReferenceSource.planReviewer(List.of(summary1), 2, repository, story);
+        assertNull(FactReferenceSource.unsupportedPremise(chapters, reviewer), "合法短号约束 F2 应通过前情校验");
+        var hydratedCh2 = reviewer.apply(chapters.get(0));
+        assertEquals(2, hydratedCh2.verifiedReferences().size(), "仅 F1 与 F2 合法，F99 和伪造状态必须拦截");
+        assertEquals(1, hydratedCh2.resolvedItem().getScenes().get(0).entryStates().size());
+        assertEquals("甲", hydratedCh2.resolvedItem().getScenes().get(0).entryStates().get(0).subject());
+        assertEquals(hash1, hydratedCh2.resolvedItem().getScenes().get(0).entryStates().get(0).manuscriptHash());
+
+        // 落盘前按起点快照展开短号，消除跨章漂移
+        FactReferenceSource.expandShortCodes(chapters, List.of(summary1), 2, repository, story);
+        var ch2Scene = chapters.get(0).getScenes().get(0);
+        assertEquals(2, ch2Scene.entryStates().size(), "越界短号 F99 应从 entryStates 剔除，非短号对象原样保留");
+        assertEquals("CHARACTER", ch2Scene.entryStates().get(0).ledger());
+        assertEquals(hash1, ch2Scene.entryStates().get(0).manuscriptHash());
+        assertEquals("ITEM", ch2Scene.causality().constraints().get(0).ledger());
+        assertEquals("铜钥匙", ch2Scene.causality().constraints().get(0).subject());
+
+        // 新增第 2 章把新状态顶到目录 F1 后，第 3 章已展开的引用仍精准对应第 1 章的甲与铜钥匙
+        var ch2 = ChapterContentEntity.builder().chapterNo(2).title("插曲")
+                .content("丙赶到镇口。").build();
+        var hash2 = ChapterManuscript.of(ch2).hash();
+        when(repository.readChapter(story, 2)).thenReturn(ch2);
+        var summary2 = ChapterSummaryEntity.builder().chapterNo(2).manuscriptHash(hash2)
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("丙", "已到镇口", "丙赶到镇口")))
+                .build();
+        var ch3Hydrated = FactReferenceSource.hydrateForWriting(
+                chapters.get(1), List.of(summary1, summary2), 3, repository, story);
+        var ch3Scene = ch3Hydrated.resolvedItem().getScenes().get(0);
+        assertEquals("甲", ch3Scene.entryStates().get(0).subject(), "已展开短号不应因新增第2章而漂移到丙");
+        assertEquals("铜钥匙", ch3Scene.causality().constraints().get(0).subject());
     }
 }

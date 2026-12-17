@@ -116,6 +116,134 @@ class ChapterPlanSegmentPlannerTest {
         }
     }
 
+    @Test
+    void plotStagnationSharesOneGateRetryAndAcceptsConcreteResolution() {
+        String first = plotDraft("等候", "仍未办结");
+        String resolved = plotDraft("正式交割", "双方盖章交割转让单");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(first, resolved);
+
+        var planned = planCh3AfterRepeatedChecks(null, null);
+
+        assertEquals(resolved, planned.raw());
+        assertEquals(Map.of(), planned.plotStagnationNotices());
+        ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), prompts.capture(), any());
+        assertTrue(prompts.getAllValues().get(1).contains("微观事务停滞·规划纠偏"));
+        assertTrue(prompts.getAllValues().get(1).contains("第 1–2 章的实写摘要"));
+    }
+
+    @Test
+    void plotStagnationRetryThatReturnsNothingKeepsValidFirstPlanAndTargetedNotice() {
+        String first = plotDraft("先稿", "仍未办结");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(first, null, null);
+
+        var planned = planCh3AfterRepeatedChecks(null, null);
+
+        assertEquals(first, planned.raw());
+        assertEquals("先稿", planned.plan().getChapters().get(0).getTitle());
+        assertEquals(java.util.Set.of(3), planned.plotStagnationNotices().keySet());
+        String notice = planned.plotStagnationNotices().get(3);
+        assertTrue(notice.contains("转让单"));
+        org.junit.jupiter.api.Assertions.assertFalse(notice.contains("输出完整计划"));
+        // 一次闸门重试内部仍走原有的解析纠错上限。
+        verify(llmInvokeService, times(3)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void plotStagnationRetryProviderExceptionKeepsValidFirstPlan() {
+        String first = plotDraft("先稿", "仍未办结");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(first)
+                .thenThrow(new IllegalStateException("上游暂不可用"));
+
+        assertEquals(first, planCh3AfterRepeatedChecks(null, null).raw());
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void plotStagnationRetryStructuralFailureOrStillStalledKeepsValidFirstPlan() {
+        String first = plotDraft("先稿", "仍未办结");
+        String stillStalled = plotDraft("只换标题", "还是没有结果");
+        String wrongChapter = plotDraft("错章", "已交付转让单").replace("\"chapterNo\":3", "\"chapterNo\":4");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any()))
+                .thenReturn(first, wrongChapter, first, stillStalled);
+
+        assertEquals(first, planCh3AfterRepeatedChecks(null, null).raw());
+        assertEquals(first, planCh3AfterRepeatedChecks(null, null).raw());
+        verify(llmInvokeService, times(4)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void plotStagnationCannotRescueFirstPlanThatDoesNotMeetHardTimeContract() {
+        String first = plotDraft("先稿", "仍未办结");
+        StageBlueprintEntity jump = StageBlueprintEntity.builder().startChapter(1).endChapter(10).build();
+        jump.setPacingBudgetStartYear(2010);
+        jump.setPacingLagYears(4);
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(first, null, null);
+
+        assertThrows(AppException.class, () -> planCh3AfterRepeatedChecks(jump, null));
+        verify(llmInvokeService, times(3)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void plotStagnationCannotRescueFirstPlanWithInvalidContinuityTime() {
+        String first = plotDraft("先稿", "仍未办结").replace("\"timeAdvance\":\"\",",
+                "\"timeAdvance\":\"\",\"continuity\":{\"mode\":\"TIME_SKIP\",\"deltaDays\":0,\"carryoverAnchor\":\"转让单手续\"},");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(first, null, null);
+
+        assertThrows(AppException.class, () -> planCh3AfterRepeatedChecks(null, null));
+        verify(llmInvokeService, times(3)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void plotStagnationFallbackDoesNotSwallowCancellationOrBudgetFuse() {
+        String first = plotDraft("先稿", "仍未办结");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(first)
+                .thenThrow(new IllegalStateException("wrapped", new java.util.concurrent.CancellationException()))
+                .thenReturn(first)
+                .thenThrow(new IllegalStateException("wrapped", new GenerationJob.BudgetExceededException()));
+
+        assertThrows(java.util.concurrent.CancellationException.class, () -> planCh3AfterRepeatedChecks(null, null));
+        assertThrows(GenerationJob.BudgetExceededException.class, () -> planCh3AfterRepeatedChecks(null, null));
+        verify(llmInvokeService, times(4)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    private ChapterPlanSegmentPlanner.PlannedSegment planCh3AfterRepeatedChecks(StageBlueprintEntity blueprint,
+                                                                                 GenerationJob job) {
+        return planner.planSegment(new StoryVO(), PromptContext.builder().build(), "规划", 3, 3, blueprint,
+                List.of(), usedPromptMap, List.of(
+                        ChapterSummaryEntity.builder().chapterNo(1).summary("秦瑛核查转让单，仍未办妥。").build(),
+                        ChapterSummaryEntity.builder().chapterNo(2).summary("刘岚查验那张转让单，尚无结果。").build()),
+                List.of(), job);
+    }
+
+    @Test
+    void unsupportedPrerequisiteSharesOneRetryAndCannotBecomeWriterInstruction() {
+        var repository = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(planner, "storyRepository", repository);
+        String unsupported = plotDraft("取回", "接手人领走了凭据").replace("\"id\":\"ch3-sc1\"",
+                "\"id\":\"ch3-sc1\",\"causality\":{\"constraints\":[{\"ledger\":\"ITEM\",\"subject\":\"转让单\",\"chapterNo\":2}]}");
+        String revised = plotDraft("暂缓", "接手人要求当面取证");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any()))
+                .thenReturn(unsupported, revised, unsupported, unsupported);
+        java.util.function.Supplier<ChapterPlanSegmentPlanner.PlannedSegment> run = () -> planner.planSegment(
+                new StoryVO(), PromptContext.builder().build(), "规划", 3, 3, null, List.of(), usedPromptMap,
+                List.of(), List.of(), null, java.nio.file.Path.of("story"));
+        assertEquals("暂缓", run.get().plan().getChapters().get(0).getTitle());
+        var failure = assertThrows(AppException.class, run::get);
+        assertTrue(failure.getInfo().contains("必要前情"), failure.getInfo());
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), contains("必要前情"), any());
+        verify(llmInvokeService, times(4)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    private static String plotDraft(String title, String outcome) {
+        return """
+                {"chapters":[{"chapterNo":3,"schemaVersion":2,"title":"%s","goal":"处理旧单",
+                  "scenes":[{"id":"ch3-sc1","characters":["秦瑛"],"intention":"复核这张转让单",
+                    "resistance":"手中的手续不齐","outcome":"%s","function":"承接"}],
+                  "timeAdvance":"","endingHook":"街口有人敲门","chapterType":"normal"}]}
+                """.formatted(title, outcome);
+    }
+
     /** 档位 compliant 的 3 章计划（逐档前进） */
     private static String compliantPlan() {
         return planJson("1", LADDER.get(0), "2", LADDER.get(1), "3", LADDER.get(2));
@@ -250,6 +378,37 @@ class ChapterPlanSegmentPlannerTest {
         verify(llmInvokeService, times(2)).invoke(any(), any(), any(), promptCaptor.capture(), any());
         assertTrue(promptCaptor.getAllValues().get(1).contains("【上一版计划被机械驳回】"),
                 "回注重规划必须带上违规信息：" + promptCaptor.getAllValues());
+    }
+
+    @Test
+    void formattingOnlyBeatVariantIsCanonicalizedWithoutAnotherPlanningCall() {
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any()))
+                .thenReturn(planJson("1", "彼此，不知。"));
+
+        var planned = planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
+                1, 1, blueprintWithLadder(), null, usedPromptMap);
+
+        assertEquals(LADDER.get(0), planned.plan().getChapters().get(0).getSuspenseBeat());
+        verify(llmInvokeService, times(1)).invoke(any(), any(), any(), anyString(), any());
+    }
+
+    @Test
+    void pureScheduleHookTriggersOneCorrectionButDeadlineHasStakes() {
+        String base = planJson("1", LADDER.get(0));
+        String administrative = base.replace("\"endingHook\":\"悬念\"", "\"endingHook\":\"明天再去问。\"");
+        String deadline = planJson("1", "彼此，不知。").replace("\"endingHook\":\"悬念\"",
+                "\"endingHook\":\"明天再来核对，否则契书作废。\"");
+        when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(administrative, deadline);
+
+        var planned = planner.planSegment(new StoryVO(), PromptContext.builder().build(), "prompt",
+                1, 1, blueprintWithLadder(), null, usedPromptMap);
+
+        assertEquals(LADDER.get(0), planned.plan().getChapters().get(0).getSuspenseBeat());
+        assertTrue(planned.plan().getChapters().get(0).getEndingHook().contains("契书作废"));
+        var prompts = ArgumentCaptor.forClass(String.class);
+        verify(llmInvokeService, times(2)).invoke(any(), any(), any(), prompts.capture(), any());
+        assertTrue(prompts.getAllValues().get(1).contains("【章末落点纠偏】第 1 章"));
+        assertTrue(planned.plotStagnationNotices().isEmpty());
     }
 
     @Test

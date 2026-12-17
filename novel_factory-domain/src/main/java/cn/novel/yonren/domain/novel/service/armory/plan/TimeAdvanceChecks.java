@@ -47,36 +47,11 @@ public final class TimeAdvanceChecks {
     }
 
     /**
-     * 解析计划 {@code timeAdvance} 声明的**目标日期**。
-     * 优先级：
-     * 1) 明确目标日期标记（"至/到 X年Y月Z日" 或 "至/到 X月Y日"）；
-     * 2) 明确起点 + 相对推进（"从 X月Y日 推进 N 天/周/月" → 在起点上推算，避免把起点误当目标）；
-     * 3) 文本内独立绝对日期（{@link StoryDate#parseAbsolute}）；
-     * 4) 基于上章基准的相对推进（{@link StoryDate#advanceFromRelative}）。
+     * 解析计划 {@code timeAdvance} 声明的**目标日期**：与摘要侧共用 {@link StoryDate#parseRange(String, StoryDate)}，
+     * 保证跨夜、省略年月、跨年、相对终点及非法日期过滤完全同一口径。
      */
     public static StoryDate planTarget(String timeAdvance, StoryDate base) {
-        if (StringUtils.isBlank(timeAdvance)) {
-            return null;
-        }
-        Matcher targetMatcher = TARGET_SEGMENT.matcher(timeAdvance);
-        while (targetMatcher.find()) {
-            StoryDate target = StoryDate.parseAbsolute(targetMatcher.group(1), base);
-            if (target != null) {
-                return target;
-            }
-        }
-        Matcher startMatcher = START_DATE_PREFIX.matcher(timeAdvance);
-        if (startMatcher.find()) {
-            StoryDate start = StoryDate.parseAbsolute(startMatcher.group(1), base);
-            if (start != null) {
-                return StoryDate.advanceFromRelative(startMatcher.group(2), start);
-            }
-        }
-        StoryDate absolute = StoryDate.parseAbsolute(timeAdvance, base);
-        if (absolute != null) {
-            return absolute;
-        }
-        return StoryDate.advanceFromRelative(timeAdvance, base);
+        return StoryDate.parseRange(timeAdvance, base).end();
     }
 
     /**

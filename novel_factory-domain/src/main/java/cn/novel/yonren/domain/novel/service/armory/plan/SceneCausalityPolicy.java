@@ -10,8 +10,10 @@ import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -29,12 +31,7 @@ public final class SceneCausalityPolicy {
             return violations;
         }
         SceneCausality causality = scene.causality();
-        Set<String> characters = new HashSet<>();
-        for (String character : scene.characters()) {
-            if (StringUtils.isNotBlank(character)) {
-                characters.add(character.trim());
-            }
-        }
+        CharacterDirectory characters = CharacterDirectory.from(scene.characters());
 
         Set<String> declaredActors = new HashSet<>();
         List<ActorInput> actors = emptyIfNull(causality.actors());
@@ -45,8 +42,10 @@ public final class SceneCausalityPolicy {
                 violations.add(at + " 不能含空人物输入");
                 continue;
             }
-            checkCharacter(actor.character(), at + ".character", characters, violations);
-            if (StringUtils.isNotBlank(actor.character()) && !declaredActors.add(actor.character().trim())) {
+            String canonical = checkCharacter(actor.character(), at + ".character", characters, violations);
+            String dedupeKey = canonical != null ? canonical
+                    : (StringUtils.isBlank(actor.character()) ? null : actor.character().trim());
+            if (dedupeKey != null && !declaredActors.add(dedupeKey)) {
                 violations.add(at + ".character 重复：" + actor.character());
             }
             checkFactIdEntries(actor.knowledgeRefs(), at + ".knowledgeRefs", violations);
@@ -96,6 +95,9 @@ public final class SceneCausalityPolicy {
                 violations.add("causality.constraints[" + i + "] 不能含空事实引用");
             }
         }
+        if (causality.forbiddenActions() != null) {
+            checkTextEntries(causality.forbiddenActions(), "causality.forbiddenActions", violations);
+        }
         // 非空 constraints 原样保留给 PlanAcceptance 核验来源；此处不合并主体、不验证真假。
         return violations;
     }
@@ -140,15 +142,16 @@ public final class SceneCausalityPolicy {
         }
     }
 
-    private static void checkTerms(Terms terms, Set<String> characters, List<String> violations) {
+    private static void checkTerms(Terms terms, CharacterDirectory characters, List<String> violations) {
         if (terms == null || !hasTerms(terms)) {
             return;
         }
         String at = "causality.terms";
-        checkCharacter(terms.offerer(), at + ".offerer", characters, violations);
-        checkCharacter(terms.receiver(), at + ".receiver", characters, violations);
-        if (StringUtils.isNotBlank(terms.offerer()) && StringUtils.isNotBlank(terms.receiver())
-                && terms.offerer().trim().equals(terms.receiver().trim())) {
+        String offerer = checkCharacter(terms.offerer(), at + ".offerer", characters, violations);
+        String receiver = checkCharacter(terms.receiver(), at + ".receiver", characters, violations);
+        String offererKey = offerer != null ? offerer : StringUtils.trimToNull(terms.offerer());
+        String receiverKey = receiver != null ? receiver : StringUtils.trimToNull(terms.receiver());
+        if (offererKey != null && receiverKey != null && offererKey.equals(receiverKey)) {
             violations.add(at + ".receiver 交换双方不能是同一人物：" + terms.receiver());
         }
         requireText(terms.consideration(), at + ".consideration", "已声明交换的提供内容未明", violations);
@@ -165,12 +168,67 @@ public final class SceneCausalityPolicy {
                 || StringUtils.isNotBlank(terms.onFailure());
     }
 
-    private static void checkCharacter(String character, String at, Set<String> characters,
-                                       List<String> violations) {
+    private static String checkCharacter(String character, String at, CharacterDirectory characters,
+                                         List<String> violations) {
         if (StringUtils.isBlank(character)) {
             violations.add(at + " 已提供条目的人物身份未明");
-        } else if (!characters.contains(character.trim())) {
+            return null;
+        }
+        String resolved = characters.resolve(character);
+        if (resolved == null) {
             violations.add(at + " 人物不在 scene.characters：" + character);
+        }
+        return resolved;
+    }
+
+    /**
+     * 场景人物目录：优先精确匹配全名；对带间隔号/连字符/空格的多段姓名（如 "维尔纳·阿什福德"），
+     * 当且仅当某分段在当前场景中唯一对应 1 位人物时允许解析为该规范名，存在同名分段冲突时仍判定歧义报错。
+     */
+    private static final class CharacterDirectory {
+        private final Set<String> exact;
+        private final Map<String, String> uniqueSegments;
+
+        private CharacterDirectory(Set<String> exact, Map<String, String> uniqueSegments) {
+            this.exact = exact;
+            this.uniqueSegments = uniqueSegments;
+        }
+
+        static CharacterDirectory from(List<String> sceneCharacters) {
+            Set<String> exact = new HashSet<>();
+            Map<String, String> segmentOwner = new HashMap<>();
+            Set<String> ambiguous = new HashSet<>();
+            if (sceneCharacters != null) {
+                for (String raw : sceneCharacters) {
+                    if (StringUtils.isBlank(raw)) {
+                        continue;
+                    }
+                    String canonical = raw.trim();
+                    exact.add(canonical);
+                    for (String seg : ContinuityRhythmPolicy.extractNameSegments(canonical)) {
+                        if (ambiguous.contains(seg)) {
+                            continue;
+                        }
+                        String prev = segmentOwner.putIfAbsent(seg, canonical);
+                        if (prev != null && !prev.equals(canonical)) {
+                            segmentOwner.remove(seg);
+                            ambiguous.add(seg);
+                        }
+                    }
+                }
+            }
+            return new CharacterDirectory(exact, segmentOwner);
+        }
+
+        String resolve(String raw) {
+            if (StringUtils.isBlank(raw)) {
+                return null;
+            }
+            String trimmed = raw.trim();
+            if (exact.contains(trimmed)) {
+                return trimmed;
+            }
+            return uniqueSegments.get(trimmed);
         }
     }
 

@@ -18,12 +18,24 @@ import java.util.List;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
                              Terms terms, List<FactReference> constraints,
-                             List<VerificationObligation> verificationObligations) {
+                             List<VerificationObligation> verificationObligations,
+                             List<String> forbiddenActions) {
 
-    /** 兼容旧计划和调用方；普通场景不自动添加核验义务。 */
+    public SceneCausality withConstraints(List<FactReference> resolved) {
+        return new SceneCausality(actors, steps, terms, resolved, verificationObligations, forbiddenActions);
+    }
+
+    /** 兼容旧计划和调用方；普通场景不自动添加核验义务与禁演约束。 */
     public SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
                           Terms terms, List<FactReference> constraints) {
-        this(actors, steps, terms, constraints, null);
+        this(actors, steps, terms, constraints, null, null);
+    }
+
+    /** 兼容五参构造器；不改变既有计划的 JSON 序列化和哈希。 */
+    public SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
+                          Terms terms, List<FactReference> constraints,
+                          List<VerificationObligation> verificationObligations) {
+        this(actors, steps, terms, constraints, verificationObligations, null);
     }
 
     public SceneCausality {
@@ -31,6 +43,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
         steps = optionalList(steps);
         constraints = optionalList(constraints);
         verificationObligations = optionalList(verificationObligations);
+        forbiddenActions = optionalList(forbiddenActions);
     }
 
     /**

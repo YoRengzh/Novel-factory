@@ -295,16 +295,12 @@ class ChapterPlanChecksTest {
 
     @Test
     void validateSuspenseAdvance_treatsTransitionChapterAsNonBlocking() {
-        List<String> ladder = List.of("双方不知", "一方起疑", "双方持证", "摊牌");
-        // 停留段以过渡章收尾 → 不算违规（过渡章本就是蓄势）。
-        // ⚠️ 三章须各自写出"本章独有"的推进子项：起相邻章 suspenseBeat
-        // **逐字相同**会命中独立去重规则（与停留规则无关），这里刻意让文本相异以隔离被测规则。
-        List<ChapterPlanItemEntity> chapters = List.of(
-                planWithBeat(1, ladder.get(0) + "——角色A首次听到投资提议", null),
-                planWithBeat(2, ladder.get(0) + "——角色B翻看凭证起疑", null),
-                planWithBeat(3, ladder.get(0) + "——角色C察觉神色不对", ChapterType.TRANSITION));
+        List<ChapterPlanItemEntity> chapters = distinctFinePlans();
+        chapters.get(2).setChapterType(ChapterType.TRANSITION);
+        StageBlueprintEntity blueprint = fineBlueprint(chapters);
 
-        assertNull(ChapterPlanChecks.validateSuspenseAdvance(chapters, ladder));
+        // 过渡章仍用合法粗档，独有细推进逐字取自蓝图而不附加到档位。
+        assertNull(ChapterPlanChecks.validateSuspenseAdvance(chapters, blueprint, List.of()));
     }
 
     /**
@@ -665,7 +661,12 @@ class ChapterPlanChecksTest {
 
         assertNotNull(issue);
         assertTrue(issue.contains("与蓝图不符"), issue);
-        assertTrue(issue.contains("主线原地"), issue);
+        assertTrue(issue.contains("不是档位表原文"), issue);
+
+        chapters.forEach(chapter -> chapter.setSuspenseBeat(COARSE_LADDER.get(1)));
+        String stalled = ChapterPlanChecks.validateSuspenseAdvance(chapters, blueprint, List.of());
+        assertNotNull(stalled);
+        assertTrue(stalled.contains("主线原地"), stalled);
     }
 
     @Test
@@ -1005,36 +1006,28 @@ class ChapterPlanChecksTest {
             "档位5：角色丙从父亲处获得关于未来年份的部分真相或关键线索，认知发生不可逆升级",
             "档位6：未来年份背后的完整真相向角色丙彻底摊牌");
 
-    /**
-     * 回归：第 121-125 章真实病症——prompt 要求"suspenseBeat 以档位表原文开头再附本章独有子项"，
-     * 两章落在同一档位时共享的档位原文（50+ 字）远超判定线 10 字，"同档位+各自独有推进"这一
-     * 正常形态被整段误报为重合（121-123 同档位4、124-125 同档位5 全中），反馈被噪声淹没。
-     * 传入档位表后必须放行这种形态。
-     */
+    /** 同档的独有推进写在 mainLineAdvance，档位只容忍样式差异。 */
     @Test
     void validateSceneReplay_withLadder_passesSameRungDistinctAdvance() {
         String rung4 = LADDER_121.get(3);
         List<ChapterPlanItemEntity> chapters = List.of(
-                planWithAdvance(121, rung4 + "（本章独有推进：阿兰无意间看到旧本对账页面却不追问）",
-                        "角色己登门某宅，角色甲当面将其划入家庭常客范畴"),
-                planWithAdvance(122, rung4 + "（本章独有推进：桂嫂以老槐树为喻表达支持时将一枚石子按进窗台花盆）",
-                        "角色庚当众确认知晓角色丙的竞赛路径并表达支持"),
-                planWithAdvance(123, "档位 4：角色丙发现 年份线索与旧镇旧案、某药企存在线索交叉，"
-                        + "形成明确调查方向但尚未掌握实质证据（本章独有推进：角色丙在旧本同一页合并记录四条线索）",
+                planWithAdvance(121, rung4, "角色己登门某宅，角色甲当面将其划入家庭常客范畴"),
+                planWithAdvance(122, rung4, "角色庚当众确认知晓角色丙的竞赛路径并表达支持"),
+                planWithAdvance(123, rung4.replace("档位4", "档位 4").replace("发现年份", "发现 年份"),
                         "角色丙在旧本合并记录某虚拟币盈亏与家庭财务线"));
 
         assertNull(ChapterPlanChecks.validateSceneReplay(chapters, LADDER_121),
                 "同档位+各自独有推进是 prompt 要求的写法，不得误报（含带空格写法）");
     }
 
-    /** 剥离档位原文后，独有推进若仍逐字相同 → 依旧要报（追加同一句不算换了一件事） */
+    /** 独有推进逐字相同仍是重演，不因档位书写格式不同而放行。 */
     @Test
     void validateSceneReplay_withLadder_flagsIdenticalUniqueAdvance() {
         String rung4 = LADDER_121.get(3);
         String sameAdvance = "角色丙在旧本合并记录四条线索，角色甲撞见后未追问";
         List<ChapterPlanItemEntity> chapters = List.of(
-                planWithAdvance(121, rung4 + "（本章独有推进：" + sameAdvance + "）", "主线推进A"),
-                planWithAdvance(122, rung4 + "（本章独有推进：" + sameAdvance + "）", "主线推进B"));
+                planWithAdvance(121, rung4, sameAdvance),
+                planWithAdvance(122, rung4.replace("档位4", "档位 4"), sameAdvance));
 
         String issue = ChapterPlanChecks.validateSceneReplay(chapters, LADDER_121);
 
@@ -1349,6 +1342,42 @@ class ChapterPlanChecksTest {
         assertNotNull(propIssue, "跨章对同一道具重复静态收放/压藏循环必须被拦截");
         assertTrue(propIssue.contains("旧账单"));
         assertTrue(propIssue.contains("静态收放/涂写动作"));
+        assertTrue(propIssue.contains("命中「折好」"), "拦截信息应附带具体命中动作留痕: " + propIssue);
+
+        // 2.5 同句带实质新交接/新后果的道具使用（虽含抽出/放回词，但发生真实交接或定下核实行动）-> 放行
+        ChapterPlanItemEntity activePropOutcome = new ChapterPlanItemEntity();
+        activePropOutcome.setChapterNo(3);
+        activePropOutcome.setCharacters(List.of("唐明", "老周"));
+        activePropOutcome.setKeyEvents(List.of("唐明把旧账单抽出交给老周当面查问编号缺口并定下明日去财务室核对"));
+        activePropOutcome.setEndingHook("老周接过旧账单签字确认，约定明早一起去财务室查问。");
+        assertNull(ChapterPlanChecks.validateSceneReplay(List.of(activePropOutcome), null, List.of(prev)),
+                "伴随实质交接与查问后果的道具使用不应误判为静态收放循环");
+
+        // 2.6 反例验收矩阵：他人签合同 / 否定语境“谁都没签字” / 未发生意向“打算交给” 绝不能豁免重复静态收放
+        ChapterPlanItemEntity otherSign = new ChapterPlanItemEntity();
+        otherSign.setChapterNo(3);
+        otherSign.setCharacters(List.of("唐明", "老周"));
+        otherSign.setKeyEvents(List.of("双方在门口议论行情"));
+        otherSign.setEndingHook("唐明把旧账单折好压回抽屉，隔壁屋里正在签合同。");
+        assertNotNull(ChapterPlanChecks.validateSceneReplay(List.of(otherSign), null, List.of(prev)),
+                "隔壁签合同与旧账单无关，不能豁免旧账单重复收放");
+
+        ChapterPlanItemEntity nobodySigned = new ChapterPlanItemEntity();
+        nobodySigned.setChapterNo(3);
+        nobodySigned.setCharacters(List.of("唐明", "老周"));
+        nobodySigned.setKeyEvents(List.of("唐明把旧账单折好压回账簿，谁都没签字", "老周又把旧账单塞进抽屉，打算明天交给他"));
+        nobodySigned.setEndingHook("院里恢复安静。");
+        assertNotNull(ChapterPlanChecks.validateSceneReplay(List.of(nobodySigned), null, List.of(prev)),
+                "否定语境『谁都没签字』与未发生意向『打算交给』不能豁免，且 keyEvents>=2 须实际触发拦截");
+
+        // 2.7 跨分句不同物件（旧账单放在柜台，衣服被折好）与真实退还收据 -> 放行
+        ChapterPlanItemEntity otherObjectFolded = new ChapterPlanItemEntity();
+        otherObjectFolded.setChapterNo(3);
+        otherObjectFolded.setCharacters(List.of("唐明", "老周"));
+        otherObjectFolded.setKeyEvents(List.of("旧账单放在柜台，她把衣服折好放进箱子", "老周把收据退还给原主"));
+        otherObjectFolded.setEndingHook("旧账单留在柜台，两人各自回屋把衣裳折好收进柜子。");
+        assertNull(ChapterPlanChecks.validateSceneReplay(List.of(otherObjectFolded), null, List.of(prev)),
+                "静态动作作用在其他物件（衣服）上时不应误拦旧账单");
 
         // 3. 正向推进：直接基于既成状态开启新冲突，不复用动作也不反复折/压旧道具 -> 放行
         ChapterPlanItemEntity forward = new ChapterPlanItemEntity();

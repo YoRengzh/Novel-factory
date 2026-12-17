@@ -8,6 +8,7 @@ import cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.Continui
 import cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.OpeningMove;
 import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
 import cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock;
+import cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate;
 import cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.DayPhase;
 import cn.novel.yonren.types.enums.ChapterType;
 import org.apache.commons.lang3.StringUtils;
@@ -38,6 +39,18 @@ public final class ContinuityRhythmPolicy {
     /** 咬合锚校验：提取连续 2+ 个汉字词或英数字词 */
     private static final Pattern ANCHOR_TOKEN = Pattern.compile("[\\p{IsHan}]{2,}|[A-Za-z0-9]{2,}");
 
+    /** 西幻/译名/多段姓名分隔符（间隔号、连字符、空白、撇号等） */
+    private static final Pattern NAME_SEGMENT_SPLIT = Pattern.compile("[·•・‧∙\\s\\-—'’]+");
+
+    /** 纯汉字串检测（用于识别中式传统三字及以上姓名） */
+    private static final Pattern PURE_HAN = Pattern.compile("^[\\p{IsHan}]+$");
+
+    /** 摘要 timePoint 禁止的模糊占位词（计划已有权威时钟时确定性回退） */
+    private static final Pattern FUZZY_TIME_POINT = Pattern.compile("(某日|某月|某年|某天|某时|未知|不详)");
+
+    /** 阿拉伯或中文数字纪年提取（如 "2002年" / "四零六年" / "四零七年"） */
+    private static final Pattern YEAR_TOKEN = Pattern.compile("([0-9]{2,4}|[〇零一二三四五六七八九]{2,4})\\s*年");
+
     private static final Set<String> ANCHOR_STOP_WORDS = Set.of(
             "上一章", "上章", "本章", "这一章", "开头", "结尾", "时候", "继续", "接着", "随后", "直接", "决定", "问题", "事情");
 
@@ -47,24 +60,111 @@ public final class ContinuityRhythmPolicy {
     private static final Pattern SUMMER_HEAT_MARKERS = Pattern.compile(
             "盛夏|酷暑|初夏|夏日|烈日|炎夏|知了|蝉鸣|竹席|凉席|蒲扇|汗流浃背|酷热|暑气");
 
+    private static final Pattern EXPLICIT_OVERNIGHT_MARKERS = Pattern.compile(
+            "(?:至|到|跨至|直到|延续至|延续到)\\s*(?:次日|第二天|翌日|隔日|转天|次晨)|(?<!未|没|没有|并未|并非|不是|不算|不曾|还未|尚未)跨夜");
+
     private ContinuityRhythmPolicy() {
+    }
+
+    /**
+     * 判定计划是否显式声明了章内跨夜（如夜间无缝紧接并在章内睡到次日清晨）：
+     * 先识别否定跨夜语境（未跨夜/没有跨夜/并未到次日），再核验明确日期跨度或可靠次日终点。
+     */
+    public static boolean isExplicitOvernight(ChapterPlanItemEntity item, ChapterContinuity c) {
+        if (c == null) {
+            return false;
+        }
+        DayPhase start = c.getStartPhase();
+        DayPhase end = c.getEndPhase();
+        if ((start != DayPhase.EVENING && start != DayPhase.NIGHT)
+                || (end != DayPhase.DAWN && end != DayPhase.MORNING)) {
+            return false;
+        }
+        String ta = item == null ? null : item.getTimeAdvance();
+        String dt = c.getDisplayTime();
+        if (cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.hasNegatedOvernight(ta)
+                || cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.hasNegatedOvernight(dt)) {
+            return false;
+        }
+        return declaresNextDaySpan(ta, false) || declaresNextDaySpan(dt, true);
+    }
+
+    // displayTime 是定位标签，单独的相对称谓可能连续多章沿用，不能每次都从上章再推进。
+    private static StoryDate.DateRange clockRange(String text, StoryDate anchor, boolean displayOnly) {
+        var range = StoryDate.parseRange(text, anchor);
+        return displayOnly && "RELATIVE".equals(range.basis()) ? StoryDate.DateRange.EMPTY : range;
+    }
+
+    private static boolean declaresNextDaySpan(String text, boolean displayOnly) {
+        if (StringUtils.isBlank(text)
+                || cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.hasNegatedOvernight(text)) {
+            return false;
+        }
+        if (EXPLICIT_OVERNIGHT_MARKERS.matcher(text).find()) {
+            return true;
+        }
+        // 使用临时公历基准仅用于比较同一文本内的起止日差，不向外部暴露年份
+        var probeBase = cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.of(2000, 1, 1);
+        var range = clockRange(text, probeBase, displayOnly);
+        return range.reliable() && range.start() != null && range.end() != null && range.end().isAfter(range.start());
     }
 
     /** 基于上章时钟与本章计划确定性推算本章结束时的 {@link StoryClock}。 */
     public static StoryClock resolveClock(ChapterPlanItemEntity item, StoryClock prevClock) {
+        return resolveClock(item, prevClock, null);
+    }
+
+    /**
+     * 基于上章时钟、上章可靠日历日期与本章计划推算本章结束时的 {@link StoryClock}：
+     * 有明确日历锚时按上章结束到本章结束的真实日差累加（不与 deltaDays/跨夜重复叠加）；
+     * 无日历锚时回退至 deltaDays 或显式跨夜 +1。
+     */
+    public static StoryClock resolveClock(ChapterPlanItemEntity item,
+                                          StoryClock prevClock,
+                                          cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate prevDate) {
         if (item == null) {
             return prevClock;
         }
         ChapterContinuity continuity = item.getContinuity();
         int baseDays = prevClock == null || prevClock.getElapsedDays() == null ? 0 : Math.max(0, prevClock.getElapsedDays());
         int elapsedDays = baseDays;
-        if (continuity != null && continuity.getMode() == ContinuityMode.TIME_SKIP) {
+
+        String timeText = firstNonBlank(item.getTimeAdvance(),
+                continuity == null ? null : continuity.getDisplayTime());
+        var calendarAnchor = prevDate != null ? prevDate
+                : (prevClock == null ? null
+                : cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.parseRangeEnd(prevClock.getDisplayTime(), null));
+        boolean displayOnly = StringUtils.isBlank(item.getTimeAdvance());
+        var range = clockRange(timeText, calendarAnchor, displayOnly);
+
+        Integer calendarDelta = null;
+        if (range.reliable() && range.end() != null) {
+            if (calendarAnchor != null && !range.end().isBefore(calendarAnchor)) {
+                calendarDelta = calendarAnchor.daysUntil(range.end());
+            } else if (range.start() != null && range.end().isAfter(range.start())) {
+                calendarDelta = range.start().daysUntil(range.end());
+            }
+        } else if (StringUtils.isNotBlank(timeText)
+                && !cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.hasNegatedOvernight(timeText)) {
+            // 无年份锚的显式日期区间（如"5月18日至5月22日"），用临时基准仅求区间内日差
+            var probe = clockRange(timeText, StoryDate.of(2000, 1, 1), displayOnly);
+            if (probe.reliable() && probe.start() != null && probe.end() != null && probe.end().isAfter(probe.start())) {
+                calendarDelta = probe.start().daysUntil(probe.end());
+            }
+        }
+
+        if (calendarDelta != null) {
+            elapsedDays = baseDays + Math.max(0, calendarDelta);
+        } else if (continuity != null && continuity.getMode() == ContinuityMode.TIME_SKIP) {
             int delta = continuity.getDeltaDays() == null ? 1 : Math.max(1, continuity.getDeltaDays());
             elapsedDays = baseDays + delta;
+        } else if (isExplicitOvernight(item, continuity)) {
+            elapsedDays = baseDays + 1;
         } else if (continuity == null && prevClock != null && StringUtils.isNotBlank(item.getTimeAdvance())) {
             // 兼容旧计划无 continuity 但有显式次日/跨天描述的情况
             String ta = item.getTimeAdvance().trim();
-            if (ta.contains("次日") || ta.contains("第二天") || ta.contains("翌日") || ta.contains("隔日") || ta.contains("转天")) {
+            if (!cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.hasNegatedOvernight(ta)
+                    && (ta.contains("次日") || ta.contains("第二天") || ta.contains("翌日") || ta.contains("隔日") || ta.contains("转天") || ta.contains("次晨"))) {
                 elapsedDays = baseDays + 1;
             }
         }
@@ -109,7 +209,8 @@ public final class ContinuityRhythmPolicy {
             return;
         }
         StoryClock prevClock = latestClock(history, summary.getChapterNo());
-        StoryClock resolved = resolveClock(item, prevClock);
+        var prevDate = latestDate(history, summary.getChapterNo());
+        StoryClock resolved = resolveClock(item, prevClock, prevDate);
         if (resolved != null) {
             if (StringUtils.isNotBlank(summary.getTimePoint()) && StringUtils.isBlank(resolved.getDisplayTime())) {
                 resolved.setDisplayTime(summary.getTimePoint().trim());
@@ -121,7 +222,14 @@ public final class ContinuityRhythmPolicy {
                     resolved.setDayPhase(parsed);
                 }
             }
-            if (StringUtils.isBlank(summary.getTimePoint()) && StringUtils.isNotBlank(resolved.getDisplayTime())) {
+            boolean shouldOverrideTimePoint = StringUtils.isBlank(summary.getTimePoint());
+            if (!shouldOverrideTimePoint
+                    && item != null && item.getContinuity() != null
+                    && StringUtils.isNotBlank(resolved.getDisplayTime())
+                    && isUnreliableSummaryTimePoint(summary.getTimePoint(), resolved.getDisplayTime(), prevDate)) {
+                shouldOverrideTimePoint = true;
+            }
+            if (shouldOverrideTimePoint && StringUtils.isNotBlank(resolved.getDisplayTime())) {
                 summary.setTimePoint(resolved.getDisplayTime());
             }
             summary.setStoryClock(resolved);
@@ -140,7 +248,31 @@ public final class ContinuityRhythmPolicy {
         }
     }
 
-    /** 取小于 beforeChapterNo 的最新一条有效时钟。 */
+    /** 取小于 beforeChapterNo 的最新一条可信绝对日期锚；无可靠日期锚时返回 null。 */
+    public static cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate latestDate(
+            List<ChapterSummaryEntity> history, Integer beforeChapterNo) {
+        if (history == null || history.isEmpty()) {
+            return null;
+        }
+        List<ChapterSummaryEntity> ordered = history.stream()
+                .filter(Objects::nonNull)
+                .filter(s -> s.getChapterNo() != null)
+                .filter(s -> beforeChapterNo == null || s.getChapterNo() < beforeChapterNo)
+                .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
+                .toList();
+        var chain = cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.resolveChain(ordered);
+        for (int i = chain.size() - 1; i >= 0; i--) {
+            if (chain.get(i) != null) {
+                return chain.get(i);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 取小于 beforeChapterNo 的最新一条有效时钟；
+     * 若历史摘要带有可验证的日历日期锚链且旧时钟累计天数与真实日差不符，则在内存中从最近可信锚只读恢复（不改写原摘要对象）。
+     */
     public static StoryClock latestClock(List<ChapterSummaryEntity> history, Integer beforeChapterNo) {
         if (history == null || history.isEmpty()) {
             return null;
@@ -151,22 +283,64 @@ public final class ContinuityRhythmPolicy {
                 .filter(s -> beforeChapterNo == null || s.getChapterNo() < beforeChapterNo)
                 .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
                 .toList();
+        var dates = cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.resolveChain(ordered);
         StoryClock rolling = null;
-        for (ChapterSummaryEntity s : ordered) {
+        cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate firstAnchorDate = null;
+        int firstAnchorElapsed = 0;
+        cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate lastAnchorDate = null;
+        int postAnchorDelta = 0;
+
+        for (int i = 0; i < ordered.size(); i++) {
+            ChapterSummaryEntity s = ordered.get(i);
+            var chapterDate = i < dates.size() ? dates.get(i) : null;
+            int prevElapsed = rolling == null || rolling.getElapsedDays() == null ? 0 : Math.max(0, rolling.getElapsedDays());
+            StoryClock current;
             if (s.getStoryClock() != null) {
-                rolling = s.getStoryClock();
+                current = StoryClock.builder()
+                        .elapsedDays(s.getStoryClock().getElapsedDays())
+                        .dayPhase(s.getStoryClock().getDayPhase())
+                        .climateOrSeason(s.getStoryClock().getClimateOrSeason())
+                        .displayTime(s.getStoryClock().getDisplayTime())
+                        .build();
             } else if (StringUtils.isNotBlank(s.getTimePoint())) {
                 DayPhase phase = StoryClock.parsePhase(s.getTimePoint());
-                int days = rolling == null || rolling.getElapsedDays() == null ? 0 : rolling.getElapsedDays();
+                int days = prevElapsed;
                 if (rolling != null && isExplicitNextDay(s.getTimePoint())) {
                     days += 1;
                 }
-                rolling = StoryClock.builder()
+                current = StoryClock.builder()
                         .elapsedDays(days)
                         .dayPhase(phase)
                         .climateOrSeason(rolling == null ? null : rolling.getClimateOrSeason())
                         .displayTime(s.getTimePoint().trim())
                         .build();
+            } else {
+                continue;
+            }
+
+            if (chapterDate != null) {
+                if (firstAnchorDate == null) {
+                    firstAnchorDate = chapterDate;
+                    firstAnchorElapsed = current.getElapsedDays() == null ? 0 : Math.max(0, current.getElapsedDays());
+                }
+                if (lastAnchorDate == null || !chapterDate.isBefore(lastAnchorDate)) {
+                    lastAnchorDate = chapterDate;
+                    postAnchorDelta = 0;
+                }
+            } else if (lastAnchorDate != null) {
+                int curElapsed = current.getElapsedDays() == null ? prevElapsed : Math.max(0, current.getElapsedDays());
+                if (curElapsed > prevElapsed) {
+                    postAnchorDelta += (curElapsed - prevElapsed);
+                }
+            }
+            rolling = current;
+        }
+
+        if (rolling != null && firstAnchorDate != null && lastAnchorDate != null && !lastAnchorDate.isBefore(firstAnchorDate)) {
+            int expectedElapsed = firstAnchorElapsed + firstAnchorDate.daysUntil(lastAnchorDate) + postAnchorDelta;
+            int storedElapsed = rolling.getElapsedDays() == null ? 0 : rolling.getElapsedDays();
+            if (storedElapsed != expectedElapsed) {
+                rolling.setElapsedDays(expectedElapsed);
             }
         }
         return rolling;
@@ -248,7 +422,8 @@ public final class ContinuityRhythmPolicy {
                 violations.add("第" + ch + "章同日顺延（SAME_DAY）时间倒流：上章停在 "
                         + prevClock.getDayPhase().label() + "，本章不能从 " + startPhase.label() + " 起手");
             }
-            if (startPhase.isSpecified() && endPhase.isSpecified() && endPhase.order() < startPhase.order()) {
+            if (startPhase.isSpecified() && endPhase.isSpecified() && endPhase.order() < startPhase.order()
+                    && !isExplicitOvernight(item, c)) {
                 violations.add("第" + ch + "章章内时段倒流：startPhase=" + startPhase.label()
                         + " 晚于 endPhase=" + endPhase.label() + "；跨夜请直接推进至次日或置 endPhase=NIGHT");
             }
@@ -470,6 +645,7 @@ public final class ContinuityRhythmPolicy {
             for (var e : prev.getCharacterStates()) {
                 if (e != null) {
                     collectTokens(e.getName(), tokens);
+                    tokens.addAll(extractNameSegments(e.getName()));
                     collectTokens(e.getStatus(), tokens);
                 }
             }
@@ -489,12 +665,18 @@ public final class ContinuityRhythmPolicy {
     private static Set<String> extractItemTokens(ChapterPlanItemEntity item) {
         Set<String> tokens = new LinkedHashSet<>();
         if (item.getCharacters() != null) {
-            item.getCharacters().forEach(c -> collectTokens(c, tokens));
+            item.getCharacters().forEach(c -> {
+                collectTokens(c, tokens);
+                tokens.addAll(extractNameSegments(c));
+            });
         }
         if (item.getScenes() != null) {
             for (ScenePlan s : item.getScenes()) {
                 if (s != null) {
-                    s.characters().forEach(c -> collectTokens(c, tokens));
+                    s.characters().forEach(c -> {
+                        collectTokens(c, tokens);
+                        tokens.addAll(extractNameSegments(c));
+                    });
                     collectTokens(s.location(), tokens);
                     collectTokens(s.outcome(), tokens);
                 }
@@ -503,6 +685,116 @@ public final class ContinuityRhythmPolicy {
         collectTokens(item.getEndingHook(), tokens);
         collectTokens(item.getGoal(), tokens);
         return tokens;
+    }
+
+    /**
+     * 提取多段姓名中的间隔号/连字符/空白分段（如 "维尔纳·阿什福德" -> ["维尔纳", "阿什福德"]）。
+     * 仅返回长度 >= 2 的分段；不含分隔符时返回空集。全题材通用，零词表依赖。
+     */
+    public static Set<String> extractNameSegments(String rawName) {
+        if (StringUtils.isBlank(rawName)) {
+            return Set.of();
+        }
+        String trimmed = rawName.trim();
+        if (!NAME_SEGMENT_SPLIT.matcher(trimmed).find()) {
+            return Set.of();
+        }
+        Set<String> segments = new LinkedHashSet<>();
+        for (String part : NAME_SEGMENT_SPLIT.split(trimmed)) {
+            String p = part.trim();
+            if (p.length() >= 2 && !p.equals(trimmed)) {
+                segments.add(p);
+            }
+        }
+        return segments;
+    }
+
+    /**
+     * 展开人物名称的常见合法指代形态：
+     * 1) 规范全名；
+     * 2) 含间隔号/连字符/空格的多段名各分段（如 "维尔纳·阿什福德" -> "维尔纳"、"阿什福德"）；
+     * 3) 不含分隔符的纯汉字 3 字及以上姓名保留后两字简称（如 "陆远山" -> "远山"）。
+     */
+    public static Set<String> expandNameAliases(String rawName) {
+        if (StringUtils.isBlank(rawName)) {
+            return Set.of();
+        }
+        String trimmed = rawName.trim();
+        Set<String> aliases = new LinkedHashSet<>();
+        aliases.add(trimmed);
+        Set<String> segments = extractNameSegments(trimmed);
+        if (!segments.isEmpty()) {
+            aliases.addAll(segments);
+        } else if (trimmed.length() >= 3 && PURE_HAN.matcher(trimmed).matches()) {
+            aliases.add(trimmed.substring(trimmed.length() - 2));
+        }
+        return aliases;
+    }
+
+    /**
+     * 判定摘要模型生成的 timePoint 是否明显不可信（应回退到计划权威时钟）：
+     * 1) 含 "某日/某月/某年/某天/某时/未知/不详" 等模糊占位词；
+     * 2) 公历绝对日期早于上章可信锚 prevDate；
+     * 3) 带有明确的阿拉伯或中文纪年数字（如 "四零六年"），且严格小于权威时钟中的纪年（如 "四零七年"），
+     *    常见于摘要把正文回忆/卷宗中的旧案年份错抄成了本章时间点。
+     */
+    private static boolean isUnreliableSummaryTimePoint(String summaryTimePoint,
+                                                        String authorityDisplayTime,
+                                                        StoryDate prevDate) {
+        if (StringUtils.isBlank(summaryTimePoint)) {
+            return true;
+        }
+        if (FUZZY_TIME_POINT.matcher(summaryTimePoint).find()) {
+            return true;
+        }
+        if (prevDate != null) {
+            StoryDate parsed = StoryDate.parseAbsolute(summaryTimePoint, null);
+            if (parsed != null && parsed.isBefore(prevDate)) {
+                return true;
+            }
+        }
+        Integer summaryYear = extractNumericYear(summaryTimePoint);
+        Integer authorityYear = extractNumericYear(authorityDisplayTime);
+        return summaryYear != null && authorityYear != null && summaryYear < authorityYear;
+    }
+
+    private static Integer extractNumericYear(String text) {
+        if (StringUtils.isBlank(text)) {
+            return null;
+        }
+        Matcher m = YEAR_TOKEN.matcher(text);
+        if (!m.find()) {
+            return null;
+        }
+        String raw = m.group(1);
+        int value = 0;
+        for (int i = 0; i < raw.length(); i++) {
+            int digit = toDigit(raw.charAt(i));
+            if (digit < 0) {
+                return null;
+            }
+            value = value * 10 + digit;
+        }
+        return value;
+    }
+
+    private static int toDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        return switch (c) {
+            case '〇', '零' -> 0;
+            case '一' -> 1;
+            case '二' -> 2;
+            case '三' -> 3;
+            case '四' -> 4;
+            case '五' -> 5;
+            case '六' -> 6;
+            case '七' -> 7;
+            case '八' -> 8;
+            case '九' -> 9;
+            default -> -1;
+        };
     }
 
     public static void collectTokens(String text, Set<String> out) {

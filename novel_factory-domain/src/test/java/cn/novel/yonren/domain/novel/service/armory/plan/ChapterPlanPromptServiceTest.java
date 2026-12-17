@@ -42,6 +42,7 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -56,6 +57,27 @@ import static org.mockito.Mockito.when;
  */
 class ChapterPlanPromptServiceTest {
 
+    @Test
+    void handoffUsesOnlyVerifiedResultsAndExpiresWithManuscript() {
+        var summary = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash("v1").build();
+        var prior = StageBlueprintEntity.builder().stageNo(1).startChapter(1).endChapter(1)
+                .exitResults(List.of(new StageBlueprintEntity.ExitConditionResult("甲作出决定", true, 1, "决定延期", null),
+                        new StageBlueprintEntity.ExitConditionResult("完成交接", false, 1, "尚无结果", null))).build();
+        var next = StageBlueprintEntity.builder().stageNo(2).startChapter(2).endChapter(12).build();
+        var context = DefaultArmoryFactory.DynamicContext.builder().stageBlueprints(List.of(prior, next))
+                .chapterSummaries(List.of(summary)).build();
+        prior.setEvidenceRangeFingerprint(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange
+                .fingerprint(1, 1, context.getChapterSummaries()));
+        StringBuilder prompt = new StringBuilder();
+        ChapterPlanPromptService.appendConfirmedHandoff(prompt, context, next, 3);
+        assertTrue(prompt.toString().contains("决定延期"));
+        assertFalse(prompt.toString().contains("完成交接"));
+        summary.setManuscriptHash("v2");
+        prompt.setLength(0);
+        ChapterPlanPromptService.appendConfirmedHandoff(prompt, context, next, 3);
+        assertEquals("", prompt.toString());
+    }
+
     @Mock
     private ChapterMemoryService chapterMemoryService;
 
@@ -64,6 +86,9 @@ class ChapterPlanPromptServiceTest {
 
     @Mock
     private StoryMemoryService storyMemoryService;
+
+    @Mock
+    private cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService qualityReviewService;
 
     @Mock
     private IStoryRepository storyRepository;
@@ -84,6 +109,47 @@ class ChapterPlanPromptServiceTest {
     }
 
     @Test
+    void segmentSeparatesVerifiedProgressFromPlannedMilestones() throws Exception {
+        Path dir = Path.of("story");
+        var draft = ChapterContentEntity.builder().chapterNo(3).title("交还")
+                .content("她把登记卡还给了门卫。还有一扇门始终锁着。").build();
+        var previous = ChapterSummaryEntity.builder().chapterNo(3)
+                .manuscriptHash(ChapterManuscript.of(draft).hash())
+                .verifiableDetails(List.of("她把登记卡还给了门卫。", "她查明了门后的秘密。")).build();
+        var stale = ChapterSummaryEntity.builder().chapterNo(2).manuscriptHash("different-version")
+                .verifiableDetails(List.of("早一版的详情")).build();
+        when(storyRepository.readChapter(dir, 3)).thenReturn(draft);
+        when(storyRepository.readChapter(dir, 2)).thenReturn(ChapterContentEntity.builder().chapterNo(2)
+                .title("早一版").content("早一版的详情").build());
+        var blueprint = StageBlueprintEntity.builder().stageNo(1).startChapter(2).endChapter(7)
+                .stageGoal("调查门后的秘密").tasks(List.of("领取第二份许可"))
+                .carriedTasks(List.of(new StageBlueprintEntity.CarriedTaskEntity("保持静默期", "进行中", "未取得第一份许可")))
+                .mainLineByChapter(List.of(new StageBlueprintEntity.MainLineBeat(4, "交还登记卡"),
+                        new StageBlueprintEntity.MainLineBeat(7, "查出门后的秘密"))).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(dir)
+                .stageBlueprint(blueprint).chapterSummaries(List.of(stale, previous)).build();
+
+        String prompt = service.buildPlanPrompt(ctx, 4, 4, blueprint, false, null, null);
+
+        assertTrue(prompt.contains("【里程碑正文依据】"));
+        assertTrue(prompt.contains("第3章「她把登记卡还给了门卫。」"));
+        assertFalse(prompt.contains("她查明了门后的秘密。"));
+        assertFalse(prompt.contains("早一版的详情"));
+        assertTrue(prompt.contains("第4章：交还登记卡"));
+        assertFalse(prompt.contains("第7章：查出门后的秘密"));
+        var direction = ChapterMemoryService.chapterDirection(blueprint, 4);
+        assertEquals("调查门后的秘密", direction.getStageGoal());
+        assertNull(direction.getTasks());
+        assertEquals("保持静默期", direction.getCarriedTasks().get(0).getContent());
+        assertNull(direction.getCarriedTasks().get(0).getNote());
+        assertEquals("未取得第一份许可", blueprint.getCarriedTasks().get(0).getNote());
+        assertSame(blueprint, ChapterMemoryService.chapterDirection(blueprint, 5));
+        String multi = service.buildPlanPrompt(ctx, 4, 5, blueprint, false, null, null);
+        assertTrue(multi.contains("第7章：查出门后的秘密"));
+        assertTrue(prompt.contains("只得到线索的延续尚未完成的部分"));
+    }
+
+    @Test
     void buildPlanPrompt_resumeContainsMemoryPrefixAndGlobalStartNo() {
         when(chapterMemoryService.buildMemoryBlocks(any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(List.of(new PromptBudgetGuard.Block("近章摘要", 2, true, "【前情记忆标记】")));
@@ -96,7 +162,8 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        assertTrue(prompt.startsWith("故事上下文"));
+        assertTrue(prompt.startsWith("【开篇黄金三章契约】"));
+        assertTrue(prompt.contains("故事上下文"));
         assertTrue(prompt.contains("【前情记忆标记】"));
         assertTrue(prompt.contains("chapterNo 从 3 开始连续递增"));
         assertTrue(prompt.contains("\"chapterNo\":3"));
@@ -156,6 +223,112 @@ class ChapterPlanPromptServiceTest {
         assertTrue(prompt.contains("请先规划完整章节计划"));
         assertFalse(prompt.contains("【人物状态】"), prompt);
         assertFalse(prompt.contains("character-fact-"), prompt);
+    }
+
+    @Test
+    void corePremiseIsInFixedContractEvenWhenBudgetDropsTheBackground() {
+        String core = "主角是隐姓埋名的行商，借前世账簿辨伪；至少每三章具体体现一次，不宣讲来源。";
+        String backdrop = "长设定低优先背景".repeat(900);
+        var ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .corePremiseAnchor(core).storyContext(backdrop).chapterOffset(9).build();
+        budgetProperties.setPlanPrefixChars(12);
+
+        String prompt = service.buildPlanPrompt(ctx, 10, 11, null, false, null, null);
+
+        assertTrue(prompt.contains("【核心立意与主角优势锚】\n" + core + "\n\n"), prompt);
+        assertFalse(prompt.contains(backdrop));
+        assertTrue(prompt.contains(ChapterPlanPromptService.PLAN_SCHEMA_MARKER));
+    }
+
+    @Test
+    void openingContractOnlyCoversChaptersOneThroughThreeAndUsesVersionedReviewFeedback() {
+        Path storyDir = Path.of("story-feedback");
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(storyDir).build();
+        when(qualityReviewService.planningFeedback(storyDir, 4)).thenReturn("第 1–3 章抽评：先交付实质回报。");
+
+        String opening = service.buildPlanPrompt(ctx, 1, 5, null, false, null, null);
+        String continuation = service.buildPlanPrompt(ctx, 4, 6, null, false, null, null);
+
+        assertTrue(opening.contains("【开篇黄金三章契约】仅适用本段的第 1–3 章"));
+        assertTrue(opening.contains("最迟第 3 章交付"));
+        assertTrue(opening.contains("\"chapterPayoff\""));
+        assertFalse(opening.contains("【盲评反馈·"));
+        assertFalse(continuation.contains("【开篇黄金三章契约】"));
+        assertTrue(continuation.contains("【盲评反馈·规划参考，不是既成事实】\n第 1–3 章抽评"));
+        verify(qualityReviewService).planningFeedback(storyDir, 4);
+    }
+
+    @Test
+    void exposesExistingSecretIdAndOptionalSceneSubtextWithoutAutomaticReveal() {
+        var seed = new ChapterSummaryEntity.SeedEntry();
+        seed.setForeshadowId("F7-2");
+        seed.setContent("账簿缺去一页");
+        seed.setImportance(5);
+        seed.setResolvable(true);
+        seed.setScheduledPayoffChapter(12);
+        var written = ChapterSummaryEntity.builder().chapterNo(7)
+                .foreshadowSeeds(List.of(seed)).foreshadowingNew(List.of(seed.getContent())).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterSummaries(List.of(written)).build();
+
+        String prompt = service.buildPlanPrompt(ctx, 8, 8, null, false, null, null);
+
+        assertTrue(prompt.contains("【核心伏笔编号】仅供指向同一条已埋伏笔，列出不代表本段可揭晓"));
+        assertTrue(prompt.contains("F7-2：账簿缺去一页"));
+        assertTrue(prompt.contains("【本章回收 F7-2】（示例"));
+        assertTrue(prompt.contains("\"subtext\":\"内心｜角色A｜"));
+    }
+
+    @Test
+    void oversizedPremiseIsBoundedOutsideTheBudgetGuard() {
+        var ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .corePremiseAnchor("稳".repeat(498) + "𠮷" + "尾部不得注入").build();
+        budgetProperties.setPlanPrefixChars(5);
+
+        String prompt = service.buildPlanPrompt(ctx, 1, 1, null, false, null, null);
+        String heading = "【核心立意与主角优势锚】\n";
+        assertTrue(prompt.contains(heading + "稳".repeat(498) + "…\n\n"));
+        assertFalse(prompt.contains("尾部不得注入"));
+    }
+
+    @Test
+    void outlinePacingUsesTheCallWindowAndOnlyExecutedDates() {
+        var story = StoryContextEntity.builder()
+                .chapterGoal("第1-45章（2002年—2008年｜4岁至小学中期）：在老街取得第一份证据。")
+                .build();
+        var oldBlueprint = StageBlueprintEntity.builder().startChapter(1).endChapter(2).stageGoal("过期阶段目标").build();
+        var liveBlueprint = StageBlueprintEntity.builder().startChapter(3).endChapter(12).stageGoal("当前阶段目标").build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().storyContextEntity(story)
+                .stageBlueprint(oldBlueprint)
+                .chapterSummaries(List.of(dated(2, "2004-03-01"), dated(3, "2090年1月1日"), dated(1, "2004年2月28日傍晚")))
+                .build();
+
+        String prompt = service.buildPlanPrompt(ctx, 3, 4, liveBlueprint, false, null, null);
+
+        assertTrue(prompt.contains("【大纲节奏刻度】"));
+        assertTrue(prompt.contains("本次规划从第 3 章起，止于第 4 章"));
+        assertTrue(prompt.contains("当前阶段蓝图覆盖第 3–12 章"));
+        assertTrue(prompt.contains("阶段目标：当前阶段目标"));
+        assertFalse(prompt.contains("过期阶段目标"));
+        assertTrue(prompt.contains("已有实写摘要 2/45 章"));
+        assertTrue(prompt.contains("第 1 章末至第 2 章末实推 2 天"));
+        assertTrue(prompt.contains("不按章数线性分摊故事时间"));
+    }
+
+    @Test
+    void outlinePacingDoesNotReportDaysFromIncompleteInvalidOrReversedDates() {
+        var story = StoryContextEntity.builder().chapterGoal("第1-45章（2002年—2008年）：前往旧城。").build();
+        for (String untrusted : List.of("2004年3月", "2004年2月30日", "第三天中午", "2004年2月29日或2004年3月1日", "2004年2月27日")) {
+            var ctx = DefaultArmoryFactory.DynamicContext.builder().storyContextEntity(story)
+                    .chapterSummaries(List.of(dated(1, "2004年2月28日"), dated(2, untrusted)))
+                    .build();
+            String prompt = service.buildPlanPrompt(ctx, 3, 3, null, false, null, null);
+            assertTrue(prompt.contains("已有实写摘要 2/45 章"));
+            assertFalse(prompt.contains("章末实推"), untrusted);
+        }
+    }
+
+    private static ChapterSummaryEntity dated(int no, String timePoint) {
+        return ChapterSummaryEntity.builder().chapterNo(no).summary("有实写结果").timePoint(timePoint).build();
     }
 
     private static CharacterEffect knowledge(String key, String value, String evidence) {
@@ -269,6 +442,9 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
+        assertTrue(prompt.contains("区分入场事实与场内新知"));
+        assertTrue(prompt.contains("时点、数量和归属在各字段保持一致"));
+        assertFalse(prompt.contains("反复敲桌"));
         assertTrue(prompt.contains("禁止替写手预写比喻台词、固定小动作")
                 || prompt.contains("禁止替写手预写具体比喻台词、固定小动作")
                 || prompt.contains("严禁替写手预写比喻台词、固定小动作"));
@@ -419,7 +595,8 @@ class ChapterPlanPromptServiceTest {
         String prompt = service.buildPlanPrompt(ctx);
 
         assertTrue(prompt.contains("[本块已按前缀总预算截断]"), "超限输入段应被截断");
-        assertTrue(prompt.startsWith("记忆"), "存储更久的前情记忆优先保留（priority 更高）并排在最前");
+        int memory = prompt.indexOf("记忆".repeat(50));
+        assertTrue(memory >= 0 && memory < prompt.indexOf("请先规划完整章节计划"), "高优先级记忆在输入段优先保留");
         assertFalse(prompt.contains("设定".repeat(50)), "预算耗尽后设定段应被丢弃");
         assertTrue(prompt.contains("请先规划完整章节计划"), "规划契约段不得被裁");
         assertTrue(prompt.contains("\"chapterNo\":1"), "输出 schema 不得被裁");
@@ -664,7 +841,7 @@ class ChapterPlanPromptServiceTest {
         assertTrue(prompt.contains("mainLineAdvance 已与蓝图逐字对表"), prompt);
         assertTrue(prompt.contains("去掉章号/线名/档位"), prompt);
         assertTrue(prompt.contains("mainLineAdvance 只作蓝图原文追溯"), prompt);
-        assertTrue(prompt.contains("不重演旧事件，不推翻既成事实"), prompt);
+        assertTrue(prompt.contains("已经兑现的从人物选择和结果的后果出发"), prompt);
         assertTrue(prompt.contains("intention/resistance/outcome 写清承接后的行动、阻力和结果"), prompt);
         assertTrue(prompt.contains("function 或 causality.steps[].because 交代调整依据"), prompt);
         assertTrue(prompt.contains("第1章：林舟拿到带封印的账册"), prompt);

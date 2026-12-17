@@ -449,6 +449,52 @@ class SceneCausalityPolicyTest {
         assertIssue(SceneCausalityPolicy.violations(quiet(causality)), "causality.verificationObligations[1]", "空");
     }
 
+    @Test
+    void forbiddenActionsAreValidatedAndRoundTripWithoutBreakingLegacyHash() throws Exception {
+        var legacy = new SceneCausality(null, null, null, null, null);
+        var withEmptyForbidden = new SceneCausality(null, null, null, null, null, List.of("旧凭证不得再次交付"));
+        assertNull(legacy.forbiddenActions());
+        assertEquals(List.of(), SceneCausalityPolicy.violations(quiet(withEmptyForbidden)));
+
+        var mapper = new ObjectMapper();
+        assertEquals(withEmptyForbidden, mapper.readValue(mapper.writeValueAsString(withEmptyForbidden), SceneCausality.class));
+        assertEquals(withEmptyForbidden, JSON.parseObject(JSON.toJSONString(withEmptyForbidden), SceneCausality.class));
+
+        var invalid = new SceneCausality(null, null, null, null, null, Arrays.asList("有效限制", "  "));
+        assertIssue(SceneCausalityPolicy.violations(quiet(invalid)), "causality.forbiddenActions[1]", "空");
+    }
+
+    @Test
+    void uniqueMultiSegmentNameAliasesAreAcceptedWhileAmbiguousOrDuplicateReferencesAreRejected() {
+        SceneCausality validShortName = new SceneCausality(
+                List.of(new ActorInput("维尔纳", "争取复核窗口", null, null, null)),
+                List.of(new CausalStep("埃蒙·凯恩", "出示导师签印", "维尔纳", "收下候补签", "暂缓复核", null)),
+                new Terms("埃蒙", "维尔纳", "导师签印", "暂缓复核", null, null, null),
+                null);
+        assertEquals(List.of(), SceneCausalityPolicy.violations(
+                scene(validShortName, List.of("维尔纳·阿什福德", "埃蒙·凯恩", "编队文书"))),
+                "场景中唯一对应的间隔号分段名（维尔纳 / 埃蒙）应合法解析");
+
+        // 同家族两人共享“阿什福德”时，仅写“阿什福德”存在歧义，必须报错
+        SceneCausality ambiguousSurname = new SceneCausality(null,
+                List.of(new CausalStep("阿什福德", "签署召回函", null, null, null, null)), null, null);
+        assertIssue(SceneCausalityPolicy.violations(
+                        scene(ambiguousSurname, List.of("维尔纳·阿什福德", "雷恩·阿什福德"))),
+                "causality.steps[0].actor", "不在 scene.characters");
+
+        // 全名与简称指向同一人时，actors 去重与 terms 自交易校验同样生效
+        SceneCausality dupAndSelfTrade = new SceneCausality(
+                List.of(new ActorInput("维尔纳·阿什福德", null, null, null, null),
+                        new ActorInput("维尔纳", null, null, null, null)),
+                null,
+                new Terms("维尔纳·阿什福德", "维尔纳", "残卷", "无偿", null, null, null),
+                null);
+        List<String> violations = SceneCausalityPolicy.violations(
+                scene(dupAndSelfTrade, List.of("维尔纳·阿什福德", "埃蒙·凯恩")));
+        assertIssue(violations, "causality.actors[1].character", "重复");
+        assertIssue(violations, "causality.terms.receiver", "同一人物");
+    }
+
     private static void assertIssue(List<String> violations, String path, String detail) {
         assertTrue(violations.stream().anyMatch(v -> v.startsWith(path + " ") && v.contains(detail)),
                 violations.toString());

@@ -1,9 +1,12 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
+import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
 import cn.novel.yonren.domain.novel.service.armory.llm.PlanBranchService;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
@@ -11,6 +14,7 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowLedgerPressurePolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
+import cn.novel.yonren.domain.novel.service.armory.quality.PlotStagnationPolicy;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
 import cn.novel.yonren.types.enums.PromptScene;
 import cn.novel.yonren.types.enums.ResponseCode;
@@ -20,7 +24,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -38,10 +44,8 @@ import java.util.Map;
  *       （计划是整批的地基，缺失无法继续——与蓝图/卷的 fail-soft 不同）。
  *   · 编号校正与结构校验：模型输出段内编号（从 1 起）时平移为全局编号；
  *       {@code validateSegmentStructure} 校验条数、连续性、标题齐备。
- *   · 软闸门 + 一次带反馈重规划：主线推进、对话承载等闸门违规时，把违规原文回注给
- *       规划模型让它自己修（一次机会）；仍不过则**不阻断**，把遗留违规经
- *       {@link PlannedSegment#residualGateIssues} 交给下游注入正文 prompt 作硬约束。
- *
+ *   · 前情来源、时间和内容检查共用一次带反馈重规划。明确依赖的前情仍不可核验时停止，
+ *       普通内容问题通过 {@link PlannedSegment#residualGateIssues} 交给下游。
  *
  * 失败哲学：结构问题（条数/编号）硬失败——半张计划比没有更危险，会让逐章循环取到错位条目；
  * 内容问题（推进弱、对白少）软处理——宁可这一段推进弱一点，也不要因规划僵持让整批失败。
@@ -67,9 +71,22 @@ public class ChapterPlanSegmentPlanner {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private PlanCausalityReviewService planCausalityReviewService;
 
-    /** 规划结果：raw 供生成记录复盘（rawResult），plan 已完成编号平移与结构校验；
-     *  residualGateIssues 为二次重规划仍未通过的遗留违规（非空时下游注入正文 prompt 作硬约束） */
-    public record PlannedSegment(String raw, ChapterPlanAggregate plan, String residualGateIssues) {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private StoryProperties storyProperties;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private IStoryRepository storyRepository;
+
+    /** 规划结果。旧闸门残余与写手安全的逐章停滞提示分开，不能把规划重试指令当作正文要求。 */
+    public record PlannedSegment(String raw, ChapterPlanAggregate plan, String residualGateIssues,
+                                 Map<Integer, String> plotStagnationNotices) {
+        public PlannedSegment {
+            plotStagnationNotices = plotStagnationNotices == null ? Map.of() : Map.copyOf(plotStagnationNotices);
+        }
+
+        public PlannedSegment(String raw, ChapterPlanAggregate plan, String residualGateIssues) {
+            this(raw, plan, residualGateIssues, Map.of());
+        }
     }
 
     /**
@@ -135,11 +152,30 @@ public class ChapterPlanSegmentPlanner {
                                       List<ChapterSummaryEntity> summariesForPressure,
                                       List<ForeshadowSettlementEntity> settlementsForPressure,
                                       GenerationJob job, Path storyDir) {
+        return planSegment(storyVO, ctx, prompt, startChapter, endChapter, blueprint, rosterNames,
+                usedPromptMap, summariesForPressure, settlementsForPressure, job, storyDir,
+                storyProperties == null ? null : storyProperties.getNarrative(), List.of(), null);
+    }
+
+    /** 支持透传章级叙事配置快照、重排优先保留前提与阶段蓝图上下文，避免生成中改配置或撤销授权撕裂。 */
+    public PlannedSegment planSegment(StoryVO storyVO, PromptContext ctx, String prompt,
+                                      int startChapter, int endChapter,
+                                      StageBlueprintEntity blueprint,
+                                      List<String> rosterNames,
+                                      Map<String, String> usedPromptMap,
+                                      List<ChapterSummaryEntity> summariesForPressure,
+                                      List<ForeshadowSettlementEntity> settlementsForPressure,
+                                      GenerationJob job, Path storyDir,
+                                      StoryProperties.NarrativeProperties narrativeOverride,
+                                      Collection<String> preferredPremiseIds,
+                                      List<StageBlueprintEntity> stageBlueprints) {
         throwIfCancelled(job, "段计划", 1, MAX_ATTEMPTS);
         int expected = endChapter - startChapter + 1;
         String label = "第" + startChapter + "-" + endChapter + "章段";
 
         ctx = ChapterPlanPromptService.referenceContext(ctx, blueprint, summariesForPressure, startChapter, endChapter);
+        var premises = PlanPremises.from(summariesForPressure, startChapter, narrativeOverride, preferredPremiseIds);
+        prompt += premises.prompt();
         PlannedSegment parsed = invokeWithFallback(storyVO, ctx, prompt, label, expected, usedPromptMap, true, job);
         // 段内编号校正：模型输出段内编号（从 1 起）时平移为全局编号
         prepareSegment(parsed.plan(), expected, startChapter);
@@ -148,6 +184,7 @@ public class ChapterPlanSegmentPlanner {
         // 而不是直接抛异常（那等于把整批交给下一次随机采样），也不静默放行（那等于没有闸门）。
         // 粗档保持序比较；独有的章级细推进通过蓝图对表后，同档不再被直接当成停滞。
         List<String> suspenseLadder = blueprint == null ? null : blueprint.getSuspenseLadder();
+        ChapterPlanChecks.canonicalizeSuspenseBeats(parsed.plan().getChapters(), suspenseLadder);
         if (!ChapterPlanChecks.hasUsableLadder(blueprint)) {
             // 留痕：静默跳过与"跑了但没触发"事后无法区分（无蓝图模式/老故事属已知降级）
             // 注意：档位表不可用只跳过**档位序比较**；档位描述去重不依赖档位表，仍会执行（见 validateSuspenseAdvance）
@@ -177,9 +214,10 @@ public class ChapterPlanSegmentPlanner {
         int asOfChapter = startChapter - 1;
         var foreshadows = ForeshadowReplay.through(summariesForPressure, settlementsForPressure, asOfChapter);
         List<String> openThreads = openThreadsOf(foreshadows);
+        var reviewer = FactReferenceSource.planReviewer(summariesForPressure, startChapter, storyRepository, storyDir);
         GateIssues firstIssues = evaluateGates(parsed.plan().getChapters(), blueprint, summariesForPressure,
                 mainLine, suspenseLadder, rosterNames, foreshadows, asOfChapter, openThreads,
-                jumpRequired, pacingBudgetYear);
+                jumpRequired, pacingBudgetYear, FactReferenceSource.unsupportedPremise(parsed.plan().getChapters(), reviewer));
         if (firstIssues.netGrowthIssue() != null) {
             log.warn("{}伏笔净增闸门未通过（高压期）：{}", label, firstIssues.netGrowthIssue());
         }
@@ -191,44 +229,97 @@ public class ChapterPlanSegmentPlanner {
                     ChapterPlanChecks.hasUsableLadder(blueprint) ? " " + suspenseLadder.size() + " 档" : "不可用",
                     mainLine == null ? 0 : mainLine.size(),
                     jumpRequired ? "；追进度跳接校验通过" : "");
-            return withCausality(parsed, storyVO, blueprint, summariesForPressure,
-                    startChapter, endChapter, job, usedPromptMap, storyDir);
+            return withCausality(parsed, storyVO, blueprint, stageBlueprints, summariesForPressure,
+                    startChapter, endChapter, job, usedPromptMap, storyDir, premises);
         }
-        StringBuilder feedback = buildGateFeedback(firstIssues, pacingBudgetYear);
+        StringBuilder feedback = buildGateFeedback(firstIssues, pacingBudgetYear)
+                .append(ChapterPlanChecks.plotStagnationFeedback(firstIssues.plotStagnation()))
+                .append(ChapterPlanChecks.administrativeHookFeedback(firstIssues.administrativeHooks()));
+        boolean canKeepFirst = firstIssues.hasSoftPacingIssue() && firstIssues.canUseAsSoftFallback();
         log.warn("{}推进校验未通过，带违规信息重新规划一次：{}", label, firstIssues.summary());
-        PlannedSegment retry = invokeWithFallback(storyVO, ctx,
-                prompt + feedback, label, expected, usedPromptMap, false, job);
-        prepareSegment(retry.plan(), expected, startChapter);
-        GateIssues retryIssues = evaluateGates(retry.plan().getChapters(), blueprint, summariesForPressure,
-                mainLine, suspenseLadder, rosterNames, foreshadows, asOfChapter, openThreads,
-                jumpRequired, pacingBudgetYear);
-        if (jumpRequired && (retryIssues.timeOrderIssue() != null || retryIssues.pacingIssue() != null)) {
-            throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                    label + "追进度跳接两次重规划仍未通过时间校验（大纲预算 " + pacingBudgetYear
-                            + " 年，滞后 " + blueprint.getPacingLagYears() + " 年）。"
-                            + "为防止整批在旧时间线空转，本批终止：请在大纲中显式声明时间跳跃，"
-                            + "或调整段时间标记后重试");
+        PlannedSegment retry;
+        try {
+            PlannedSegment candidate = invokeWithFallback(storyVO, ctx,
+                    prompt + feedback, label, expected, usedPromptMap, false, job);
+            prepareSegment(candidate.plan(), expected, startChapter);
+            ChapterPlanChecks.canonicalizeSuspenseBeats(candidate.plan().getChapters(), suspenseLadder);
+            retry = candidate;
+        } catch (RuntimeException failure) {
+            if (!canKeepFirst) {
+                throw failure;
+            }
+            LlmErrorClassifier.rethrowControlSignal(failure);
+            throwIfCancelled(job, label, 1, MAX_ATTEMPTS);
+            log.warn("{}软纠偏稿不可用（{}），保留结构和硬时间合规的首稿", label, failure.getClass().getSimpleName());
+            retry = null;
         }
-        if (retryIssues.hasAnyNonPacing()) {
-            log.warn("{}推进校验二次未通过，放行本次计划（已重规划一次）：{}", label, retryIssues.summary());
-            retry = new PlannedSegment(retry.raw(), retry.plan(),
-                    buildGateFeedback(retryIssues, pacingBudgetYear).toString());
-        } else {
-            log.info("{}推进校验：重规划后通过", label);
+        if (retry != null) {
+            throwIfCancelled(job, label, 1, MAX_ATTEMPTS);
+            GateIssues retryIssues = evaluateGates(retry.plan().getChapters(), blueprint, summariesForPressure,
+                    mainLine, suspenseLadder, rosterNames, foreshadows, asOfChapter, openThreads,
+                    jumpRequired, pacingBudgetYear, FactReferenceSource.unsupportedPremise(retry.plan().getChapters(), reviewer));
+            if (canKeepFirst && (!retryIssues.canUseAsSoftFallback() || retryIssues.hasSoftPacingIssue()
+                    || retryIssues.introducesLegacyIssue(firstIssues))) {
+                log.warn("{}软纠偏未解决节奏/落点或引入新违规，保留结构和硬时间合规的首稿：{}", label, retryIssues.summary());
+            } else {
+                if (retryIssues.premiseIssue() != null) {
+                    throw new AppException(ResponseCode.UN_ERROR.getCode(),
+                            label + "重规划后" + retryIssues.premiseIssue() + "，未进入正文生成");
+                }
+                if (jumpRequired && retryIssues.hasHardTimeIssue()) {
+                    throw new AppException(ResponseCode.UN_ERROR.getCode(),
+                            label + "追进度跳接两次重规划仍未通过时间校验（大纲预算 " + pacingBudgetYear
+                                    + " 年，滞后 " + blueprint.getPacingLagYears() + " 年）。"
+                                    + "为防止整批在旧时间线空转，本批终止：请在大纲中显式声明时间跳跃，"
+                                    + "或调整段时间标记后重试");
+                }
+                if (retryIssues.hasAnyNonPacing() || retryIssues.hasSoftPacingIssue()) {
+                    log.warn("{}推进校验二次未通过，放行本次计划（已重规划一次）：{}", label, retryIssues.summary());
+                    retry = withResidual(retry, retryIssues, pacingBudgetYear);
+                } else {
+                    log.info("{}推进校验：重规划后通过", label);
+                }
+                return withCausality(retry, storyVO, blueprint, stageBlueprints, summariesForPressure,
+                        startChapter, endChapter, job, usedPromptMap, storyDir, premises);
+            }
         }
-        return withCausality(retry, storyVO, blueprint, summariesForPressure,
-                startChapter, endChapter, job, usedPromptMap, storyDir);
+        // 首稿已经通过结构与硬时间检查；仍须经过既有因果核验，不能借软项绕过它。
+        return withCausality(withResidual(parsed, firstIssues, pacingBudgetYear), storyVO, blueprint, stageBlueprints,
+                summariesForPressure, startChapter, endChapter, job, usedPromptMap, storyDir, premises);
     }
 
-    private record GateIssues(String ladderIssue, String mainLineIssue, String timeOrderIssue,
+    private record GateIssues(String premiseIssue, String ladderIssue, String mainLineIssue, String timeOrderIssue,
                               String pacingIssue, String sceneReplayIssue, String dialogueIssue,
-                              String netGrowthIssue, String jumpSwallowIssue, String continuityIssue) {
+                              String netGrowthIssue, String jumpSwallowIssue, String continuityIssue,
+                              List<PlotStagnationPolicy.Finding> plotStagnation, List<Integer> administrativeHooks) {
         boolean hasAny() {
-            return hasAnyNonPacing() || pacingIssue != null;
+            return hasAnyNonPacing() || pacingIssue != null || hasSoftPacingIssue();
+        }
+
+        boolean hasSoftPacingIssue() {
+            return !plotStagnation.isEmpty() || !administrativeHooks.isEmpty();
+        }
+
+        boolean hasHardTimeIssue() {
+            return timeOrderIssue != null || pacingIssue != null;
+        }
+
+        boolean canUseAsSoftFallback() {
+            // 承接校验也包含同日/章内倒流、跨日偏移等硬约束；软项兜底不能吞掉这些结果。
+            return !hasHardTimeIssue() && continuityIssue == null && premiseIssue == null;
+        }
+
+        boolean introducesLegacyIssue(GateIssues first) {
+            return (ladderIssue != null && first.ladderIssue == null)
+                    || (mainLineIssue != null && first.mainLineIssue == null)
+                    || (sceneReplayIssue != null && first.sceneReplayIssue == null)
+                    || (dialogueIssue != null && first.dialogueIssue == null)
+                    || (netGrowthIssue != null && first.netGrowthIssue == null)
+                    || (jumpSwallowIssue != null && first.jumpSwallowIssue == null);
         }
 
         boolean hasAnyNonPacing() {
-            return ladderIssue != null || mainLineIssue != null || timeOrderIssue != null
+            return premiseIssue != null || ladderIssue != null || mainLineIssue != null || timeOrderIssue != null
                     || sceneReplayIssue != null || dialogueIssue != null
                     || netGrowthIssue != null || jumpSwallowIssue != null
                     || continuityIssue != null;
@@ -236,9 +327,12 @@ public class ChapterPlanSegmentPlanner {
 
         String summary() {
             return String.join("｜",
-                    orDash(ladderIssue), orDash(mainLineIssue), orDash(timeOrderIssue),
+                    orDash(premiseIssue), orDash(ladderIssue), orDash(mainLineIssue), orDash(timeOrderIssue),
                     orDash(pacingIssue), orDash(sceneReplayIssue), orDash(dialogueIssue),
-                    orDash(netGrowthIssue), orDash(jumpSwallowIssue), orDash(continuityIssue));
+                    orDash(netGrowthIssue), orDash(jumpSwallowIssue), orDash(continuityIssue))
+                    + (plotStagnation.isEmpty() ? "" : "｜停滞候选章=" + plotStagnation.stream()
+                            .map(PlotStagnationPolicy.Finding::chapterNo).toList())
+                    + (administrativeHooks.isEmpty() ? "" : "｜纯日程落点章=" + administrativeHooks);
         }
 
         private static String orDash(String s) {
@@ -256,8 +350,8 @@ public class ChapterPlanSegmentPlanner {
                                             int asOfChapter,
                                             List<String> openThreads,
                                             boolean jumpRequired,
-                                            Integer pacingBudgetYear) {
-        return new GateIssues(
+                                            Integer pacingBudgetYear, String premiseIssue) {
+        return new GateIssues(premiseIssue,
                 ChapterPlanChecks.validateSuspenseAdvance(chapters, blueprint, summariesForPressure),
                 ChapterPlanChecks.validateMainLineAdvance(chapters, mainLine),
                 TimeAdvanceChecks.validateMonotonic(chapters),
@@ -266,11 +360,30 @@ public class ChapterPlanSegmentPlanner {
                 ChapterPlanChecks.validateDialogueCarriage(chapters, rosterNames),
                 ForeshadowLedgerPressurePolicy.validatePlanNetGrowth(chapters, foreshadows, asOfChapter),
                 ChapterPlanChecks.validateJumpDoesNotSwallowThreads(chapters, openThreads),
-                ContinuityRhythmPolicy.validate(chapters, summariesForPressure, jumpRequired));
+                ContinuityRhythmPolicy.validate(chapters, summariesForPressure, jumpRequired),
+                ChapterPlanChecks.validatePlotStagnation(chapters, summariesForPressure),
+                ChapterPlanChecks.administrativeHooks(chapters));
+    }
+
+    private static PlannedSegment withResidual(PlannedSegment segment, GateIssues issues, Integer pacingBudgetYear) {
+        String oldGateFeedback = issues.hasAnyNonPacing() ? buildGateFeedback(issues, pacingBudgetYear).toString() : null;
+        Map<Integer, String> notices = new LinkedHashMap<>();
+        for (var finding : issues.plotStagnation()) {
+            notices.put(finding.chapterNo(), finding.writingNotice());
+        }
+        for (Integer chapterNo : issues.administrativeHooks()) {
+            notices.merge(chapterNo, "章末从既有场景中落下可感知的决定、关系余波或局面变化，不用日程待办作钩子。",
+                    (earlier, later) -> earlier + "\n" + later);
+        }
+        return new PlannedSegment(segment.raw(), segment.plan(), oldGateFeedback, notices);
     }
 
     private static StringBuilder buildGateFeedback(GateIssues issues, Integer pacingBudgetYear) {
         StringBuilder feedback = new StringBuilder();
+        if (issues.premiseIssue() != null) {
+            feedback.append("\n").append(issues.premiseIssue())
+                    .append("。按目录核对 causality.constraints 的来源，若无依据须改写依赖该结论的行动，不能仅删除引用。\n");
+        }
         if (issues.ladderIssue() != null) {
             feedback.append(ChapterPlanChecks.suspenseFeedback(issues.ladderIssue()));
         }
@@ -310,10 +423,15 @@ public class ChapterPlanSegmentPlanner {
      */
     private PlannedSegment withCausality(PlannedSegment segment, StoryVO storyVO,
                                          StageBlueprintEntity blueprint,
+                                         List<StageBlueprintEntity> stageBlueprints,
                                          List<ChapterSummaryEntity> history,
                                          int start, int end, GenerationJob job,
-                                         Map<String, String> record, Path storyDir) {
+                                         Map<String, String> record, Path storyDir, PlanPremises premises) {
         throwIfCancelled(job, "段计划完成", 1, MAX_ATTEMPTS);
+        FactReferenceSource.expandShortCodes(segment.plan().getChapters(), history, start, storyRepository, storyDir);
+        for (var item : segment.plan().getChapters()) {
+            premises.bind(stageBlueprints, blueprint, history, item);
+        }
         if (planCausalityReviewService == null
                 || planCausalityReviewService.getMode()
                     == cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode.OFF) {

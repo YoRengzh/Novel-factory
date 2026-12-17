@@ -39,16 +39,13 @@ public class PromptContext {
     @Builder.Default
     private List<String> targetFields = List.of();
 
-    /** 轻装正文模式（DIRECT）：正文复用写作规则与动态参考选择，题材层仅加载短语感锚点。 */
+    /** 轻装正文模式（DIRECT）：保留通用行文规则，跳过预置题材范文。 */
     @Builder.Default
     private boolean directWriterMode = false;
 
     /** 跳过动态参考教材检索与注入（如阅读页 200 字选段编辑，无需挂 12K 全量写作教材）。 */
     @Builder.Default
     private boolean skipDynamicReferences = false;
-
-    /** 本章计划指定的开篇手法（供 DIRECT 模式调节语感示范引导，避免环境起手偏置）。 */
-    private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.OpeningMove openingMove;
 
     public static boolean isDirectWriter(PromptScene scene, PromptContext ctx) {
         return scene == PromptScene.CHAPTER_CONTENT && ctx != null && ctx.isDirectWriterMode();

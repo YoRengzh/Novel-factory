@@ -365,4 +365,59 @@ class TimeAdvanceChecksTest {
         assertNull(TimeAdvanceChecks.planTarget("从7月3日起", base),
                 "仅有起点标记且无目标或推进增量时返回 null，不能把起点当目标");
     }
+
+    @Test
+    void overnightRangeSummaryMatchesPlanTargetEndWithoutFalseArrears() {
+        ChapterSummaryEntity ch4 = new ChapterSummaryEntity();
+        ch4.setChapterNo(4);
+        ch4.setTimePoint("2002年5月18日深夜");
+
+        ChapterSummaryEntity ch5 = new ChapterSummaryEntity();
+        ch5.setChapterNo(5);
+        ch5.setTimePoint("2002年5月18日深夜至2002年5月19日清晨");
+
+        ChapterSummaryEntity ch6 = new ChapterSummaryEntity();
+        ch6.setChapterNo(6);
+        ch6.setTimePoint("2002年5月19日深夜至次日清晨");
+
+        List<StoryDate> chain = StoryDate.resolveChain(List.of(ch4, ch5, ch6));
+        assertEquals(StoryDate.of(2002, 5, 18), chain.get(0));
+        assertEquals(StoryDate.of(2002, 5, 19), chain.get(1), "跨夜摘要应取结束端日期 5 月 19 日");
+        assertEquals(StoryDate.of(2002, 5, 20), chain.get(2), "含相对终点『至次日清晨』应推进至 5 月 20 日");
+
+        ChapterPlanItemEntity plan5 = new ChapterPlanItemEntity();
+        plan5.setChapterNo(5);
+        plan5.setTimeAdvance("2002年5月18日深夜至5月19日清晨");
+        assertTrue(TimeAdvanceChecks.findArrears(List.of(plan5), List.of(ch4, ch5)).isEmpty(),
+                "跨夜章计划与摘要均到达 5 月 19 日，不应误判欠 1 天");
+    }
+
+    @Test
+    void unifiedDateParserHandlesAuditCounterexamplesCorrectly() {
+        StoryDate anchor2002 = StoryDate.of(2002, 5, 18);
+
+        // 1. 省略年月的日历终点 "19日" 不能被当成 "+19天" 算成 6 月 6 日
+        assertEquals(StoryDate.of(2002, 5, 19),
+                StoryDate.parseRangeEnd("2002年5月18日晚至19日清晨", null));
+        assertEquals(StoryDate.of(2002, 5, 19),
+                TimeAdvanceChecks.planTarget("2002年5月18日晚至19日清晨", null));
+
+        // 2. 相对终点 "到次日清晨" / "至次晨" 有年份锚时计划和摘要均落 5 月 19 日
+        assertEquals(StoryDate.of(2002, 5, 19),
+                StoryDate.parseRangeEnd("5月18日晚到次日清晨", anchor2002));
+        assertEquals(StoryDate.of(2002, 5, 19),
+                TimeAdvanceChecks.planTarget("5月18日晚至次晨", anchor2002));
+
+        // 3. 跨年区间终点 "2002年12月31日晚至1月1日" -> 2003年1月1日
+        assertEquals(StoryDate.of(2003, 1, 1),
+                StoryDate.parseRangeEnd("2002年12月31日晚至1月1日", null));
+        assertEquals(StoryDate.of(2003, 1, 1),
+                TimeAdvanceChecks.planTarget("2002年12月31日晚至1月1日", null));
+
+        // 4. 非法历法日期 & 架空历法 & 无年份锚不强造公历日期
+        assertNull(StoryDate.parseRangeEnd("2002年4月31日", null), "4月31日非法，不能静默纠偏成4月30日");
+        assertNull(StoryDate.parseRangeEnd("2002年2月29日", null), "平年2月29日非法，不能静默纠偏成2月28日");
+        assertNull(StoryDate.parseRangeEnd("霜月初六", null), "架空历法不能强造公历日期");
+        assertNull(StoryDate.parseAbsolute("5月18日", null), "无年份锚时不能硬造2000年");
+    }
 }
