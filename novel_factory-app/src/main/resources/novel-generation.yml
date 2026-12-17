@@ -45,6 +45,7 @@ story:
         temperature: 0.3
         enable-thinking: false
       chapter-content:
+        # read-timeout-seconds: 180  # 可选：普通 API（含正文兜底）1–600 秒；省略继承网关默认，OAuth 不适用
         model: glm-5.2
         # 正文是核心交付物，不开启思考并保留充裕但节制的输出上限
         max-tokens: 12288
@@ -158,10 +159,10 @@ story:
 
   # 正文材料组装方式（正文模型实际看到什么）：
   #   LEGACY = 由 chapter-beats 场景的模型把完整背景压成分段任务摘要，写手只看压缩结果。
-  #   DIRECT（默认）= 代码确定性组装 + 轻装写手模式：场景原文照录、只给在场人物状态与同情绪语感切片。
+  #   DIRECT（默认）= 直接组装本书场景、前情与作者要求，不自动插入题材范文。
   writer-context-mode: DIRECT
   # DIRECT 暂固定整章直通；分段预算预留，知识时序和场内工作态完成前不启用。
-  # 此路径是实验入口，不代表限知隔离已经实现；默认仍使用 LEGACY。
+  # 整章直通不会自动隔离场景间的知识边界。
   writer-context-section-chars: 0
 
   # 观察式 Rebase：根据真实人物状态生成“候选计划 + 差异报告”，默认关闭。
@@ -169,6 +170,18 @@ story:
   rebase:
     mode: OFF
     max-proposals: 1
+
+  # 叙事证据抽取与动态调整（PR2 起步）：OFF 不变更摘要提示词；OBSERVE 仅旁路诊断；APPLY 写入正式摘要
+  narrative:
+    mode: OFF
+    max-auto-scope: NONE
+    stage-transition: OBSERVE
+    strict-character-support: false
+    max-character-effects: 6
+    max-character-beats: 4
+    max-replans-per-cause: 1
+    stall-review-after-touches: 2
+    policy-version: narrative-v1
 
   # 场景因果与正文交付核验：两个阶段独立配置，不会互相开启。
   causality:

@@ -57,6 +57,21 @@ public class LlmConfigSaveRequestDTO {
      */
     private Map<String, Boolean> toggles;
 
+    /** 叙事引擎动态控制覆盖；null=本次不改动；resetNarrative=true 清空全部叙事覆盖回退静态 yml */
+    private NarrativeOverride narrative;
+
+    /** true=仅清空叙事配置覆盖（不动全局/场景/开关覆盖），回退 yml 静态值 */
+    private boolean resetNarrative;
+
+    /** 叙事动态控制覆盖条目：null=保持现状，空串=清除该项覆盖回退静态 yml */
+    @Data
+    public static class NarrativeOverride {
+        private String mode;
+        private String maxAutoScope;
+        private String stageTransition;
+        private Boolean strictCharacterSupport;
+    }
+
     /** 嵌入分区覆盖条目：与全局字段不同，显式空串=清除该字段覆盖（嵌入分区按字段精细控制） */
     @Data
     public static class EmbeddingOverride {
@@ -81,6 +96,8 @@ public class LlmConfigSaveRequestDTO {
         private Double temperature;
         /** 场景思考开关覆盖；null=跟随静态/默认 */
         private Boolean enableThinking;
+        /** 仅 chapter-content 普通 API：读取超时 1–600 秒；null=清除覆盖并继承 */
+        private Number readTimeoutSeconds;
         /** 场景级中转站引用（推荐）：该站的地址/密钥/协议接管本场景；null/空=不引用 */
         private String providerId;
         /** 场景级接口地址覆盖（高级逃生口）；null/空=清除该字段覆盖（回退场景 yml / 全局地址） */
@@ -90,7 +107,7 @@ public class LlmConfigSaveRequestDTO {
 
         public boolean isEmpty() {
             return model == null && maxTokens == null && temperature == null && enableThinking == null
-                    && providerId == null && baseUrl == null && apiKey == null;
+                    && readTimeoutSeconds == null && providerId == null && baseUrl == null && apiKey == null;
         }
     }
 

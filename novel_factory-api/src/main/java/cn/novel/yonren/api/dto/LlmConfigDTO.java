@@ -126,6 +126,28 @@ public class LlmConfigDTO {
      */
     private List<ToggleView> toggles;
 
+    /** 叙事引擎动态控制配置视图（静态值 + 运行时覆盖 + 当前生效值） */
+    private NarrativeConfigView narrative;
+
+    /** 叙事引擎动态控制视图 */
+    @Data
+    public static class NarrativeConfigView {
+        private String staticMode;
+        private String overrideMode;
+        private String effectiveMode;
+        private String staticMaxAutoScope;
+        private String overrideMaxAutoScope;
+        private String effectiveMaxAutoScope;
+        private String staticStageTransition;
+        private String overrideStageTransition;
+        private String effectiveStageTransition;
+        private boolean staticStrictCharacterSupport;
+        private Boolean overrideStrictCharacterSupport;
+        private boolean effectiveStrictCharacterSupport;
+        private String policyVersion;
+        private boolean overridden;
+    }
+
     /** 单个功能开关的视图 */
     @Data
     public static class ToggleView {
@@ -189,6 +211,10 @@ public class LlmConfigDTO {
         private Double overrideTemperature;
         /** 运行时覆盖的思考开关（未覆盖为 null） */
         private Boolean overrideEnableThinking;
+        /** 正文读取超时的可选 YAML 值；null=沿用网关默认 */
+        private Integer staticReadTimeoutSeconds;
+        /** 正文读取超时的运行时覆盖；null=继承，OAuth 不适用 */
+        private Integer overrideReadTimeoutSeconds;
         /** 运行时覆盖的场景级中转站引用（未覆盖为 null）：前端据此回显选中的站 */
         private String overrideProviderId;
         /** 运行时覆盖的场景级接口地址（未覆盖为 null；密钥类字段只回掩码） */

@@ -80,6 +80,27 @@ class LlmConfigControllerTest {
     }
 
     @Test
+    void settingsJsonRoundTripsChapterReadTimeout() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var request = mapper.readValue("""
+                {"scenes":{"chapter-content":{"readTimeoutSeconds":120}}}
+                """, LlmConfigSaveRequestDTO.class);
+        assertEquals(120, request.getScenes().get("chapter-content").getReadTimeoutSeconds().intValue());
+        var view = new LlmConfigDTO();
+        var chapter = new LlmConfigDTO.SceneView();
+        chapter.setKey("chapter-content");
+        chapter.setStaticReadTimeoutSeconds(180);
+        chapter.setOverrideReadTimeoutSeconds(120);
+        view.setScenes(java.util.List.of(chapter));
+        when(llmRuntimeConfig.viewFull()).thenReturn(view);
+
+        var row = mapper.valueToTree(controller.save(request)).path("scenes").path(0);
+        assertEquals(180, row.path("staticReadTimeoutSeconds").asInt());
+        assertEquals(120, row.path("overrideReadTimeoutSeconds").asInt());
+        verify(llmRuntimeConfig).save(request);
+    }
+
+    @Test
     void save_resetFlagForwardedToConfig() {
         LlmConfigSaveRequestDTO reset = new LlmConfigSaveRequestDTO();
         reset.setReset(true);

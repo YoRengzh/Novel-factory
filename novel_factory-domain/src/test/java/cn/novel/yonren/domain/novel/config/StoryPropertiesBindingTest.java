@@ -30,6 +30,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @EnableConfigurationProperties(StoryProperties.class)
 class StoryPropertiesBindingTest {
 
+    @Test
+    void bindsOptionalChapterContentReadTimeout() {
+        Binder binder = new Binder(new MapConfigurationPropertySource(Map.of(
+                "story.module.scene-models.chapter-content.read-timeout-seconds", "180")));
+        StoryProperties properties = binder.bind("story", StoryProperties.class)
+                .orElseThrow(() -> new AssertionError("story 配置绑定失败"));
+
+        assertEquals(180, properties.toStoryVO().getModule().getSceneModels()
+                .get(ModelScene.CHAPTER_CONTENT.getConfigKey()).getReadTimeoutSeconds());
+    }
+
     @ParameterizedTest
     @EnumSource(Mode.class)
     void auditModeBindsIndependentlyWithoutEnablingPlanOrCandidates(Mode mode) {
@@ -253,5 +264,42 @@ class StoryPropertiesBindingTest {
         assertEquals(6144L, properties.getModule().getSceneModels().get(ModelScene.CHAPTER_AUDIT.getConfigKey()).getMaxTokens());
         Integer planPrefixChars = binder.bind("story.prompt.budget.plan-prefix-chars", Integer.class).orElse(null);
         assertEquals(8000, planPrefixChars);
+        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, properties.getNarrative().getMode());
+        assertEquals(StoryProperties.NarrativeProperties.AutoScope.NONE, properties.getNarrative().getMaxAutoScope());
+        assertEquals(StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE,
+                properties.getNarrative().getStageTransition());
+        assertFalse(properties.getNarrative().isStrictCharacterSupport());
+        assertEquals(6, properties.getNarrative().getMaxCharacterEffects());
+        assertEquals(4, properties.getNarrative().getMaxCharacterBeats());
+        assertEquals(1, properties.getNarrative().getMaxReplansPerCause());
+        assertEquals(2, properties.getNarrative().getStallReviewAfterTouches());
+        assertEquals("narrative-v1", properties.getNarrative().getPolicyVersion());
+    }
+
+    @Test
+    void bindsNarrativeExtractionSettingsIndependently() {
+        Binder binder = new Binder(new MapConfigurationPropertySource(Map.of(
+                "story.narrative.mode", "APPLY",
+                "story.narrative.max-auto-scope", "L2",
+                "story.narrative.stage-transition", "APPLY",
+                "story.narrative.strict-character-support", "true",
+                "story.narrative.max-character-effects", "8",
+                "story.narrative.max-character-beats", "3",
+                "story.narrative.max-replans-per-cause", "2",
+                "story.narrative.stall-review-after-touches", "4",
+                "story.narrative.policy-version", "narrative-v2")));
+        StoryProperties properties = binder.bind("story", StoryProperties.class)
+                .orElseThrow(() -> new AssertionError("story.narrative 绑定失败"));
+
+        assertEquals(StoryProperties.NarrativeProperties.Mode.APPLY, properties.getNarrative().getMode());
+        assertEquals(StoryProperties.NarrativeProperties.AutoScope.L2, properties.getNarrative().getMaxAutoScope());
+        assertEquals(StoryProperties.NarrativeProperties.StageTransitionMode.APPLY,
+                properties.getNarrative().getStageTransition());
+        assertTrue(properties.getNarrative().isStrictCharacterSupport());
+        assertEquals(8, properties.getNarrative().getMaxCharacterEffects());
+        assertEquals(3, properties.getNarrative().getMaxCharacterBeats());
+        assertEquals(2, properties.getNarrative().getMaxReplansPerCause());
+        assertEquals(4, properties.getNarrative().getStallReviewAfterTouches());
+        assertEquals("narrative-v2", properties.getNarrative().getPolicyVersion());
     }
 }

@@ -101,6 +101,8 @@ public class StoryVO {
             private Double temperature;
             // 是否开启思考模式（DashScope 等供应商特有）；null=不干预走供应商默认，false=注入 enable_thinking=false 关闭思考
             private Boolean enableThinking;
+            // 仅从 scene-models.chapter-content 读取的普通 API 传输设置；null=沿用网关默认。
+            private Integer readTimeoutSeconds;
             // 场景级 API 覆盖（第二模型族）：非空时优先于 module 级 ai-api；留空则沿用 module 级 base-url/api-key。
             // 仅 scene-models 条目可配（chapter-judge 指向异供应商如 DeepSeek 时使用）
             private String baseUrl;

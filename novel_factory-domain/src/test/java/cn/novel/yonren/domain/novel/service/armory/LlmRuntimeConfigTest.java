@@ -32,6 +32,113 @@ class LlmRuntimeConfigTest {
     Path tmp;
 
     @Test
+    void chapterReadTimeoutRoundTripsAndInheritsWithoutChangingModelRouting() {
+        Path file = tmp.resolve("override-timeout.json");
+        LlmRuntimeConfig config = new LlmRuntimeConfig(file);
+        StoryProperties props = new StoryProperties();
+        StoryVO.Module module = staticModule();
+        props.setModule(module);
+        module.setUnifiedModelEnabled(true);
+        module.getChatModel().setReadTimeoutSeconds(7); // 不是正文场景配置，不能生效
+        StoryVO.Module.ChatModel content = new StoryVO.Module.ChatModel();
+        content.setReadTimeoutSeconds(180);
+        String key = ModelScene.CHAPTER_CONTENT.getConfigKey();
+        module.setSceneModels(Map.of(key, content));
+        assertEquals(180, config.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+        assertNull(config.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_SUMMARY));
+        assertNull(config.resolveSceneReadTimeoutSeconds(module, ModelScene.FORESHADOW_ADJUDICATE));
+
+        LlmConfigSaveRequestDTO request = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.SceneOverride timeout = new LlmConfigSaveRequestDTO.SceneOverride();
+        timeout.setReadTimeoutSeconds(600);
+        request.setScenes(Map.of(key, timeout));
+        config.save(request);
+        LlmConfigDTO.SceneView row = chapterSettingsRow(config.view(props));
+        assertTrue(row.isOverridden());
+        assertEquals(180, row.getStaticReadTimeoutSeconds());
+        assertEquals(600, row.getOverrideReadTimeoutSeconds());
+        assertEquals(600, config.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+        var selected = config.applyModel(ModelScene.CHAPTER_CONTENT, module.getChatModel());
+        assertEquals(module.getChatModel().getModel(), selected.getModel());
+        assertEquals(module.getChatModel().getMaxTokens(), selected.getMaxTokens());
+
+        LlmRuntimeConfig reloaded = new LlmRuntimeConfig(file);
+        reloaded.init();
+        assertEquals(600, reloaded.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+        reloaded.save(new LlmConfigSaveRequestDTO()); // 不带 scenes 的保存不得改场景覆盖
+        assertEquals(600, reloaded.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+        request.setScenes(Map.of());
+        reloaded.save(request);
+        assertNull(chapterSettingsRow(reloaded.view(props)).getOverrideReadTimeoutSeconds());
+        assertEquals(180, reloaded.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+        content.setReadTimeoutSeconds(null);
+        assertNull(reloaded.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+        content.setReadTimeoutSeconds(601);
+        assertNull(reloaded.resolveSceneReadTimeoutSeconds(module, ModelScene.CHAPTER_CONTENT));
+    }
+
+    @Test
+    void chapterReadTimeoutRejectsOtherScenesFallbackAndValuesOutsideContract() {
+        LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("invalid-timeout.json"));
+        var request = new LlmConfigSaveRequestDTO();
+        var timeout = new LlmConfigSaveRequestDTO.SceneOverride();
+        request.setScenes(Map.of(ModelScene.CHAPTER_CONTENT.getConfigKey(), timeout));
+        for (Number value : List.of(0, -1, 601, 20.5)) {
+            timeout.setReadTimeoutSeconds(value);
+            assertThrows(IllegalArgumentException.class, () -> config.save(request));
+        }
+        timeout.setReadTimeoutSeconds(1);
+        request.setScenes(Map.of(ModelScene.CHAPTER_SUMMARY.getConfigKey(), timeout));
+        assertThrows(IllegalArgumentException.class, () -> config.save(request));
+        request.setScenes(null);
+        request.setFallback(timeout);
+        assertThrows(IllegalArgumentException.class, () -> config.save(request));
+    }
+
+    @Test
+    void clearingChapterReadTimeoutPreservesLegacyApiAndDetachingProviderPreservesTimeout() {
+        LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("legacy-timeout.json"));
+        StoryProperties props = new StoryProperties();
+        props.setModule(staticModule());
+        String key = ModelScene.CHAPTER_CONTENT.getConfigKey();
+        var request = new LlmConfigSaveRequestDTO();
+        var entry = new LlmConfigSaveRequestDTO.SceneOverride();
+        entry.setReadTimeoutSeconds(30);
+        entry.setBaseUrl("https://legacy.example.test");
+        entry.setApiKey("test-only-key");
+        request.setScenes(Map.of(key, entry));
+        config.save(request);
+        request.setScenes(Map.of(key, new LlmConfigSaveRequestDTO.SceneOverride()));
+        config.save(request);
+        LlmConfigDTO.SceneView row = chapterSettingsRow(config.view(props));
+        assertNull(row.getOverrideReadTimeoutSeconds());
+        assertEquals("https://legacy.example.test", row.getOverrideBaseUrl());
+        assertTrue(row.isOverrideHasKey());
+
+        var provider = new LlmConfigSaveRequestDTO.ProviderSave();
+        provider.setName("relay");
+        provider.setBaseUrl("https://relay.example.test");
+        request.setProviders(Map.of("relay", provider));
+        entry = new LlmConfigSaveRequestDTO.SceneOverride();
+        entry.setReadTimeoutSeconds(45);
+        entry.setProviderId("relay");
+        request.setScenes(Map.of(key, entry));
+        config.save(request);
+        var detach = new LlmConfigSaveRequestDTO();
+        detach.setDetachProviderId("relay");
+        config.save(detach);
+        row = chapterSettingsRow(config.view(props));
+        assertNull(row.getOverrideProviderId());
+        assertEquals(45, row.getOverrideReadTimeoutSeconds());
+    }
+
+    private static LlmConfigDTO.SceneView chapterSettingsRow(LlmConfigDTO view) {
+        return view.getScenes().stream()
+                .filter(row -> ModelScene.CHAPTER_CONTENT.getConfigKey().equals(row.getKey()))
+                .findFirst().orElseThrow();
+    }
+
+    @Test
     void disableSceneApiClearsSceneProtocolAndResetReplaysFeatureToggles() {
         LlmRuntimeConfig config = new LlmRuntimeConfig(tmp.resolve("override-proto.json"));
         StoryProperties props = new StoryProperties();
@@ -949,5 +1056,62 @@ class LlmRuntimeConfigTest {
         changeUrl.setProviders(Map.of("p1", pNewUrl));
         reloadedAfterCache.save(changeUrl);
         assertNull(reloadedAfterCache.providerOf("p1").getModels(), "同站更换地址后必须清空旧模型缓存");
+    }
+
+    @Test
+    void narrativeOverridePersistsAppliesToBeanAndResetsCleanly(@TempDir Path tempDir) {
+        Path file = tempDir.resolve("llm-config-override.json");
+        StoryProperties props = new StoryProperties();
+        LlmRuntimeConfig config = new LlmRuntimeConfig(file);
+        config.setStoryProperties(props);
+
+        // 1. 保存叙事覆盖：APPLY / L2 / OBSERVE / strictCharacterSupport=true
+        LlmConfigSaveRequestDTO req = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.NarrativeOverride ov = new LlmConfigSaveRequestDTO.NarrativeOverride();
+        ov.setMode("APPLY");
+        ov.setMaxAutoScope("L2");
+        ov.setStageTransition("OBSERVE");
+        ov.setStrictCharacterSupport(true);
+        req.setNarrative(ov);
+        var inFlight = props.getNarrative();
+        config.save(req);
+        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, inFlight.getMode());
+        assertFalse(inFlight.isStrictCharacterSupport());
+
+        assertEquals(StoryProperties.NarrativeProperties.Mode.APPLY, props.getNarrative().getMode());
+        assertEquals(StoryProperties.NarrativeProperties.AutoScope.L2, props.getNarrative().getMaxAutoScope());
+        assertEquals(StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE, props.getNarrative().getStageTransition());
+        assertTrue(props.getNarrative().isStrictCharacterSupport());
+
+        LlmConfigDTO full = config.viewFull();
+        assertNotNull(full.getNarrative());
+        assertTrue(full.getNarrative().isOverridden());
+        assertEquals("OFF", full.getNarrative().getStaticMode());
+        assertEquals("APPLY", full.getNarrative().getEffectiveMode());
+        assertEquals("L2", full.getNarrative().getEffectiveMaxAutoScope());
+
+        // 2. 重启从磁盘恢复覆盖
+        StoryProperties rebootProps = new StoryProperties();
+        LlmRuntimeConfig rebooted = new LlmRuntimeConfig(file);
+        rebooted.setStoryProperties(rebootProps);
+        assertEquals(StoryProperties.NarrativeProperties.Mode.APPLY, rebootProps.getNarrative().getMode());
+        assertEquals(StoryProperties.NarrativeProperties.AutoScope.L2, rebootProps.getNarrative().getMaxAutoScope());
+        assertTrue(rebootProps.getNarrative().isStrictCharacterSupport());
+
+        // 3. 非法枚举值被拒
+        LlmConfigSaveRequestDTO bad = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.NarrativeOverride badOv = new LlmConfigSaveRequestDTO.NarrativeOverride();
+        badOv.setMaxAutoScope("L99");
+        bad.setNarrative(badOv);
+        assertThrows(IllegalArgumentException.class, () -> rebooted.save(bad));
+
+        // 4. resetNarrative=true 精确回退静态默认值
+        LlmConfigSaveRequestDTO resetReq = new LlmConfigSaveRequestDTO();
+        resetReq.setResetNarrative(true);
+        rebooted.save(resetReq);
+        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, rebootProps.getNarrative().getMode());
+        assertEquals(StoryProperties.NarrativeProperties.AutoScope.NONE, rebootProps.getNarrative().getMaxAutoScope());
+        assertFalse(rebootProps.getNarrative().isStrictCharacterSupport());
+        assertFalse(rebooted.viewFull().getNarrative().isOverridden());
     }
 }

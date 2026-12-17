@@ -56,6 +56,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -93,9 +94,10 @@ public class SpringAiLlmGateway implements LlmGateway {
      */
     private final Transport transport;
     private final Transport foreshadowTransport;
+    private final int connectTimeoutSeconds;
 
     private record Transport(ClientHttpRequestFactory requestFactory, RetryTemplate retryTemplate,
-                             boolean singleAttempt) { }
+                             int readTimeoutSeconds, boolean singleAttempt) { }
 
     /**
      * 思考烧穿的处置策略（novel.llm.on-budget-burn）：
@@ -168,17 +170,19 @@ public class SpringAiLlmGateway implements LlmGateway {
         this.budgetFuse = budgetFuse;
         this.chatGptGateway = chatGptGateway;
         this.jobRegistry = jobRegistry;
-        this.transport = new Transport(HttpTimeouts.requestFactory(connectTimeoutSeconds, readTimeoutSeconds),
+        this.connectTimeoutSeconds = connectTimeoutSeconds;
+        int defaultReadTimeout = readTimeoutSeconds > 0 ? readTimeoutSeconds : 600;
+        this.transport = new Transport(HttpTimeouts.requestFactory(connectTimeoutSeconds, defaultReadTimeout),
                 RetryTemplate.builder().maxAttempts(maxAttempts)
                         .retryOn(List.of(TransientAiException.class, ResourceAccessException.class,
                                 java.net.http.HttpTimeoutException.class))
-                        .build(), false);
+                        .build(), defaultReadTimeout, false);
         int dedicatedTimeout = foreshadowTimeoutSeconds > 0 ? foreshadowTimeoutSeconds
                 : StoryProperties.ForeshadowAdjudicateProperties.DEFAULT_TIMEOUT_SECONDS;
         int connect = connectTimeoutSeconds > 0 ? connectTimeoutSeconds : 20;
         this.foreshadowTransport = new Transport(
                 HttpTimeouts.requestFactory(Math.min(connect, dedicatedTimeout), dedicatedTimeout),
-                RetryTemplate.builder().maxAttempts(1).build(), true);
+                RetryTemplate.builder().maxAttempts(1).build(), dedicatedTimeout, true);
         log.info("LLM 网关初始化：传输层最大尝试次数 = {}，连接超时 = {}s，读取超时 = {}s，思考烧穿处置 = {}",
                 maxAttempts, connectTimeoutSeconds, readTimeoutSeconds, failOnBudgetBurn ? "fail" : "skip");
     }
@@ -236,8 +240,17 @@ public class SpringAiLlmGateway implements LlmGateway {
                 return completeWithChatGpt(effective, primary, call);
             }
         }
+        String sceneKey = scene == null ? null : scene.getConfigKey();
+        String jobId = jobId();
+        GenerationJob job = jobId == null || jobRegistry == null ? null : jobRegistry.get(jobId);
+        boolean observeThinking = job != null && (scene == ModelScene.CHAPTER_SUMMARY
+                || scene == ModelScene.CHAPTER_AUDIT || scene == ModelScene.STAGE_EXIT_REVIEW
+                || scene == ModelScene.CHAPTER_PLAN || scene == ModelScene.STAGE_BLUEPRINT);
         List<StoryVO.Module.ChatModel> chain = ModelFallbackChain.build(effective, scene, primary);
         if (chain.isEmpty()) {
+            if (observeThinking) {
+                job.observeDisabledThinking(null, null, null, null);
+            }
             IllegalStateException missing = new IllegalStateException(
                     "LLM 调用缺少可用模型配置：scene=" + call.getScene());
             recordUsage(effective, null, call, null, 0L, null, missing);
@@ -245,9 +258,6 @@ public class SpringAiLlmGateway implements LlmGateway {
         }
         // 作业内烧穿黑名单：链中已烧穿的模型直接滤掉，全部烧穿则快速失败，
         // 避免同一场景在无可用预算下重复付费。
-        String sceneKey = scene == null ? null : scene.getConfigKey();
-        String jobId = jobId();
-        GenerationJob job = jobId == null ? null : jobRegistry.get(jobId);
         if (dedicated && job != null && job.isModelBurned(sceneKey, primary.getModel())) {
             job.checkActive();
             throw new IllegalStateException("LLM 独立路由已在本作业内耗尽输出预算：scene=" + scene);
@@ -265,7 +275,7 @@ public class SpringAiLlmGateway implements LlmGateway {
             }
             StoryVO.Module.ChatModel selected = live.get(i);
             long start = System.currentTimeMillis();
-            ReasoningCapture.clearForRecord();
+            ReasoningCapture.beginCandidate();
             try {
                 ChatResponse response = callOnce(effective, selected, call);
                 String content = response == null || response.getResult() == null
@@ -288,6 +298,13 @@ public class SpringAiLlmGateway implements LlmGateway {
                 boolean burnedBudget = isBudgetBurned(
                         content, completionTokens, effectiveMaxTokens, reasoning, finishReason, expectJson);
                 boolean burnLike = burnedBudget || StringUtils.isBlank(content);
+                if (observeThinking) {
+                    if (burnLike) {
+                        job.observeDisabledThinking(null, null, null, null);
+                    } else {
+                        observeDisabledThinking(job, effective, selected, scene, reasoning, completionTokens);
+                    }
+                }
                 if (burnLike && i + 1 < live.size()) {
                     if (burnedBudget && job != null) {
                         job.recordBurnedModel(sceneKey, selected.getModel());
@@ -327,7 +344,7 @@ public class SpringAiLlmGateway implements LlmGateway {
                                     + ", contentChars=" + contentChars));
                     return dedicated ? "" : content;
                 }
-                if (reasonDominates) {
+                if (reasonDominates && !(observeThinking && Boolean.FALSE.equals(selected.getEnableThinking()))) {
                     log.warn("场景 {} 模型 {} 思考占比偏高（reasoningTokens={}/{}，contentChars={}，finishReason={}），"
                                     + "但输出完整已采纳；建议调大 max-tokens 或关闭该场景思考",
                             call.getScene(), selected.getModel(), reasoning.tokens(), effectiveMaxTokens,
@@ -339,6 +356,9 @@ public class SpringAiLlmGateway implements LlmGateway {
             } catch (BudgetBurnException e) {
                 throw e;
             } catch (Exception e) {
+                if (observeThinking) {
+                    job.observeDisabledThinking(null, null, null, null);
+                }
                 LlmErrorClassifier.rethrowControlSignal(e);
                 recordUsage(effective, selected, call, null, System.currentTimeMillis() - start, null, e);
                 boolean hasNext = i + 1 < live.size();
@@ -354,6 +374,29 @@ public class SpringAiLlmGateway implements LlmGateway {
         }
         // 循环内必然 return 或 throw，此处不可达；保留以满足编译器
         throw new IllegalStateException("降级链耗尽但未捕获到异常：scene=" + call.getScene());
+    }
+
+    private static void observeDisabledThinking(GenerationJob job, StoryVO.Module module,
+                                                StoryVO.Module.ChatModel selected, ModelScene scene,
+                                                ReasoningCapture.Snapshot reasoning, long completionTokens) {
+        Boolean enableThinking = selected.getEnableThinking();
+        Long reasoningTokens = reasoning == null ? null : reasoning.tokens();
+        String routeKey = null;
+        if (Boolean.FALSE.equals(enableThinking) && reasoningTokens != null && reasoningTokens > 0) {
+            StoryVO.Module.AiApi api = effectiveApi(module, selected);
+            if (api != null) {
+                // 用不透明标识区分端点、协议、模型和供应商账户；不在作业或日志中保存地址、密钥。
+                String identity = String.join("\u0000", LlmProtocol.parse(api.getProtocol()).getCode(),
+                        api.getBaseUrl(), api.getCompletionsPath(), api.getApiKey(),
+                        String.valueOf(api.getZeroDataRetention()), selected.getModel());
+                routeKey = UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
+            }
+        }
+        if (job.observeDisabledThinking(routeKey, enableThinking, reasoningTokens, completionTokens)) {
+            log.warn("作业 {}：场景 {} 已请求关闭思考，模型 {} 同一路由仍连续上报显著推理用量"
+                            + "（最近 reasoningTokens={}/{} completionTokens）；可核对供应商对关思考的支持",
+                    job.getJobId(), scene.getConfigKey(), selected.getModel(), reasoningTokens, completionTokens);
+        }
     }
 
     private String completeWithChatGpt(StoryVO.Module module, StoryVO.Module.ChatModel selected, LlmCall call) {
@@ -385,8 +428,7 @@ public class SpringAiLlmGateway implements LlmGateway {
 
     /** 单次真实调用：消息组装 + 每调用级 runtime options 合并（按协议选择 options 类型） */
     ChatResponse callOnce(StoryVO.Module effective, StoryVO.Module.ChatModel selected, LlmCall call) {
-        ModelScene scene = call.getScene();
-        ChatModel chatModel = chatModel(effective, selected, scene != null && scene.requiresDedicatedRoute());
+        ChatModel chatModel = chatModel(effective, selected, call.getScene());
         List<Message> messages = new ArrayList<>();
         if (StringUtils.isNotBlank(call.getSystemPrompt())) {
             messages.add(new SystemMessage(call.getSystemPrompt()));
@@ -428,12 +470,19 @@ public class SpringAiLlmGateway implements LlmGateway {
 
     /** 异常记账路径的模型解析已并入降级链循环（selected 恒非空），此处不再需要单独兜底 */
 
-    private ChatModel chatModel(StoryVO.Module module, StoryVO.Module.ChatModel selected, boolean dedicated) {
+    private ChatModel chatModel(StoryVO.Module module, StoryVO.Module.ChatModel selected, ModelScene scene) {
         StoryVO.Module.AiApi api = effectiveApi(module, selected);
-        // 独立裁决必须使用自己的超时与重试配置，即使碰巧和其他场景是同一模型。
-        String key = chatModelCacheKey(api, selected) + "|" + dedicated;
-        return chatModelCache.computeIfAbsent(key,
-                k -> buildChatModel(api, selected, dedicated ? foreshadowTransport : transport));
+        boolean dedicated = scene != null && scene.requiresDedicatedRoute();
+        Integer override = scene == ModelScene.CHAPTER_CONTENT
+                ? llmRuntimeConfig.resolveSceneReadTimeoutSeconds(module, scene) : null;
+        Transport base = dedicated ? foreshadowTransport : transport;
+        int readTimeout = override == null ? base.readTimeoutSeconds() : override;
+        // 同一个模型可能同时用于正文和其他场景；只在传输设置一致时共享客户端。
+        String key = chatModelCacheKey(api, selected) + "|" + dedicated + "|" + readTimeout;
+        return chatModelCache.computeIfAbsent(key, k -> buildChatModel(api, selected,
+                readTimeout == base.readTimeoutSeconds() ? base : new Transport(
+                        HttpTimeouts.requestFactory(connectTimeoutSeconds, readTimeout),
+                        base.retryTemplate(), readTimeout, base.singleAttempt())));
     }
 
 
@@ -926,6 +975,7 @@ public class SpringAiLlmGateway implements LlmGateway {
                 response.close();
                 log.warn("供应商拒绝思考参数（HTTP {}），按 {} → {} 重试", status.value(), active, next);
                 active = next;
+                ReasoningCapture.recordCompatibilityRetry();
                 response = execution.execute(request, payload);
             }
         };
@@ -1082,6 +1132,7 @@ public class SpringAiLlmGateway implements LlmGateway {
 
         private static final ThreadLocal<Snapshot> HOLDER = new ThreadLocal<>();
         private static final ThreadLocal<Snapshot> FOR_RECORD = new ThreadLocal<>();
+        private static final ThreadLocal<Integer> COMPATIBILITY_RETRIES = new ThreadLocal<>();
 
         static void set(long chars, Long tokens) {
             set(chars, tokens, null, null);
@@ -1107,15 +1158,29 @@ public class SpringAiLlmGateway implements LlmGateway {
             return FOR_RECORD.get();
         }
 
-        /** 换站前清除上一站残留，避免新站记上旧站的思考用量 */
-        static void clearForRecord() {
-            FOR_RECORD.remove();
+        /** 主调用/兜底各自计数；协商重试既不新开用量行，也不增加 token 预算。 */
+        static void beginCandidate() {
+            clearAll();
+            COMPATIBILITY_RETRIES.set(0);
+        }
+
+        static void recordCompatibilityRetry() {
+            Integer count = COMPATIBILITY_RETRIES.get();
+            if (count != null) {
+                COMPATIBILITY_RETRIES.set(count + 1);
+            }
+        }
+
+        static int compatibilityHttpRetries() {
+            Integer count = COMPATIBILITY_RETRIES.get();
+            return count == null ? 0 : count;
         }
 
         /** 整个调用（含降级链）结束时清理，避免跨调用泄漏 */
         static void clearAll() {
             HOLDER.remove();
             FOR_RECORD.remove();
+            COMPATIBILITY_RETRIES.remove();
         }
     }
 
@@ -1308,6 +1373,11 @@ public class SpringAiLlmGateway implements LlmGateway {
             line.put("responseChars", content == null ? 0 : content.length());
             line.put("durationMs", durationMs);
             line.put("success", error == null);
+            int compatibilityRetries = ReasoningCapture.compatibilityHttpRetries();
+            if (compatibilityRetries > 0) {
+                // 仅 Chat Completions 精确拒参后的额外 HTTP 尝试，不是另一次 token 消费。
+                line.put("compatibilityHttpRetries", compatibilityRetries);
+            }
             if (totalTokens != null) {
                 line.put("promptTokens", promptTokens);
                 line.put("completionTokens", completionTokens);

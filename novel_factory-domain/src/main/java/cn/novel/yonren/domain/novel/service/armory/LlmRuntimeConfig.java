@@ -99,6 +99,22 @@ public class LlmRuntimeConfig {
         /** 全局选中的中转站 id；null/空=手动模式（沿用 baseUrl/apiKey 覆盖字段与 yml 静态值） */
         private String providerId;
 
+        /** 叙事动态控制覆盖（mode / maxAutoScope / stageTransition / strictCharacterSupport）；null=沿用 yml 静态值 */
+        private NarrativeOverlay narrative;
+
+        @Data
+        public static class NarrativeOverlay {
+            private String mode;
+            private String maxAutoScope;
+            private String stageTransition;
+            private Boolean strictCharacterSupport;
+
+            public boolean isEmpty() {
+                return StringUtils.isBlank(mode) && StringUtils.isBlank(maxAutoScope)
+                        && StringUtils.isBlank(stageTransition) && strictCharacterSupport == null;
+            }
+        }
+
         public boolean isEmpty() {
             return !AUTH_CHATGPT.equals(authMode)
                     && StringUtils.isBlank(baseUrl) && StringUtils.isBlank(protocol)
@@ -110,6 +126,7 @@ public class LlmRuntimeConfig {
                     && !hasEmbeddingOverride()
                     && StringUtils.isBlank(referenceMode)
                     && (toggles == null || toggles.isEmpty())
+                    && (narrative == null || narrative.isEmpty())
                     && (providers == null || providers.isEmpty());
         }
 
@@ -145,6 +162,7 @@ public class LlmRuntimeConfig {
         private Long maxTokens;
         private Double temperature;
         private Boolean enableThinking;
+        private Integer readTimeoutSeconds;
         /**
          * 场景级中转站引用（推荐配法）：指向 providers 里的 id。生效时该站的
          * baseUrl/apiKey/protocol 一并接管本场景——场景要指向异族评审模型只需选站，
@@ -158,7 +176,7 @@ public class LlmRuntimeConfig {
 
         public boolean isEmpty() {
             return StringUtils.isBlank(model) && maxTokens == null && temperature == null
-                    && enableThinking == null
+                    && enableThinking == null && readTimeoutSeconds == null
                     && StringUtils.isBlank(providerId)
                     && StringUtils.isBlank(baseUrl) && StringUtils.isBlank(apiKey);
         }
@@ -195,12 +213,27 @@ public class LlmRuntimeConfig {
     /** viewFull 的静态侧来源（trigger 层不传 properties） */
     private volatile StoryProperties storyProperties;
 
+    /** 启动时快照的 yml 静态叙事配置，用于清除覆盖时精确回退 */
+    private volatile StoryProperties.NarrativeProperties.Mode staticNarrativeMode;
+    private volatile StoryProperties.NarrativeProperties.AutoScope staticNarrativeScope;
+    private volatile StoryProperties.NarrativeProperties.StageTransitionMode staticNarrativeStageTransition;
+    private volatile Boolean staticNarrativeStrictSupport;
+
     /** 资料选择器静态模式（viewFull 全量视图用；未注入时资料选择器生效值退化为纯覆盖判断） */
     private volatile ReferenceSelectorProperties referenceSelectorProperties;
 
     @Autowired(required = false)
-    void setStoryProperties(StoryProperties storyProperties) {
+    public void setStoryProperties(StoryProperties storyProperties) {
         this.storyProperties = storyProperties;
+        if (storyProperties != null && storyProperties.getNarrative() != null) {
+            var n = storyProperties.getNarrative();
+            this.staticNarrativeMode = n.getMode() == null ? StoryProperties.NarrativeProperties.Mode.OFF : n.getMode();
+            this.staticNarrativeScope = n.getMaxAutoScope() == null ? StoryProperties.NarrativeProperties.AutoScope.NONE : n.getMaxAutoScope();
+            this.staticNarrativeStageTransition = n.getStageTransition() == null
+                    ? StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE : n.getStageTransition();
+            this.staticNarrativeStrictSupport = n.isStrictCharacterSupport();
+            applyNarrative(this.overlay == null ? null : this.overlay.getNarrative());
+        }
     }
 
     @Autowired(required = false)
@@ -241,6 +274,7 @@ public class LlmRuntimeConfig {
             if (featureToggles != null) {
                 featureToggles.apply(null);
             }
+            applyNarrative(null);
             persist(next);
             log.info("LLM 运行时覆盖已清空，回退静态配置");
             return view();
@@ -294,14 +328,16 @@ public class LlmRuntimeConfig {
         mergeEmbedding(current, next, request);
         mergeReferenceMode(current, next, request);
         mergeToggles(current, next, request);
+        mergeNarrative(current, next, request);
         overlay = next;
         // 新一轮保存后重置同名兜底告警：再次配错时还能提醒一次
         sameNameFallbackWarned = false;
         persist(next);
-        // 开关覆盖要落到各配置 bean 上：服务层直接读 bean，这是唯一能让改动生效的路径
+        // 开关与叙事覆盖要落到各配置 bean 上：服务层直接读 bean，这是唯一能让改动生效的路径
         if (featureToggles != null) {
             featureToggles.apply(next.getToggles());
         }
+        applyNarrative(next.getNarrative());
         // ⚠️ 绝不打印整个 Overlay：Lombok @Data 的 toString 会带出 apiKey / embedApiKey /
         // 每个场景的 apiKey 明文，而这条 INFO 会落到 data/log/log_info.log（保留 15 天、随排障日志外发）。
         // view() 特意做了掩码，日志这里必须同口径
@@ -318,6 +354,130 @@ public class LlmRuntimeConfig {
                 next.hasEmbeddingOverride() ? "生效" : "无",
                 next.getReferenceMode() == null ? "回退 yml" : next.getReferenceMode());
         return view();
+    }
+
+    private static void mergeNarrative(Overlay current, Overlay next, LlmConfigSaveRequestDTO request) {
+        if (request.isResetNarrative()) {
+            next.setNarrative(null);
+            return;
+        }
+        LlmConfigSaveRequestDTO.NarrativeOverride incoming = request.getNarrative();
+        Overlay.NarrativeOverlay base = current == null ? null : current.getNarrative();
+        if (incoming == null) {
+            next.setNarrative(base);
+            return;
+        }
+        Overlay.NarrativeOverlay merged = new Overlay.NarrativeOverlay();
+        if (incoming.getMode() != null) {
+            String trimmed = StringUtils.trimToNull(incoming.getMode());
+            merged.setMode(trimmed == null ? null : parseNarrativeMode(trimmed).name());
+        } else if (base != null) {
+            merged.setMode(base.getMode());
+        }
+        if (incoming.getMaxAutoScope() != null) {
+            String trimmed = StringUtils.trimToNull(incoming.getMaxAutoScope());
+            merged.setMaxAutoScope(trimmed == null ? null : parseNarrativeScope(trimmed).name());
+        } else if (base != null) {
+            merged.setMaxAutoScope(base.getMaxAutoScope());
+        }
+        if (incoming.getStageTransition() != null) {
+            String trimmed = StringUtils.trimToNull(incoming.getStageTransition());
+            merged.setStageTransition(trimmed == null ? null : parseNarrativeStageTransition(trimmed).name());
+        } else if (base != null) {
+            merged.setStageTransition(base.getStageTransition());
+        }
+        if (incoming.getStrictCharacterSupport() != null) {
+            merged.setStrictCharacterSupport(incoming.getStrictCharacterSupport());
+        } else if (base != null) {
+            merged.setStrictCharacterSupport(base.getStrictCharacterSupport());
+        }
+        next.setNarrative(merged.isEmpty() ? null : merged);
+    }
+
+    private static StoryProperties.NarrativeProperties.Mode parseNarrativeMode(String raw) {
+        try {
+            return StoryProperties.NarrativeProperties.Mode.valueOf(raw.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("不支持的叙事模式：" + raw + "（仅 OFF / OBSERVE / APPLY）");
+        }
+    }
+
+    private static StoryProperties.NarrativeProperties.AutoScope parseNarrativeScope(String raw) {
+        try {
+            return StoryProperties.NarrativeProperties.AutoScope.valueOf(raw.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("不支持的叙事自动调整范围：" + raw + "（仅 NONE / L1 / L2 / L3）");
+        }
+    }
+
+    private static StoryProperties.NarrativeProperties.StageTransitionMode parseNarrativeStageTransition(String raw) {
+        try {
+            return StoryProperties.NarrativeProperties.StageTransitionMode.valueOf(raw.trim().toUpperCase());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("不支持的阶段切换模式：" + raw + "（仅 OBSERVE / APPLY）");
+        }
+    }
+
+    private void applyNarrative(Overlay.NarrativeOverlay narrativeOverlay) {
+        StoryProperties props = this.storyProperties;
+        if (props == null || props.getNarrative() == null) {
+            return;
+        }
+        // 发布完整快照。已开写的章节继续使用原对象。
+        var old = props.getNarrative();
+        var target = new StoryProperties.NarrativeProperties();
+        target.setMaxCharacterEffects(old.getMaxCharacterEffects());
+        target.setMaxCharacterBeats(old.getMaxCharacterBeats());
+        target.setMaxReplansPerCause(old.getMaxReplansPerCause());
+        target.setStallReviewAfterTouches(old.getStallReviewAfterTouches());
+        target.setPolicyVersion(old.getPolicyVersion());
+        var baseMode = staticNarrativeMode != null ? staticNarrativeMode : StoryProperties.NarrativeProperties.Mode.OFF;
+        var baseScope = staticNarrativeScope != null ? staticNarrativeScope : StoryProperties.NarrativeProperties.AutoScope.NONE;
+        var baseTransition = staticNarrativeStageTransition != null
+                ? staticNarrativeStageTransition : StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE;
+        boolean baseStrict = Boolean.TRUE.equals(staticNarrativeStrictSupport);
+
+        target.setMode(narrativeOverlay != null && StringUtils.isNotBlank(narrativeOverlay.getMode())
+                ? parseNarrativeMode(narrativeOverlay.getMode()) : baseMode);
+        target.setMaxAutoScope(narrativeOverlay != null && StringUtils.isNotBlank(narrativeOverlay.getMaxAutoScope())
+                ? parseNarrativeScope(narrativeOverlay.getMaxAutoScope()) : baseScope);
+        target.setStageTransition(narrativeOverlay != null && StringUtils.isNotBlank(narrativeOverlay.getStageTransition())
+                ? parseNarrativeStageTransition(narrativeOverlay.getStageTransition()) : baseTransition);
+        target.setStrictCharacterSupport(narrativeOverlay != null && narrativeOverlay.getStrictCharacterSupport() != null
+                ? narrativeOverlay.getStrictCharacterSupport() : baseStrict);
+        props.setNarrative(target);
+        log.info("叙事运行时配置已应用：mode={}, maxAutoScope={}, stageTransition={}, strictCharacterSupport={}",
+                target.getMode(), target.getMaxAutoScope(), target.getStageTransition(), target.isStrictCharacterSupport());
+    }
+
+    private LlmConfigDTO.NarrativeConfigView toNarrativeView(StoryProperties statics) {
+        Overlay.NarrativeOverlay ov = overlay == null ? null : overlay.getNarrative();
+        var live = statics == null ? null : statics.getNarrative();
+        var sMode = staticNarrativeMode != null ? staticNarrativeMode
+                : (live != null && live.getMode() != null ? live.getMode() : StoryProperties.NarrativeProperties.Mode.OFF);
+        var sScope = staticNarrativeScope != null ? staticNarrativeScope
+                : (live != null && live.getMaxAutoScope() != null ? live.getMaxAutoScope() : StoryProperties.NarrativeProperties.AutoScope.NONE);
+        var sTransition = staticNarrativeStageTransition != null ? staticNarrativeStageTransition
+                : (live != null && live.getStageTransition() != null ? live.getStageTransition() : StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE);
+        boolean sStrict = staticNarrativeStrictSupport != null ? staticNarrativeStrictSupport
+                : (live != null && live.isStrictCharacterSupport());
+
+        LlmConfigDTO.NarrativeConfigView view = new LlmConfigDTO.NarrativeConfigView();
+        view.setStaticMode(sMode.name());
+        view.setOverrideMode(ov == null ? null : ov.getMode());
+        view.setEffectiveMode(ov != null && StringUtils.isNotBlank(ov.getMode()) ? ov.getMode() : sMode.name());
+        view.setStaticMaxAutoScope(sScope.name());
+        view.setOverrideMaxAutoScope(ov == null ? null : ov.getMaxAutoScope());
+        view.setEffectiveMaxAutoScope(ov != null && StringUtils.isNotBlank(ov.getMaxAutoScope()) ? ov.getMaxAutoScope() : sScope.name());
+        view.setStaticStageTransition(sTransition.name());
+        view.setOverrideStageTransition(ov == null ? null : ov.getStageTransition());
+        view.setEffectiveStageTransition(ov != null && StringUtils.isNotBlank(ov.getStageTransition()) ? ov.getStageTransition() : sTransition.name());
+        view.setStaticStrictCharacterSupport(sStrict);
+        view.setOverrideStrictCharacterSupport(ov == null ? null : ov.getStrictCharacterSupport());
+        view.setEffectiveStrictCharacterSupport(ov != null && ov.getStrictCharacterSupport() != null ? ov.getStrictCharacterSupport() : sStrict);
+        view.setPolicyVersion(live == null ? "narrative-v1" : live.getPolicyVersion());
+        view.setOverridden(ov != null && !ov.isEmpty());
+        return view;
     }
 
     /**
@@ -414,6 +574,7 @@ public class LlmRuntimeConfig {
         if (in == null) {
             return current.getFallback();
         }
+        validateSceneReadTimeoutSeconds("fallback", in.getReadTimeoutSeconds());
         SceneOverlay prev = current.getFallback();
         SceneOverlay next = new SceneOverlay();
         next.setModel(StringUtils.trimToNull(in.getModel()));
@@ -459,6 +620,7 @@ public class LlmRuntimeConfig {
                     detached.setMaxTokens(so.getMaxTokens());
                     detached.setTemperature(so.getTemperature());
                     detached.setEnableThinking(so.getEnableThinking());
+                    detached.setReadTimeoutSeconds(so.getReadTimeoutSeconds());
                     // providerId/baseUrl/apiKey 全部清除：解除后必须回退全局，
                     // 而不是让旧的场景级手动地址突然重新生效
                     if (!detached.isEmpty()) {
@@ -679,6 +841,7 @@ public class LlmRuntimeConfig {
         dst.setMaxTokens(src.getMaxTokens());
         dst.setTemperature(src.getTemperature());
         dst.setEnableThinking(src.getEnableThinking());
+        dst.setReadTimeoutSeconds(src.getReadTimeoutSeconds());
         dst.setProviderId(src.getProviderId());
         dst.setBaseUrl(src.getBaseUrl());
         dst.setApiKey(src.getApiKey());
@@ -705,29 +868,35 @@ public class LlmRuntimeConfig {
                 .map(ModelScene::getConfigKey).collect(Collectors.toSet());
         Map<String, SceneOverlay> merged = new LinkedHashMap<>();
         for (Map.Entry<String, LlmConfigSaveRequestDTO.SceneOverride> entry : incoming.entrySet()) {
-            if (!validKeys.contains(entry.getKey())) {
-                log.warn("场景覆盖含未知场景 key: {}（非 ModelScene.configKey），已丢弃", entry.getKey());
+            String sceneKey = entry.getKey();
+            LlmConfigSaveRequestDTO.SceneOverride in = entry.getValue();
+            Integer readTimeout = in == null ? null : validateSceneReadTimeoutSeconds(sceneKey, in.getReadTimeoutSeconds());
+            if (!validKeys.contains(sceneKey)) {
+                log.warn("场景覆盖含未知场景 key: {}（非 ModelScene.configKey），已丢弃", sceneKey);
                 continue;
             }
-            LlmConfigSaveRequestDTO.SceneOverride in = entry.getValue();
-            if (in == null || in.isEmpty()) {
+            // 正文显式提交空行可单独清超时；旧版手动地址/密钥不随它一起清掉。
+            boolean preserveChapterApi = ModelScene.CHAPTER_CONTENT.getConfigKey().equals(sceneKey)
+                    && (currentBaseUrlOf(current, sceneKey) != null || currentApiKeyOf(current, sceneKey) != null);
+            if (in == null || (in.isEmpty() && !preserveChapterApi)) {
                 continue;
             }
             SceneOverlay so = new SceneOverlay();
             so.setModel(StringUtils.trimToNull(in.getModel()));
             so.setMaxTokens(in.getMaxTokens());
-            so.setTemperature(validTemperature(entry.getKey(), in.getTemperature()));
+            so.setTemperature(validTemperature(sceneKey, in.getTemperature()));
             so.setEnableThinking(in.getEnableThinking());
+            so.setReadTimeoutSeconds(readTimeout);
             String providerId = StringUtils.trimToNull(in.getProviderId());
             so.setProviderId(providerId);
             // baseUrl 与 apiKey 同款"null=保留"语义：旧版前端只提交 model 时，
             // 若按空值覆盖会清掉已配置的地址，形成密钥仍在但地址缺失的不完整覆盖。
             // 显式清除仍可用空串表达（trimToNull 后为 null 的分支由 in.getBaseUrl()==null 区分）
             so.setBaseUrl(in.getBaseUrl() == null
-                    ? currentBaseUrlOf(current, entry.getKey())
+                    ? currentBaseUrlOf(current, sceneKey)
                     : StringUtils.trimToNull(in.getBaseUrl()));
             so.setApiKey(in.getApiKey() == null
-                    ? currentApiKeyOf(current, entry.getKey())
+                    ? currentApiKeyOf(current, sceneKey)
                     : StringUtils.trimToNull(in.getApiKey()));
             // 选中转站 = 该站的地址密钥协议接管：同时清掉旧版手动字段，否则手动字段会在
             // 生效链路里反压站配置（见 applyModel 注释），界面上也说不清到底走哪套
@@ -735,20 +904,12 @@ public class LlmRuntimeConfig {
                 so.setBaseUrl(null);
                 so.setApiKey(null);
             }
-            // 显式清除（apiKey 空串）后可能整条变空壳：不丢弃会留下一个全 null 的占位条目，
-            // 表现在矩阵上就是“已覆盖”徽标常亮但什么都不生效
-            if (so.getModel() == null && so.getMaxTokens() == null && so.getTemperature() == null
-                    && so.getEnableThinking() == null
-                    && so.getProviderId() == null
-                    && so.getBaseUrl() == null && so.getApiKey() == null) {
-                continue;
+            // 丢掉全空占位条目，避免矩阵的“已覆盖”徽标常亮而实际无覆盖。
+            if (!so.isEmpty()) {
+                merged.put(sceneKey, so);
             }
-            merged.put(entry.getKey(), so);
         }
-        // 不可见字段保护：apiKey 永不回显，前端“整行留空”就会省略该场景。
-        // 若这条覆盖只剩一个看不见的 apiKey（model/maxTokens/temperature/baseUrl 全空），
-        // 全量替换会把它连同密钥一起删掉——而占位符还写着“已覆盖（sk-***），留空保留”。
-        // 只保留“纯密钥”条目：可见字段一旦有值或全部留空，仍按既有语义（整行=清除）处理
+        // 整行省略时只保护既有的纯密钥；不能把可见的正文超时覆盖一起保留下来。
         if (current != null && current.getScenes() != null) {
             for (Map.Entry<String, SceneOverlay> entry : current.getScenes().entrySet()) {
                 if (incoming.containsKey(entry.getKey())) {
@@ -763,7 +924,12 @@ public class LlmRuntimeConfig {
                         && prev.getEnableThinking() == null
                         && StringUtils.isBlank(prev.getBaseUrl());
                 if (onlyInvisibleKey && StringUtils.isNotBlank(prev.getApiKey())) {
-                    merged.put(entry.getKey(), prev);
+                    SceneOverlay retained = prev;
+                    if (prev.getReadTimeoutSeconds() != null) {
+                        retained = copySceneOverlay(prev);
+                        retained.setReadTimeoutSeconds(null);
+                    }
+                    merged.put(entry.getKey(), retained);
                 }
             }
         }
@@ -786,6 +952,42 @@ public class LlmRuntimeConfig {
         }
         SceneOverlay prev = current.getScenes().get(sceneKey);
         return prev == null ? null : prev.getBaseUrl();
+    }
+
+    private static Integer validateSceneReadTimeoutSeconds(String sceneKey, Number value) {
+        if (value == null) {
+            return null;
+        }
+        if (!ModelScene.CHAPTER_CONTENT.getConfigKey().equals(sceneKey)) {
+            throw new IllegalArgumentException("读取超时只支持 chapter-content 场景");
+        }
+        double seconds = value.doubleValue();
+        if (seconds < 1 || seconds > 600 || seconds != Math.rint(seconds)) {
+            throw new IllegalArgumentException("正文读取超时须为 1–600 的整数秒");
+        }
+        return value.intValue();
+    }
+
+    private static Integer validReadTimeoutSeconds(Integer seconds) {
+        return seconds != null && seconds >= 1 && seconds <= 600 ? seconds : null;
+    }
+
+    private static Integer staticChapterReadTimeout(StoryVO.Module.ChatModel configured) {
+        return configured == null ? null : validReadTimeoutSeconds(configured.getReadTimeoutSeconds());
+    }
+
+    /** 与选模型独立的场景传输设置：统一模型和正文兜底不改变场景读取超时。 */
+    public Integer resolveSceneReadTimeoutSeconds(StoryVO.Module module, ModelScene scene) {
+        if (scene != ModelScene.CHAPTER_CONTENT) {
+            return null;
+        }
+        SceneOverlay override = sceneOverlay(scene);
+        Integer seconds = override == null ? null : validReadTimeoutSeconds(override.getReadTimeoutSeconds());
+        if (seconds != null) {
+            return seconds;
+        }
+        return module == null || module.getSceneModels() == null ? null
+                : staticChapterReadTimeout(module.getSceneModels().get(scene.getConfigKey()));
     }
 
     /**
@@ -1234,6 +1436,7 @@ public class LlmRuntimeConfig {
         dto.setEffectiveReferenceMode(effectiveReferenceMode(referenceSelectorStatics));
         // 功能开关：静态值 + 覆盖值 + 生效值（开关 bean 未注入时返回空表，前端不渲染该区）
         dto.setToggles(featureToggles == null ? List.of() : featureToggles.view());
+        dto.setNarrative(toNarrativeView(statics));
         StoryVO.Module module = statics == null ? null : statics.getModule();
         if (module == null) {
             return dto;
@@ -1261,6 +1464,9 @@ public class LlmRuntimeConfig {
                 row.setStaticTemperature(staticBase.getTemperature());
                 row.setStaticEnableThinking(staticBase.getEnableThinking());
             }
+            if (scene == ModelScene.CHAPTER_CONTENT) {
+                row.setStaticReadTimeoutSeconds(staticChapterReadTimeout(staticScene));
+            }
             SceneOverlay so = sceneOverlay(scene);
             if (so != null) {
                 row.setOverridden(true);
@@ -1268,6 +1474,9 @@ public class LlmRuntimeConfig {
                 row.setOverrideMaxTokens(so.getMaxTokens());
                 row.setOverrideTemperature(so.getTemperature());
                 row.setOverrideEnableThinking(so.getEnableThinking());
+                if (scene == ModelScene.CHAPTER_CONTENT) {
+                    row.setOverrideReadTimeoutSeconds(validReadTimeoutSeconds(so.getReadTimeoutSeconds()));
+                }
                 row.setOverrideProviderId(StringUtils.trimToNull(so.getProviderId()));
                 row.setOverrideBaseUrl(StringUtils.isNotBlank(so.getBaseUrl()) ? so.getBaseUrl() : null);
                 if (StringUtils.isNotBlank(so.getApiKey())) {

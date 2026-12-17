@@ -75,19 +75,24 @@ class SpringAiLlmGatewayTest {
         module.setAiApi(api());
         StoryVO.Module.ChatModel model = chatModel("gpt-6.1-sol", 16384L, 0.2);
         module.setChatModel(model);
-        LlmCall call = LlmCall.builder().systemPrompt("system").userPrompt("user").build();
+        var content = new StoryVO.Module.ChatModel();
+        content.setReadTimeoutSeconds(1);
+        module.setSceneModels(Map.of(ModelScene.CHAPTER_CONTENT.getConfigKey(), content));
+        LlmCall call = LlmCall.builder().scene(ModelScene.CHAPTER_CONTENT)
+                .systemPrompt("system").userPrompt("user").build();
         when(runtime.usesChatGptAuth()).thenReturn(true);
         when(runtime.applyApi(module)).thenReturn(module);
         // 全局兜底重构后，网关在解析主模型前会先应用一次 applyFallback；
         // mock 默认返回 null 会把 module 变成空设置（生产实现无覆盖时原样返回）
         when(runtime.applyFallback(any())).thenAnswer(inv -> inv.getArgument(0));
-        when(runtime.applyModel(null, model)).thenReturn(model);
+        when(runtime.applyModel(ModelScene.CHAPTER_CONTENT, model)).thenReturn(model);
         when(chatGpt.complete("gpt-6.1-sol", "system", "user", false))
                 .thenReturn(new ChatGptGateway.Completion("{\"ok\":true}", 10, 5, 15));
         SpringAiLlmGateway gateway = new SpringAiLlmGateway(1, 20, 600, runtime, budget, chatGpt);
 
         assertEquals("{\"ok\":true}", gateway.complete(module, call));
         verify(chatGpt).complete("gpt-6.1-sol", "system", "user", false);
+        verify(runtime, org.mockito.Mockito.never()).resolveSceneReadTimeoutSeconds(any(), any());
     }
 
     @Test
@@ -240,6 +245,146 @@ class SpringAiLlmGatewayTest {
             assertEquals(2, hits.get());
         } finally {
             releaseBody.countDown();
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void chapterReadTimeoutIsolatedFromTheSharedClientAndAlsoAppliesToFallback(boolean fallback, @TempDir Path tmp)
+            throws Exception {
+        var hits = new AtomicInteger();
+        var releaseBody = new CountDownLatch(1);
+        byte[] body = ADJUDICATE_RESPONSE.getBytes(StandardCharsets.UTF_8);
+        int slowHit = fallback ? 3 : 2;
+        var server = localChatServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            int hit = hits.incrementAndGet();
+            if (fallback && hit == 2) {
+                reply(exchange, 200, ADJUDICATE_RESPONSE.replace("{\\\"ok\\\":true}", ""));
+            } else if (hit == slowHit) {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body, 0, 1);
+                exchange.getResponseBody().flush();
+                try {
+                    releaseBody.await(8, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                reply(exchange, 200, ADJUDICATE_RESPONSE);
+            }
+        });
+        try {
+            var module = adjudicateModule(localBase(server) + "/v1");
+            var shared = chatModel("shared", 8192L, 0.1);
+            module.setChatModel(shared);
+            module.setFallbackModel(fallback ? shared : null);
+            var chapter = new StoryVO.Module.ChatModel();
+            chapter.setModel(fallback ? "primary" : null);
+            chapter.setReadTimeoutSeconds(1);
+            module.setSceneModels(Map.of(ModelScene.CHAPTER_CONTENT.getConfigKey(), chapter));
+            var gateway = new SpringAiLlmGateway(1, 2, 10,
+                    new LlmRuntimeConfig(tmp.resolve("override.json")), mock(LlmBudgetFuse.class));
+            var summary = LlmCall.builder().scene(ModelScene.CHAPTER_SUMMARY).userPrompt("summary").build();
+            var content = LlmCall.builder().scene(ModelScene.CHAPTER_CONTENT).userPrompt("chapter").build();
+            assertEquals("{\"ok\":true}", gateway.complete(module, summary)); // 预热同模型的默认读超时客户端
+
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThrows(RuntimeException.class, () -> gateway.complete(module, content)));
+            assertEquals(slowHit, hits.get());
+        } finally {
+            releaseBody.countDown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void lowCreativityObservationRequiresJobContextAndBreaksOnFailedResponse(@TempDir Path tmp) {
+        JobRegistry registry = mock(JobRegistry.class);
+        GenerationJob job = mock(GenerationJob.class);
+        when(registry.get("job-observation")).thenReturn(job);
+        var module = new StoryVO.Module();
+        module.setAiApi(api());
+        module.setChatModel(chatModel("fixture", 4096L, 0.1));
+        var gateway = new SpringAiLlmGateway(1, 2, 10, false, new LlmRuntimeConfig(tmp.resolve("override.json")),
+                mock(LlmBudgetFuse.class), mock(ChatGptGateway.class), registry) {
+            @Override
+            org.springframework.ai.chat.model.ChatResponse callOnce(
+                    StoryVO.Module effective, StoryVO.Module.ChatModel selected, LlmCall call) {
+                if ("failure".equals(call.getUserPrompt())) {
+                    throw new IllegalStateException("simulated provider failure");
+                }
+                ReasoningCapture.set(0, 160L);
+                var metadata = org.springframework.ai.chat.metadata.ChatResponseMetadata.builder()
+                        .usage(new org.springframework.ai.chat.metadata.DefaultUsage(64, 256, 320)).build();
+                return new org.springframework.ai.chat.model.ChatResponse(List.of(
+                        new org.springframework.ai.chat.model.Generation(
+                                new org.springframework.ai.chat.messages.AssistantMessage("{\"ok\":true}"))), metadata);
+            }
+        };
+        String traceKey = "trace-id";
+        org.slf4j.MDC.put(traceKey, "job-observation");
+        try {
+            for (ModelScene scene : List.of(ModelScene.CHAPTER_SUMMARY, ModelScene.CHAPTER_AUDIT,
+                    ModelScene.STAGE_EXIT_REVIEW, ModelScene.CHAPTER_PLAN, ModelScene.STAGE_BLUEPRINT,
+                    ModelScene.CHAPTER_CONTENT)) {
+                assertEquals("{\"ok\":true}", gateway.complete(module,
+                        LlmCall.builder().scene(scene).userPrompt("ok").build()));
+            }
+            assertThrows(IllegalStateException.class, () -> gateway.complete(module,
+                    LlmCall.builder().scene(ModelScene.CHAPTER_AUDIT).userPrompt("failure").build()));
+        } finally {
+            org.slf4j.MDC.remove(traceKey);
+        }
+        assertEquals("{\"ok\":true}", gateway.complete(module,
+                LlmCall.builder().scene(ModelScene.CHAPTER_SUMMARY).userPrompt("no job").build()));
+
+        var route = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(job, org.mockito.Mockito.times(5)).observeDisabledThinking(route.capture(),
+                org.mockito.ArgumentMatchers.eq(false), org.mockito.ArgumentMatchers.eq(160L),
+                org.mockito.ArgumentMatchers.eq(256L));
+        assertNotNull(route.getValue());
+        assertEquals(1, route.getAllValues().stream().distinct().count());
+        verify(job).observeDisabledThinking(null, null, null, null);
+    }
+
+    @Test
+    void compatibilityHttpRetriesDoNotCreateAdditionalBudgetEntries(@TempDir Path tmp) throws Exception {
+        var hits = new AtomicInteger();
+        var server = localChatServer(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            switch (hits.incrementAndGet()) {
+                case 1 -> reply(exchange, 422, """
+                        {"detail":[{"type":"extra_forbidden","loc":["body","reasoning_effort"],
+                                    "msg":"Extra inputs are not permitted"}]}
+                        """);
+                case 2 -> reply(exchange, 400, UNSUPPORTED_ENABLE_THINKING);
+                default -> reply(exchange, 200, ADJUDICATE_RESPONSE);
+            }
+        });
+        try {
+            var module = adjudicateModule(localBase(server) + "/v1");
+            module.setFallbackModel(null);
+            var budget = mock(LlmBudgetFuse.class);
+            var gateway = new SpringAiLlmGateway(1, 2, 10,
+                    new LlmRuntimeConfig(tmp.resolve("override.json")), budget) {
+                @Override
+                org.springframework.ai.chat.model.ChatResponse callOnce(
+                        StoryVO.Module effective, StoryVO.Module.ChatModel selected, LlmCall call) {
+                    var response = super.callOnce(effective, selected, call);
+                    assertEquals(2, ReasoningCapture.compatibilityHttpRetries());
+                    return response;
+                }
+            };
+            assertEquals("{\"ok\":true}", gateway.complete(module,
+                    LlmCall.builder().scene(ModelScene.CHAPTER_SUMMARY).userPrompt("summary").build()));
+            assertEquals(3, hits.get());
+            verify(budget).record(null, 9L);
+            org.mockito.Mockito.verifyNoMoreInteractions(budget);
+            assertEquals(0, SpringAiLlmGateway.ReasoningCapture.compatibilityHttpRetries(), "作业线程不能残留上次协商次数");
+        } finally {
             server.stop(0);
         }
     }
