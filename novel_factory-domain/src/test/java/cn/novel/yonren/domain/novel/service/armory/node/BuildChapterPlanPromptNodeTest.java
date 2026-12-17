@@ -97,8 +97,12 @@ class BuildChapterPlanPromptNodeTest {
                 .job(new GenerationJob("job-rolling"))
                 .build();
 
-        node.doApply(command(), ctx);
+        var request = command();
+        node.doApply(request, ctx);
 
+        var order = org.mockito.Mockito.inOrder(planPromptService);
+        order.verify(planPromptService).ensureMainLineWindow(request, ctx, ctx.getPlanSegments().get(0));
+        order.verify(planPromptService).buildPlanPrompt(any(), anyInt(), anyInt(), any(), anyBoolean(), any(), any());
         assertEquals(4, ctx.getPlanSegments().size());
         assertEquals(1, ctx.getPlanSegments().get(0).startChapter());
         assertEquals(1, ctx.getPlanSegments().get(0).endChapter());

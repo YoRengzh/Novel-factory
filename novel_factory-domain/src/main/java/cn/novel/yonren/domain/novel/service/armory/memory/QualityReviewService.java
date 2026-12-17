@@ -6,6 +6,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.config.QualityReviewProperties;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
@@ -31,6 +32,8 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -60,6 +63,9 @@ public class QualityReviewService {
 
     /** 背离判定的主观分下限：低于该分的主观评价本来就不算"给了好评"，不构成背离 */
     private static final int DIVERGENCE_SUBJECTIVE_FLOOR = 8;
+    private static final int PLANNING_FEEDBACK_FLOOR = 7;
+    private static final int PLANNING_FEEDBACK_LIMIT = 150;
+    private static final int PLANNING_PROBLEM_LIMIT = 2;
 
     private final LlmGateway llmGateway;
     private final IStoryRepository storyRepository;
@@ -227,17 +233,22 @@ public class QualityReviewService {
                 log.info("质量评分跳过第 {} 章：正文为空", chapterNo);
                 return null;
             }
-            String text = truncate(content.getContent(), properties.getMaxChapterChars());
+            ChapterManuscript manuscript = new ChapterManuscript(chapterNo, content.getTitle(), content.getContent());
+            // 哈希绑定用于这一次请求的完整终稿，不是截断文本，也不是请求结束后重新读到的稿件。
+            String manuscriptHash = manuscript.hash();
+            String text = truncate(manuscript.content(), properties.getMaxChapterChars());
             if (job != null) job.checkActive();
             String raw = llmGateway.complete(storyVO.getModule(), LlmCall.builder()
                     .systemPrompt(systemPrompt())
-                    .userPrompt(buildUserPrompt(chapterNo, content.getTitle(), text))
+                    .userPrompt(buildUserPrompt(chapterNo, manuscript.title(), text))
                     .label("quality-review-第" + chapterNo + "章")
                     .scene(ModelScene.QUALITY_REVIEW)
                     .build());
             ChapterReview review = parse(raw, chapterNo);
             if (review == null) {
-                log.warn("质量评分第 {} 章输出无法解析，丢弃该样本", chapterNo);
+                log.warn("质量评分第 {} 章输出不可用，丢弃该样本", chapterNo);
+            } else {
+                review.setManuscriptHash(manuscriptHash);
             }
             return review;
         } catch (Exception e) {
@@ -312,6 +323,156 @@ public class QualityReviewService {
                     row.get("chapterNo"), row.get("dimension"), row.get("subjective"),
                     row.get("mechanicalDensity"), row.get("degradedLine"));
         }
+    }
+
+    /**
+     * 新段规划只读最近已完成且可验版的抽评窗。不等待抽评，不启动评分；
+     * 无资料、读失败、最近可靠窗达标或没有可用诊断时返回空串。
+     */
+    public String planningFeedback(Path storyDir, int startNo) {
+        if (storyDir == null || startNo <= 1) {
+            return "";
+        }
+        List<String> lines;
+        try {
+            lines = storyRepository.readQualityTrend(storyDir);
+        } catch (Exception e) {
+            log.debug("读取规划用质量趋势失败，跳过盲评反馈", e);
+            return "";
+        }
+        if (lines == null || lines.isEmpty()) {
+            return "";
+        }
+        List<FeedbackWindow> windows = new ArrayList<>();
+        // 先按倒序装入，稳定排序后同章窗优先用最近追加的可靠记录；不同章窗以章号而非异步完成顺序为准。
+        for (int i = lines.size() - 1; i >= 0; i--) {
+            FeedbackWindow window = parseFeedbackWindow(lines.get(i), startNo);
+            if (window != null) {
+                windows.add(window);
+            }
+        }
+        windows.sort(Comparator.comparingInt(FeedbackWindow::end).reversed());
+        Map<Integer, String> currentHashes = new HashMap<>();
+        for (FeedbackWindow window : windows) {
+            // 只有全部实际评分样本都验版，才能使用该窗的整体诊断；失败的抽样（不在 samples 中）不计入。
+            if (window.samples().stream().allMatch(sample -> sample.manuscriptHash().equals(currentHashes
+                    .computeIfAbsent(sample.chapterNo(), no -> currentManuscriptHash(storyDir, no))))) {
+                return renderPlanningFeedback(window);
+            }
+        }
+        return "";
+    }
+
+    private record FeedbackWindow(int start, int end, List<FeedbackSample> samples) {}
+
+    private record FeedbackSample(int chapterNo, String manuscriptHash, Map<String, Integer> scores, List<String> problems) {
+        int lowestScore(List<String> lowDimensions) {
+            return lowDimensions.stream().map(scores::get).filter(java.util.Objects::nonNull)
+                    .mapToInt(Integer::intValue).min().orElse(10);
+        }
+    }
+
+    private static FeedbackWindow parseFeedbackWindow(String line, int startNo) {
+        if (StringUtils.isBlank(line)) {
+            return null;
+        }
+        try {
+            JSONObject row = JSON.parseObject(line);
+            if (row == null) {
+                return null;
+            }
+            int first = integerValue(row.get("windowStart"));
+            int last = integerValue(row.get("windowEnd"));
+            if (first <= 0 || last < first || last >= startNo
+                    || !(row.get("samples") instanceof List<?> samples) || samples.isEmpty()) {
+                return null;
+            }
+            List<FeedbackSample> actual = new ArrayList<>();
+            var seen = new HashSet<Integer>();
+            for (Object item : samples) {
+                if (!(item instanceof Map<?, ?> sample)) {
+                    return null;
+                }
+                int no = integerValue(sample.get("chapterNo"));
+                if (no < first || no > last || !seen.add(no)
+                        || !(sample.get("manuscriptHash") instanceof String hash) || hash.length() != 64) {
+                    return null; // 老档继续供展示，但没有稿件身份就不充当规划依据。
+                }
+                Map<String, Integer> scores = new HashMap<>();
+                for (String dimension : DIMENSIONS) {
+                    int score = integerValue(sample.get(dimension));
+                    if (score >= 1 && score <= 10) {
+                        scores.put(dimension, score);
+                    }
+                }
+                if (scores.isEmpty()) {
+                    return null;
+                }
+                List<String> problems = sample.get("problems") instanceof List<?> notes ? notes.stream()
+                        .filter(String.class::isInstance).map(String.class::cast).toList() : List.of();
+                actual.add(new FeedbackSample(no, hash, scores, problems));
+            }
+            return new FeedbackWindow(first, last, actual);
+        } catch (RuntimeException e) {
+            // 追加文件可能有坏尾行：坏一行不妨碍其他完整章窗。
+            return null;
+        }
+    }
+
+    private static int integerValue(Object value) {
+        if (value instanceof Number number && number.doubleValue() == number.intValue()) {
+            return number.intValue();
+        }
+        return 0;
+    }
+
+    private String currentManuscriptHash(Path storyDir, int chapterNo) {
+        try {
+            ChapterContentEntity chapter = storyRepository.readChapter(storyDir, chapterNo);
+            return chapter == null || StringUtils.isBlank(chapter.getContent()) ? ""
+                    : new ChapterManuscript(chapterNo, chapter.getTitle(), chapter.getContent()).hash();
+        } catch (Exception e) {
+            log.debug("盲评反馈无法验证第 {} 章当前稿件，跳过对应窗口", chapterNo, e);
+            return "";
+        }
+    }
+
+    private static String renderPlanningFeedback(FeedbackWindow window) {
+        // 由通过验版的有效打分重算均分；维度只用于选样本，problems 本身没有维度标签。
+        List<String> lowDimensions = DIMENSIONS.stream().filter(dimension -> {
+            OptionalDouble mean = window.samples().stream().<Integer>map(sample -> sample.scores().get(dimension))
+                    .filter(java.util.Objects::nonNull).mapToInt(Integer::intValue).average();
+            return mean.isPresent() && mean.getAsDouble() < PLANNING_FEEDBACK_FLOOR;
+        }).toList();
+        if (lowDimensions.isEmpty()) {
+            return "";
+        }
+        List<String> observations = window.samples().stream()
+                .filter(sample -> sample.lowestScore(lowDimensions) < PLANNING_FEEDBACK_FLOOR)
+                .sorted(Comparator.comparingInt((FeedbackSample sample) -> sample.lowestScore(lowDimensions))
+                        .thenComparingInt(FeedbackSample::chapterNo))
+                .flatMap(sample -> sample.problems().stream())
+                .map(problem -> problem.replaceAll("[\\p{Cc}\\p{Cf}\\s]+", " ")
+                        .replace('【', '（').replace('】', '）').strip())
+                .filter(StringUtils::isNotBlank)
+                .map(problem -> limitFeedback(problem, 48)).distinct().limit(PLANNING_PROBLEM_LIMIT).toList();
+        if (observations.isEmpty()) {
+            return "";
+        }
+        String header = "【盲评通用建议｜第" + window.start() + "–" + window.end() + "章，实评"
+                + window.samples().size() + "章】仅在相似写法中规避，不沿用旧剧情。样本观察：";
+        return limitFeedback(header + String.join("；", observations), PLANNING_FEEDBACK_LIMIT);
+    }
+
+    private static String limitFeedback(String text, int limit) {
+        if (text.length() <= limit) {
+            return text;
+        }
+        int end = limit - 1;
+        if (Character.isHighSurrogate(text.charAt(end - 1))) {
+            end--;
+        }
+        return text.substring(0, end) + "…";
     }
 
     /**
@@ -525,13 +686,13 @@ public class QualityReviewService {
         if (output == null || output.getReviews() == null || output.getReviews().isEmpty()) {
             return null;
         }
-        for (ChapterReview review : output.getReviews()) {
-            // 模型偶尔漏填章号：单章调用时可直接回填，避免整条样本作废
-            if (review.getChapterNo() == null) {
-                review.setChapterNo(chapterNo);
-            }
+        ChapterReview review = output.getReviews().get(0);
+        if (review == null || (review.getChapterNo() != null && review.getChapterNo() != chapterNo)) {
+            return null;
         }
-        return output.getReviews().get(0);
+        // 单章调用允许漏填，但不把明确写错章号的评语绑定到另一章。
+        review.setChapterNo(chapterNo);
+        return review;
     }
 
     private String systemPrompt() {
@@ -576,10 +737,11 @@ public class QualityReviewService {
                 StringUtils.defaultString(title), text, chapterNo);
     }
 
-    /** 单章评分结果（字段名与 LLM 输出 JSON 一一对应） */
+    /** 单章评分与代码绑定的稿件身份；稿件哈希不由评分模型提供。 */
     @Data
     public static class ChapterReview {
         private Integer chapterNo;
+        private String manuscriptHash;
         private Integer personaConsistency;
         private Integer prose;
         private Integer dialogue;

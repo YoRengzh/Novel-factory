@@ -105,6 +105,57 @@ class OutlineSegmentParserTest {
     }
 
     @Test
+    void parsesNumberOrdersAndCompositeTimeWithoutPhantomVolumeSegments() {
+        String goal = """
+                【第一卷·院子里的秘密】（1—210章｜2002年—2016年夏）
+                第1-45章（2002年—2008年｜4岁至小学中期）：在老街取得第一份证据。
+                46–210章 2008年秋至2016年夏（十岁至十八岁）：归家。
+                【第2卷：新邻居】(第211-250章，少年篇)：211-250章 初见新邻居。
+                【卷3 新门派】（251-300章）：第251-300章 进入宗门。
+                【卷十一・远航】（301-350章）：301-350章 启程。
+                """;
+        var outline = OutlineSegmentParser.parse(goal);
+
+        assertEquals(List.of(1, 2, 3, 11), outline.volumes().stream()
+                .map(OutlineSegmentParser.OutlineVolumeSkeleton::volumeNo).toList());
+        assertEquals(210, outline.volumeFor(210).endChapter());
+        assertEquals("新邻居", outline.volumeFor(211).title());
+        assertEquals(5, outline.segments().size(), "卷头备注不能产生幻影章段");
+        var first = outline.segmentFor(1);
+        assertEquals(1, first.volumeNo());
+        assertEquals(45, first.endChapter());
+        assertEquals(2002, first.yearStart());
+        assertEquals(2008, first.yearEnd());
+        assertEquals(4, first.ageStart());
+        assertNull(first.ageEnd(), "小学中期不是已知岁数");
+        assertEquals("（2002年—2008年｜4岁至小学中期）", first.timeLabel());
+        assertEquals("在老街取得第一份证据。", first.milestone());
+        var second = outline.segmentFor(46);
+        assertEquals(2016, second.yearEnd());
+        assertEquals(10, second.ageStart());
+        assertEquals(18, second.ageEnd());
+        assertTrue(second.timeLabel().contains("2016年夏"));
+        assertNull(outline.volumeFor(351));
+    }
+
+    @Test
+    void ignoresInvalidNumbersAndDoesNotStealDatesFromMilestoneProse() {
+        var outline = OutlineSegmentParser.parse("""
+                【第999999999999卷·错误】（1-10章｜说明）
+                第1-10章 2002年（4岁）：整理一份2006年—2008年的旧报纸。
+                【卷二·不在前卷】（11-20章）
+                第21-30章 由一张2012年—2013年的病历破案（17岁时的记录）。
+                """);
+        assertEquals(1, outline.volumes().size());
+        assertEquals(2, outline.segments().size());
+        assertEquals(2002, outline.segmentFor(1).yearEnd());
+        assertEquals(0, outline.segmentFor(21).volumeNo());
+        assertNull(outline.segmentFor(21).yearStart());
+        assertNull(outline.segmentFor(21).ageStart());
+        assertTrue(outline.segmentFor(21).milestone().contains("2012年—2013年"));
+    }
+
+    @Test
     @DisplayName("卷号支持二十一至九十九，非法三字卷号安全跳过不抛 NPE")
     void parse_threeCharVolumeNumeralsAndSafeFallback() {
         String goal = "【卷二十一·新篇】（201-210章）\n201-210章（30岁）破局出关。\n"

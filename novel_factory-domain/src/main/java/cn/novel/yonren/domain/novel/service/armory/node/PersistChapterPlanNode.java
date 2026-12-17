@@ -47,6 +47,14 @@ public class PersistChapterPlanNode extends AbstractArmorySupport {
         log.info("装配 PersistChapterPlanNode - 保存批次计划、生成记录及待写状态");
 
         ChapterPlanAggregate chapterPlanAggregate = dynamicContext.getChapterPlanAggregate();
+        if (dynamicContext.getChapterContents() != null && dynamicContext.getChapterContents().isEmpty()
+                && dynamicContext.getJob() != null
+                && cn.novel.yonren.domain.novel.service.job.GenerationJob.PLAN_ADJUSTMENT_REQUIRED
+                .equals(dynamicContext.getJob().getCurrentStage())) {
+            Path existing = dynamicContext.getStoryDir();
+            return StoryGenerateResultAggregate.builder().chapterPlanAggregate(chapterPlanAggregate)
+                    .storyDirName(existing == null ? null : existing.getFileName().toString()).build();
+        }
         ensureStoryId(chapterPlanAggregate);
 
         // 逐章检查点已创建并写过的目录直接复用（幂等覆盖写），未创建时（目录早期失败）兜底新建

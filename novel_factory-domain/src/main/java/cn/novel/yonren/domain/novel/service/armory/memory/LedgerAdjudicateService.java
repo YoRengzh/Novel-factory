@@ -10,6 +10,9 @@ import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds;
+import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
+import cn.novel.yonren.types.enums.ChapterType;
 import cn.novel.yonren.types.enums.ModelScene;
 import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
@@ -23,11 +26,14 @@ import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -228,8 +234,57 @@ public class LedgerAdjudicateService {
                 }
             }
         }
+        capFreePlantings(summary, result);
         return new ForeshadowAdjudicationResult(summary.getForeshadowingResolved().size(),
                 (int) result.plantings().stream().filter(ForeshadowChapterResult.Decision::confirmed).count());
+    }
+
+    /** 正常章只限制本次新登记的自由种子；经过当前稿件核验的排期候选不参与配额。 */
+    private static void capFreePlantings(ChapterSummaryEntity summary, ForeshadowChapterResult result) {
+        var seeds = summary.getForeshadowSeeds();
+        var registrations = summary.getForeshadowingNew();
+        if (!ChapterType.NORMAL.getCode().equals(summary.getChapterType()) || seeds == null || seeds.isEmpty()
+                || registrations == null || registrations.isEmpty() || !result.appliesTo(summary.getManuscriptHash())) return;
+        Set<String> scheduled = new HashSet<>();
+        for (var decision : result.plantings()) {
+            String id = ForeshadowIds.canonicalId(decision.foreshadowId());
+            if (decision.confirmed() && id != null && Objects.equals(decision.plantChapter(), summary.getChapterNo())
+                    && ForeshadowIds.normalizeScheduleId(decision.scheduleId()) != null
+                    && StringUtils.isNotBlank(decision.quote())) scheduled.add(id);
+        }
+        Set<String> registered = registrations.stream().map(ForeshadowSpanPolicy::normalize).collect(Collectors.toSet());
+        List<ChapterSummaryEntity.SeedEntry> free = seeds.stream().filter(Objects::nonNull)
+                .filter(seed -> Boolean.TRUE.equals(seed.getResolvable()) && StringUtils.isNotBlank(seed.getExcerpt())
+                        && registered.contains(ForeshadowSpanPolicy.normalize(seed.getContent())))
+                .filter(seed -> ForeshadowIds.canonicalId(seed.getForeshadowId()) != null
+                        && !scheduled.contains(ForeshadowIds.canonicalId(seed.getForeshadowId())))
+                .sorted(Comparator.comparingInt((ChapterSummaryEntity.SeedEntry seed) -> {
+                    int importance = Objects.requireNonNullElse(seed.getImportance(), 0);
+                    return importance >= 1 && importance <= 5 ? importance : 0;
+                }).reversed()).toList();
+        Set<String> droppedIds = new HashSet<>();
+        Set<String> droppedNames = new HashSet<>();
+        int kept = 0;
+        boolean keptCore = false;
+        for (var seed : free) {
+            boolean core = ChapterSummaryService.isCoreForeshadow(seed.getImportance());
+            if (kept >= 2 || (core && keptCore)) {
+                droppedIds.add(ForeshadowIds.canonicalId(seed.getForeshadowId()));
+                droppedNames.add(ForeshadowSpanPolicy.normalize(seed.getContent()));
+            } else {
+                kept++;
+                keptCore |= core;
+            }
+        }
+        if (droppedIds.isEmpty()) return;
+        var remaining = seeds.stream().filter(seed -> seed == null
+                || !droppedIds.contains(ForeshadowIds.canonicalId(seed.getForeshadowId()))).toList();
+        remaining.stream().filter(Objects::nonNull).map(seed -> ForeshadowSpanPolicy.normalize(seed.getContent()))
+                .forEach(droppedNames::remove); // 同名留存种子仍需自己的登记。
+        summary.setForeshadowSeeds(remaining);
+        summary.setForeshadowingNew(registrations.stream()
+                .filter(value -> !droppedNames.contains(ForeshadowSpanPolicy.normalize(value))).toList());
+        // 不复用被裁种子的 F 序号，不接触兑现裁决或已核验的排期登记。
     }
 
     /** 调用模型并把编号-判定结果整理成 map；任何失败返回空 map（fail-soft，挂起层原样保留） */

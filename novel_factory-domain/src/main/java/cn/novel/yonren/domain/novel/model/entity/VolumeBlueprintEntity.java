@@ -48,6 +48,10 @@ public class VolumeBlueprintEntity {
     /** 卷出口核验结果（随落盘审计） */
     private List<ExitConditionResult> volumeExitResults;
 
+    /** 卷级多态出口裁决（先观察记录，默认不阻断卷切换）。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision volumeDecision;
+
     /** 卷级长线伏笔种子（卷尾统一回收） */
     private List<String> seeds;
 
@@ -79,4 +83,8 @@ public class VolumeBlueprintEntity {
         private String evidence;
         private String note;
     }
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String evidenceRangeFingerprint;
+
 }

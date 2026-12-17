@@ -7,6 +7,8 @@ import java.util.HashSet;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.plan.StoryPacing;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeProgressionPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.UsedPatternPolicy;
@@ -31,8 +33,8 @@ import java.util.Map;
  * 治长线漂移：近程记忆只有 5 章摘要，阶段方向原先只存在于静态大纲；
  * 每跨过阶段边界生成一版阶段蓝图链式锚定，生成输入固定四件套：
  * 原始大纲（北极星）+ 上一版蓝图（强制结转审计）+ 近章摘要 + 待回收伏笔。
- * 窗口规则：起步首版用默认窗长（1-10 章）写死；老故事中途接入的首版即自适应；
- * 后续蓝图起点 = 上一版终点 + 1，终点由模型按弧线自定，机械钳制在 30-80 章内
+ * 窗口规则：新书第一阶段默认 1-10 章；后续阶段以自然弧线决定终点，默认窗长 30-80 章。
+ * 作者章段、归属卷与全书硬上限可收窄阶段；续写批次只确定需覆盖哪些章，不限定蓝图终点。
  */
 @Service
 @Slf4j
@@ -50,12 +52,9 @@ public class RollingOutlineService {
     /**
      * **章级主线推进的排期窗**（章）。
      *
-     * 阶段长度被 {@link #MIN_STAGE_LENGTH}/{@link #MAX_STAGE_LENGTH} 钳制在 30-80 章
-     * （批次不足时才截断到批次末），一次产出 80 条章级推进不现实——输出过长易被
-     * {@code finish_reason=length} 静默截断。故只要求覆盖阶段开头的有界窗口，
-     * 批次跑完若有余量，由下一版蓝图续写（与滚动大纲的既有哲学一致）。
-     *
-     * 取 15 = 3 个标准段（段长 5 章），够覆盖一次续写的批次量。
+     * 阶段可覆盖至多 80 章，一次产出等量章级推进容易截断。
+     * 蓝图先给出首窗，规划接近缺口时再根据最新正文记忆逐窗补齐。
+     * 取 15 = 3 个标准计划段（段长 5 章）。
      */
     public static final int MAINLINE_WINDOW = 15;
     /** 阶段进入护栏条数上限 */
@@ -184,9 +183,12 @@ public class RollingOutlineService {
         if (blueprint == null || blueprint.getStartChapter() == null) {
             return 0;
         }
-        int start = blueprint.getStartChapter();
+        return mainLineWindowEnd(blueprint, blueprint.getStartChapter());
+    }
+
+    public static int mainLineWindowEnd(StageBlueprintEntity blueprint, int start) {
         int end = blueprint.getEndChapter() == null ? start : blueprint.getEndChapter();
-        return Math.min(end, start + MAINLINE_WINDOW - 1);
+        return Math.min(end, addLength(start, MAINLINE_WINDOW));
     }
 
     /**
@@ -201,10 +203,17 @@ public class RollingOutlineService {
     public String buildMainLineRepairPrompt(StoryContextEntity storyContext, StageBlueprintEntity blueprint,
                                             List<ChapterSummaryEntity> summaries) {
         int start = blueprint == null || blueprint.getStartChapter() == null ? 1 : blueprint.getStartChapter();
-        int end = mainLineWindowEnd(blueprint);
+        return buildMainLineWindowPrompt(storyContext, blueprint, summaries, start, mainLineWindowEnd(blueprint));
+    }
+
+    public String buildMainLineWindowPrompt(StoryContextEntity storyContext, StageBlueprintEntity blueprint,
+                                            List<ChapterSummaryEntity> summaries, int start, int end) {
         StringBuilder sb = new StringBuilder();
-        sb.append("你是一名资深小说主编。上一步为长篇连载制定阶段蓝图时，遗漏了「逐章主线推进」字段，")
-                .append("现在**只补这一项**，不要重复输出其他字段。\n\n");
+        sb.append("你是一名资深小说主编。补齐本阶段的逐章主线推进，**只补这一项**，不要重复输出其他字段。\n");
+        if (blueprint != null && blueprint.getEndChapter() != null) {
+            sb.append("阶段截止第").append(blueprint.getEndChapter()).append("章，按实写进展和剩余篇幅安排当前窗口。")
+                    .append("已完成的事项承接后果，未证实的线索保留知情边界，不为窗口结束强行收束阶段。\n");
+        }
         sb.append("【故事大纲】\n").append(nullToBlank(storyContext == null ? null : storyContext.getOutline())).append("\n");
         sb.append("【主人公】\n").append(nullToBlank(storyContext == null ? null : storyContext.getProtagonist())).append("\n");
         sb.append(renderAnchorForPrompt(storyContext, summaries));
@@ -223,7 +232,17 @@ public class RollingOutlineService {
                 sb.append("  ").append(i + 1).append(". ").append(nullToBlank(ladder.get(i))).append("\n");
             }
         }
+        if (blueprint != null && blueprint.getMainLineByChapter() != null) {
+            for (var beat : blueprint.getMainLineByChapter()) {
+                if (beat == null || beat.getChapterNo() == null || StringUtils.isBlank(beat.getAdvance())) continue;
+                if (beat.getChapterNo() == start - 1 || beat.getChapterNo() == end + 1) {
+                    sb.append("相邻排期（仅供衔接，实际进展以正文为准）第").append(beat.getChapterNo())
+                            .append("章：").append(beat.getAdvance()).append('\n');
+                }
+            }
+        }
         appendRecentProgress(sb, summaries, start);
+        sb.append("旧排期不能证明事情已发生，已完成的行动只排后果或新变化。\n");
         sb.append(NarrativeProgressionPolicy.guidance());
         sb.append(mainLineRequirements(start, end));
         sb.append("\n请严格按照以下 JSON 格式输出（只输出这一项，替换所有占位内容）：\n")
@@ -622,11 +641,14 @@ public class RollingOutlineService {
      * 校验会因"缺章"不断驳回，而模型每次补采都只给前几条。
      */
     public MainLinePatch parseMainLinePatch(String raw, StageBlueprintEntity blueprint) {
+        int start = blueprint == null || blueprint.getStartChapter() == null ? 1 : blueprint.getStartChapter();
+        return parseMainLinePatch(raw, start, mainLineWindowEnd(blueprint));
+    }
+
+    public MainLinePatch parseMainLinePatch(String raw, int start, int end) {
         if (StringUtils.isBlank(raw)) {
             return null;
         }
-        int start = blueprint == null || blueprint.getStartChapter() == null ? 1 : blueprint.getStartChapter();
-        int end = mainLineWindowEnd(blueprint);
         try {
             MainLinePatch patch = JsonParseFallback.parse(raw, text -> {
                 try {
@@ -665,8 +687,7 @@ public class RollingOutlineService {
      * 触发判断：无蓝图，或最新蓝图的覆盖区间未及下一章（跨过阶段边界即生成新版）
      */
     public boolean needsGeneration(List<StageBlueprintEntity> blueprints, int nextChapterNo) {
-        StageBlueprintEntity latest = latestOf(blueprints);
-        return latest == null || latest.getEndChapter() == null || latest.getEndChapter() < nextChapterNo;
+        return stageAt(blueprints, nextChapterNo) == null;
     }
 
     public StageBlueprintEntity latestOf(List<StageBlueprintEntity> blueprints) {
@@ -678,19 +699,16 @@ public class RollingOutlineService {
 
     /**
      * 计算下一版蓝图的窗口：
-     * ① 无前版且下一章仍在默认窗长内（故事起步）——fixed，第 1-10 章写死；
-     * ② 无前版且已连载超出默认窗长（老故事中途接入）——首版即 adaptive，从下一章起；
-     * ③ 有前版——adaptive，起点 = 上一版终点 + 1，终点待模型自定（钳制见 normalize）
+     * ① 真正从第 1 章起步才使用固定首窗；老故事没有蓝图时从下一未写章开始。
+     * ② 有前版时接续其终点，但不跨回已经写完的章段。
      */
     public StageWindow nextWindow(StageBlueprintEntity previous, int nextChapterNo) {
         if (previous == null) {
-            if (nextChapterNo <= STAGE_LENGTH) {
-                return StageWindow.fixed(1, 1);
-            }
-            return StageWindow.adaptive(1, nextChapterNo);
+            return nextChapterNo == 1 ? StageWindow.fixed(1, 1) : StageWindow.adaptive(1, nextChapterNo);
         }
         int prevEnd = previous.getEndChapter() != null ? previous.getEndChapter() : nextChapterNo - 1;
-        return StageWindow.adaptive(previous.getStageNo() + 1, prevEnd + 1);
+        int stageNo = previous.getStageNo() == null ? 1 : previous.getStageNo() + 1;
+        return StageWindow.adaptive(stageNo, Math.max(nextChapterNo, prevEnd + 1));
     }
 
     /**
@@ -714,8 +732,7 @@ public class RollingOutlineService {
     }
 
     /**
-     * 批次分段：把 [batchStart, batchEnd] 按阶段蓝图覆盖区间切成若干段，逐段独立规划。
-     * 蓝图链缺口（生成失败留下的尾段）回退最新一版蓝图——与蓝图 fail-soft 语义一致；
+     * 批次分段严格裁剪到实际批次范围；缺口用上一版作软参考，不提前透出未来蓝图。
      * 无任何蓝图时返回整批单段（blueprint=null，走无蓝图模式）
      */
     public List<StageSegment> segmentBatch(List<StageBlueprintEntity> blueprints, int batchStart, int batchEnd) {
@@ -725,48 +742,152 @@ public class RollingOutlineService {
         List<StageSegment> segments = new ArrayList<>();
         int cursor = batchStart;
         while (cursor <= batchEnd) {
-            StageBlueprintEntity covering = findCovering(blueprints, cursor);
-            // 仅当蓝图真实覆盖 cursor 时才按其终点切段；回退蓝图（缺口兜底）不得钳制段终点
-            boolean covered = covering != null && covering.getStartChapter() != null
-                    && covering.getEndChapter() != null
-                    && covering.getStartChapter() <= cursor && covering.getEndChapter() >= cursor;
-            int end = covered ? Math.min(batchEnd, covering.getEndChapter()) : batchEnd;
-            segments.add(new StageSegment(cursor, end, covering));
+            StageBlueprintEntity covering = stageAt(blueprints, cursor);
+            int end = covering == null ? (int) Math.min(batchEnd, nextStageStart(blueprints, cursor) - 1)
+                    : Math.min(batchEnd, covering.getEndChapter());
+            segments.add(new StageSegment(cursor, end,
+                    covering == null ? stageBefore(blueprints, cursor) : covering));
+            if (end == batchEnd) {
+                break;
+            }
             cursor = end + 1;
         }
         return segments;
     }
 
-    /**
-     * 找覆盖指定章的蓝图；无覆盖时回退链上最新一版（fail-soft 缺口兜底），全无则返回 null
-     */
-    private StageBlueprintEntity findCovering(List<StageBlueprintEntity> blueprints, int chapterNo) {
-        StageBlueprintEntity fallback = null;
+    public StageBlueprintEntity stageAt(List<StageBlueprintEntity> blueprints, int chapterNo) {
         if (blueprints != null) {
-            for (StageBlueprintEntity blueprint : blueprints) {
-                if (blueprint == null || blueprint.getStartChapter() == null) {
-                    continue;
-                }
-                fallback = blueprint;
-                if (blueprint.getStartChapter() <= chapterNo
-                        && blueprint.getEndChapter() != null && blueprint.getEndChapter() >= chapterNo) {
-                    return blueprint;
+            for (StageBlueprintEntity stage : blueprints) {
+                if (stage != null && stage.getStartChapter() != null && stage.getEndChapter() != null
+                        && stage.getStartChapter() <= chapterNo && chapterNo <= stage.getEndChapter()) {
+                    return stage;
                 }
             }
         }
-        return fallback;
+        return null;
     }
 
-    /**
-     * 阶段终点的有效钳制区间：标准窗长 30-80 章，但终点不得超出本次批次末章——
-     * 起点距批次末章不足一个标准窗长（余量 < 30 章）时，区间收缩为 [batchEnd, batchEnd]，
-     * 强制本阶段收束到批次末章（钳制目标与蓝图覆盖目标一致，保证生成循环必然终止）
-     */
-    private int[] effectiveEndBounds(int startChapter, int batchEnd) {
-        int bound = batchEnd > 0 ? batchEnd : Integer.MAX_VALUE;
-        int maxEnd = Math.min(startChapter + MAX_STAGE_LENGTH - 1, bound);
-        int minEnd = Math.min(startChapter + MIN_STAGE_LENGTH - 1, maxEnd);
-        return new int[]{minEnd, maxEnd};
+    /** 缺口仅允许以上一版作软参考，不能提前使用尚未开始的蓝图。 */
+    public StageBlueprintEntity stageBefore(List<StageBlueprintEntity> blueprints, int chapterNo) {
+        StageBlueprintEntity previous = null;
+        if (blueprints != null) {
+            for (StageBlueprintEntity stage : blueprints) {
+                if (stage != null && stage.getEndChapter() != null && stage.getEndChapter() < chapterNo
+                        && (previous == null || stage.getEndChapter() > previous.getEndChapter())) {
+                    previous = stage;
+                }
+            }
+        }
+        return previous;
+    }
+
+    private long nextStageStart(List<StageBlueprintEntity> blueprints, int chapterNo) {
+        long next = (long) Integer.MAX_VALUE + 1;
+        if (blueprints != null) {
+            for (StageBlueprintEntity stage : blueprints) {
+                if (stage != null && stage.getStartChapter() != null && stage.getEndChapter() != null
+                        && stage.getStartChapter() <= stage.getEndChapter() && stage.getStartChapter() > chapterNo) {
+                    next = Math.min(next, stage.getStartChapter());
+                }
+            }
+        }
+        return next;
+    }
+
+    /** 批次不参与窗口预算。作者段、实际归属卷及全书上限优先于标准窗长。 */
+    public record StageScope(StageWindow window, EndBounds bounds, Integer hardTotal,
+                             OutlineSegmentParser.Outline outline, VolumeBlueprintEntity volume,
+                             VolumeBlueprintEntity.ArcPlan arc) {
+    }
+
+    public record EndBounds(int min, int max) {
+        int clamp(Integer proposed) {
+            return proposed == null ? min : Math.max(min, Math.min(max, proposed));
+        }
+    }
+
+    public StageScope stageScope(StageWindow window, Integer hardTotal,
+                                 OutlineSegmentParser.Outline outline, VolumeBlueprintEntity volume) {
+        int start = window.startChapter();
+        if (!covers(volume, start)) {
+            volume = null;
+        }
+        int ceiling = Math.min(bookEnd(hardTotal), outlineVolumeEnd(outline, start));
+        if (volume != null) {
+            ceiling = Math.min(ceiling, volume.getEndChapter());
+        }
+        OutlineSegmentParser.OutlineSegment segment = outline.segmentFor(start);
+        if (segment != null) {
+            ceiling = Math.min(ceiling, segment.endChapter());
+        } else {
+            for (var later : outline.segments()) {
+                if (later.startChapter() > start) {
+                    ceiling = Math.min(ceiling, later.startChapter() - 1);
+                }
+            }
+        }
+        // 卷弧是预计预算，只有完整且恰好铺满本卷时才有可信的章号映射。
+        // 有明确作者段时优先跟随作者边界，不用模型估算再切碎该段。
+        ArcWindow arc = arcAt(volume, start);
+        if (arc != null && segment == null) {
+            ceiling = Math.min(ceiling, arc.endChapter());
+        }
+        int maxEnd = Math.min(ceiling, addLength(start, window.adaptive() ? MAX_STAGE_LENGTH : STAGE_LENGTH));
+        int minEnd = window.adaptive() ? Math.min(maxEnd, addLength(start, MIN_STAGE_LENGTH)) : maxEnd;
+        if (arc != null && maxEnd > arc.endChapter()) {
+            arc = null; // 作者段优先时，不能给跨弧的阶段硬绑起点的模型弧号。
+        }
+        return new StageScope(window, new EndBounds(minEnd, maxEnd), hardTotal, outline, volume,
+                arc == null ? null : arc.plan());
+    }
+
+    private record ArcWindow(VolumeBlueprintEntity.ArcPlan plan, int endChapter) {}
+
+    private ArcWindow arcAt(VolumeBlueprintEntity volume, int start) {
+        if (volume == null || volume.getArcPlan() == null || volume.getArcPlan().isEmpty()) {
+            return null;
+        }
+        long cursor = volume.getStartChapter();
+        ArcWindow result = null;
+        Integer previousNo = null;
+        for (var arc : volume.getArcPlan()) {
+            if (arc == null || arc.getArcNo() == null || arc.getArcNo() <= 0 || arc.getEstimatedChapters() == null
+                    || arc.getEstimatedChapters() <= 0 || (previousNo != null && arc.getArcNo() <= previousNo)) {
+                return null;
+            }
+            long end = cursor + arc.getEstimatedChapters() - 1;
+            if (end > volume.getEndChapter()) {
+                return null;
+            }
+            if (cursor <= start && start <= end) {
+                result = new ArcWindow(arc, (int) end);
+            }
+            previousNo = arc.getArcNo();
+            cursor = end + 1;
+        }
+        return cursor == (long) volume.getEndChapter() + 1 ? result : null;
+    }
+
+    private static int bookEnd(Integer hardTotal) {
+        return hardTotal != null && hardTotal > 0 ? hardTotal : Integer.MAX_VALUE;
+    }
+
+    private static int addLength(int start, int length) {
+        return (int) Math.min((long) start + length - 1, Integer.MAX_VALUE);
+    }
+
+    private static int outlineVolumeEnd(OutlineSegmentParser.Outline outline, int chapterNo) {
+        var authorVolume = outline.volumeFor(chapterNo);
+        if (authorVolume != null) {
+            return authorVolume.endChapter();
+        }
+        int ceiling = Integer.MAX_VALUE;
+        for (var later : outline.volumes()) {
+            if (later.startChapter() > chapterNo) {
+                ceiling = Math.min(ceiling, later.startChapter() - 1);
+            }
+        }
+        return ceiling;
     }
 
     /**
@@ -783,7 +904,7 @@ public class RollingOutlineService {
 
     /**
      * 组装蓝图生成 prompt：输入四件套 + 反配额约束 + 结转审计要求。
-     * batchEnd 为本次批次的末章（chapterOffset + chapterCount），阶段终点不得超出。
+     * 旧签名保留 batchEnd 参数，但续写批末不再限制阶段终点。
      * hardTotal 为全书硬性完结上限（null=未强制）：非空时把上限注入完结契约，并在
      * ① 距上限 ≤ CONVERGENCE_LEAD 时进入收官收敛（不再开新线、逐步清空终局节点）；
      * ② 本阶段窗口直达上限时强制收官卷（finalVolumeDeclared=true + EPILOGUE + 终局节点全部完成）。
@@ -813,9 +934,24 @@ public class RollingOutlineService {
                                         int batchEnd,
                                         Integer hardTotal,
                                         VolumeBlueprintEntity volume) {
+        var outline = OutlineSegmentParser.parse(storyContext == null ? null : storyContext.getChapterGoal());
+        return buildGenerationPrompt(storyContext, previous, summaries, foreshadowLines,
+                stageScope(window, hardTotal, outline, volume), null);
+    }
+
+    public String buildGenerationPrompt(StoryContextEntity storyContext, StageBlueprintEntity previous,
+                                        List<ChapterSummaryEntity> summaries, List<String> foreshadowLines,
+                                        StageScope scope, StoryVO.StoryFeatures features) {
+        StageWindow window = scope.window();
+        Integer hardTotal = scope.hardTotal();
+        VolumeBlueprintEntity volume = scope.volume();
+        int minEnd = scope.bounds().min();
+        int maxEnd = scope.bounds().max();
+        int exampleEnd = scope.bounds().clamp(addLength(window.startChapter(), 45));
         StringBuilder sb = new StringBuilder();
         sb.append("你是一名资深小说主编，负责为长篇连载制定阶段蓝图（滚动大纲），保证长线剧情不偏离主线。\n\n");
         sb.append(NarrativeProgressionPolicy.guidance());
+        appendCoreAdvantageDiscipline(sb, features);
         String usedPatterns = UsedPatternPolicy.render(summaries, window.startChapter(), UsedPatternPolicy.PLAN_LOOKBACK);
         if (StringUtils.isNotBlank(usedPatterns)) {
             sb.append(usedPatterns).append("\n");
@@ -865,6 +1001,10 @@ public class RollingOutlineService {
                 }
                 sb.append("\n");
             }
+            if (scope.arc() != null) {
+                sb.append("阶段起点所在的卷内弧：第 ").append(scope.arc().getArcNo()).append(" 弧，")
+                        .append(nullToBlank(scope.arc().getOneLineGoal())).append("。\n");
+            }
             if (isFinalVolume(volume, hardTotal)) {
                 sb.append("本弧位于全书末卷：较卷级粗收敛更细地清空终局——本弧内不得再开辟新的远期主线/势力/设定，")
                         .append("终局节点的推进应按弧内窗口逐步收窄，为到硬性完结上限自然收束留足窗口；严禁拖戏或注水。\n");
@@ -879,48 +1019,38 @@ public class RollingOutlineService {
         // 实际锚点**整体平移**后作为本阶段执行时间线：学校线里程碑保留顺序随实际时间滑动；
         // 设定中锚定具体年代的真实历史事件不随平移（它们锚定真实年份，正文迟早会走到）。同一次生成内所有段
         // 共用同一个平移量（从段首所在段计算），段间距不得被压乱。
-        if (storyContext != null && StringUtils.isNotBlank(storyContext.getChapterGoal())) {
-            OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse(storyContext.getChapterGoal());
-            if (!outline.isEmpty() && batchEnd > window.startChapter()) {
-                Integer anchorYear = StoryPacing.latestAnchorYear(summaries);
-                Integer anchorAge = StoryPacing.latestAnchorAge(summaries);
-                OutlineSegmentParser.OutlineSegment primary = outline.segmentFor(window.startChapter());
-                Integer shiftYears = StoryPacing.calendarShiftYears(primary, anchorYear);
-                Integer shiftAges = (primary != null && primary.ageStart() != null && anchorAge != null)
-                        ? primary.ageStart() - anchorAge : null;
-                sb.append("\n【进度对齐·大纲路标】（本阶段窗口覆盖的大纲段——tasks 必须把剧情推进到这些路标）\n");
-                if (shiftYears != null && shiftYears > 0) {
-                    sb.append("⚠️ 时间账重锚：正文实际在 ").append(anchorYear).append(" 年")
-                            .append(anchorAge == null ? "" : "/" + anchorAge + " 岁")
-                            .append("，大纲预算已按实际时间整体平移 ").append(shiftYears).append(" 年——")
-                            .append("下方【重锚预算】即本阶段的执行时间线。阶段成长类里程碑**保留顺序**按重锚预算执行；")
-                            .append("若涉及现实历史或固定外部事件年份则按客观年份执行；原大纲年份只作里程碑顺序参考。\n");
-                }
-                int shown = 0;
-                for (OutlineSegmentParser.OutlineSegment seg : outline.segments()) {
-                    if (seg.endChapter() < window.startChapter() || seg.startChapter() > batchEnd) {
-                        continue;
-                    }
-                    StoryPacing.SlidBudget slid = StoryPacing.slideSegment(seg, shiftYears, shiftAges);
-                    String slidLabel = slid.yearStart() == null && slid.ageStart() == null ? ""
-                            : "【重锚预算 " + (slid.yearStart() == null ? "" : slid.yearStart() + "-"
-                                    + (slid.yearEnd() == null ? slid.yearStart() : slid.yearEnd()) + "年")
-                            + (slid.ageStart() == null ? "" : " " + slid.ageStart() + "-"
-                                    + (slid.ageEnd() == null ? slid.ageStart() : slid.ageEnd()) + "岁")
-                            + "】";
-                    sb.append("- 第 ").append(seg.startChapter()).append("-").append(seg.endChapter())
-                            .append(" 章").append(slidLabel)
-                            .append(shiftYears != null && shiftYears > 0 && StringUtils.isNotBlank(seg.timeLabel())
-                                    ? "（原大纲" + seg.timeLabel() + "）" : "")
-                            .append("：").append(seg.milestone()).append("\n");
-                    shown++;
-                }
-                if (shown > 0) {
-                    sb.append("【任务配比·硬约束】本阶段 tasks 必须将核心主线与成长里程碑")
-                            .append("合理排进窗口内对应章——核心推进线（主线/成长）每段 ≥2/5、暗线不超过半数；")
-                            .append("当前窗口内确实排不完的里程碑可顺延至后续段，但顺序不得乱、不得跳过。\n");
-                }
+        OutlineSegmentParser.Outline outline = scope.outline();
+        OutlineSegmentParser.OutlineSegment segment = outline.segmentFor(window.startChapter());
+        if (segment != null && maxEnd >= window.startChapter()) {
+            Integer anchorYear = StoryPacing.latestAnchorYear(summaries);
+            Integer anchorAge = StoryPacing.latestAnchorAge(summaries);
+            Integer shiftYears = StoryPacing.calendarShiftYears(segment, anchorYear);
+            Integer shiftAges = segment.ageStart() != null && anchorAge != null ? segment.ageStart() - anchorAge : null;
+            StoryPacing.SlidBudget slid = StoryPacing.slideSegment(segment, shiftYears, shiftAges);
+            sb.append("\n【进度对齐·大纲路标】第 ").append(segment.startChapter()).append("-")
+                    .append(segment.endChapter()).append(" 章：").append(segment.milestone()).append("\n");
+            if (StringUtils.isNotBlank(segment.timeLabel())) {
+                sb.append("原大纲时间：").append(segment.timeLabel()).append("\n");
             }
+            if (shiftYears != null && shiftYears > 0) {
+                sb.append("时间账重锚：正文实际在 ").append(anchorYear).append(" 年")
+                        .append(anchorAge == null ? "" : "/" + anchorAge + " 岁")
+                        .append("，成长类里程碑按实际时间整体平移 ").append(shiftYears)
+                        .append(" 年，固定历史事件仍按客观年份。\n");
+            }
+            if (slid.yearStart() != null || slid.ageStart() != null) {
+                sb.append("段级重锚预算：")
+                        .append(slid.yearStart() == null ? "" : slid.yearStart()
+                                + (slid.yearEnd() == null || slid.yearEnd().equals(slid.yearStart())
+                                ? "" : "-" + slid.yearEnd()) + "年")
+                        .append(slid.ageStart() == null ? "" : " " + slid.ageStart()
+                                + (slid.ageEnd() == null || slid.ageEnd().equals(slid.ageStart())
+                                ? "" : "-" + slid.ageEnd()) + "岁")
+                        .append("；本弧仅按有效窗推进，不提前兑现段末或借用下一段预算。\n");
+            }
+            sb.append("【任务配比·硬约束】本阶段 tasks 必须将核心主线与成长里程碑")
+                    .append("合理排进窗口内对应章——核心推进线（主线/成长）每段 ≥2/5、暗线不超过半数；")
+                    .append("当前窗口内确实排不完的里程碑可顺延至后续段，但顺序不得乱、不得跳过。\n");
         }
 
         sb.append("\n【上一版阶段蓝图】\n");
@@ -1006,8 +1136,7 @@ public class RollingOutlineService {
         }
         {
             // 直达上限（本窗口终点被机械收束到硬上限）才算全书最后一阶段；收敛以距上限剩余预算判断
-            boolean reachingCap = hardTotal != null && hardTotal > 0
-                    && effectiveEndBounds(window.startChapter(), batchEnd)[0] >= hardTotal;
+            boolean reachingCap = hardTotal != null && hardTotal > 0 && minEnd == hardTotal;
             boolean converging = hardTotal != null && hardTotal > 0
                     && hardTotal - window.startChapter() <= CONVERGENCE_LEAD;
             if (reachingCap) {
@@ -1022,37 +1151,26 @@ public class RollingOutlineService {
         }
 
         sb.append("\n【阶段窗口】\n");
-        int[] bounds = effectiveEndBounds(window.startChapter(), batchEnd);
-        int minEnd = bounds[0];
-        int maxEnd = bounds[1];
         if (!window.adaptive()) {
             sb.append("本阶段窗口由系统默认值固定：第 ").append(window.startChapter())
-                    .append("-").append(Math.min(window.startChapter() + STAGE_LENGTH - 1, maxEnd))
-                    .append(" 章（仅故事起步的首版蓝图如此，后续阶段窗口将由你按剧情弧线自行设定）。\n");
+                    .append("-").append(maxEnd)
+                    .append(" 章（若遇作者段、卷末或全书上限，以实际硬边界为准）。\n");
         } else if (minEnd == maxEnd) {
-            sb.append("本阶段起点为第 ").append(window.startChapter()).append(" 章。本次规划覆盖至第 ").append(batchEnd)
-                    .append(" 章，起点距批次末章不足一个标准窗长：endChapter 必须为 ").append(maxEnd)
-                    .append("，本阶段直接收束到批次末章。\n")
-                    .append("tasks 必须安排全部【当前待回收伏笔】的回收与主线收束，这是本批最后一段，不留悬而未决的主线。\n");
+            sb.append("本阶段起点为第 ").append(window.startChapter())
+                    .append(" 章；受有效弧窗边界约束，endChapter 必须为 ").append(maxEnd).append("。\n");
         } else {
-            sb.append("本阶段起点为第 ").append(window.startChapter()).append(" 章，终点请根据本阶段任务的自然弧线自行设定 endChapter")
-                    .append("——宜取弧线收束点（如一场主要冲突尘埃落定、一段势力格局定型的节点）。\n")
-                    .append("本次规划覆盖至第 ").append(batchEnd).append(" 章，endChapter 不得超出该章；窗长约束 30-80 章：")
-                    .append("endChapter 必须落在 ").append(minEnd).append("~").append(maxEnd)
-                    .append(" 之间，超出部分机械侧会按此区间钳制。上一版遗留任务如仍在推进，窗口应为其预留空间。\n");
-            if (maxEnd == batchEnd) {
-                sb.append("注意：本阶段最远可覆盖至批次末章——若剧情弧线在此收束，endChapter 应设为 ")
-                        .append(batchEnd).append("，并在 tasks 中安排全部待回收伏笔的回收。\n");
-            }
+            sb.append("本阶段起点为第 ").append(window.startChapter()).append(" 章，终点请根据本阶段任务的自然弧线设定。")
+                    .append("窗长约束 30-80 章，受有效弧窗边界约束：endChapter 必须落在 ")
+                    .append(minEnd).append("~").append(maxEnd).append(" 之间。上一版遗留任务如仍在推进，窗口应为其预留空间。\n");
         }
+        sb.append("续写批次长度不是阶段终点；不得因批次短就强行收束主线或回收待定伏笔。\n");
 
         sb.append("\n【任务】");
         if (window.adaptive()) {
             sb.append("为第 ").append(window.startChapter()).append(" 章起（第 ").append(window.stageNo())
                     .append(" 阶段）制定阶段蓝图，窗口终点按上方约束自行设定。\n");
         } else {
-            sb.append("为第 ").append(window.startChapter()).append("-")
-                    .append(window.startChapter() + STAGE_LENGTH - 1)
+            sb.append("为第 ").append(window.startChapter()).append("-").append(maxEnd)
                     .append(" 章（第 ").append(window.stageNo()).append(" 阶段）制定阶段蓝图。\n");
         }
         sb.append("\n【要求】\n")
@@ -1080,8 +1198,9 @@ public class RollingOutlineService {
                 .append("suspenseLadder 或 mainLineByChapter；正确做法是在 carriedTasks 里原样保持\"进行中\"，")
                 .append("不得把\"静默限制\"误读为新塞碎片推进，避免凭空出现与已封存/已了结前情矛盾的新实物或新案情。\n")
                 .append("4. 待回收伏笔可把相关条目编排进本阶段任务，但必须与剧情自然契合，严禁为清账强行回收。\n")
-                .append("5. entryConstraints：2-4 条本阶段开始时应已成立的局面事实（承接上一版蓝图任务状态与近章摘要），")
-                .append("必须是事实性陈述，将作为本阶段章节规划的护栏。\n")
+                .append("5. entryConstraints：只列已由设定或实写前情确认的入场事实，无则 []。计划、推测、转述和承诺不能证明已经履行。")
+                .append("任务、退出条件和逐章排期也须核对隐含前提。缺乏依据的先决变化须先安排发生或保留未知。")
+                .append("与旧蓝图冲突时以最新实写为准，已达成任务标完成，后续只安排后果或新变化。\n")
                 .append("6. exitConditions：3-6 条可核对的达成谓词，必须可观察、可引用、有终止性——")
                 .append("\"主角境界达到筑基\"可核对，\"主角变强\"不可核对；")
                 .append("每条至少对应 stageGoal 或 tasks 中一项，阶段末章后将逐条机械核验，无法核验的写法一律不许出现。\n")
@@ -1142,9 +1261,7 @@ public class RollingOutlineService {
                 .append("设定中锚定具体年代的真实历史事件年份不随平移）。相邻两个阶段的 stageEnd 仍须**单调递增**且不重叠。")
                 .append("13. 不要输出 Markdown，不要输出解释文字。\n");
 
-        int exampleEnd = window.adaptive() ? Math.min(window.startChapter() + 44, maxEnd)
-                : Math.min(window.startChapter() + STAGE_LENGTH - 1, maxEnd);
-        int mainLineEnd = Math.min(exampleEnd, window.startChapter() + MAINLINE_WINDOW - 1);
+        int mainLineEnd = Math.min(exampleEnd, addLength(window.startChapter(), MAINLINE_WINDOW));
         sb.append("\nmainLineByChapter 必填，与蓝图一次输出；覆盖实际 endChapter 内的前 ")
                 .append(MAINLINE_WINDOW).append(" 章（较短阶段覆盖全部），不要等下一次补采。\n")
                 .append(mainLineRequirements(window.startChapter(), mainLineEnd));
@@ -1152,13 +1269,15 @@ public class RollingOutlineService {
                 .append("{\"stageNo\":").append(window.stageNo())
                 .append(",\"startChapter\":").append(window.startChapter())
                 .append(",\"endChapter\":").append(exampleEnd)
-                .append(",\"storyPhase\":\"PREPARATION\",\"finalVolumeDeclared\":false")
+                .append(",\"storyPhase\":").append(hardTotal != null && hardTotal > 0 && exampleEnd == hardTotal
+                        ? "\"RESOLUTION\",\"finalVolumeDeclared\":true" : "\"PREPARATION\",\"finalVolumeDeclared\":false")
                 .append(",\"estimatedTotalChapters\":158,\"estimatedRemainingChaptersMin\":120,\"estimatedRemainingChaptersMax\":135")
                 .append(",\"remainingFinaleBeats\":[\"终局节点1\"],\"completedFinaleBeats\":[]")
-                .append(",\"volumeNo\":").append(volume == null ? 1 : volume.getVolumeNo())
-                .append(",\"volumeTitle\":").append(JSON.toJSONString(
-                        volume == null ? "无卷" : nullToBlank(volume.getTitle())))
-                .append(",\"arcNo\":1").append(",\"arcGoal\":\"本弧一句话目标（对应卷内弧清单中本弧的 oneLineGoal）\"")
+                .append(",\"volumeNo\":").append(volume == null ? null : volume.getVolumeNo())
+                .append(",\"volumeTitle\":").append(JSON.toJSONString(volume == null ? null : volume.getTitle()))
+                .append(",\"arcNo\":").append(scope.arc() == null ? (volume == null ? null : 1) : scope.arc().getArcNo())
+                .append(",\"arcGoal\":").append(JSON.toJSONString(scope.arc() == null
+                        ? (volume == null ? null : "本弧一句话目标（对应卷内弧清单）") : scope.arc().getOneLineGoal()))
                 .append(",\"stageGoal\":\"阶段目标\",\"tasks\":[\"里程碑1\"],")
                 .append("\"coreSuspense\":\"本书核心悬念一句话\",")
                 .append("\"suspenseLadder\":[\"档位1（完全不知）\",\"档位2（可观察的中间态）\",\"档位3（彻底摊牌）\"],")
@@ -1176,15 +1295,53 @@ public class RollingOutlineService {
         return parse(raw, previous, nextChapterNo, batchEnd, null);
     }
 
-    /**
-     * 解析模型输出并规整；两轮降级全败返回 null（蓝图是增强件，调用方 fail-soft 继续）。
-     * 窗口不信任模型输出的章号：fixed 首版按默认值覆盖，adaptive 按标准窗长钳制且不超出批次末章（见 normalize）。
-     * hardTotal 非空且本阶段终点直达上限时机械强制收官（normalize 内）
-     */
+    /** 批末参数仅保留调用兼容，不参与窗口钳制。 */
     public StageBlueprintEntity parse(String raw, StageBlueprintEntity previous, int nextChapterNo, int batchEnd,
                                       Integer hardTotal) {
-        StageBlueprintEntity blueprint = JsonParseFallback.parse(raw, this::readBlueprint);
-        return blueprint == null ? null : normalize(blueprint, previous, nextChapterNo, batchEnd, hardTotal);
+        return parse(raw, previous, stageScope(nextWindow(previous, nextChapterNo), hardTotal,
+                OutlineSegmentParser.Outline.EMPTY, null), null);
+    }
+
+    public StageBlueprintEntity parse(String raw, StageBlueprintEntity previous, StageScope scope,
+                                      StoryVO.StoryFeatures features) {
+        StageBlueprintEntity blueprint = normalize(
+                JsonParseFallback.parse(raw, this::readBlueprint), previous, scope);
+        for (String condition : absoluteAdvantageBans(blueprint, features)) {
+            log.warn("阶段蓝图第{}阶段生成了疑似全程禁用核心优势的退出条件（仅告警，保留原条件）：{}",
+                    blueprint.getStageNo(), condition);
+        }
+        return blueprint;
+    }
+
+    private static void appendCoreAdvantageDiscipline(StringBuilder prompt, StoryVO.StoryFeatures features) {
+        if (features == null || !Boolean.TRUE.equals(features.getHasCheatMechanism())) {
+            return;
+        }
+        String name = StoryCommandAssembler.mechanismIdentifier(features.getCheatMechanismName());
+        prompt.append("\n【核心优势纪律】主角具备作者已明确的核心优势")
+                .append(name == null ? "" : "（" + name + "）")
+                .append("。可隐藏来源、以符合外在年龄和身份的方式行动；认知/信息差与当场破局不必公开机制。")
+                .append("除非作者已明确封印、失效或限定使用情境，不要新增要求全阶段完全禁用该优势的退出条件；")
+                .append("不要改写已存在的作者条件，也不要为体现优势而增加配额或提前揭示秘密。\n");
+    }
+
+    /** 只识别无条件、明确禁用优势的完整谓词；限场/隐藏来源/引用他人说法均不作判定。 */
+    static List<String> absoluteAdvantageBans(StageBlueprintEntity blueprint, StoryVO.StoryFeatures features) {
+        if (blueprint == null || blueprint.getExitConditions() == null
+                || features == null || !Boolean.TRUE.equals(features.getHasCheatMechanism())) {
+            return List.of();
+        }
+        String name = StoryCommandAssembler.mechanismIdentifier(features.getCheatMechanismName());
+        String ability = "(?:未来信息|前世记忆|重生记忆|金手指|核心能力|核心优势|系统能力"
+                + (name == null ? "" : "|" + java.util.regex.Pattern.quote(name)) + ")";
+        String subject = "(?:(?:主角|主人公|本阶段|此阶段|整个阶段|本卷)\\s*){0,2}";
+        String total = "(?:全程|完全|一律|绝对|永远|永久|始终|任何时候都)";
+        String deny = "(?:不得|禁止|不许|不能)\\s*(?:依赖|借用|利用|使用|运用|凭借|动用|调用)\\s*";
+        String any = "(?:任何|一切|所有)";
+        var pattern = java.util.regex.Pattern.compile("^" + subject + "(?:" + total + "\\s*" + deny
+                + "(?:" + any + ")?\\s*|" + deny + any + "\\s*)" + ability + "[。！!；;]?$" );
+        return blueprint.getExitConditions().stream().filter(StringUtils::isNotBlank)
+                .filter(condition -> pattern.matcher(condition.strip()).matches()).toList();
     }
 
     private StageBlueprintEntity readBlueprint(String raw) {
@@ -1197,11 +1354,8 @@ public class RollingOutlineService {
     }
 
     /**
-     * 规整：fixed 首版窗口按默认值覆盖模型输出（不超出批次末章）；adaptive 终点钳制在标准窗长内
-     * 且不超出批次末章——起点距批次末章不足一个标准窗长时强制收束（区间收缩为 [batchEnd, batchEnd]），
-     * 模型漏报终点时取区间下限；任务封顶去空，结转状态兜底。
-     * hardTotal 非空且终点直达上限时机械强制收官（finalVolumeDeclared=true + storyPhase≥RESOLUTION），
-     * 不信任模型的收官自评——保证第 hardTotal 章所在的最后阶段必然被规划为收官卷
+     * 规整：首窗固定，后续自适应，均受有效窗约束；漏报终点时取区间下限。
+     * 真实硬上限优先于模型的终局自评。
      */
     public StageBlueprintEntity normalize(StageBlueprintEntity blueprint, StageBlueprintEntity previous,
                                           int nextChapterNo, int batchEnd) {
@@ -1213,10 +1367,17 @@ public class RollingOutlineService {
      */
     public StageBlueprintEntity normalize(StageBlueprintEntity blueprint, StageBlueprintEntity previous,
                                           int nextChapterNo, int batchEnd, Integer hardTotal) {
-        if (blueprint == null) {
+        return normalize(blueprint, previous, stageScope(nextWindow(previous, nextChapterNo), hardTotal,
+                OutlineSegmentParser.Outline.EMPTY, null));
+    }
+
+    private StageBlueprintEntity normalize(StageBlueprintEntity blueprint, StageBlueprintEntity previous,
+                                           StageScope scope) {
+        StageWindow window = scope.window();
+        Integer hardTotal = scope.hardTotal();
+        if (blueprint == null || scope.bounds().max() < window.startChapter()) {
             return null;
         }
-        StageWindow window = nextWindow(previous, nextChapterNo);
         blueprint.setStageNo(window.stageNo());
         blueprint.setStartChapter(window.startChapter());
         blueprint.setStoryPhase(StringUtils.defaultIfBlank(blueprint.getStoryPhase(),
@@ -1239,7 +1400,7 @@ public class RollingOutlineService {
             blueprint.setEstimatedRemainingChaptersMax(previous.getEstimatedRemainingChaptersMax());
         }
         if (blueprint.getEstimatedTotalChapters() != null && blueprint.getEstimatedTotalChapters() > 0) {
-            int remaining = Math.max(0, blueprint.getEstimatedTotalChapters() - (nextChapterNo - 1));
+            int remaining = Math.max(0, blueprint.getEstimatedTotalChapters() - (window.startChapter() - 1));
             int fallbackMin = Math.max(0, (int) Math.floor(remaining * 0.85));
             int fallbackMax = (int) Math.ceil(remaining * 1.15);
             if (blueprint.getEstimatedRemainingChaptersMin() == null) {
@@ -1263,25 +1424,18 @@ public class RollingOutlineService {
         }
         blueprint.setRemainingFinaleBeats(capStrings(blueprint.getRemainingFinaleBeats(), MAX_FINALE_BEATS));
         blueprint.setCompletedFinaleBeats(capStrings(blueprint.getCompletedFinaleBeats(), MAX_FINALE_BEATS));
-        int[] bounds = effectiveEndBounds(window.startChapter(), batchEnd);
-        if (!window.adaptive()) {
-            blueprint.setEndChapter(Math.min(window.startChapter() + STAGE_LENGTH - 1, bounds[1]));
-        } else {
-            Integer modelEnd = blueprint.getEndChapter();
-            blueprint.setEndChapter(modelEnd == null || modelEnd < bounds[0] ? bounds[0] : Math.min(modelEnd, bounds[1]));
+        blueprint.setEndChapter(scope.bounds().clamp(blueprint.getEndChapter()));
+        VolumeBlueprintEntity volume = scope.volume();
+        blueprint.setVolumeNo(volume == null ? null : volume.getVolumeNo());
+        blueprint.setVolumeTitle(volume == null ? null : StringUtils.trimToNull(volume.getTitle()));
+        if (scope.arc() != null) {
+            blueprint.setArcNo(scope.arc().getArcNo());
+            blueprint.setArcGoal(scope.arc().getOneLineGoal());
         }
-        if (hardTotal != null && hardTotal > 0) {
-            if (blueprint.getEndChapter() != null && blueprint.getEndChapter() > hardTotal) {
-                blueprint.setEndChapter(hardTotal);
-            }
-            // 终点直达硬上限即全书最后一阶段：机械强制收官卷（不信任模型自评）
-            if (blueprint.getEndChapter() != null && blueprint.getEndChapter() == hardTotal) {
-                blueprint.setFinalVolumeDeclared(true);
-                if (phaseRank(blueprint.getStoryPhase()) < phaseRank("RESOLUTION")) {
-                    blueprint.setStoryPhase("RESOLUTION");
-                }
-            }
-        }
+        // 退出结果、报告只能由写完后的核验生成，不从模型蓝图接受。
+        blueprint.setExitResults(null);
+        blueprint.setStageReport(null);
+        markFinalStageAtBookEnd(blueprint, hardTotal);
         blueprint.setStageGoal(StringUtils.trimToNull(blueprint.getStageGoal()));
         blueprint.setTasks(capStrings(blueprint.getTasks(), MAX_TASKS));
         blueprint.setEntryConstraints(capStrings(blueprint.getEntryConstraints(), MAX_ENTRY_CONSTRAINTS));
@@ -1290,9 +1444,18 @@ public class RollingOutlineService {
         return blueprint;
     }
 
+    /** 新生成或未写完的复用阶段到达真正硬上限时均须收官。 */
+    public void markFinalStageAtBookEnd(StageBlueprintEntity stage, Integer hardTotal) {
+        if (hardTotal != null && hardTotal > 0 && hardTotal.equals(stage.getEndChapter())) {
+            stage.setFinalVolumeDeclared(true);
+            if (phaseRank(stage.getStoryPhase()) < phaseRank("RESOLUTION")) {
+                stage.setStoryPhase("RESOLUTION");
+            }
+        }
+    }
+
     /**
-     * 卷窗口：卷是长期锚，起点由上一卷终点 +1（首卷为连载起点），终点由模型按剧情移动自定，
-     * 机械钳制在 MIN/MAX_VOLUME_LENGTH 章之间（不随批次末章收缩——卷覆盖长时间跨度）
+     * 卷窗口：起点以未写章为下限，并承接上一卷。作者明确卷段优先，否则使用标准卷窗。
      */
     public record VolumeWindow(int volumeNo, int startChapter) {
     }
@@ -1301,8 +1464,7 @@ public class RollingOutlineService {
      * 卷触发判断：无卷，或最新卷的覆盖区间未及下一章（跨过卷边界即生成新卷）
      */
     public boolean needsVolumeGeneration(List<VolumeBlueprintEntity> volumes, int nextChapterNo) {
-        VolumeBlueprintEntity latest = latestVolumeOf(volumes);
-        return latest == null || latest.getEndChapter() == null || latest.getEndChapter() < nextChapterNo;
+        return volumeAt(volumes, nextChapterNo) == null;
     }
 
     public VolumeBlueprintEntity latestVolumeOf(List<VolumeBlueprintEntity> volumes) {
@@ -1312,26 +1474,22 @@ public class RollingOutlineService {
         return volumes.get(volumes.size() - 1);
     }
 
-    /**
-     * 章号所属卷：卷链中起点不大于该章号的最新一卷（卷与卷连续覆盖，故即该章所在卷）。
-     * 章节计划/正文的卷方向锚用它而非 {@link #latestVolumeOf}——批次跨卷边界时最新卷
-     * 可能尚未开始（如上一卷终点在批次中间），用它会把下一卷主旨/卷级伏笔提前泄给旧卷章节。
-     * 章号早于所有卷起点（卷生成失败退化为两段式）返回 null，不注入方向锚
-     */
+    /** 章号所属卷。未被实际范围覆盖时不外推，避免把上一卷或下一卷的方向错交给缺口。 */
     public VolumeBlueprintEntity volumeAt(List<VolumeBlueprintEntity> volumes, int chapterNo) {
-        if (volumes == null || volumes.isEmpty()) {
-            return null;
-        }
         VolumeBlueprintEntity found = null;
-        for (VolumeBlueprintEntity volume : volumes) {
-            if (volume == null || volume.getStartChapter() == null || volume.getStartChapter() > chapterNo) {
-                continue;
-            }
-            if (found == null || volume.getStartChapter() >= found.getStartChapter()) {
-                found = volume;
+        if (volumes != null) {
+            for (VolumeBlueprintEntity volume : volumes) {
+                if (covers(volume, chapterNo) && (found == null || volume.getStartChapter() > found.getStartChapter())) {
+                    found = volume;
+                }
             }
         }
         return found;
+    }
+
+    private static boolean covers(VolumeBlueprintEntity volume, int chapterNo) {
+        return volume != null && volume.getStartChapter() != null && volume.getEndChapter() != null
+                && volume.getStartChapter() <= chapterNo && chapterNo <= volume.getEndChapter();
     }
 
     /**
@@ -1359,12 +1517,75 @@ public class RollingOutlineService {
         return latest.getEndChapter() + 1;
     }
 
+    public record VolumeScope(VolumeWindow window, EndBounds bounds, Integer hardTotal,
+                              OutlineSegmentParser.OutlineVolumeSkeleton authorVolume,
+                              List<OutlineSegmentParser.OutlineSegment> segments) {
+    }
+
+    public VolumeScope volumeScope(VolumeWindow window, Integer hardTotal, OutlineSegmentParser.Outline outline) {
+        int start = window.startChapter();
+        var authorVolume = outline.volumeFor(start);
+        int maxEnd = Math.min(bookEnd(hardTotal), outlineVolumeEnd(outline, start));
+        if (authorVolume == null) {
+            maxEnd = Math.min(maxEnd, addLength(start, MAX_VOLUME_LENGTH));
+        }
+        int minEnd = authorVolume == null ? Math.min(maxEnd, addLength(start, MIN_VOLUME_LENGTH)) : maxEnd;
+        int end = maxEnd;
+        var segments = outline.segments().stream()
+                .filter(seg -> seg.endChapter() >= start && seg.startChapter() <= end)
+                .filter(seg -> authorVolume == null || seg.volumeNo() == 0 || seg.volumeNo() == authorVolume.volumeNo())
+                .sorted(Comparator.comparingInt(OutlineSegmentParser.OutlineSegment::startChapter)).toList();
+        return new VolumeScope(window, new EndBounds(minEnd, maxEnd), hardTotal, authorVolume, segments);
+    }
+
+    public VolumeScope nextVolumeScope(VolumeBlueprintEntity previous, int nextChapterNo, Integer hardTotal,
+                                       OutlineSegmentParser.Outline outline) {
+        int start = previous == null || previous.getEndChapter() == null ? nextChapterNo
+                : Math.max(nextChapterNo, previous.getEndChapter() + 1);
+        int priorNo = previous == null || previous.getVolumeNo() == null ? 0 : previous.getVolumeNo();
+        var authorVolume = outline.volumeFor(start);
+        int volumeNo = authorVolume != null && authorVolume.volumeNo() > priorNo ? authorVolume.volumeNo() : priorNo + 1;
+        return volumeScope(new VolumeWindow(volumeNo, start), hardTotal, outline);
+    }
+
     /**
-     * 卷终点的有效钳制区间：MIN~MAX_VOLUME_LENGTH 窗长，不随批次末章收缩。
-     * 完结上限（hardTotal）在 normalizeVolume 内另行钳制，末卷据此排布收敛
+     * 修复旧的宽卷预算：只缩短未写尾部、不改历史起点/卷号。
+     * 缩短后不连贯的未开写预案不再复用，由真实覆盖链按需生成。
      */
-    private int[] effectiveVolumeEndBounds(int startChapter) {
-        return new int[]{startChapter + MIN_VOLUME_LENGTH - 1, startChapter + MAX_VOLUME_LENGTH - 1};
+    public List<VolumeBlueprintEntity> reconcileVolumes(List<VolumeBlueprintEntity> stored, int writtenThrough,
+                                                        Integer hardTotal, OutlineSegmentParser.Outline outline) {
+        List<VolumeBlueprintEntity> volumes = new ArrayList<>();
+        int coveredThrough = writtenThrough;
+        if (stored == null) {
+            return volumes;
+        }
+        for (VolumeBlueprintEntity volume : stored) {
+            if (volume == null || volume.getStartChapter() == null || volume.getEndChapter() == null) {
+                continue;
+            }
+            int start = volume.getStartChapter();
+            int end = volume.getEndChapter();
+            if (end < start || (start > writtenThrough && start != (long) coveredThrough + 1)) {
+                continue;
+            }
+            int limit = Math.min(bookEnd(hardTotal), outlineVolumeEnd(outline, start));
+            int bounded = endWithHistory(end, limit, writtenThrough);
+            if (bounded < start) {
+                continue;
+            }
+            if (bounded < end) {
+                log.info("卷蓝图第{}卷更新未写预算：终点 {} → {}（已写至 {}）", volume.getVolumeNo(), end, bounded, writtenThrough);
+                volume.setEndChapter(bounded);
+                volume.setVolumeExitResults(null);
+            }
+            volumes.add(volume);
+            coveredThrough = Math.max(coveredThrough, bounded);
+        }
+        return volumes;
+    }
+
+    public static int endWithHistory(int originalEnd, int effectiveLimit, int writtenThrough) {
+        return Math.min(originalEnd, Math.max(effectiveLimit, writtenThrough));
     }
 
     /**
@@ -1376,6 +1597,15 @@ public class RollingOutlineService {
                                     List<ChapterSummaryEntity> summaries,
                                     VolumeWindow window,
                                     Integer hardTotal) {
+        var outline = OutlineSegmentParser.parse(storyContext == null ? null : storyContext.getChapterGoal());
+        return buildVolumePrompt(storyContext, previous, summaries, volumeScope(window, hardTotal, outline));
+    }
+
+    public String buildVolumePrompt(StoryContextEntity storyContext, VolumeBlueprintEntity previous,
+                                    List<ChapterSummaryEntity> summaries, VolumeScope scope) {
+        VolumeWindow window = scope.window();
+        Integer hardTotal = scope.hardTotal();
+        EndBounds bounds = scope.bounds();
         StringBuilder sb = new StringBuilder();
         sb.append("你是一名资深小说总编，负责为长篇连载制定\"卷\"蓝图（全书长期锚）：一卷 = 一次剧情移动（承转合），由若干弧组成。\n\n");
         sb.append(NarrativeProgressionPolicy.guidance());
@@ -1411,10 +1641,28 @@ public class RollingOutlineService {
         sb.append("请给出本卷的预计总章数（endChapter - startChapter + 1 的合理整数），")
                 .append("并保持与全书长期推进节奏一致——不得为凑体量注水，也不得让卷体量过小而把剧情移动切碎。\n");
         if (hardTotal != null && hardTotal > 0) {
-            sb.append("全书硬性完结上限：第 ").append(hardTotal)
-                    .append(" 章。本卷 endChapter 不得超出该章；若上限距本卷起点不足一个常规卷规模，")
-                    .append("则本卷即全书末卷：themeShift 必须指向最终状态转变，beats 收敛为收官排布，")
-                    .append("卷内弧必须全部安排终局推进，禁止为凑体量新增长期主线或新势力。\n");
+            sb.append("全书硬性完结上限：第 ").append(hardTotal).append(" 章。本卷 endChapter 不得超出该章。\n");
+            if (bounds.min() == hardTotal) {
+                sb.append("本卷即全书末卷：themeShift 必须指向最终状态转变，beats 按终局收敛，")
+                        .append("卷内弧必须全部安排终局推进，禁止为凑体量新增长期主线或新势力。\n");
+            }
+        }
+        if (scope.authorVolume() != null) {
+            sb.append("\n【卷预算钳制·硬约束】作者大纲第 ").append(scope.authorVolume().volumeNo())
+                    .append(" 卷《").append(scope.authorVolume().title()).append("》，有效章区间固定为第 ")
+                    .append(window.startChapter()).append("-").append(bounds.max()).append(" 章。\n");
+        }
+        if (!scope.segments().isEmpty()) {
+            sb.append("\n【卷内弧线预算】弧线按下列大纲段的顺序与章数分配推进；部分覆盖时不提前兑现段末。\n");
+            for (var segment : scope.segments()) {
+                int from = Math.max(window.startChapter(), segment.startChapter());
+                int to = Math.min(bounds.max(), segment.endChapter());
+                sb.append("- 第 ").append(from).append("-").append(to).append(" 章（").append(to - from + 1).append(" 章）");
+                if (StringUtils.isNotBlank(segment.timeLabel())) {
+                    sb.append("【原段时间：").append(segment.timeLabel()).append("】");
+                }
+                sb.append("：").append(segment.milestone()).append("\n");
+            }
         }
 
         sb.append("\n【任务】为第 ").append(window.startChapter()).append(" 章起（第 ")
@@ -1424,23 +1672,26 @@ public class RollingOutlineService {
         sb.append("\n【要求】\n")
                 .append("1. themeShift：1-2 句，描述本卷结束时主角/世界应到达的状态转变，必须服务故事大纲方向。\n")
                 .append("2. beats：2-4 步\"承转合\"节拍，每步一句，标识本卷内部的剧情推进骨架。\n")
-                .append("3. arcPlan：2-8 条卷内弧，每条 {arcNo, oneLineGoal, estimatedChapters, turningPoint}，"
-                        + "弧是后续阶段蓝图（30-80 章窗口）的上级归属；estimatedChapters 为该弧预计章数（5-40），"
-                        + "**各弧之和应约等于本卷章数**；turningPoint 用一句话写该弧的转折点（可空）。\n")
+                .append("3. arcPlan：按有效卷长给出至多 8 条卷内弧，每条 {arcNo, oneLineGoal, estimatedChapters, turningPoint}。")
+                .append("estimatedChapters 为预计章数，各弧之和应约等于本卷章数；有作者段预算时优先对齐，可将过长段分成几弧。")
+                .append("turningPoint 用一句话写该弧的转折点（可空）。\n")
                 .append("4. volumeExitConditions：3-6 条可核对的达成谓词（可观察、有终止性），卷末机械核验。\n")
                 .append("5. seeds：卷级长线伏笔种子，供后续各弧埋设、卷尾统一回收。\n")
-                .append("6. endChapter 由你按剧情移动自然收束点自定，机械侧钳制在 ").append(MIN_VOLUME_LENGTH)
-                .append("~").append(MAX_VOLUME_LENGTH).append(" 章窗长内；不得超出完结上限。\n")
+                .append("6. endChapter ").append(bounds.min() == bounds.max()
+                        ? "固定为 " + bounds.max() : "按剧情移动自然收束，须落在 " + bounds.min() + "~" + bounds.max())
+                .append("；不得超出完结上限或作者卷边界。\n")
                 .append("7. 不要输出 Markdown，不要输出解释文字。\n");
 
-        int exampleEnd = window.startChapter() + 479;
+        int exampleEnd = bounds.clamp(addLength(window.startChapter(), 480));
+        int exampleArcChapters = Math.max(1, Math.min(12, exampleEnd - window.startChapter() + 1));
         sb.append("\n请严格按照以下 JSON 格式输出：\n")
                 .append("{\"volumeNo\":").append(window.volumeNo())
                 .append(",\"startChapter\":").append(window.startChapter())
                 .append(",\"endChapter\":").append(exampleEnd)
                 .append(",\"title\":\"卷名\",\"themeShift\":\"本卷结束时的状态转变\",")
                 .append("\"beats\":[\"承：...\",\"转：...\"],")
-                .append("\"arcPlan\":[{\"arcNo\":1,\"oneLineGoal\":\"本弧一句话目标\",\"estimatedChapters\":12,\"turningPoint\":\"该弧转折点\"}],")
+                .append("\"arcPlan\":[{\"arcNo\":1,\"oneLineGoal\":\"本弧一句话目标\",\"estimatedChapters\":")
+                .append(exampleArcChapters).append(",\"turningPoint\":\"该弧转折点\"}],")
                 .append("\"volumeExitConditions\":[\"可核对的达成谓词1\"],")
                 .append("\"seeds\":[\"卷级长线伏笔种子1\"]}");
         return sb.toString();
@@ -1451,8 +1702,11 @@ public class RollingOutlineService {
      */
     public VolumeBlueprintEntity parseVolume(String raw, VolumeBlueprintEntity previous,
                                              int nextChapterNo, int batchEnd, Integer hardTotal) {
-        VolumeBlueprintEntity volume = JsonParseFallback.parse(raw, this::readVolume);
-        return volume == null ? null : normalizeVolume(volume, previous, nextChapterNo, batchEnd, hardTotal);
+        return parseVolume(raw, nextVolumeScope(previous, nextChapterNo, hardTotal, OutlineSegmentParser.Outline.EMPTY));
+    }
+
+    public VolumeBlueprintEntity parseVolume(String raw, VolumeScope scope) {
+        return normalizeVolume(JsonParseFallback.parse(raw, this::readVolume), scope);
     }
 
     private VolumeBlueprintEntity readVolume(String raw) {
@@ -1464,28 +1718,24 @@ public class RollingOutlineService {
     }
 
     /**
-     * 规整卷蓝图：卷号/起点由链式推导覆盖，终点钳制在卷窗长内并受完结上限约束；
-     * 各列表封顶去空。与阶段蓝图不同，卷窗口不随批次末章收缩（卷为长期锚）
+     * 规整卷蓝图：起止、编号遵循统一有效卷窗，列表封顶去空。批次末章不收缩长期蓝图。
      */
     public VolumeBlueprintEntity normalizeVolume(VolumeBlueprintEntity volume, VolumeBlueprintEntity previous,
                                                  int nextChapterNo, int batchEnd, Integer hardTotal) {
-        if (volume == null) {
+        return normalizeVolume(volume, nextVolumeScope(previous, nextChapterNo, hardTotal, OutlineSegmentParser.Outline.EMPTY));
+    }
+
+    private VolumeBlueprintEntity normalizeVolume(VolumeBlueprintEntity volume, VolumeScope scope) {
+        VolumeWindow window = scope.window();
+        if (volume == null || scope.bounds().max() < window.startChapter()) {
             return null;
         }
-        int start = (previous == null || previous.getEndChapter() == null)
-                ? nextChapterNo : previous.getEndChapter() + 1;
-        int volumeNo = (previous == null) ? 1 : previous.getVolumeNo() == null ? 1 : previous.getVolumeNo() + 1;
-        volume.setVolumeNo(volumeNo);
-        volume.setStartChapter(start);
-
-        int[] bounds = effectiveVolumeEndBounds(start);
-        Integer modelEnd = volume.getEndChapter();
-        volume.setEndChapter(modelEnd == null || modelEnd < bounds[0] ? bounds[0] : Math.min(modelEnd, bounds[1]));
-        if (hardTotal != null && hardTotal > 0 && volume.getEndChapter() != null && volume.getEndChapter() > hardTotal) {
-            volume.setEndChapter(hardTotal);
-        }
-
-        volume.setTitle(StringUtils.trimToNull(volume.getTitle()));
+        volume.setVolumeNo(window.volumeNo());
+        volume.setStartChapter(window.startChapter());
+        volume.setEndChapter(scope.bounds().clamp(volume.getEndChapter()));
+        volume.setVolumeExitResults(null);
+        String authorTitle = scope.authorVolume() == null ? null : scope.authorVolume().title();
+        volume.setTitle(StringUtils.defaultIfBlank(authorTitle, StringUtils.trimToNull(volume.getTitle())));
         volume.setThemeShift(StringUtils.trimToNull(volume.getThemeShift()));
         volume.setBeats(capStrings(volume.getBeats(), MAX_VOLUME_BEATS));
         volume.setArcPlan(capArcPlan(volume.getArcPlan(), MAX_VOLUME_ARC_PLAN));

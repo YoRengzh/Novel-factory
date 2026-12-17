@@ -5,9 +5,13 @@ import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
+import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
+import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -82,16 +86,42 @@ public class ConsistencyIndexService {
     private static final String[] DEFAULT_MECHANISM_NAMES = {
             "金手指", "系统", "面板", "外挂"};
 
+    private static final Pattern MECHANISM_NAME_REFERENCE = Pattern.compile(
+            ".*(?:写着|写有|名为|名叫|叫作|叫做|题为|书名是|提到|念出|想起)[《「\"]?＠[》」\"]?(?:的(?:一页|字样|名字|名称))?[。！？.!?]?");
+    private static final String MECHANISM_FILLER_CHARS = "的了着过在是和与及将把被给对从到这那一个个名称字叫称写作说";
+    private static final Pattern MECHANISM_PART_SPLIT = Pattern.compile("[\\r\\n、/+＆&，,。.；;：:！？!?（）()]+");
+
+    /**
+     * 核对连续原文并排除明显的纯点名；正文中的因果作用仍由摘要/审校语义判断。
+     * 不用归一化文本命中引文，仅还原正文传输时可能残留的换行转义，与 ChapterManuscript 一致。
+     */
+    public static String locateMechanismUsageEvidence(String evidence, String content, String mechanismDefinition) {
+        String quote = MechanismUsageReview.locatedQuote(evidence, nullToBlank(content).replace("\\n", "\n"));
+        if (quote == null) return null;
+        String normalized = EvidenceMatch.normalize(quote);
+        String name = EvidenceMatch.normalize(mechanismDefinition);
+        if (!name.isEmpty() && name.contains(normalized)) return null;
+        String remaining = normalized;
+        if (!name.isEmpty()) {
+            List<String> parts = Arrays.stream(MECHANISM_PART_SPLIT.split(mechanismDefinition))
+                    .map(EvidenceMatch::normalize)
+                    .filter(part -> part.codePoints().filter(Character::isLetterOrDigit).limit(2).count() == 2)
+                    .distinct()
+                    .sorted((a, b) -> Integer.compare(b.length(), a.length()))
+                    .toList();
+            for (String part : parts) remaining = remaining.replace(part, "＠");
+        }
+        for (String generic : DEFAULT_MECHANISM_NAMES) remaining = remaining.replace(generic, "＠");
+        if (MECHANISM_NAME_REFERENCE.matcher(remaining).matches()) return null;
+        return remaining.codePoints().filter(Character::isLetterOrDigit)
+                .anyMatch(cp -> MECHANISM_FILLER_CHARS.indexOf(cp) < 0) ? quote : null;
+    }
+
     /** 显式配置的机制名；未配置返回 null（调用方回退默认名表） */
-    private String mechanismName(StoryVO storyVO) {
+    public static String mechanismName(StoryVO storyVO) {
         String configured = storyVO == null || storyVO.getFeatures() == null
                 ? null : storyVO.getFeatures().getCheatMechanismName();
-        if (configured == null) {
-            return null;
-        }
-        // 首行是机制标识；后续行可为说明，不能并入正文匹配名称。
-        String identifier = configured.split("\\R", 2)[0].trim();
-        return identifier.isEmpty() ? null : identifier;
+        return StoryCommandAssembler.mechanismIdentifier(configured);
     }
 
     /**
@@ -149,20 +179,22 @@ public class ConsistencyIndexService {
         if (!cheatRuleEnabled(storyVO)) return List.of();
         int interval = usageInterval(storyVO);
         if (interval <= 1) return List.of();
+        // 新摘要只在终稿引文核验成功后记 true；旧档的历史布尔值仍兼容，不回写。
+        // false / null（已确认未体现 / 未核实）均不能重置使用间隔。
         int lastUsed = summaries == null ? 0 : summaries.stream()
                 .filter(summary -> summary != null && summary.getChapterNo() != null
                         && summary.getChapterNo() <= chapterNo && Boolean.TRUE.equals(summary.getCheatMechanismUsed()))
                 .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0);
         int gap = chapterNo - lastUsed;
         if (gap < interval || gap % interval != 0) return List.of();
-        String name = storyVO.getFeatures().getCheatMechanismName();
+        String name = mechanismName(storyVO);
         if (blank(name)) name = "已设定的金手指/系统";
         return List.of(ChapterIssueEntity.builder()
                 .dimension("mechanism")
                 .severity("BLOCKING")
-                .evidence("截至第 " + chapterNo + " 章，连续 " + gap + " 章未记录使用或有意义提及")
-                .description(name + "超过 " + interval + " 章未使用或有意义提及")
-                .suggestion("本章在既有能力边界内自然使用或交代暂时不可用的原因，不得新增能力")
+                .evidence("截至第 " + chapterNo + " 章，连续 " + gap + " 章未记录核心机制的实际作用")
+                .description(name + "在近 " + interval + " 章未体现实际作用")
+                .suggestion("本章在既有能力边界内自然体现其对判断、选择或结果的实际影响，不得新增能力")
                 .build());
     }
 
@@ -417,7 +449,8 @@ public class ConsistencyIndexService {
             sb.append("时间=").append(timePoint).append("；");
         }
         if (!blank(ageValue)) {
-            sb.append(blank(ageSubject) ? "主角" : ageSubject).append("年龄=").append(ageValue).append("（严禁倒推或超龄行为）");
+            sb.append(blank(ageSubject) ? "主角" : ageSubject).append("年龄=").append(ageValue)
+                    .append("（年龄不得倒推；外在体能言行遵守生理与身份边界，含口语词汇、句式条理与话语权；内在认知保留设定已确立的优势）");
         }
         return sb.toString();
     }
@@ -434,7 +467,8 @@ public class ConsistencyIndexService {
             return "";
         }
         String subject = leadingName(protagonist);
-        return (subject == null ? "主角" : subject) + "起始年龄=" + age + "岁（按故事时间推算，体能言行贴合该年龄边界）";
+        return (subject == null ? "主角" : subject) + "起始年龄=" + age
+                + "岁（按故事时间推算，外在体能言行贴合该年龄边界与既有身份，含口语词汇、句式条理与话语权；内在认知保留设定已确立的优势）";
     }
 
     /**
@@ -531,8 +565,9 @@ public class ConsistencyIndexService {
                 + "本书未建立的新能力、新媒介不能临场发明来解题。"
                 + "他人从行动、物证或交流中得出结论需要足够证据，但不规定必须观察几次、"
                 + "也不要求固定的“留意→起疑→试探”顺序。"
-                + "角色的外在行动与表达须符合本书已经确立的年龄、能力、身份和处境。"
-                + "设定明确区分认知与身体能力时，分别核对两者的边界；判断具体行为须结合同一角色在本书中的事实。";
+                + "角色的外在行动与表达须符合已确立的生理能力、身份伪装和处境（含口语词汇、句式条理与社交话语权），"
+                + "旁人面对超出该外壳的言行须给出合乎人设与已知信息的真实反应（不得无波澜配合）；"
+                + "不因外在限制降低内在已确立的认知优势。判断具体行为须结合同一角色在本书中的事实。";
     }
 
     /** 设定兜底锚的命中式：年龄必须绑定幼龄阶段词或"年仅/年方"，否则不锚（防误锚成人年龄） */
@@ -650,7 +685,10 @@ public class ConsistencyIndexService {
         return s.length() <= max ? s : s.substring(0, max) + '…';
     }
 
-    private int usageInterval(StoryVO storyVO) { return storyVO == null || storyVO.getFeatures() == null || storyVO.getFeatures().getCheatUsageInterval() == null ? 3 : Math.max(1, storyVO.getFeatures().getCheatUsageInterval()); }
+    private int usageInterval(StoryVO storyVO) {
+        return StoryCommandAssembler.effectiveCheatUsageInterval(storyVO == null || storyVO.getFeatures() == null
+                ? null : storyVO.getFeatures().getCheatUsageInterval());
+    }
     private boolean containsInjury(String status) { String s = status.toLowerCase(Locale.ROOT); return s.contains("伤") || s.contains("创") || s.contains("骨折") || s.contains("中毒") || s.contains("残疾"); }
     private String injuryLocation(String status) { for (String part : status.split("[，,；;。 ]")) if (part.contains("肩") || part.contains("臂") || part.contains("腿") || part.contains("胸") || part.contains("腹") || part.contains("头") || part.contains("背")) return part; return "未明确部位"; }
     private String injurySeverity(String status) { if (status.contains("重伤") || status.contains("濒死") || status.contains("致命")) return "重"; if (status.contains("轻伤")) return "轻"; return "未评级"; }

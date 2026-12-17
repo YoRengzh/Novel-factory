@@ -30,6 +30,19 @@ class ChapterMemoryServiceTest {
     private final ChapterMemoryService service = new ChapterMemoryService(new ForeshadowPriorityService());
 
     @Test
+    void stableStateUsesEvidenceFromItsMostRecentMention() {
+        var first = ChapterSummaryEntity.builder().chapterNo(1).itemStates(List.of(
+                new ChapterSummaryEntity.StateEntry("卷宗", "已封存", "将卷宗封存"))).build();
+        var second = ChapterSummaryEntity.builder().chapterNo(2).itemStates(List.of(
+                new ChapterSummaryEntity.StateEntry("卷宗", "已封存", "封条仍然完好"))).build();
+        var latest = service.ledgerBefore(List.of(first, second), 3).items().get(0);
+        assertEquals(2, latest.getLastChapterNo());
+        assertEquals(2, latest.getStateChapterNo());
+        assertEquals("封条仍然完好", latest.getEvidence());
+        assertTrue(ChapterMemoryService.renderLedgerEntry(latest).contains("来源：第2章"));
+    }
+
+    @Test
     void allLedgerRenderersUseTheSameHistoryEvenWhenPassedLaterOrIncompleteSummaries() {
         var prior = ChapterSummaryEntity.builder().chapterNo(1)
                 .summary("桥边交接。").timePoint("第一日河畔").cultivationRealm("练气")
@@ -80,6 +93,7 @@ class ChapterMemoryServiceTest {
             assertEquals(service.buildLedger(committed, ChapterSummaryEntity::getFactionStates), ledger.factions());
             assertEquals(count - 1, ledger.characters().get(0).getLastChapterNo());
             assertEquals("第2章的引文", ledger.characters().get(0).getEvidence());
+            assertTrue(ChapterMemoryService.trajectorySuffix(ledger.characters().get(0)).contains("第2章变化"));
             assertTrue(ledger.characters().get(0).isReversalSuspect());
             assertThrows(UnsupportedOperationException.class, () -> ledger.characters().clear());
             assertTrue(service.ledgerBefore(history, 1).characters().isEmpty());

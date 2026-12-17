@@ -6,12 +6,15 @@ import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.AbstractArmorySupport;
+import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.prompt.ChapterGoalWindowPolicy;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
+
+import java.util.regex.Pattern;
 
 /**
  * 构建故事上下文节点：将用户输入 + yml 配置拼装成故事上下文
@@ -64,22 +67,19 @@ public class BuildStoryContextNode extends AbstractArmorySupport {
           .append("章节总体目标：").append(ChapterGoalWindowPolicy.window(
                   storyContextEntity.getChapterGoal(), chapterOffset + 1)).append("\n");
 
-        // 金手指/核心机制声明（请求级可选字段）：只有明确声明 true 才渲染。
-        // 为什么必须写进故事设定：名字此前只在“用过一次”之后经一致性索引进入前缀，
-        // 首章与规划阶段的写手拿不到它——门禁按名字判定“是否使用”，名字不在上下文里就会误判超期。
-        // 名字按单行处理并截断：它是请求体里的自由文本，不能让它借换行改写 prompt 结构
+        // 仅渲染明确声明的优势；长设定仍供旧写手路径使用，规划另有独立的短锚。
         StoryVO.StoryFeatures features = storyVO == null ? null : storyVO.getFeatures();
-        if (features != null && Boolean.TRUE.equals(features.getHasCheatMechanism())) {
-            String mechanismName = StringUtils.abbreviate(
-                    StringUtils.defaultIfBlank(features.getCheatMechanismName(), "未命名金手指")
-                            .replaceAll("[\\r\\n]+", " ").trim(), 40);
-            int interval = features.getCheatUsageInterval() == null
-                    ? 3 : Math.max(1, features.getCheatUsageInterval());
+        String mechanismName = features != null && Boolean.TRUE.equals(features.getHasCheatMechanism())
+                ? compact(StringUtils.defaultIfBlank(StoryCommandAssembler.mechanismIdentifier(
+                        features.getCheatMechanismName()), "未命名金手指"), 40) : "";
+        int interval = StoryCommandAssembler.effectiveCheatUsageInterval(
+                features == null ? null : features.getCheatUsageInterval());
+        String usage = interval == 1 ? "每章至少有一次有意义的使用"
+                : "连续 " + interval + " 章内至少有一次有意义的使用";
+        if (!mechanismName.isEmpty()) {
             sb.append("核心机制：故事存在金手指/系统「").append(mechanismName).append("」。\n")
-              .append("写作纪律：")
-              .append(interval <= 1
-                      ? "每章至少有一次有意义的使用或提及；"
-                      : "连续 " + interval + " 章内至少有一次有意义的使用或提及（超过该间隔会被质量门禁判 BLOCKING 并触发整章返工）；")
+              .append("写作纪律：").append(usage).append("；普通提及不计。")
+              .append("外在生理和身份限制约束行动及公开表达，不抹平设定允许的内在优势。")
               .append("机制按读者理解和实际操作需要说明，既有原理不作无效复述，不限定全书解释次数。\n");
         }
 
@@ -89,6 +89,53 @@ public class BuildStoryContextNode extends AbstractArmorySupport {
 
         dynamicContext.setStoryContextEntity(storyContextEntity);
         dynamicContext.setStoryContext(sb.toString());
+        dynamicContext.setCorePremiseAnchor(corePremiseAnchor(storyContextEntity, mechanismName, usage));
         return router(requestParameter, dynamicContext);
+    }
+
+    private static String corePremiseAnchor(StoryContextEntity story, String mechanismName, String usage) {
+        StringBuilder anchor = new StringBuilder();
+        appendFact(anchor, "题材", story.getTheme(), 32);
+        appendFact(anchor, "基调", StringUtils.defaultIfBlank(story.getTone(), story.getStyle()), 36);
+        appendFact(anchor, "主人公与处境", story.getProtagonist(), 94);
+        if (!mechanismName.isEmpty()) {
+            anchor.append("主角核心优势：").append(mechanismName).append("；").append(usage)
+                    .append("。以判断、信息差或行动影响局面，普通提及不计；不越过外在身份与身体边界。\n");
+        }
+        appendFact(anchor, "主线与终局方向", premisePlot(story.getOutline()), 142);
+        return anchor.toString().stripTrailing();
+    }
+
+    private static final Pattern PLOT_POINT = Pattern.compile(
+            "(?m)(?:^|[；;])[ \\t]*(?:[-*#]+[ \\t]*)?【?(核心矛盾|主线(?:矛盾|目标)?|终局(?:目标)?|最终目标)】?[ \\t]*[：:][ \\t]*([^\\r\\n；;]+)");
+
+    private static String premisePlot(String outline) {
+        if (StringUtils.isBlank(outline)) return "";
+        String conflict = null;
+        String ending = null;
+        var points = PLOT_POINT.matcher(outline);
+        while ((conflict == null || ending == null) && points.find()) {
+            String label = points.group(1);
+            String point = compact(points.group(2), 62);
+            if (point.isEmpty()) continue;
+            if (label.startsWith("终局") || label.equals("最终目标")) {
+                if (ending == null) ending = label + "：" + point;
+            } else if (conflict == null) {
+                conflict = label + "：" + point;
+            }
+        }
+        if (conflict != null && ending != null) return conflict + "；" + ending;
+        if (conflict != null) return conflict;
+        if (ending != null) return compact(outline, 68) + "；" + ending;
+        return outline;
+    }
+
+    private static void appendFact(StringBuilder anchor, String label, String value, int maxChars) {
+        String text = compact(value, maxChars);
+        if (!text.isEmpty()) anchor.append(label).append('：').append(text).append('\n');
+    }
+
+    private static String compact(String text, int maxChars) {
+        return StringUtils.abbreviate(StringUtils.normalizeSpace(StringUtils.defaultString(text)), maxChars);
     }
 }

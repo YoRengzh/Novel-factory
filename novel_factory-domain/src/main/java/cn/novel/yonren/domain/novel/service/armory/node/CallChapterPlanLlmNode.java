@@ -18,7 +18,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 调用章节计划模型节点：规划执行的完整闭环（分支推演/三级降级/结构校验/编号校正/
@@ -108,14 +110,19 @@ public class CallChapterPlanLlmNode extends AbstractArmorySupport {
                     batchStart, batchEnd, dynamicContext.getStageBlueprint(), rosterNames,
                     dynamicContext.getUsedPromptMap(), dynamicContext.getChapterSummaries(),
                     dynamicContext.getForeshadowSettlements(), job, dynamicContext.getStoryDir());
+            cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy.pruneInactiveRouteBindings(
+                    dynamicContext.getStageBlueprints(), dynamicContext.getStageBlueprint(),
+                    dynamicContext.getChapterSummaries(), planned.plan().getChapters(), null);
             dynamicContext.setRawResult(planned.raw());
             dynamicContext.setChapterPlanAggregate(planned.plan());
+            dynamicContext.setPlotStagnationNotices(planned.plotStagnationNotices());
             return planned.plan();
         }
 
         List<String> prompts = dynamicContext.getPlanSegmentPrompts();
         List<ChapterPlanItemEntity> mergedChapters = new ArrayList<>();
         List<String> rawSegments = new ArrayList<>();
+        Map<Integer, String> plotNotices = new LinkedHashMap<>();
         for (int i = 0; i < prompts.size(); i++) {
             RollingOutlineService.StageSegment segment = segments.get(i);
             ChapterPlanSegmentPlanner.PlannedSegment parsed = planner.planSegment(
@@ -123,14 +130,19 @@ public class CallChapterPlanLlmNode extends AbstractArmorySupport {
                     segment.startChapter(), segment.endChapter(), segment.blueprint(), rosterNames,
                     dynamicContext.getUsedPromptMap(), dynamicContext.getChapterSummaries(),
                     dynamicContext.getForeshadowSettlements(), job, dynamicContext.getStoryDir());
+            cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy.pruneInactiveRouteBindings(
+                    dynamicContext.getStageBlueprints(), segment.blueprint(),
+                    dynamicContext.getChapterSummaries(), parsed.plan().getChapters(), null);
             mergedChapters.addAll(parsed.plan().getChapters());
             rawSegments.add(parsed.raw());
+            plotNotices.putAll(parsed.plotStagnationNotices());
         }
 
         ChapterPlanAggregate merged = new ChapterPlanAggregate();
         merged.setChapters(mergedChapters);
         dynamicContext.setRawResult(String.join("\n\n===== 分段计划原始输出 =====\n\n", rawSegments));
         dynamicContext.setChapterPlanAggregate(merged);
+        dynamicContext.setPlotStagnationNotices(Map.copyOf(plotNotices));
         return merged;
     }
 }

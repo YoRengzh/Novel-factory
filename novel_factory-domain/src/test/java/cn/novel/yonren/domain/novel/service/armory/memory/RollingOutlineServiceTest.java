@@ -44,7 +44,7 @@ class RollingOutlineServiceTest {
 
     @Test
     void generationRequestsMainLineInFirstResponseAndUsesValidJsonExample() throws Exception {
-        VolumeBlueprintEntity volume = VolumeBlueprintEntity.builder().volumeNo(1)
+        VolumeBlueprintEntity volume = VolumeBlueprintEntity.builder().volumeNo(1).startChapter(1).endChapter(200)
                 .title("包含\"引号\"的卷名").build();
         String prompt = service.buildGenerationPrompt(story(), null, List.of(), List.of(),
                 RollingOutlineService.StageWindow.fixed(1, 1), 10, null, volume);
@@ -84,12 +84,13 @@ class RollingOutlineServiceTest {
 
     @Test
     void nextWindow_freshStartUsesFixedDefault() {
-        // 故事起步（下一章仍在默认窗长内）：首版蓝图窗口写死第 1-10 章
+        // 只有新书第 1 章采用固定首窗；已有正文不回填到历史章号。
         RollingOutlineService.StageWindow window = service.nextWindow(null, 1);
         assertEquals(1, window.stageNo());
         assertEquals(1, window.startChapter());
         assertFalse(window.adaptive());
-        assertFalse(service.nextWindow(null, 10).adaptive());
+        assertTrue(service.nextWindow(null, 10).adaptive());
+        assertEquals(10, service.nextWindow(null, 10).startChapter());
     }
 
     @Test
@@ -103,9 +104,10 @@ class RollingOutlineServiceTest {
 
     @Test
     void nextWindow_subsequentStagesStartAfterPreviousEnd() {
-        RollingOutlineService.StageWindow window = service.nextWindow(blueprint(2, 11, 50), 55);
+        RollingOutlineService.StageWindow window = service.nextWindow(blueprint(2, 11, 50), 51);
         assertEquals(3, window.stageNo());
         assertEquals(51, window.startChapter());
+        assertEquals(55, service.nextWindow(blueprint(2, 11, 50), 55).startChapter());
         assertTrue(window.adaptive());
     }
 
@@ -255,15 +257,15 @@ class RollingOutlineServiceTest {
     void parse_adaptiveStageNeverExceedsBookEnd() {
         StageBlueprintEntity previous = blueprint(1, 1, 10);
         // 全书 24 章：起点 11 的钳制区间收缩为 [24, 24]，无论模型报多少都强制收束全书
-        assertEquals(24, service.parse(blueprintRaw(55), previous, 11, 24).getEndChapter());
-        assertEquals(24, service.parse(blueprintRaw(20), previous, 11, 24).getEndChapter());
-        assertEquals(24, service.parse("{\"stageGoal\":\"目标\"}", previous, 11, 24).getEndChapter());
+        assertEquals(24, service.parse(blueprintRaw(55), previous, 11, 12, 24).getEndChapter());
+        assertEquals(24, service.parse(blueprintRaw(20), previous, 11, 12, 24).getEndChapter());
+        assertEquals(24, service.parse("{\"stageGoal\":\"目标\"}", previous, 11, 12, 24).getEndChapter());
     }
 
     @Test
     void parse_fixedStageClampedToBookEnd() {
         // 短篇（8 章）起步首版：固定窗长 1-10 钳制到全书末章
-        StageBlueprintEntity blueprint = service.parse(blueprintRaw(999), null, 1, 8);
+        StageBlueprintEntity blueprint = service.parse(blueprintRaw(999), null, 1, 3, 8);
         assertEquals(1, blueprint.getStartChapter());
         assertEquals(8, blueprint.getEndChapter());
     }
@@ -375,17 +377,80 @@ class RollingOutlineServiceTest {
     }
 
     @Test
-    void buildGenerationPrompt_finalStageForcesWrapUpAndForeshadowRecovery() {
-        // 批次末章 24、阶段起点 11：剩余不足一个标准窗长 → 强制 endChapter=24 并要求伏笔全回收
+    void buildGenerationPrompt_shortBatchIsNotAnEndingButRealCapIs() {
         StoryContextEntity story = StoryContextEntity.builder()
-                .novel_title("回南天").theme("悬疑").chapterCount(24).build();
-        RollingOutlineService.StageWindow window = service.nextWindow(blueprint(1, 1, 10), 11);
+                .novel_title("回南天").theme("悬疑").chapterCount(1).build();
+        var previous = blueprint(1, 1, 10);
+        var window = service.nextWindow(previous, 11);
 
-        String prompt = service.buildGenerationPrompt(story, blueprint(1, 1, 10), List.of(), List.of(), window, 24);
+        String regular = service.buildGenerationPrompt(story, previous, List.of(), List.of(), window, 11);
+        assertTrue(regular.contains("40~90"));
+        assertFalse(regular.contains("必须安排全部【当前待回收伏笔】"));
+        assertFalse(regular.contains("是全书最后一个阶段"));
+        String finalStage = service.buildGenerationPrompt(story, previous, List.of(), List.of(), window, 11, 12);
+        assertTrue(finalStage.contains("endChapter 必须为 12"));
+        assertTrue(finalStage.contains("是全书最后一个阶段"));
+        assertTrue(finalStage.contains("\"endChapter\":12"));
+    }
 
-        assertTrue(prompt.contains("覆盖至第 24 章"));
-        assertTrue(prompt.contains("直接收束到批次末章"));
-        assertTrue(prompt.contains("待回收伏笔"));
+    @Test
+    void stageScopeUsesAuthoredSegmentInsteadOfConflictingEstimatedArc() {
+        var volume = volume(1, 1, 210);
+        volume.setArcPlan(List.of(arc(1, 25), arc(2, 65), arc(3, 60), arc(4, 60)));
+        var outline = OutlineSegmentParser.parse("【第一卷·开端】（1–210章）第1–45章 2002年—2008年（4-10岁）发现秘密。"
+                + "第46–210章 2009年—2016年 回到故乡。");
+        var scope = service.stageScope(RollingOutlineService.StageWindow.adaptive(2, 11), 180, outline, volume);
+        var stage = service.parse(blueprintRaw(999), null, scope, null);
+        String prompt = service.buildGenerationPrompt(story(), null, List.of(), List.of(), scope, null);
+        assertEquals(45, stage.getEndChapter());
+        assertEquals(1, stage.getVolumeNo());
+        assertNull(scope.arc(), "作者段优先时不硬绑一个跨越的估算弧");
+        assertTrue(prompt.contains("40~45"));
+        assertTrue(prompt.contains("发现秘密"));
+        assertFalse(prompt.contains("回到故乡"));
+        assertFalse(prompt.contains("是全书最后一个阶段"));
+    }
+
+    @Test
+    void stageScopeUsesExactArcPartitionAndAllowsShortTail() {
+        var volume = volume(2, 211, 240);
+        volume.setArcPlan(List.of(arc(1, 15), arc(2, 15)));
+        var scope = service.stageScope(RollingOutlineService.StageWindow.adaptive(6, 223), 240,
+                OutlineSegmentParser.Outline.EMPTY, volume);
+        var stage = service.parse(blueprintRaw(999), null, scope, null);
+        assertEquals(225, stage.getEndChapter());
+        assertEquals(2, stage.getVolumeNo());
+        assertEquals(1, stage.getArcNo());
+        assertFalse(stage.getFinalVolumeDeclared());
+    }
+
+    private static VolumeBlueprintEntity.ArcPlan arc(int no, int length) {
+        return VolumeBlueprintEntity.ArcPlan.builder().arcNo(no).estimatedChapters(length).oneLineGoal("卷弧" + no).build();
+    }
+
+    @Test
+    void coreAdvantageDisciplineRequiresDeclaredMechanismAndOnlyWarnsAboutClearBans() {
+        var features = new cn.novel.yonren.domain.novel.model.valobj.StoryVO.StoryFeatures();
+        features.setHasCheatMechanism(true);
+        features.setCheatMechanismName("前世记忆\n第二行不进入提示");
+        var scope = service.stageScope(service.nextWindow(null, 1), null, OutlineSegmentParser.Outline.EMPTY, null);
+        String prompt = service.buildGenerationPrompt(story(), null, List.of(), List.of(), scope, features);
+        assertTrue(prompt.contains("【核心优势纪律】"));
+        assertTrue(prompt.contains("（前世记忆）"));
+        assertFalse(prompt.contains("第二行不进入提示"));
+        assertFalse(service.buildGenerationPrompt(story(), null, List.of(), List.of(), scope, null)
+                .contains("【核心优势纪律】"));
+
+        String raw = """
+                {"exitConditions":["主角完全不得借用未来信息","主角不得使用任何前世记忆",
+                 "庭审时不得使用前世记忆","不向同学透露前世记忆","师父说主角全程不得使用金手指"]}
+                """;
+        var stage = service.parse(raw, null, scope, features);
+        assertEquals(5, stage.getExitConditions().size(), "告警不得修改、删除或拒绝任何条件");
+        assertEquals(List.of("主角完全不得借用未来信息", "主角不得使用任何前世记忆"),
+                RollingOutlineService.absoluteAdvantageBans(stage, features));
+        features.setHasCheatMechanism(false);
+        assertTrue(RollingOutlineService.absoluteAdvantageBans(stage, features).isEmpty());
     }
 
     @Test
@@ -501,7 +566,7 @@ class RollingOutlineServiceTest {
                 VolumeBlueprintEntity.builder().endChapter(900).build(), previous, 500, 0, null);
 
         assertEquals(4, out.getVolumeNo());
-        assertEquals(481, out.getStartChapter());
+        assertEquals(500, out.getStartChapter(), "不从第 481 章回排已经写完的旧故事");
     }
 
     @Test

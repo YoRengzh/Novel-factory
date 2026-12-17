@@ -54,7 +54,12 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
         int batchEnd = batchStart + requestParameter.getStoryContextEntity().getChapterCount() - 1;
         List<RollingOutlineService.StageSegment> segments = computeSegments(dynamicContext, batchStart, batchEnd);
         boolean crossedStage = segments.size() > 1;
-        if (isRollingSingleChapter() && batchEnd > batchStart) {
+        // 裁决可能在确认代价后更新下一章，不能把条件尚未成立的后续章提前固定。
+        boolean dynamicHandoff = storyProperties != null
+                && cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport.applying(storyProperties.getNarrative())
+                && dynamicContext.getStageBlueprints() != null && dynamicContext.getStageBlueprints().stream()
+                    .anyMatch(cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport::authorized);
+        if ((isRollingSingleChapter() || dynamicHandoff) && batchEnd > batchStart) {
             segments = expandToSingleChapterSegments(segments, batchStart, batchEnd, dynamicContext.getStageBlueprint());
         }
         if (characterStageProfileService != null && !segments.isEmpty()) characterStageProfileService.ensure(
@@ -65,6 +70,10 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
                 ? dynamicContext.getUsedPromptMap() : new HashMap<>();
         usedPromptMap.put("system", "你是一名资深网络小说策划编辑。");
 
+        dynamicContext.setUsedPromptMap(usedPromptMap);
+        if (!segments.isEmpty()) {
+            planPromptService.ensureMainLineWindow(requestParameter, dynamicContext, segments.get(0));
+        }
         if (segments.size() <= 1) {
             // 单段批次：整批一次规划（与历史行为一致）
             String prompt = planPromptService.buildPlanPrompt(dynamicContext, batchStart, batchEnd,
@@ -80,7 +89,7 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
         } else {
             // 跨阶段批次：惰性分段规划——仅装配首段 prompt，后续段在生成推进到段边界时
             // 用最新记忆即时规划（消除"批次开头一次性规划、后段记忆过旧"的陈旧问题）。
-            // 阶段蓝图链仍在此处一次生成（方向层对陈旧不敏感），章级规划按段惰性执行。
+            // 跨阶段尾段只占位，阶段末章提交后再绑定新蓝图。
             RollingOutlineService.StageSegment first = segments.get(0);
             String firstPrompt = planPromptService.buildPlanPrompt(dynamicContext, first.startChapter(), first.endChapter(),
                     first.blueprint(), first.endChapter() >= batchEnd,
@@ -97,8 +106,6 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
                             : "单章滚动惰性规划：首段 {}-{} 已装配，余 {} 段待生成推进后规划",
                     first.startChapter(), first.endChapter(), segments.size() - 1);
         }
-        dynamicContext.setUsedPromptMap(usedPromptMap);
-
         return router(requestParameter, dynamicContext);
     }
 
@@ -121,8 +128,8 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
             final int target = chapterNo;
             var blueprint = segments == null ? fallbackBlueprint : segments.stream()
                     .filter(s -> s != null && target >= s.startChapter() && target <= s.endChapter())
-                    .map(RollingOutlineService.StageSegment::blueprint)
                     .findFirst()
+                    .map(RollingOutlineService.StageSegment::blueprint)
                     .orElse(fallbackBlueprint);
             expanded.add(new RollingOutlineService.StageSegment(chapterNo, chapterNo, blueprint));
         }

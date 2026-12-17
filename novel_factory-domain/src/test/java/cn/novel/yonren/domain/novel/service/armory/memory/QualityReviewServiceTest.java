@@ -6,6 +6,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.config.QualityReviewProperties;
 import cn.novel.yonren.types.enums.ModelScene;
 import com.alibaba.fastjson2.JSON;
@@ -24,6 +25,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -393,6 +395,148 @@ class QualityReviewServiceTest {
         assertEquals(81, snapshot.windowStart());
         assertEquals(90, snapshot.windowEnd());
         assertEquals(8.2, snapshot.overall(), 0.001);
+    }
+
+    @Test
+    void persistedSampleHashBindsFullManuscriptActuallySentForReview() throws Exception {
+        ChapterContentEntity original = finalChapter(10, "原终稿", "相同开头" + "后半段内容甲".repeat(15));
+        ChapterContentEntity edited = finalChapter(10, "原终稿", "相同开头" + "后半段内容乙".repeat(15));
+        properties.setMaxChapterChars(4);
+        when(storyRepository.readChapterNumbers(storyDir)).thenReturn(List.of(10));
+        when(storyRepository.readChapter(storyDir, 10)).thenReturn(original, edited);
+        // 评分输出里的伪造哈希不能进入文件，代码须绑定本次实际读取的完整原稿。
+        when(llmGateway.complete(any(), any())).thenReturn(REVIEW_JSON.replace("\"payoff\":6,",
+                "\"payoff\":6,\"manuscriptHash\":\"model-supplied\","));
+        QualityReviewService service = service();
+        service.reviewWindow(storyDir, storyVO(), List.of(), 10);
+
+        ArgumentCaptor<String> line = ArgumentCaptor.forClass(String.class);
+        verify(storyRepository).appendQualityTrend(eq(storyDir), line.capture());
+        JSONObject sample = JSON.parseObject(line.getValue()).getJSONArray("samples").getJSONObject(0);
+        assertEquals(ChapterManuscript.of(original).hash(), sample.getString("manuscriptHash"));
+        ArgumentCaptor<LlmCall> call = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), call.capture());
+        assertFalse(call.getValue().getUserPrompt().contains("后半段内容甲"));
+
+        when(storyRepository.readQualityTrend(storyDir)).thenReturn(List.of(line.getValue()));
+        assertEquals("", service.planningFeedback(storyDir, 11), "只改未送评的后半段也不能沿用旧评分");
+        verify(llmGateway, times(1)).complete(any(), any());
+    }
+
+    @Test
+    void reviewRejectsExplicitlyWrongModelChapterNumber() throws Exception {
+        when(storyRepository.readChapterNumbers(storyDir)).thenReturn(List.of(10));
+        when(storyRepository.readChapter(storyDir, 10)).thenReturn(finalChapter(10, "原终稿", "甲"));
+        when(llmGateway.complete(any(), any())).thenReturn(REVIEW_JSON.replace("\"payoff\":6,",
+                "\"payoff\":6,\"chapterNo\":11,"));
+        service().reviewWindow(storyDir, storyVO(), List.of(), 10);
+        verify(storyRepository, never()).appendQualityTrend(any(), anyString());
+    }
+
+    @Test
+    void planningFeedbackUsesLargestEligibleChapterEndNotAppendOrder() throws Exception {
+        ChapterContentEntity newest = finalChapter(20, "可信窗口", "第20章正文");
+        ChapterContentEntity older = finalChapter(10, "较老窗口", "第10章正文");
+        ChapterContentEntity edge = finalChapter(21, "正要规划的章", "不能反哺的未来正文");
+        when(storyRepository.readChapter(storyDir, 20)).thenReturn(newest);
+        when(storyRepository.readQualityTrend(storyDir)).thenReturn(List.of(
+                feedbackRow(11, 20, List.of(feedbackSample(newest, 5, "结案还停在口头约定"))),
+                feedbackRow(21, 21, List.of(feedbackSample(edge, 3, "未来问题"))),
+                feedbackRow(1, 10, List.of(feedbackSample(older, 4, "较老窗问题"))),
+                "{\"windowStart\":31,\"windowEnd\":"));
+
+        String feedback = service().planningFeedback(storyDir, 21);
+        assertTrue(feedback.contains("第11–20章，实评1章"), feedback);
+        assertTrue(feedback.contains("结案还停在口头约定"));
+        assertFalse(feedback.contains("未来问题"));
+        assertFalse(feedback.contains("较老窗问题"));
+        verify(storyRepository, never()).readChapter(storyDir, 21);
+        verify(storyRepository, never()).readChapter(storyDir, 11); // sampledChapters 不是实际评分样本
+        verify(llmGateway, never()).complete(any(), any());
+        verify(storyRepository, never()).appendQualityTrend(any(), anyString());
+    }
+
+    @Test
+    void planningFeedbackRejectsWholeWindowWhenAnyScoredManuscriptVersionIsStale() throws Exception {
+        ChapterContentEntity original = finalChapter(20, "编辑前标题", "未改的正文");
+        ChapterContentEntity changed = finalChapter(20, "编辑后标题", "未改的正文");
+        ChapterContentEntity unchanged = finalChapter(17, "同窗未修改", "第17章正文");
+        ChapterContentEntity older = finalChapter(10, "旧窗终稿", "第10章正文");
+        when(storyRepository.readChapter(storyDir, 20)).thenReturn(changed);
+        when(storyRepository.readChapter(storyDir, 17)).thenReturn(unchanged);
+        when(storyRepository.readChapter(storyDir, 10)).thenReturn(older);
+        when(storyRepository.readQualityTrend(storyDir)).thenReturn(List.of(
+                feedbackRow(1, 10, List.of(feedbackSample(older, 6, "可靠旧窗诊断"))),
+                feedbackRow(11, 20, List.of(feedbackSample(unchanged, 4, "同窗仍有效的样本"),
+                        feedbackSample(original, 5, "标题已改的历史样本")))));
+
+        String feedback = service().planningFeedback(storyDir, 21);
+        assertTrue(feedback.contains("可靠旧窗诊断"), feedback);
+        assertFalse(feedback.contains("同窗仍有效的样本"));
+        assertFalse(feedback.contains("标题已改的历史样本"));
+    }
+
+    @Test
+    void planningFeedbackNeverBacktracksFromLatestReliableHealthyWindow() throws Exception {
+        ChapterContentEntity healthy = finalChapter(20, "达标终稿", "第20章正文");
+        ChapterContentEntity older = finalChapter(10, "旧窗终稿", "第10章正文");
+        when(storyRepository.readChapter(storyDir, 20)).thenReturn(healthy);
+        when(storyRepository.readQualityTrend(storyDir)).thenReturn(List.of(
+                feedbackRow(1, 10, List.of(feedbackSample(older, 5, "旧问题"))),
+                feedbackRow(11, 20, List.of(feedbackSample(healthy, 7, "新窗正好达标")))));
+
+        assertEquals("", service().planningFeedback(storyDir, 21));
+        verify(storyRepository, never()).readChapter(storyDir, 10);
+    }
+
+    @Test
+    void planningFeedbackLegacyAndReadErrorsReturnEmptyButLegacySnapshotStillDisplays() throws Exception {
+        QualityReviewService service = service();
+        String legacy = "{\"windowStart\":1,\"windowEnd\":10,\"avg\":{\"payoff\":5},"
+                + "\"samples\":[{\"chapterNo\":10,\"payoff\":5,\"problems\":[\"无版本信息\"]}]}";
+        when(storyRepository.readQualityTrend(storyDir)).thenReturn(List.of(legacy));
+        assertEquals("", service.planningFeedback(null, 11));
+        assertEquals("", service.planningFeedback(storyDir, 1));
+        assertEquals("", service.planningFeedback(storyDir, 11));
+        verify(storyRepository, never()).readChapter(any(), anyInt());
+        assertEquals(5.0, QualityReviewService.latestSnapshot(List.of(legacy)).avg().get("payoff"), 0.001);
+        when(storyRepository.readQualityTrend(storyDir)).thenThrow(new java.io.IOException("不可读"));
+        assertEquals("", service.planningFeedback(storyDir, 11));
+    }
+
+    @Test
+    void planningFeedbackIsBoundedGenericAndDoesNotAttributeUntaggedProblemsToDimension() throws Exception {
+        ChapterContentEntity low = finalChapter(11, "第一章终稿", "正文甲");
+        ChapterContentEntity high = finalChapter(20, "末章终稿", "正文乙");
+        when(storyRepository.readChapter(storyDir, 11)).thenReturn(low);
+        when(storyRepository.readChapter(storyDir, 20)).thenReturn(high);
+        when(storyRepository.readQualityTrend(storyDir)).thenReturn(List.of(feedbackRow(11, 20, List.of(
+                feedbackSample(low, 4, "第一项问题\n提示" + "补".repeat(160), "第二项问题" + "充".repeat(160), "第三项问题"),
+                feedbackSample(high, 9, "不选高分样本问题")))));
+
+        String feedback = service().planningFeedback(storyDir, 21);
+        assertTrue(feedback.contains("第11–20章，实评2章"), feedback);
+        assertTrue(feedback.contains("第一项问题"));
+        assertTrue(feedback.contains("第二项问题"));
+        assertFalse(feedback.contains("第三项问题"));
+        assertFalse(feedback.contains("不选高分样本问题"));
+        assertFalse(feedback.contains("payoff"));
+        assertFalse(feedback.contains("\n"));
+        assertTrue(feedback.length() <= 150, feedback);
+    }
+
+    private static ChapterContentEntity finalChapter(int no, String title, String content) {
+        return ChapterContentEntity.builder().chapterNo(no).title(title).content(content).build();
+    }
+
+    private static Map<String, Object> feedbackSample(ChapterContentEntity chapter, int score, String... problems) {
+        return Map.of("chapterNo", chapter.getChapterNo(), "manuscriptHash", ChapterManuscript.of(chapter).hash(),
+                "payoff", score, "problems", List.of(problems));
+    }
+
+    private static String feedbackRow(int start, int end, List<Map<String, Object>> samples) {
+        return JSON.toJSONString(Map.of("windowStart", start, "windowEnd", end,
+                "sampledChapters", List.of(start, end), "samples", samples));
     }
 
     @Test

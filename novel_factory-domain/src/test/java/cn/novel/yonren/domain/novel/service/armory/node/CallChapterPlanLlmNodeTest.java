@@ -89,6 +89,7 @@ class CallChapterPlanLlmNodeTest {
     @Test
     void parsesValidOutputOnFirstAttempt() {
         when(llmInvokeService.invoke(any(), any(), any(), anyString(), any())).thenReturn(GOOD_PLAN);
+        dynamicContext.setPlotStagnationNotices(java.util.Map.of(1, "过期提示"));
 
         ChapterPlanAggregate plan = node.invokePlanWithFallback(command(), dynamicContext, promptContext());
 
@@ -96,6 +97,7 @@ class CallChapterPlanLlmNodeTest {
         assertEquals(1, plan.getChapters().size());
         assertEquals(GOOD_PLAN, dynamicContext.getRawResult());
         assertNotNull(dynamicContext.getChapterPlanAggregate());
+        assertEquals(java.util.Map.of(), dynamicContext.getPlotStagnationNotices());
         verify(llmInvokeService, times(1)).invoke(any(), any(), any(), anyString(), any());
     }
 

@@ -1,5 +1,9 @@
 package cn.novel.yonren.domain.novel.service.armory.node;
 
+import cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport;
+import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange;
 import cn.novel.yonren.domain.framework.StrategyHandler;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
@@ -45,12 +49,9 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 
 /**
- * 阶段蓝图节点：滚动大纲的方向盘。
- * 批次开头判断本批是否跨过阶段边界（批次末章超出当前蓝图覆盖区间），
- * 是则逐阶段链式生成新版蓝图（每跨一个边界生成一版，直至覆盖批次末章），
- * 按"原始大纲 + 上一版蓝图 + 近章摘要 + 待回收伏笔"四件套生成并链式结转。
- * 蓝图是增强件——生成/解析失败按 fail-soft 处理，剩余章段以无蓝图（或旧蓝图）模式继续，不阻断计划生成。
- * 生成结果写入 DynamicContext，随 PersistChapterPlanNode 统一落盘 rolling-outline.json
+ * 批次开始只准备当前阶段。跨阶段时由 ChapterWorker 在上一阶段末章提交后再次调用，
+ * 使用实写摘要、退出核验和伏笔结算生成下一版。已有覆盖区间直接复用。
+ * 生成失败时允许无蓝图规划。批内新增的蓝图和排期随下一章一起提交。
  */
 @Service
 @Slf4j
@@ -58,6 +59,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
 
     @Resource
     private BuildChapterPlanPromptNode buildChapterPlanPromptNode;
+
+    @Resource
+    private StoryProperties storyProperties;
 
     @Resource
     private RollingOutlineService rollingOutlineService;
@@ -101,117 +105,128 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         return router(requestParameter, dynamicContext);
     }
 
-    /**
-     * 触发判断 + 逐阶段链式生成 + 写入上下文（包级可见供单测绕过树路由）。
-     * 判断基准是本批末章：批次跨越多阶段边界时循环生成，直至蓝图链覆盖批次末章
-     */
     void prepareBlueprint(ArmoryCommandEntity requestParameter, DefaultArmoryFactory.DynamicContext dynamicContext) {
-        List<StageBlueprintEntity> blueprints = dynamicContext.getStageBlueprints() != null
-                ? dynamicContext.getStageBlueprints() : new ArrayList<>();
-        int chapterOffset = dynamicContext.getChapterOffset();
-        int nextChapterNo = chapterOffset + 1;
-        int batchEnd = chapterOffset + requestParameter.getStoryContextEntity().getChapterCount();
+        prepareStageAt(requestParameter, dynamicContext, dynamicContext.getChapterOffset());
+    }
 
-        if (!rollingOutlineService.needsGeneration(blueprints, batchEnd)) {
-            StageBlueprintEntity previous = rollingOutlineService.latestOf(blueprints);
-            dynamicContext.setStageBlueprint(previous);
-            log.info("阶段蓝图复用：第{}阶段（第{}-{}章），下一章 {}",
-                    previous.getStageNo(), previous.getStartChapter(), previous.getEndChapter(), nextChapterNo);
-            return;
+    /** 只准备下一个实际要写的阶段。批内越界时，上一阶段已由 worker 核验、清账并提交。 */
+    public StageBlueprintEntity prepareStageAt(ArmoryCommandEntity requestParameter,
+                                               DefaultArmoryFactory.DynamicContext dynamicContext,
+                                               int writtenThrough) {
+        int cursor = writtenThrough + 1;
+        StoryContextEntity storyContext = requestParameter.getStoryContextEntity();
+        Integer hardTotal = dynamicContext.getMaxChapterCount();
+        var outline = OutlineSegmentParser.parse(storyContext.getChapterGoal());
+        List<ChapterSummaryEntity> written = throughChapter(dynamicContext.getChapterSummaries(), writtenThrough);
+        List<StageBlueprintEntity> blueprints = reconcileStageCoverage(dynamicContext, outline, hardTotal, writtenThrough);
+        int batchEnd = dynamicContext.getChapterOffset() + storyContext.getChapterCount();
+        if (hardTotal != null && hardTotal > 0) {
+            batchEnd = Math.min(batchEnd, hardTotal);
         }
 
-        // 批次跨边界：上一版终点之后逐阶段生成，直至覆盖批次末章
-        while (rollingOutlineService.needsGeneration(blueprints, batchEnd)) {
-            // 规划期协作取消/熔断检查（每轮迭代头部）：本节点链式生成可达 5-10 次 LLM 调用、
-            // 数分钟量级，且发生在 CallChapterPlanLlmNode 的入口检查**之前**——
-            // 缺了这里，"取消"在整个蓝图期不生效，用户按停止后仍继续烧 token。
-            // 与 CallChapterPlanLlmNode / planNextSegment 同款语义：抛异常交由作业层按取消/熔断收敛终态
-            GenerationJob planJob = dynamicContext == null ? null : dynamicContext.getJob();
+        dynamicContext.setStageBlueprints(blueprints.isEmpty() ? null : blueprints);
+        dynamicContext.setStageBlueprint(null);
+        if (cursor > batchEnd) return null;
+        StageBlueprintEntity blueprint = rollingOutlineService.stageAt(blueprints, cursor);
+        if (blueprint == null) {
+            GenerationJob planJob = dynamicContext.getJob();
             if (planJob != null) {
                 planJob.checkActive();
             }
             StageBlueprintEntity previous = rollingOutlineService.latestOf(blueprints);
-            int windowStart = ( previous == null ? nextChapterNo : previous.getEndChapter() + 1 );
-            // 失败自动重试一次：蓝图决定本批任务/退出条件/排期，
-            // 解析失败静默降级的代价是整批在旧蓝图上滑行（排期原地踏步、新阶段任务与出口条件缺位），
-            // 一次重试的成本（60s）远低于整批规划缺位——与段推进校验的"重规划一次"同款宽容度。
-            StageBlueprintEntity blueprint = null;
+            var window = rollingOutlineService.nextWindow(previous, cursor);
+            var scope = rollingOutlineService.stageScope(window, hardTotal, outline,
+                    volumeAt(dynamicContext, window.startChapter()));
+            if (scope.bounds().max() < window.startChapter()) {
+                return null;
+            }
+            if (writtenThrough == dynamicContext.getChapterOffset() && stageEndWasWritten(previous, written)) {
+                reviewCompletedStage(requestParameter, dynamicContext, previous, written);
+            }
             for (int attempt = 1; attempt <= 2 && blueprint == null; attempt++) {
                 if (planJob != null) {
                     planJob.checkActive();
                 }
                 if (attempt > 1) {
-                    log.warn("阶段蓝图生成/解析失败，自动重试一次（本批任务/退出条件/排期都挂在蓝图上，静默降级代价过高）");
+                    log.warn("阶段蓝图生成/解析失败，自动重试一次");
                 }
-                blueprint = generateForWindow(requestParameter, dynamicContext, previous, windowStart, batchEnd);
+                blueprint = generateForWindow(requestParameter, dynamicContext, previous, scope, written);
             }
             if (blueprint == null) {
-                // 蓝图是增强件：重试仍失败则停止链式生成，剩余章段回退上一版（或无蓝图），不阻断计划生成；
-                // 规划缺位由批末体检的【阶段规划覆盖】条目显式点名（BatchHealthService#addStagePlanningCoverage），
-                // 不再只留一条易被淹没的 WARN
-                log.warn("阶段蓝图生成/解析失败（含重试），剩余章段以{}继续（fail-soft，不阻断计划生成）",
-                        previous == null ? "无蓝图模式" : "上一版蓝图（第" + previous.getStageNo() + "阶段）");
-                break;
-            }
-            if (blueprint.getEndChapter() == null || blueprint.getEndChapter() < windowStart) {
-                // 防御：终点未能推进窗口起点时终止链式生成，避免同窗口无限重复
-                log.warn("阶段蓝图终点 {} 未越过窗口起点 {}，终止链式生成", blueprint.getEndChapter(), windowStart);
-                break;
+                log.warn("第 {} 章起阶段蓝图生成失败（含重试），不阻断剩余章段规划", cursor);
+                dynamicContext.setStageBlueprint(previous);
+                return null;
             }
             blueprints.add(blueprint);
+        } else {
+            log.info("阶段蓝图复用：第{}阶段（第{}-{}章），下一章 {}", blueprint.getStageNo(),
+                    blueprint.getStartChapter(), blueprint.getEndChapter(), cursor);
         }
-
-        dynamicContext.setStageBlueprints(blueprints.isEmpty() ? null : blueprints);
-        dynamicContext.setStageBlueprint(findCovering(blueprints, nextChapterNo));
+        EffectiveRoutePolicy.project(blueprints, blueprint, written, writtenThrough, hardTotal,
+                dynamicContext.getForeshadowSchedules(), storyProperties == null ? null : storyProperties.getNarrative());
+        // 长阶段超出本批时，不把它的完整时间预算强行压进当前小批。
+        if (blueprint.getEndChapter() <= batchEnd) {
+            wirePacingFields(storyContext, written, blueprint);
+        } else {
+            clearPacingFields(blueprint);
+        }
+        dynamicContext.setStageBlueprints(blueprints);
+        dynamicContext.setStageBlueprint(blueprint);
+        return blueprint;
     }
 
-    /**
-     * 为单个阶段窗口生成蓝图：组装四件套 prompt、调用模型、解析规整。
-     * batchEnd 为本次批次末章（chapterOffset + chapterCount），是阶段终点的钳制上界——
-     * 钳制目标与蓝图覆盖目标（needsGeneration 的判断基准）保持一致，保证链式生成必然终止
-     */
-    private StageBlueprintEntity generateForWindow(ArmoryCommandEntity requestParameter,
-                                                   DefaultArmoryFactory.DynamicContext dynamicContext,
-                                                   StageBlueprintEntity previous,
-                                                   int windowStart,
-                                                   int batchEnd) {
-        // 上一阶段退出条件核验与出口清账补办相互独立，配置并发池时并行执行。
-        if (parallelLlmExecutor != null && previous != null) {
+    private void reviewCompletedStage(ArmoryCommandEntity requestParameter,
+                                      DefaultArmoryFactory.DynamicContext dynamicContext,
+                                      StageBlueprintEntity previous, List<ChapterSummaryEntity> written) {
+        // 两个核验只看已写到上一阶段末章的证据；新阶段模型重试不重复核验/清账。
+        List<ChapterSummaryEntity> evidence = throughChapter(written, previous.getEndChapter());
+        if (parallelLlmExecutor != null) {
             CompletableFuture<BreakerReview> settlement = CompletableFuture.supplyAsync(
-                    () -> reviewMissedBreakerForeshadows(requestParameter, dynamicContext, previous),
+                    () -> reviewMissedBreakerForeshadows(requestParameter, dynamicContext, previous, evidence),
                     parallelLlmExecutor);
             try {
-                reviewPreviousExitConditions(requestParameter, dynamicContext, previous);
-                applyBreakerReview(dynamicContext, previous, awaitFuture(settlement));
+                reviewPreviousExitConditions(requestParameter, dynamicContext, previous, evidence);
+                applyBreakerReview(dynamicContext, previous, awaitFuture(settlement), evidence);
             } finally {
                 if (!settlement.isDone()) settlement.cancel(true);
                 settlement.handle((unused, failure) -> null).join();
             }
         } else {
-            reviewPreviousExitConditions(requestParameter, dynamicContext, previous);
+            reviewPreviousExitConditions(requestParameter, dynamicContext, previous, evidence);
             applyBreakerReview(dynamicContext, previous,
-                    reviewMissedBreakerForeshadows(requestParameter, dynamicContext, previous));
+                    reviewMissedBreakerForeshadows(requestParameter, dynamicContext, previous, evidence), evidence);
         }
+    }
 
-        RollingOutlineService.StageWindow window = rollingOutlineService.nextWindow(previous, windowStart);
-        // hardTotal（全书硬性完结上限）随 prompt 注入：预算前置收敛 + 到顶强制收官
-        Integer hardTotal = dynamicContext.getMaxChapterCount();
-        // 导演通道：作者创作要点置于 prompt 最顶部（不可裁剪）
+    private StageBlueprintEntity generateForWindow(ArmoryCommandEntity requestParameter,
+                                                   DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                   StageBlueprintEntity previous,
+                                                   RollingOutlineService.StageScope scope,
+                                                   List<ChapterSummaryEntity> written) {
+        int windowStart = scope.window().startChapter();
+        StoryContextEntity storyContext = requestParameter.getStoryContextEntity();
+        StoryVO.StoryFeatures features = requestParameter.getStoryVO() == null ? null : requestParameter.getStoryVO().getFeatures();
         String prompt = cn.novel.yonren.domain.novel.service.armory.CreativeNotes
                 .block(dynamicContext.getCreativeNotes())
-                + rollingOutlineService.buildGenerationPrompt(
-                requestParameter.getStoryContextEntity(), previous,
-                dynamicContext.getChapterSummaries(),
-                chapterMemoryService.buildBlueprintForeshadowList(dynamicContext.getChapterSummaries()),
-                window, batchEnd, hardTotal,
-                // 当前卷作为弧的全局方向锚（无卷退化为 null → 两段式，不注入卷方向锚）
-                dynamicContext.getCurrentVolume());
+                + rollingOutlineService.buildGenerationPrompt(storyContext, previous, written,
+                chapterMemoryService.buildBlueprintForeshadowList(written), scope, features);
+        if (previous != null && !stageEndWasWritten(previous, written)) {
+            prompt += "\n上一阶段仍含未写章节；其规划不是事实。未经已写摘要证实，不把任务或退出条件判为已完成。";
+        }
 
-        if (cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings.applies(requestParameter.getStoryContextEntity())) {
+        if (cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings.applies(storyContext)) {
             prompt += "\n可选castFocus提供本阶段明确核心人物的原名数组，泛称不算姓名；没有明确名单就省略，不为补卡编造人物。";
         }
-        StoryContextEntity storyContext = requestParameter.getStoryContextEntity();
-        VolumeBlueprintEntity volumeAnchor = dynamicContext.getCurrentVolume();
+        var narrative = storyProperties == null ? null : storyProperties.getNarrative();
+        if (narrative != null && narrative.getMode() == StoryProperties.NarrativeProperties.Mode.APPLY) {
+            prompt += StageDecisionSupport.PROMPT;
+        }
+        var handoff = StageDecisionSupport.applying(narrative) && previous != null
+                && !Boolean.TRUE.equals(previous.getFinalVolumeDeclared()) && scope.volume() != null
+                && java.util.Objects.equals(previous.getVolumeNo(), scope.volume().getVolumeNo())
+                ? EffectiveRoutePolicy.decision(previous, written, windowStart - 1) : null;
+        prompt += EffectiveRoutePolicy.handoff(previous, handoff);
+        VolumeBlueprintEntity volumeAnchor = scope.volume();
         String stageBrief = java.util.stream.Stream.of(
                         dynamicContext.getCreativeNotes(),
                         storyContext.getChapterGoal(),
@@ -223,7 +238,7 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                 .theme(storyContext.getTheme())
                 .style(storyContext.getStyle())
                 .chapterNo(windowStart)
-                .totalChapters(storyContext.getChapterCount())
+                .totalChapters(scope.hardTotal())
                 .chapterBrief(StringUtils.trimToNull(stageBrief))
                 .build();
 
@@ -232,23 +247,23 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                 promptContext, prompt, blueprintPrompts);
         recordBlueprintPrompts(dynamicContext, blueprintPrompts);
 
-        StageBlueprintEntity blueprint = rollingOutlineService.parse(raw, previous, windowStart, batchEnd, hardTotal);
+        StageBlueprintEntity blueprint = rollingOutlineService.parse(raw, previous, scope, features);
         if (blueprint == null) {
             return null;
         }
 
-        // 卷归属机械化回填：不信任模型重算卷号/卷标题（模型只可自报卷内 arcNo/arcGoal）
-        VolumeBlueprintEntity currentVolume = dynamicContext.getCurrentVolume();
-        if (currentVolume != null) {
-            blueprint.setVolumeNo(currentVolume.getVolumeNo());
-            blueprint.setVolumeTitle(StringUtils.trimToNull(currentVolume.getTitle()));
-        }
-
         // 未达成的退出条件机械化结转：不信任模型自评，结转清单缺失即补
-        mergeUnmetExitConditions(previous, blueprint);
+        if (handoff == null || Boolean.TRUE.equals(blueprint.getFinalVolumeDeclared())) {
+            mergeUnmetExitConditions(previous, blueprint);
+        }
+        StageDecisionSupport.initialize(blueprint, narrative);
+        StageDecisionSupport.restrictGeneratedRoutes(blueprint, storyContext.getChapterGoal(),
+                storyContext.getOutline(), dynamicContext.getCreativeNotes());
         // 结转任务机械兜底：模型漏掉的"进行中"任务原样补回（与上一条同款思路——
         // 提示词已渲染上一版结转清单，但仍不把可靠性押在一次服从上）。
-        mergeMissingCarriedTasks(previous, blueprint);
+        if (handoff == null || Boolean.TRUE.equals(blueprint.getFinalVolumeDeclared())) {
+            mergeMissingCarriedTasks(previous, blueprint);
+        }
         // 结转债务上限：跨段滚动的未完成任务超过硬上限的部分降级为背景清偿
         capCarriedTasks(blueprint);
         // 冻结线越权机械观测：prompt 已加"冻结线红线"（见
@@ -287,16 +302,87 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         // stageEnd 机械校验+回填
         // 声明 stageEndYear/Age，但实测会胡写（写出早于故事开局的年份）——
         // 不信任声明，以重锚预算为准校验回填（零成本、确定性，与卷区间的机械钳制同款思路）
-        repairStageEndFromOutline(requestParameter, storyContext, dynamicContext.getChapterSummaries(),
-                blueprint, previous);
-
-        // 追进度字段接线：消费端的 jumpRequired 依赖这些 transient 字段。
-        // 滞后 = 大纲在本阶段窗口内自身要走的时间 − 正文实际已走的时间。
-        // 注意"重锚"并不取消滞后——重锚只是把预算平移，若正文连平移后的预算都追不上，滞后依然存在。
-        // 滞后 ≥ 硬跳阈值（2 年）才要求强制跳接，小滞后由章后欠账回灌逐章追讨。
-        wirePacingFields(storyContext, dynamicContext.getChapterSummaries(), blueprint);
-
+        repairStageEndFromOutline(requestParameter, storyContext, written, blueprint, previous);
         return blueprint;
+    }
+
+    private static List<ChapterSummaryEntity> throughChapter(List<ChapterSummaryEntity> summaries, int through) {
+        return summaries == null ? List.of() : summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() <= through).toList();
+    }
+
+    private static boolean stageEndWasWritten(StageBlueprintEntity stage, List<ChapterSummaryEntity> written) {
+        return stage != null && stage.getEndChapter() != null
+                && written.stream().anyMatch(s -> stage.getEndChapter().equals(s.getChapterNo()));
+    }
+
+    private VolumeBlueprintEntity volumeAt(DefaultArmoryFactory.DynamicContext context, int chapterNo) {
+        List<VolumeBlueprintEntity> volumes = context.getVolumes();
+        // 兼容仅装配了单卷的调试路径；正式路径优先使用完整卷链。
+        if (volumes == null && context.getCurrentVolume() != null) {
+            volumes = List.of(context.getCurrentVolume());
+        }
+        return rollingOutlineService.volumeAt(volumes, chapterNo);
+    }
+
+    private List<StageBlueprintEntity> reconcileStageCoverage(DefaultArmoryFactory.DynamicContext context,
+                                                              OutlineSegmentParser.Outline outline,
+                                                              Integer hardTotal, int writtenThrough) {
+        List<StageBlueprintEntity> stages = new ArrayList<>();
+        List<StageBlueprintEntity> stored = context.getStageBlueprints();
+        if (stored == null) {
+            return stages;
+        }
+        int coveredThrough = writtenThrough;
+        var droppedFuture = new java.util.HashSet<Integer>();
+        for (StageBlueprintEntity stage : stored) {
+            if (stage == null || stage.getStartChapter() == null || stage.getEndChapter() == null) {
+                continue;
+            }
+            int start = stage.getStartChapter();
+            int end = stage.getEndChapter();
+            var scope = rollingOutlineService.stageScope(RollingOutlineService.StageWindow.adaptive(
+                    stage.getStageNo() == null ? 1 : stage.getStageNo(), start), hardTotal, outline, volumeAt(context, start));
+            Integer owningVolumeNo = scope.volume() == null ? null : scope.volume().getVolumeNo();
+            boolean staleVolume = stage.getVolumeNo() != null && !stage.getVolumeNo().equals(owningVolumeNo);
+            int bounded = RollingOutlineService.endWithHistory(end, scope.bounds().max(), writtenThrough);
+            if (bounded < start || (start > writtenThrough && (staleVolume || start != (long) coveredThrough + 1))) {
+                if (start > writtenThrough) {
+                    droppedFuture.add(stage.getStageNo());
+                }
+                continue;
+            }
+            if (bounded < end) {
+                log.info("阶段蓝图第{}阶段更新未写预算：终点 {} → {}（已写至 {}）", stage.getStageNo(), end, bounded, writtenThrough);
+                stage.setEndChapter(bounded);
+                if (stage.getMainLineByChapter() != null) {
+                    stage.setMainLineByChapter(stage.getMainLineByChapter().stream().filter(beat -> beat != null
+                            && beat.getChapterNo() != null && beat.getChapterNo() <= bounded).toList());
+                }
+            }
+            if (end > writtenThrough) {
+                // 旧版预排未来阶段可能留下无末章事实的假核验，不能挡住真正的末章核验。
+                stage.setExitResults(null);
+                stage.setStageReport(null);
+                rollingOutlineService.markFinalStageAtBookEnd(stage, hardTotal);
+            }
+            stages.add(stage);
+            coveredThrough = Math.max(coveredThrough, bounded);
+        }
+        if (!droppedFuture.isEmpty() && context.getForeshadowSchedules() != null) {
+            // 仅丢弃已失去阶段归属且尚未开写的排期副本；历史排期及其结算保持原状。
+            context.setForeshadowSchedules(new ArrayList<>(context.getForeshadowSchedules().stream()
+                    .filter(schedule -> schedule == null || schedule.getStartChapter() == null
+                            || schedule.getStartChapter() <= writtenThrough
+                            || !droppedFuture.contains(schedule.getStageNo())).toList()));
+        }
+        return stages;
+    }
+
+    private static void clearPacingFields(StageBlueprintEntity blueprint) {
+        blueprint.setPacingAnchorYear(null);
+        blueprint.setPacingBudgetStartYear(null);
+        blueprint.setPacingLagYears(null);
     }
 
     /** 强制跳接的滞后阈值（年）：只有 ≥ 此值才触发段计划的 fail-closed 强制跳接 */
@@ -322,7 +408,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
             return;
         }
         OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse(storyContext.getChapterGoal());
-        if (outline.isEmpty()) {
+        if (outline.isEmpty() || blueprint.getStartChapter() == null || blueprint.getEndChapter() == null
+                || outline.segmentFor(blueprint.getStartChapter()) == null
+                || outline.segmentFor(blueprint.getEndChapter()) == null) {
             return;
         }
         Integer anchorYear = StoryPacing.latestAnchorYear(summaries);
@@ -440,9 +528,6 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
 
         int stageEndNo = blueprint.getEndChapter() == null ? 0 : blueprint.getEndChapter();
         OutlineSegmentParser.OutlineSegment seg = outline.segmentFor(stageEndNo);
-        if (seg == null && !outline.segments().isEmpty()) {
-            seg = outline.segments().get(outline.segments().size() - 1);
-        }
         if (seg == null || (seg.yearStart() == null && seg.ageStart() == null)) {
             return; // 大纲段无数值时间标记（境界纪年等）——不编造，保持模型声明
         }
@@ -474,7 +559,7 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                         + "上一阶段声明未由正文兑现，不作为本阶段下限", declaredYear, prevYear, anchorYear);
             }
         }
-        if (declaredYear == null || declaredYear < floorYear) {
+        if (floorYear > 0 && (declaredYear == null || declaredYear < floorYear)) {
             // 预算按**本阶段自己的章号区间在大纲里跨过的时间增量**计价，加在正文锚点上——
             // 不继承任何一段的绝对日历，故快进段的段末不会被提前记进本阶段
             Integer budgetYear = pacedBudget(outline, blueprint.getStartChapter(), blueprint.getEndChapter(),
@@ -639,7 +724,8 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
                 .build());
         dynamicContext.setForeshadowSchedules(schedules);
         Path storyDir = dynamicContext.getStoryDir();
-        if (storyDir != null) {
+        // 批内新增的排期随下一章和蓝图原子提交，取消时不留下孤立排期。
+        if (storyDir != null && !dynamicContext.isChapterStateCommitted()) {
             try {
                 storyRepository.writeForeshadowSchedule(storyDir, schedules);
             } catch (Exception e) {
@@ -807,7 +893,8 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
      */
     private void reviewPreviousExitConditions(ArmoryCommandEntity requestParameter,
                                               DefaultArmoryFactory.DynamicContext dynamicContext,
-                                              StageBlueprintEntity previous) {
+                                              StageBlueprintEntity previous,
+                                              List<ChapterSummaryEntity> evidence) {
         if (previous == null || previous.getExitConditions() == null
                 || previous.getExitConditions().isEmpty() || previous.getExitResults() != null) {
             return;
@@ -818,8 +905,10 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         StoryVO.Module module = requestParameter.getStoryVO() == null
                 ? null : requestParameter.getStoryVO().getModule();
         List<StageBlueprintEntity.ExitConditionResult> results = stageExitReviewService.review(
-                module, previous, dynamicContext.getChapterSummaries(), reviewPrompts);
+                module, previous, evidence, reviewPrompts);
         if (results != null) {
+            previous.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(
+                    previous.getStartChapter(), previous.getEndChapter(), evidence));
             previous.setExitResults(results);
             log.info("上一阶段退出条件核验完成：第{}阶段，条件 {} 条", previous.getStageNo(), results.size());
         } else {
@@ -840,9 +929,9 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
 
     private BreakerReview reviewMissedBreakerForeshadows(ArmoryCommandEntity requestParameter,
                                                          DefaultArmoryFactory.DynamicContext dynamicContext,
-                                                         StageBlueprintEntity previous) {
-        if (previous == null || previous.getEndChapter() == null
-                || previous.getEndChapter() > dynamicContext.getChapterOffset()) {
+                                                         StageBlueprintEntity previous,
+                                                         List<ChapterSummaryEntity> evidence) {
+        if (!stageEndWasWritten(previous, evidence)) {
             return null;
         }
         var settlements = dynamicContext.getForeshadowSettlements();
@@ -856,15 +945,15 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         StoryVO.Module module = requestParameter.getStoryVO() == null
                 ? null : requestParameter.getStoryVO().getModule();
         List<ForeshadowSettlementEntity.SettlementDecision> decisions = foreshadowSettlementService.reviewStageBreakers(
-                module, previous, requestParameter.getStoryContextEntity().getChapterGoal(),
-                dynamicContext.getChapterSummaries(), settlementPrompts,
+                module, previous, requestParameter.getStoryContextEntity().getChapterGoal(), evidence, settlementPrompts,
                 // 逾期排期线必须并入清账候选（否则"欠账"通道永不触发，见 settleStageBreakers 注释）
                 dynamicContext.getForeshadowSchedules());
         return new BreakerReview(decisions, settlementPrompts);
     }
 
     private void applyBreakerReview(DefaultArmoryFactory.DynamicContext dynamicContext,
-                                    StageBlueprintEntity previous, BreakerReview review) {
+                                    StageBlueprintEntity previous, BreakerReview review,
+                                    List<ChapterSummaryEntity> evidence) {
         if (dynamicContext.getJob() != null) dynamicContext.getJob().checkActive();
         if (review == null) return;
         if (!review.prompts().isEmpty()) {
@@ -881,8 +970,7 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
         }
         var existing = dynamicContext.getForeshadowSettlements();
         List<ForeshadowSettlementEntity> settlements = existing == null ? new ArrayList<>() : new ArrayList<>(existing);
-        foreshadowSettlementService.applyStageDecisions(previous, dynamicContext.getChapterSummaries(),
-                settlements, decisions);
+        foreshadowSettlementService.applyStageDecisions(previous, evidence, settlements, decisions);
         dynamicContext.setForeshadowSettlements(settlements);
         // 回写排期表：判 DONE 的线必须真的关账（置 PAID）、判 PARKED 的线要记长线在养——
         // 否则下一段仍会以「逾期补收」再下一次令
@@ -1127,14 +1215,6 @@ public class BuildStageBlueprintNode extends AbstractArmorySupport {
      */
     private void recordReviewPrompts(DefaultArmoryFactory.DynamicContext dynamicContext, Map<String, String> reviewPrompts) {
         mergeUsedPrompts(dynamicContext, "exit-review:", reviewPrompts);
-    }
-
-    /**
-     * 找覆盖指定章的蓝图（链上无覆盖时回退最新一版）；供上下文默认值与测试使用
-     */
-    private StageBlueprintEntity findCovering(List<StageBlueprintEntity> blueprints, int chapterNo) {
-        List<RollingOutlineService.StageSegment> segments = rollingOutlineService.segmentBatch(blueprints, chapterNo, chapterNo);
-        return segments.isEmpty() ? null : segments.get(0).blueprint();
     }
 
     /**

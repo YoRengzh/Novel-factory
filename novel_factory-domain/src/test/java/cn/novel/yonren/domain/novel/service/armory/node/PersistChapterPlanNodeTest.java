@@ -86,4 +86,16 @@ class PersistChapterPlanNodeTest {
                 .storyContextEntity(StoryContextEntity.builder().novel_title("回南天").build())
                 .build();
     }
+
+    @Test
+    void blockedBeforeFirstChapterDoesNotOverwriteStoredState() throws Exception {
+        var job = new cn.novel.yonren.domain.novel.service.job.GenerationJob();
+        job.requirePlanAdjustment(2, 3, "story", "blocked");
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(STORY_DIR).job(job)
+                .chapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1234567890").build())
+                .chapterContents(List.of()).build();
+        node.doApply(command(), ctx);
+        org.mockito.Mockito.verifyNoInteractions(storyRepository);
+    }
+
 }

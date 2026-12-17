@@ -19,10 +19,13 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * 记忆组装服务：把章节摘要列表装配成本章生成的记忆前缀。
@@ -114,175 +117,214 @@ public class ChapterMemoryService {
         }
     }
 
-    /** 揭示章豁免的标记词：本章计划关键事件含该伏笔描述且带以下任一标记，视为揭示/回收章 */
-    private static final List<String> REVEAL_MARKERS =
-            List.of("回收", "揭示", "揭晓", "揭秘", "真相大白", "兑现", "印证", "揭晓谜底", "解开");
-    /** 推进章豁免的标记词：本章明确要"处理/了结"这条伏笔（摊牌、对质、骗局败露）——
-     *  该伏笔的**主体词**必然出现在正文里，禁泄反而与本章目标直接冲突 */
-    private static final List<String> ADVANCE_MARKERS =
-            List.of("摊牌", "对质", "败露", "揭穿", "拆穿", "翻脸", "闹翻", "上门", "对峙", "戳穿", "识破");
-    /** 揭示章豁免的词面匹配下限：关键事件与伏笔描述的最长公共子串达到该长度即认定指向同一伏笔
-     * （计划层常只引用伏笔核心短语而非全文，如"回收第N章埋设的密室机关松动"） */
-    private static final int REVEAL_MATCH_MIN_CHARS = 6;
-    /** 禁泄关键词总量封顶：防百章后清单线性膨胀 */
+    private static final Pattern RECOVERY_DECLARATION = Pattern.compile("【本章回收\\h+([Ff]\\d+-\\d+)】");
+    private static final Pattern LEGACY_RECOVERY_DECLARATION = Pattern.compile("回收第([1-9]\\d*)章埋设的(.+)");
+    private static final Pattern FORESHADOW_ID_REFERENCE = Pattern.compile("(?<![A-Za-z0-9-])[Ff]\\d+-\\d+(?![A-Za-z0-9-])");
+    private static final String REVEAL_ACTION = "(?:揭晓|揭示|揭开|揭秘|揭穿|揭底|揭露|透露|说破|回收|兑现|公布|公开|披露|确认|查明|查清|证实|坐实|得知)";
+    private static final Pattern REVEAL_RESULT = Pattern.compile(
+            "揭晓|揭示|揭开|揭秘|揭穿|揭底|揭露|说破|已回收|兑现|公布|公开|披露|确认|查明|查清|证实|坐实|得知|真相大白|原来|实为|其实是|坦白|承认|认出");
+    private static final Pattern UNCONFIRMED_OUTCOME = Pattern.compile(
+            "猜测|猜疑|推测|怀疑|误信|以为|可能|似乎|假设|如果|试图|打算|准备|计划|是否|能否|尚待|待查|下(?:一)?章|后续|以后|未来");
+    private static final Pattern REVEAL_LIMIT = Pattern.compile(
+            "(?:不能|不得|不可|不许|禁止|严禁|不要|暂不|尚未|仍未|还未|未能|未曾|没有|拒绝)[^，,。；！？]{0,8}" + REVEAL_ACTION
+                    + "|(?:不|未)" + REVEAL_ACTION
+                    + "|(?:只(?:能|许|允许|可|到|停留在)?|仅(?:能|可|限于)?|最多|至多|保持|停留在|止于)"
+                    + "(?:是|在|到)?(?:察觉|怀疑|起疑|猜测|推测|待查|未知)"
+                    + "|(?:下(?:一)?章|以后|后续|未来|第[一二三四五六七八九十百0-9]+章)[^，,。；！？]{0,8}"
+                    + "(?:才|再|方可)[^，,。；！？]{0,6}" + REVEAL_ACTION);
+    private static final String PLAN_CLAUSE_BOUNDARY = "[\\r\\n，,。；;！？!?]+";
+    /** 提示与扫描共同使用此上限。 */
     private static final int SECRECY_KEYWORD_LIMIT = 12;
+    /** 未标注的旧高位条目沿用原有相邻章豁免；明确核心秘密不因跨度短而豁免。 */
+    private static final int LEGACY_SECRECY_MIN_SPAN = 2;
 
-    /**
-     * 过短的关键词不得进机械禁泄扫描：这类词常是伏笔的**主体**而非**谜底**，
-     * 逐字扫描会把正常叙事判成泄露。
-     *
-     * 以 3 字为门槛，降低主体称谓被当成谜底的误拦风险。
-     * 少量短谜底可能漏过机械层，由 LLM 审校兜底；未登记 payoffHints 的存量伏笔自动跳过。
-     */
-    private static final int SECRECY_MIN_KEYWORD_CHARS = 3;
+    private record LegacyRecovery(String chapter, String content) { }
+    private record RecoveryPlan(Set<String> ids, Set<LegacyRecovery> legacy, List<String> limits) { }
 
-    /**
-     * 禁泄词的最短保密跨度：埋设后不足该章数的伏笔**不进禁泄表**。
-     *
-     * 紧邻章节自然兑现的短线不应被保密扫描误拦，避免迫使正常信息传递变成含糊表述。
-     *
-     * 豁免的是扫描，不是观测：伏笔仍照常进伏笔账、照常参与卷末清账与揭示判定，
-     * 只是它的关键词不再进逐字扫描表。真正的问题（伏笔寿命过短）由规划层反馈治本
-     * ——见 {@code ChapterPlanPromptService.appendForeshadowSpanFeedback}。
-     * 机械扫描在这里只负责"别误拦正常兑现"，不负责评价伏笔写得好不好。
-     *
-     * 取值 2：跨度 1（本章埋、下章用）几乎都是正常推进，豁免；跨度 ≥2 仍进表。
-     * 若日后发现跨度 2 也普遍误拦，再上调——但**不要**为了少误拦而把真泄底一起放行。
-     */
-    private static final int SECRECY_MIN_SPAN_CHAPTERS = 2;
-
-    /**
-     * 构建本章禁泄清单：收集"已埋未揭"且登记了 payoffHints（谜底关键词）的伏笔；
-     * 本章计划关键事件匹配到回收/揭示意图的伏笔（揭示章豁免）不进清单。
-     * 未登记 payoffHints 的存量伏笔自动跳过（不误伤），纯靠 LLM 审校兜底。
-     *
-     * 行数封顶 + 风险排序：清单行数与关键词共用
-     * {@link #SECRECY_KEYWORD_LIMIT} 上限——候选取"与本章关键事件文本交叠最多"的线优先
-     * （写手正在写它，最可能顺手泄底），其余按埋设章号新→旧。老线百章未泄属低风险，
-     * 交由逐字扫描兜底的口径不变：被截掉的线**仍参与扫描**吗？不——扫描与清单同源，
-     * 被截掉的线连关键词一起不进扫描。这是有意的取舍：老线的谜底若真被写出，LLM 审校
-     * 兜底判"变相泄露"；封顶使清单体量可控，避免被前缀预算整块丢弃。
-     */
+    /** 逐字禁令只来自同一条仍在途的核心秘密；所选词同时供提示词与门禁。 */
     public SecrecyGuard buildSecrecyGuard(List<ChapterSummaryEntity> summaries, ChapterPlanItemEntity item) {
-        if (summaries == null || summaries.isEmpty()) {
-            return NO_SECRECY;
-        }
-        List<PendingForeshadow> pending = buildPendingForeshadowDetailed(summaries);
-        if (pending.isEmpty()) {
-            return NO_SECRECY;
-        }
-        Map<String, ChapterSummaryEntity.SeedEntry> seedIndex = new LinkedHashMap<>();
-        for (ChapterSummaryEntity summary : ordered(summaries)) {
-            seedsOf(summary).forEach(seedIndex::putIfAbsent);
-        }
-        List<String> keyEvents = item == null || item.getKeyEvents() == null ? List.of()
-                : item.getKeyEvents().stream()
-                        .filter(StringUtils::isNotBlank)
-                        .map(k -> k.replaceAll("[\\s“”\"「」『』]", ""))
-                        .toList();
-
+        if (summaries == null || summaries.isEmpty()) return NO_SECRECY;
         int currentNo = item == null || item.getChapterNo() == null ? 0 : item.getChapterNo();
-        // 先收集全部候选（豁免后），再按"本章泄露风险"排序取前 K——行数与关键词共用同一份选择，
-        // 保持"扫描与清单同源同口径"，避免清单无界膨胀后被整块丢弃。
-        record Candidate(PendingForeshadow foreshadow, List<String> hints, int affinity) {
+        var open = ForeshadowReplay.through(summaries, null, currentNo > 0 ? currentNo - 1 : Integer.MAX_VALUE)
+                .lines().stream().filter(ForeshadowReplay.Line::open).toList();
+        if (open.isEmpty()) return NO_SECRECY;
+
+        Map<Integer, List<ChapterSummaryEntity.SeedEntry>> seedsByChapter = new LinkedHashMap<>();
+        for (ChapterSummaryEntity summary : summaries) {
+            if (summary != null && summary.getChapterNo() != null && summary.getForeshadowSeeds() != null) {
+                seedsByChapter.computeIfAbsent(summary.getChapterNo(), ignored -> new ArrayList<>())
+                        .addAll(summary.getForeshadowSeeds());
+            }
         }
+        RecoveryPlan recovery = recoveryPlan(item);
+        List<String> keyEvents = item == null || item.getKeyEvents() == null ? List.of()
+                : item.getKeyEvents().stream().filter(StringUtils::isNotBlank)
+                        .map(k -> k.replaceAll("[\\s“”\"「」『』]", "")).toList();
+        record Candidate(ForeshadowReplay.Planting planting, List<String> hints, int affinity) { }
         List<Candidate> candidates = new ArrayList<>();
-        for (PendingForeshadow p : pending) {
-            ChapterSummaryEntity.SeedEntry seed = matchSeed(seedIndex, p.content());
-            if (seed == null || seed.getPayoffHints() == null || seed.getPayoffHints().isEmpty()) {
-                continue;
-            }
-            List<String> hints = seed.getPayoffHints().stream()
-                    .filter(StringUtils::isNotBlank)
-                    .map(String::trim)
-                    .toList();
-            if (hints.isEmpty()) {
-                continue;
-            }
-            // 最短跨度豁免：刚埋下的伏笔本章就要用，禁泄表拦它只会逼写手含糊其辞。
-            // 扫描与清单块**同时**排除，避免"清单说禁、扫描不查"的口径分裂
-            if (currentNo > 0 && currentNo - p.chapterNo() < SECRECY_MIN_SPAN_CHAPTERS) {
-                continue;
-            }
-            if (isRevealChapter(keyEvents, p.content()) || isAdvanceChapter(keyEvents, p.content())) {
-                continue;
-            }
-            candidates.add(new Candidate(p, hints, keyEventAffinity(keyEvents, p.content())));
+        for (var line : open) {
+            var planting = line.planting();
+            if (!ChapterSummaryService.isCoreForeshadow(planting.importance()) || Boolean.FALSE.equals(planting.resolvable())) continue;
+            // 新摘要未标注兑现义务时已经清空 hints；旧高位 null 的历史登记保留旧行为。
+            if (planting.resolvable() == null && currentNo > 0
+                    && currentNo - planting.chapterNo() < LEGACY_SECRECY_MIN_SPAN) continue;
+            var seed = findSecrecySeed(planting, seedsByChapter.getOrDefault(planting.chapterNo(), List.of()));
+            if (seed == null || seed.getPayoffHints() == null || isAuthorizedRecovery(planting, recovery, currentNo)) continue;
+            String excerpt = StringUtils.firstNonBlank(seed.getExcerpt(), planting.excerpt());
+            List<String> hints = seed.getPayoffHints().stream().filter(StringUtils::isNotBlank).map(String::strip)
+                    .filter(ChapterSummaryService::isSpecificPayoffHint)
+                    .filter(hint -> !isAlreadyDisclosedInExcerpt(excerpt, hint))
+                    .distinct().toList();
+            if (!hints.isEmpty()) candidates.add(new Candidate(planting, hints, keyEventAffinity(keyEvents, planting.content())));
         }
-        // 风险排序：①与本章关键事件有文本交叠的排最前——写手本章大概率要写到这条线，
-        // 最可能顺手写出谜底（第 124 章"禁泄命中 1 条"正是近线）；②其余按埋设章号新→旧——
-        // 刚埋的线活跃在当前叙事空间，老线百章未泄属低风险（旧实现按埋设顺序取最老，排序恰好相反）
+        // 文本交叠只决定展示顺序，不能授权揭晓。
         candidates.sort(Comparator.comparingInt(Candidate::affinity).reversed()
-                .thenComparing((Candidate c) -> c.foreshadow().chapterNo(), Comparator.reverseOrder()));
-        List<Candidate> selected = candidates.size() > SECRECY_KEYWORD_LIMIT
-                ? candidates.subList(0, SECRECY_KEYWORD_LIMIT) : candidates;
-
-        List<String> keywords = new ArrayList<>();
+                .thenComparing((Candidate c) -> c.planting().chapterNo(), Comparator.reverseOrder()));
+        Set<String> keywords = new LinkedHashSet<>();
         StringBuilder lines = new StringBuilder();
-        for (Candidate c : selected) {
-            for (String hint : c.hints()) {
-                if (keywords.size() >= SECRECY_KEYWORD_LIMIT) {
-                    break;
-                }
-                // 过短的关键词多是伏笔主体而非谜底，逐字扫描会误伤正常叙事（见常量注释）
-                if (hint.length() < SECRECY_MIN_KEYWORD_CHARS) {
-                    continue;
-                }
-                if (!keywords.contains(hint)) {
-                    keywords.add(hint);
+        for (Candidate candidate : candidates) {
+            List<String> selected = new ArrayList<>();
+            for (String hint : candidate.hints()) {
+                if (keywords.size() == SECRECY_KEYWORD_LIMIT) break;
+                if (keywords.add(hint)) selected.add(hint);
+            }
+            if (!selected.isEmpty()) {
+                lines.append("- ").append(renderWithId(pending(candidate.planting())))
+                        .append("（第").append(candidate.planting().chapterNo()).append("章埋）→ 禁泄：")
+                        .append(String.join("、", selected)).append('\n');
+            }
+            if (keywords.size() == SECRECY_KEYWORD_LIMIT) break;
+        }
+        if (keywords.isEmpty()) return NO_SECRECY;
+        String block = "【本章禁泄清单】以下核心伏笔尚未授权揭晓，其谜底关键词严禁在本章正文出现"
+                + "（程序会逐字扫描，命中即打回修订）：\n" + lines
+                + "可以推进悬念，但不得把它写成定论，或用改述提前透露谜底。";
+        return new SecrecyGuard(List.copyOf(keywords), block);
+    }
+
+    private static final Pattern EXCERPT_SENTENCE_SPLIT = Pattern.compile("[。！？；!?;\\r\\n]+");
+    private static final Pattern EXCERPT_UNCONFIRMED = Pattern.compile(
+            "没有证据|无证据|尚未证实|未证实|真假难辨|不明|未知|不知|存疑");
+
+    private static boolean isAlreadyDisclosedInExcerpt(String excerpt, String hint) {
+        if (StringUtils.isBlank(excerpt) || StringUtils.isBlank(hint)) {
+            return false;
+        }
+        String compactHint = hint.replaceAll("\\s+", "");
+        if (compactHint.isEmpty()) {
+            return false;
+        }
+        String normalized = excerpt.strip();
+        if (!normalized.contains(hint) && !normalized.replaceAll("\\s+", "").contains(compactHint)) {
+            return false;
+        }
+        // 只在肯定陈述的句子里剔除；带猜测/疑问/限制的片段仍属未证实秘密，不得提前放行。
+        for (String sentence : EXCERPT_SENTENCE_SPLIT.split(normalized)) {
+            String compactSentence = sentence.replaceAll("\\s+", "");
+            if (!sentence.contains(hint) && !compactSentence.contains(compactHint)) {
+                continue;
+            }
+            if (!sentence.contains("？") && !sentence.contains("?")
+                    && !UNCONFIRMED_OUTCOME.matcher(sentence).find()
+                    && !EXCERPT_UNCONFIRMED.matcher(sentence).find()
+                    && revealLimits(sentence).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static ChapterSummaryEntity.SeedEntry findSecrecySeed(ForeshadowReplay.Planting planting,
+            List<ChapterSummaryEntity.SeedEntry> sameChapter) {
+        String id = planting.foreshadowId();
+        var matches = sameChapter.stream().filter(Objects::nonNull).filter(seed -> id != null
+                ? id.equals(ForeshadowIds.canonicalId(seed.getForeshadowId()))
+                : planting.content().equals(StringUtils.strip(seed.getContent()))).limit(2).toList();
+        if (matches.size() != 1) return null;
+        var seed = matches.get(0);
+        return id != null || StringUtils.isBlank(seed.getForeshadowId()) ? seed : null;
+    }
+
+    private static boolean isAuthorizedRecovery(ForeshadowReplay.Planting planting, RecoveryPlan plan, int currentNo) {
+        if (currentNo <= planting.chapterNo()
+                || (planting.scheduledPayoffChapter() != null && currentNo < planting.scheduledPayoffChapter())) return false;
+        String id = planting.foreshadowId();
+        boolean declared = id != null ? id.startsWith("F" + planting.chapterNo() + "-") && plan.ids().contains(id)
+                : plan.legacy().contains(new LegacyRecovery(Integer.toString(planting.chapterNo()), planting.content()));
+        return declared && plan.limits().stream().noneMatch(clause -> limitsReveal(clause, id));
+    }
+
+    private static RecoveryPlan recoveryPlan(ChapterPlanItemEntity item) {
+        Set<String> ids = new LinkedHashSet<>();
+        Set<LegacyRecovery> legacy = new LinkedHashSet<>();
+        List<String> limits = new ArrayList<>();
+        if (item == null) return new RecoveryPlan(ids, legacy, limits);
+        limits.addAll(revealLimits(item.getGoal()));
+        limits.addAll(revealLimits(item.getSuspenseBeat()));
+        limits.addAll(revealLimits(item.getEndingHook()));
+        if (Integer.valueOf(2).equals(item.getSchemaVersion())) {
+            if (item.getScenes() == null) return new RecoveryPlan(ids, legacy, limits);
+            for (var scene : item.getScenes()) {
+                if (scene == null || StringUtils.isBlank(scene.outcome())) continue;
+                var outcomeLimits = revealLimits(scene.outcome());
+                outcomeLimits.stream().filter(clause -> clause.contains("本章") || clause.contains("此章")).forEach(limits::add);
+                String previousResult = "";
+                for (String result : scene.outcome().lines().map(String::strip).filter(StringUtils::isNotBlank).toList()) {
+                    var marker = RECOVERY_DECLARATION.matcher(result);
+                    if (marker.matches()) {
+                        String id = ForeshadowIds.canonicalId(marker.group(1));
+                        if (hasDefiniteReveal(previousResult) && outcomeLimits.stream().noneMatch(clause -> limitsReveal(clause, id))) {
+                            ids.add(id);
+                        }
+                    } else {
+                        previousResult = result;
+                        addLegacyRecovery(legacy, result);
+                    }
                 }
             }
-            lines.append("- ").append(c.foreshadow().content())
-                    .append("（第").append(c.foreshadow().chapterNo()).append("章埋）→ 禁泄：")
-                    .append(String.join("、", c.hints())).append("\n");
+        } else if (item.getKeyEvents() != null) {
+            // 旧计划只认完整的、同埋设章的明示回收；推测/引述/模糊交叠都不是授权。
+            for (String event : item.getKeyEvents()) {
+                addLegacyRecovery(legacy, event);
+                limits.addAll(revealLimits(event));
+            }
         }
-        if (keywords.isEmpty()) {
-            return NO_SECRECY;
-        }
-        String block = "【本章禁泄清单】以下伏笔已埋设但尚未揭示，其谜底关键词严禁在本章正文出现"
-                + "（程序会逐字扫描，命中即打回修订）：\n" + lines
-                + "本章只允许继续强化悬念本身，严禁写出、暗示或以改述方式变相透露谜底；"
-                + "若本章计划的关键事件正是该伏笔的揭示/回收，按计划正常揭示（该条已豁免）。";
-        return new SecrecyGuard(keywords, block);
+        return new RecoveryPlan(ids, legacy, limits);
     }
 
-    /** 揭示章判定：本章计划关键事件带回收/揭示类标记词，且与该伏笔描述有 ≥6 字公共子串（指向同一伏笔） */
-    private boolean isRevealChapter(List<String> normalizedKeyEvents, String foreshadowContent) {
-        if (normalizedKeyEvents.isEmpty() || StringUtils.isBlank(foreshadowContent)) {
-            return false;
-        }
-        String foreshadow = foreshadowContent.replaceAll("[\\s“”\"「」『』]", "");
-        return normalizedKeyEvents.stream().anyMatch(event ->
-                REVEAL_MARKERS.stream().anyMatch(event::contains)
-                        && cn.novel.yonren.domain.novel.service.armory.quality.PlanAdherencePolicy
-                        .longestCommonSubstring(event, foreshadow) >= REVEAL_MATCH_MIN_CHARS);
+    private static void addLegacyRecovery(Set<LegacyRecovery> legacy, String text) {
+        if (StringUtils.isBlank(text)) return;
+        var match = LEGACY_RECOVERY_DECLARATION.matcher(text.strip().replaceFirst("。$", ""));
+        if (match.matches()) legacy.add(new LegacyRecovery(match.group(1), match.group(2)));
     }
 
-    /**
-     * 推进章判定：本章计划要"处理/了结"这条伏笔，但**还不揭示谜底**（摊牌、对质、骗局败露、上门闹事）。
-     *
-     * 与 {@link #isRevealChapter} 的区别：揭示章要求谜底被说出，故整条伏笔全部豁免；
-     * 推进章只说"这条线本章要动"，谜底仍未揭晓——理论上仍该禁泄谜底。
-     * 但伏笔的主体称谓可能出现在正常叙事里，机械扫描无法与谜底严格区分。
-     * 推进章整条豁免，改由 LLM 审校核对是否泄露。
-     */
-    private boolean isAdvanceChapter(List<String> normalizedKeyEvents, String foreshadowContent) {
-        if (normalizedKeyEvents.isEmpty() || StringUtils.isBlank(foreshadowContent)) {
-            return false;
+    private static boolean hasDefiniteReveal(String result) {
+        if (result.endsWith("？") || result.endsWith("?")) return false;
+        for (String clause : result.split(PLAN_CLAUSE_BOUNDARY)) {
+            var action = REVEAL_RESULT.matcher(clause);
+            if (action.find() && revealLimits(clause).isEmpty()
+                    && !UNCONFIRMED_OUTCOME.matcher(clause.substring(0, action.start())).find()
+                    && !clause.substring(action.end()).stripLeading().matches("^(?:了|出)?(?:究竟|到底)?(?:是否|能否|会不会|有没有).*")) return true;
         }
-        String foreshadow = foreshadowContent.replaceAll("[\\s“”\"「」『』]", "");
-        return normalizedKeyEvents.stream().anyMatch(event ->
-                ADVANCE_MARKERS.stream().anyMatch(event::contains)
-                        && cn.novel.yonren.domain.novel.service.armory.quality.PlanAdherencePolicy
-                        .longestCommonSubstring(event, foreshadow) >= REVEAL_MATCH_MIN_CHARS);
+        return false;
     }
 
-    /**
-     * 本章关键事件与伏笔描述的最长公共子串（禁泄候选用，无标记词语义）：
-     * >0 说明本章叙事大概率触到这条线——写手正在写它，谜底随手带出的风险最高。
-     * 与 {@link #isRevealChapter}/{@link #isAdvanceChapter} 同一匹配口径
-     * （{@code PlanAdherencePolicy.longestCommonSubstring}），只是不带标记词门槛。
-     */
+    private static List<String> revealLimits(String text) {
+        if (StringUtils.isBlank(text)) return List.of();
+        return java.util.Arrays.stream(text.split(PLAN_CLAUSE_BOUNDARY))
+                .filter(clause -> REVEAL_LIMIT.matcher(clause.replace("不得不", "必须")).find()).toList();
+    }
+
+    private static boolean limitsReveal(String clause, String id) {
+        var references = FORESHADOW_ID_REFERENCE.matcher(clause);
+        if (!references.find()) return true; // 无具体标识的揭示上限按本章整体保守处理。
+        do {
+            if (Objects.equals(id, ForeshadowIds.canonicalId(references.group()))) return true;
+        } while (references.find());
+        return false;
+    }
+
+    /** 关键事件与伏笔描述的最长公共子串只用于候选排序。 */
     private static int keyEventAffinity(List<String> normalizedKeyEvents, String foreshadowContent) {
         if (normalizedKeyEvents.isEmpty() || StringUtils.isBlank(foreshadowContent)) {
             return 0;
@@ -935,7 +977,7 @@ public class ChapterMemoryService {
     private static final int EDGE_STATE_ITEM_LIMIT = 5;
 
     /**
-     * 账本末态红线：从账本提炼"截至上一章结束时"的主角位置/境界/持有关键物，一行式硬约束。
+     * 账本末态红线：从账本提炼"截至上一章结束时"的主角位置/境界/关键物现状，一行式硬约束。
      * 治"正文开头承接上一幕、账本记录章末状态"的衔接类矛盾——连续 9 章 consistency 债的
      * 复发根因是这三要素被几十行账本淹没，单独置顶让正文与修订都有明确的对齐锚点。
      * 无任何可提炼事实时返回空串（第 1 章前）
@@ -976,7 +1018,7 @@ public class ChapterMemoryService {
                 Comparator.nullsLast(Comparator.reverseOrder())));
         List<LedgerEntry> topItems = items.subList(0, Math.min(EDGE_STATE_ITEM_LIMIT, items.size()));
         if (!topItems.isEmpty()) {
-            sb.append("- 持有关键物：");
+            sb.append("- 关键物现状：");
             for (LedgerEntry item : topItems) {
                 sb.append(item.getName()).append("（").append(item.getStatus()).append("）");
             }
@@ -1004,8 +1046,8 @@ public class ChapterMemoryService {
         String trajectory = trajectorySuffix(entry);
         line.append(entry.getStatus()).append(trajectory);
         // 变化条目的章号已在轨迹后缀中；稳定条目另标来源章。
-        if (trajectory.isEmpty() && entry.getLastChapterNo() != null) {
-            line.append("（来源：第").append(entry.getLastChapterNo()).append("章）");
+        if (trajectory.isEmpty() && entry.getStateChapterNo() != null) {
+            line.append("（来源：第").append(entry.getStateChapterNo()).append("章）");
         }
         if (entry.isReversalSuspect() && StringUtils.isNotBlank(entry.getEvidence())) {
             line.append("〔证据：").append(entry.getEvidence()).append("〕");
@@ -1112,13 +1154,15 @@ public class ChapterMemoryService {
         }
         List<LedgerEntry> entries = new ArrayList<>(ledger.size());
         ledger.forEach((name, state) -> entries.add(new LedgerEntry(name, state.status,
-                state.firstChapter, state.lastChapter, state.previousStatus, state.evidence, state.reversalSuspect)));
+                state.firstChapter, state.lastChapter, state.previousStatus, state.evidence, state.reversalSuspect,
+                state.stateChapter)));
         return entries;
     }
 
     private static final class LedgerState {
         private final Integer firstChapter;
         private Integer lastChapter;
+        private Integer stateChapter;
         private String status;
         private String previousStatus;
         private String evidence;
@@ -1129,14 +1173,20 @@ public class ChapterMemoryService {
             this.evidence = evidence;
             firstChapter = chapter;
             lastChapter = chapter;
+            stateChapter = chapter;
         }
 
         private void mention(String newStatus, String newEvidence, Integer chapter, boolean deathReversalCheck) {
             lastChapter = chapter;
-            if (!status.equals(newStatus)) {
+            // 稳定条目以最新提及为来源。已有变化轨迹时，保留发生变化那一章的引文。
+            boolean changed = !status.equals(newStatus);
+            if (previousStatus == null || changed) {
+                stateChapter = chapter;
+                evidence = newEvidence;
+            }
+            if (changed) {
                 previousStatus = status;
                 status = newStatus;
-                evidence = newEvidence;
                 reversalSuspect |= deathReversalCheck && isSuspiciousDeathReversal(previousStatus, status);
             }
         }
@@ -1186,7 +1236,7 @@ public class ChapterMemoryService {
         if (entry.getPrevStatus() == null || entry.getPrevStatus().equals(entry.getStatus())) {
             return "";
         }
-        return "（第" + entry.getLastChapterNo() + "章变化：" + entry.getPrevStatus()
+        return "（第" + entry.getStateChapterNo() + "章变化：" + entry.getPrevStatus()
                 + " → " + entry.getStatus() + "）";
     }
 
@@ -1405,6 +1455,23 @@ public class ChapterMemoryService {
     }
 
     /**
+     * 已有本章主线时，整阶段的任务细目和旧结转评语不能充当入场记忆。
+     * 保留方向和结转原文（含冻结限制），不改动落盘蓝图或排期。
+     */
+    public static StageBlueprintEntity chapterDirection(StageBlueprintEntity stage, int chapter) {
+        if (stage == null || stage.getMainLineByChapter() == null || stage.getMainLineByChapter().stream()
+                .noneMatch(beat -> beat != null && Integer.valueOf(chapter).equals(beat.getChapterNo())
+                        && StringUtils.isNotBlank(beat.getAdvance()))) return stage;
+        var direction = StageBlueprintEntity.builder().stageNo(stage.getStageNo()).arcNo(stage.getArcNo())
+                .startChapter(stage.getStartChapter()).endChapter(stage.getEndChapter()).stageGoal(stage.getStageGoal());
+        if (stage.getCarriedTasks() != null) {
+            direction.carriedTasks(stage.getCarriedTasks().stream().filter(java.util.Objects::nonNull)
+                    .map(t -> new StageBlueprintEntity.CarriedTaskEntity(t.getContent(), t.getStatus(), null)).toList());
+        }
+        return direction.build();
+    }
+
+    /**
      * 渲染阶段蓝图节：滚动大纲的方向锚定（仅当前版入前缀，历史链只落盘供审计）。
      * 里程碑任务明确"方向语境"定位——规划层按剧情自然推进，严禁为凑任务注水
      *
@@ -1442,7 +1509,7 @@ public class ChapterMemoryService {
                 carried.add(task);
             }
             if (!carried.isEmpty()) {
-                sb.append("上一阶段遗留：\n");
+                sb.append("上一阶段遗留（旧规划，须核对实写进度）：\n");
                 carried.stream().limit(MAX_BLUEPRINT_CARRIED_TASKS).forEach(task -> {
                     sb.append("- ").append(task.getContent()).append("（")
                             .append(nullToBlank(task.getStatus()).trim());
@@ -1680,8 +1747,8 @@ public class ChapterMemoryService {
                     .append(status)
                     .append(trajectory);
             // 来源章追溯：变化条目的章号已在轨迹后缀中，稳定条目在此标明状态出自哪一章
-            if (trajectory.isEmpty() && entry.getLastChapterNo() != null) {
-                sb.append("（来源：第").append(entry.getLastChapterNo()).append("章）");
+            if (trajectory.isEmpty() && entry.getStateChapterNo() != null) {
+                sb.append("（来源：第").append(entry.getStateChapterNo()).append("章）");
             }
             // 存疑条目附证据原文供人工核对（正常条目不渲染，控制前缀体积）
             if (entry.isReversalSuspect() && StringUtils.isNotBlank(entry.getEvidence())) {
@@ -1714,37 +1781,6 @@ public class ChapterMemoryService {
             }
             sb.append("——如需再次登场，遵循其此前设定，状态按剧情合理推进\n");
         }
-    }
-
-    /**
-     * 摘要的伏笔种子映射：content → SeedEntry（含 excerpt 与 importance，重复 content 取首条）
-     */
-    private Map<String, ChapterSummaryEntity.SeedEntry> seedsOf(ChapterSummaryEntity summary) {
-        if (summary.getForeshadowSeeds() == null) {
-            return Map.of();
-        }
-        Map<String, ChapterSummaryEntity.SeedEntry> seeds = new LinkedHashMap<>();
-        for (ChapterSummaryEntity.SeedEntry seed : summary.getForeshadowSeeds()) {
-            if (seed == null || StringUtils.isBlank(seed.getContent())) {
-                continue;
-            }
-            seeds.putIfAbsent(seed.getContent().trim(), seed);
-        }
-        return seeds;
-    }
-
-    /**
-     * 种子匹配：content 精确相等优先，其次互为包含（模型登记 content 与伏笔描述偶有出入）
-     */
-    private ChapterSummaryEntity.SeedEntry matchSeed(Map<String, ChapterSummaryEntity.SeedEntry> seeds, String content) {
-        var exact = seeds.get(content);
-        if (exact != null) return exact;
-        for (Map.Entry<String, ChapterSummaryEntity.SeedEntry> entry : seeds.entrySet()) {
-            if (entry.getKey().contains(content) || content.contains(entry.getKey())) {
-                return entry.getValue();
-            }
-        }
-        return null;
     }
 
     private List<ChapterSummaryEntity> ordered(List<ChapterSummaryEntity> summaries) {

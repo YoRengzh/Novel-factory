@@ -11,6 +11,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -102,7 +103,33 @@ class BuildStoryContextNodeTest {
 
         String storyContext = ctx.getStoryContext();
         assertTrue(storyContext.contains("核心机制：故事存在金手指/系统「签到系统」"), storyContext);
-        assertTrue(storyContext.contains("连续 3 章内至少有一次有意义的使用或提及"), storyContext);
+        assertTrue(storyContext.contains("连续 3 章内至少有一次有意义的使用；普通提及不计"), storyContext);
+        assertTrue(ctx.getCorePremiseAnchor().contains("主角核心优势：签到系统"));
+    }
+
+    @Test
+    void extractsBoundedStablePremiseAcrossChapterOffsets() throws Exception {
+        ArmoryCommandEntity command = commandWith(null);
+        StoryContextEntity story = command.getStoryContextEntity();
+        story.setTheme("悬疑");
+        story.setTone("冷峻");
+        story.setProtagonist("被误认成小偷的修表师。" + "其余经历".repeat(400));
+        story.setOutline("途中琐事".repeat(1000)
+                + "\n- 核心矛盾：城中钟楼将锈停\n- 终局目标：让幸存者找到归途\n");
+        story.setChapterGoal("当章窗口不应写入书级核心锚");
+        var first = new DefaultArmoryFactory.DynamicContext();
+        var continued = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(19).build();
+
+        node.doApply(command, first);
+        node.doApply(command, continued);
+
+        String anchor = first.getCorePremiseAnchor();
+        assertEquals(anchor, continued.getCorePremiseAnchor());
+        assertTrue(anchor.length() <= 500, anchor);
+        assertTrue(anchor.contains("题材：悬疑") && anchor.contains("基调：冷峻"), anchor);
+        assertTrue(anchor.contains("被误认成小偷的修表师"), anchor);
+        assertTrue(anchor.contains("城中钟楼将锈停") && anchor.contains("让幸存者找到归途"), anchor);
+        assertFalse(anchor.contains("当章窗口") || anchor.contains("途中琐事"), anchor);
     }
 
     @Test

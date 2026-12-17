@@ -465,6 +465,41 @@ class LedgerAdjudicateServiceTest {
     }
 
     @Test
+    void normalChapterCapsOnlyFreePlantingsAfterTheScheduleWasVerified() {
+        String intent = "旧仓铁门上留有三道刻痕";
+        var high = seed("F5-1", "面具的来历", "木盒里躺着半张面具。");
+        high.setImportance(5);
+        var surplusHigh = seed("F5-2", "假钤记来源", "账页夹着一枚假钤记。");
+        surplusHigh.setImportance(4);
+        var low = seed("F5-3", "是谁留下绒布", "桌边垂着一条绒布。");
+        var unsupported = seed("F5-4", "门边白线的起因", "门边多出一道白线。");
+        unsupported.setImportance(2);
+        unsupported.setScheduleId("S9-9");
+        var verified = seed("F5-5", intent, intent + "。");
+        verified.setScheduleId("S1-1");
+        var summary = foreshadows(5, high, surplusHigh, low, unsupported, verified);
+        summary.getForeshadowSeeds().forEach(seed -> seed.setResolvable(true));
+        summary.setChapterType("normal");
+        summary.setForeshadowSequence(5L);
+        var plans = schedules(schedule("S1-1", intent, 5, 15));
+        var body = String.join("", summary.getForeshadowSeeds().stream().map(ChapterSummaryEntity.SeedEntry::getExcerpt).toList());
+
+        var result = service.adjudicateForeshadows(storyVO(), summary,
+                new cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript(5, summary.getTitle(), body),
+                List.of(), plans, false);
+
+        assertEquals(1, result.scheduleMatched());
+        assertEquals(List.of("F5-1", "F5-3", "F5-5"),
+                summary.getForeshadowSeeds().stream().map(ChapterSummaryEntity.SeedEntry::getForeshadowId).toList());
+        assertEquals(List.of(high.getContent(), low.getContent(), intent), summary.getForeshadowingNew());
+        assertEquals(Boolean.TRUE, low.getResolvable());
+        assertEquals(5L, summary.getForeshadowSequence());
+        assertEquals(1, new ForeshadowScheduleService().stamp(summary, plans).planted());
+        assertEquals("S1-1", verified.getScheduleId());
+        verifyNoInteractions(llmGateway);
+    }
+
+    @Test
     void exactDescriptionAndCompleteSupportingSentenceResolveToFWithoutModel() {
         String description = "沈砚归还了北门钥匙";
         String quote = description + "。";

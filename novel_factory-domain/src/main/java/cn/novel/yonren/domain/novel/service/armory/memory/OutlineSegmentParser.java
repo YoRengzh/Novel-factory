@@ -12,29 +12,25 @@ import java.util.regex.Pattern;
 
 public final class OutlineSegmentParser {
 
-    /** 卷头：卷号、卷名与括号中的章区间 */
+    private static final String RANGE = "[-–—~～－]";
+    private static final String NUMERAL = "(?:[0-9]+|[一二三四五六七八九十]+)";
+    /** 先识别完整卷头（含括号备注），即使卷号/范围无效也不能把括号内章区间读成章段。 */
     private static final Pattern VOLUME_PATTERN = Pattern.compile(
-            "【卷([一二三四五六七八九十]{1,3})[·・]?([^】]*)】\\s*[(（]\\s*(\\d+)\\s*[-–—~]\\s*(\\d+)\\s*章\\s*[)）]");
-    /** 段头： 41-50章 …（也匹配"41-50 章"宽容空格） */
+            "【\\s*(?:卷\\s*(" + NUMERAL + ")|第\\s*(" + NUMERAL + ")\\s*卷)"
+                    + "\\s*[·・:：]?\\s*([^】\\r\\n]*)】(?:\\s*[（(]([^）)\\r\\n]*)[）)])?");
     private static final Pattern SEGMENT_HEAD = Pattern.compile(
-            "(\\d+)\\s*[-–—~]\\s*(\\d+)\\s*章");
-    /** 年份：四位年份，或以连字符连接的年份区间 */
-    private static final Pattern YEAR_PATTERN = Pattern.compile(
-            "(\\d{4})\\s*(?:[-–—~]\\s*(\\d{4}))?\\s*年");
-    /**
-     * 散文式年份区间：起止年份之间允许季节或月份说明。
-     *
-     * {@link #YEAR_PATTERN} 只认连字符，需单独支持"X年某季至Y年某季"，
-     * 避免区间结束年被吞掉后按单一年份计算阶段预算。
-     *
-     * 桥接只允许 ≤8 个非数字字符（季节/月份/顿号），避免跨段把后文的年份错当区间结束年。
-     */
-    private static final Pattern YEAR_PROSE_RANGE = Pattern.compile(
-            "(\\d{4})\\s*年[^0-9]{0,8}?(?:至|到|[-–—~])\\s*(\\d{4})\\s*年");
-    /** 年龄： （9岁）/（7-8岁）/（13-15岁，初二至高一） */
-    private static final Pattern AGE_PATTERN = Pattern.compile(
-            "[（(]\\s*(\\d{1,3})\\s*(?:[-–—~]\\s*(\\d{1,3}))?\\s*岁");
+            "(?<![0-9])(?:第\\s*)?([0-9]+)\\s*" + RANGE + "\\s*(?:第\\s*)?([0-9]+)\\s*章");
 
+    private static final String JOIN = "(?:" + RANGE + "|至|到)";
+    private static final String YEAR_SUFFIX = "(?:\\s*(?:上半年|下半年|初|末|中|底|寒假|暑假|[春夏秋冬][季初末]?|[0-9]{1,2}月(?:[0-9]{1,2}[日号])?))?";
+    private static final Pattern YEAR_RANGE = Pattern.compile(
+            "([0-9]{4})(?:\\s*年" + YEAR_SUFFIX + ")?\\s*" + JOIN + "\\s*([0-9]{4})\\s*年" + YEAR_SUFFIX);
+    private static final Pattern YEAR_SINGLE = Pattern.compile("([0-9]{4})\\s*年" + YEAR_SUFFIX);
+    private static final Pattern AGE_RANGE = Pattern.compile(
+            "(" + NUMERAL + ")\\s*岁?\\s*" + JOIN + "\\s*(" + NUMERAL + ")\\s*岁");
+    private static final Pattern AGE_SINGLE = Pattern.compile("(" + NUMERAL + ")\\s*岁");
+    private static final Pattern TIME_GROUP = Pattern.compile("\\s*[（(]([^）)\\r\\n]*)[）)]");
+    private static final Pattern METADATA_SEPARATOR = Pattern.compile("^[\\s|｜/、,，:：]+");
     private static final Pattern LEADING_MARK_PUNCT = Pattern.compile("^[\\s：:、,，.．]+");
 
     private static final Map<String, Integer> CN_NUMERAL = Map.ofEntries(
@@ -67,6 +63,16 @@ public final class OutlineSegmentParser {
             return volumes.isEmpty() && segments.isEmpty();
         }
 
+        /** 未落在作者明确卷范围内时不外推卷号。 */
+        public OutlineVolumeSkeleton volumeFor(int chapterNo) {
+            for (OutlineVolumeSkeleton volume : volumes) {
+                if (chapterNo >= volume.startChapter() && chapterNo <= volume.endChapter()) {
+                    return volume;
+                }
+            }
+            return null;
+        }
+
         /** 定位章号所在段；超出大纲覆盖（含章号大于最末段）返回 null——调用方不得拿别的段冒充 */
         public OutlineSegment segmentFor(int chapterNo) {
             for (OutlineSegment s : segments) {
@@ -85,54 +91,55 @@ public final class OutlineSegmentParser {
         }
         List<OutlineVolumeSkeleton> volumes = new ArrayList<>();
         List<OutlineSegment> segments = new ArrayList<>();
-        record Token(int pos, boolean isVolume, int volumeNo, String volumeTitle,
-                     int volStart, int volEnd, int segStart, int segEnd) {
+        record Token(int pos, int end, boolean isVolume, OutlineVolumeSkeleton volume, int startChapter, int endChapter) {
         }
         List<Token> tokens = new ArrayList<>();
         Matcher vm = VOLUME_PATTERN.matcher(chapterGoal);
-        // 卷头先摘出，并把卷头区间在掩码副本中置空——卷头的"(1-90章)"不能被段头正则误匹配成幻影段
-        List<int[]> volumeSpans = new ArrayList<>();
-        while (vm.find()) {
-            // 无论卷号是否可解析，卷头里的 "(start-end章)" 都要先掩码，防止被段头正则误当成幻影段
-            volumeSpans.add(new int[]{vm.start(), vm.end()});
-            Integer volNo = chineseNumeral(vm.group(1));
-            if (volNo == null) {
-                continue;
-            }
-            tokens.add(new Token(vm.start(), true, volNo,
-                    vm.group(2).trim(), Integer.parseInt(vm.group(3)), Integer.parseInt(vm.group(4)), 0, 0));
-        }
         char[] masked = chapterGoal.toCharArray();
-        for (int[] span : volumeSpans) {
-            for (int i = span[0]; i < span[1]; i++) {
-                masked[i] = ' ';
+        while (vm.find()) {
+            java.util.Arrays.fill(masked, vm.start(), vm.end(), ' ');
+            Integer volNo = readNumeral(vm.group(1) != null ? vm.group(1) : vm.group(2));
+            Matcher range = SEGMENT_HEAD.matcher(StringUtils.defaultString(vm.group(4)).stripLeading());
+            OutlineVolumeSkeleton volume = null;
+            if (volNo != null && volNo > 0 && range.lookingAt()) {
+                Integer start = readNumeral(range.group(1));
+                Integer end = readNumeral(range.group(2));
+                if (validRange(start, end)) {
+                    volume = new OutlineVolumeSkeleton(volNo, vm.group(3).strip(), start, end);
+                }
             }
+            // 不可解析的卷头仍截断上一段的正文，也不继承上一卷的归属。
+            tokens.add(new Token(vm.start(), vm.end(), true, volume, 0, 0));
         }
-        String maskedText = new String(masked);
-        Matcher sm = SEGMENT_HEAD.matcher(maskedText);
+        Matcher sm = SEGMENT_HEAD.matcher(new String(masked));
         while (sm.find()) {
-            tokens.add(new Token(sm.start(), false, 0, null, 0, 0,
-                    Integer.parseInt(sm.group(1)), Integer.parseInt(sm.group(2))));
-        }
-        if (tokens.isEmpty()) {
-            return Outline.EMPTY;
+            Integer start = readNumeral(sm.group(1));
+            Integer end = readNumeral(sm.group(2));
+            if (validRange(start, end)) {
+                tokens.add(new Token(sm.start(), sm.end(), false, null, start, end));
+            }
         }
         tokens.sort(Comparator.comparingInt(Token::pos));
 
+        OutlineVolumeSkeleton current = null;
         for (int i = 0; i < tokens.size(); i++) {
-            Token t = tokens.get(i);
-            int bodyEnd = i + 1 < tokens.size() ? tokens.get(i + 1).pos() : chapterGoal.length();
-            String body = chapterGoal.substring(t.pos(), Math.min(bodyEnd, chapterGoal.length()));
-            if (t.isVolume()) {
-                volumes.add(new OutlineVolumeSkeleton(t.volumeNo(), t.volumeTitle(), t.volStart(), t.volEnd()));
-            } else {
-                TimeMark mark = parseTimeMark(body);
-                int volNo = volumes.isEmpty() ? 0 : volumes.get(volumes.size() - 1).volumeNo();
-                segments.add(new OutlineSegment(t.segStart(), t.segEnd(), volNo,
-                        mark.label(), mark.yearStart(), mark.yearEnd(), mark.ageStart(), mark.ageEnd(), mark.milestone()));
+            Token token = tokens.get(i);
+            if (token.isVolume()) {
+                current = token.volume();
+                if (current != null) {
+                    volumes.add(current);
+                }
+                continue;
             }
+            int bodyEnd = i + 1 < tokens.size() ? tokens.get(i + 1).pos() : chapterGoal.length();
+            TimeMark mark = parseTimeMark(chapterGoal.substring(token.end(), bodyEnd));
+            int volumeNo = current != null && token.startChapter() >= current.startChapter()
+                    && token.endChapter() <= current.endChapter() ? current.volumeNo() : 0;
+            segments.add(new OutlineSegment(token.startChapter(), token.endChapter(), volumeNo,
+                    mark.label(), mark.yearStart(), mark.yearEnd(), mark.ageStart(), mark.ageEnd(), mark.milestone()));
         }
-        return new Outline(List.copyOf(volumes), List.copyOf(segments));
+        return volumes.isEmpty() && segments.isEmpty() ? Outline.EMPTY
+                : new Outline(List.copyOf(volumes), List.copyOf(segments));
     }
 
     /** 时间标记提取结果：label 保留原文供渲染，数值供进度对齐计算（均可空） */
@@ -140,58 +147,91 @@ public final class OutlineSegmentParser {
                             Integer ageStart, Integer ageEnd, String milestone) {
     }
 
-    /**
-     * 从段正文提取时间标记与里程碑：年份/年龄取**首个**匹配（段首的时间标记才是本段的，
-     * 后文的年份多为事件叙述），里程碑 = 剥离时间标记后的剩余文本。
-     */
-    private static TimeMark parseTimeMark(String body) {
-        String work = StringUtils.defaultString(body);
-        Integer yearStart = null;
-        Integer yearEnd = null;
-        String yearLabel = null;
-        // 先试散文式区间，命中则起始/结束年都拿到；
-        // 不命中再退回连字符写法。顺序不能反：连字符模式会把
-        // 散文式区间的起始年单独匹配掉，结束年从此丢失。
-        Matcher range = YEAR_PROSE_RANGE.matcher(work);
-        if (range.find()) {
-            yearStart = Integer.parseInt(range.group(1));
-            yearEnd = Integer.parseInt(range.group(2));
-            yearLabel = range.group(0).trim();
-        } else {
-            Matcher ym = YEAR_PATTERN.matcher(work);
-            if (ym.find()) {
-                yearStart = Integer.parseInt(ym.group(1));
-                yearEnd = ym.group(2) != null ? Integer.parseInt(ym.group(2)) : yearStart;
-                yearLabel = ym.group(0).trim();
-            }
-        }
-        Integer ageStart = null;
-        Integer ageEnd = null;
-        String ageLabel = null;
-        Matcher am = AGE_PATTERN.matcher(work);
-        if (am.find()) {
-            ageStart = Integer.parseInt(am.group(1));
-            ageEnd = am.group(2) != null ? Integer.parseInt(am.group(2)) : ageStart;
-            ageLabel = am.group(0).trim();
-        }
-        String label = StringUtils.joinWith("，",
-                StringUtils.defaultIfBlank(yearLabel, null),
-                StringUtils.defaultIfBlank(ageLabel, null));
-        String milestone = stripLeadingMarks(work, yearLabel, ageLabel);
-        return new TimeMark(label, yearStart, yearEnd, ageStart, ageEnd, milestone);
+    private record NumericMark(Integer start, Integer end, int consumed) {
     }
 
-    /** 剥离段首的时间标记与分隔符，余下文本即里程碑描述 */
-    private static String stripLeadingMarks(String body, String yearLabel, String ageLabel) {
-        String work = StringUtils.defaultString(body).trim();
-        if (StringUtils.isNotBlank(yearLabel) && work.startsWith(yearLabel)) {
-            work = work.substring(yearLabel.length());
+    /** 只取段头旁的元数据；后文的年份、年龄是里程碑内容，不用来覆盖段首时序。 */
+    private static TimeMark parseTimeMark(String body) {
+        String text = LEADING_MARK_PUNCT.matcher(body).replaceFirst("");
+        int consumed = 0;
+        NumericMark year;
+        NumericMark age = null;
+        Matcher group = TIME_GROUP.matcher(text);
+        if (group.lookingAt()) {
+            String metadata = group.group(1).strip();
+            year = matchYear(metadata);
+            String agePart = year == null ? metadata : METADATA_SEPARATOR.matcher(
+                    metadata.substring(year.consumed())).replaceFirst("");
+            age = matchAge(agePart, true);
+            if (year != null || age != null) {
+                consumed = group.end();
+            }
+        } else {
+            year = matchYear(text);
+            if (year != null) {
+                consumed = year.consumed();
+            }
         }
-        if (StringUtils.isNotBlank(ageLabel) && work.contains(ageLabel)) {
-            int idx = work.indexOf(ageLabel);
-            work = work.substring(0, idx) + work.substring(idx + ageLabel.length());
+        // 旧格式为「2005-2006年（7-8岁）」，年份与年龄分在两个标记中。
+        if (year != null && age == null && group.region(consumed, text.length()).lookingAt()) {
+            age = matchAge(group.group(1).strip(), true);
+            if (age != null) {
+                consumed = group.end();
+            }
         }
-        return LEADING_MARK_PUNCT.matcher(work).replaceFirst("").trim();
+        String label = text.substring(0, consumed).strip();
+        String milestone = LEADING_MARK_PUNCT.matcher(text.substring(consumed)).replaceFirst("").strip();
+        return new TimeMark(label, year == null ? null : year.start(), year == null ? null : year.end(),
+                age == null ? null : age.start(), age == null ? null : age.end(), milestone);
+    }
+
+    private static NumericMark matchYear(String text) {
+        Matcher range = YEAR_RANGE.matcher(text);
+        if (range.lookingAt()) {
+            return new NumericMark(Integer.valueOf(range.group(1)), Integer.valueOf(range.group(2)), range.end());
+        }
+        Matcher single = YEAR_SINGLE.matcher(text);
+        if (single.lookingAt()) {
+            int year = Integer.parseInt(single.group(1));
+            return new NumericMark(year, year, single.end());
+        }
+        return null;
+    }
+
+    private static NumericMark matchAge(String text, boolean allowDescriptiveEnd) {
+        Matcher range = AGE_RANGE.matcher(text);
+        if (range.lookingAt()) {
+            Integer start = readNumeral(range.group(1));
+            Integer end = readNumeral(range.group(2));
+            return start == null || end == null ? null : new NumericMark(start, end, range.end());
+        }
+        Matcher single = AGE_SINGLE.matcher(text);
+        if (single.lookingAt()) {
+            Integer start = readNumeral(single.group(1));
+            // 「4岁至小学中期」只给了起始岁数；不要把文字终点伪装成精确年龄。
+            String suffix = text.substring(single.end()).stripLeading();
+            Integer end = allowDescriptiveEnd && (suffix.startsWith("至") || suffix.startsWith("到")) ? null : start;
+            return start == null ? null : new NumericMark(start, end, single.end());
+        }
+        return null;
+    }
+
+    private static boolean validRange(Integer start, Integer end) {
+        return start != null && end != null && start > 0 && end >= start;
+    }
+
+    private static Integer readNumeral(String value) {
+        if (StringUtils.isEmpty(value)) {
+            return null;
+        }
+        if (value.charAt(0) < '0' || value.charAt(0) > '9') {
+            return chineseNumeral(value);
+        }
+        try {
+            return Integer.valueOf(value);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     /** 中文数字 → 序号（一~九十九；无法解析返回 null） */

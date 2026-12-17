@@ -7,6 +7,14 @@ import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.Evide
 import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.Kind;
 import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.State;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.*;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
+import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
+import cn.novel.yonren.domain.novel.service.armory.llm.PlanBranchService;
+import cn.novel.yonren.domain.novel.service.armory.narrative.*;
+import cn.novel.yonren.domain.novel.service.armory.plan.ChapterPlanSegmentPlanner;
+import static org.mockito.Mockito.*;
 import com.alibaba.fastjson2.JSON;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -491,5 +499,115 @@ class CharacterStateProjectorTest {
         String tolerant = CharacterStateProjector.renderForWriterTolerant(List.of(s), 2, List.of("苏青", "林远"), 4000,
                 java.util.Map.of("林远", List.of(suQingFactId, suQingFactId), "苏青", List.of(suQingFactId)));
         assertTrue(tolerant.contains("地砖里"), tolerant);
+    }
+
+    @Test void rawPlanCanDependOnAnOpenQuestionAndARealPromise() {
+        String text = "苏青答应寻找手册。";
+        var first = bindNew(1, text, List.of(explicit("苏青", Kind.COMMITMENT, "寻找手册",
+                State.ACCEPTED, "寻找手册", text, null)), List.of());
+        var ms = new ChapterManuscript(1, first.getTitle(), text);
+        first.setEventCandidates(List.of(new EventCandidate(null, EventChange.Kind.OPEN, "手册在哪里", text,
+                "EXPLICIT_NARRATION", null, null, null, null, null, null, null)));
+        var empty = NarrativeReplay.through(List.of(), 0);
+        var bound = EventEvidenceBinder.bind(List.of(), empty, first, ms);
+        first.setNarrativeFrame(NarrativeFrameBuilder.build(empty, first, ms, bound.definitions(), bound.changes(), List.of(), "v1"));
+        var llm = mock(LlmInvokeService.class);
+        var planner = new ChapterPlanSegmentPlanner(llm, mock(PlanBranchService.class));
+        var config = new StoryProperties();
+        config.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
+        config.getNarrative().setMaxAutoScope(StoryProperties.NarrativeProperties.AutoScope.L2);
+        org.springframework.test.util.ReflectionTestUtils.setField(planner, "storyProperties", config);
+        when(llm.invoke(any(), any(), any(), anyString(), any())).thenReturn("""
+                {"chapters":[{"chapterNo":2,"schemaVersion":2,"title":"借阅","goal":"借书",
+                 "endingHook":"闭馆","chapterType":"normal",
+                 "scenes":[{"id":"read","characters":["陈林","管理员"],"intention":"找书",
+                 "resistance":"快闭馆了","outcome":"约定明天来","function":"借阅"}]},
+                 {"chapterNo":3,"schemaVersion":2,"title":"寻物","goal":"寻找手册",
+                 "premiseRefs":["P1","E1","P99","P1"],"endingHook":"找到线索","chapterType":"normal",
+                 "scenes":[{"id":"find","characters":["苏青","陈林"],"intention":"履行承诺",
+                 "resistance":"门已锁上","outcome":"陈林给出线索","function":"寻找"}]}]}
+                """);
+        var plans = planner.planSegment(null, PromptContext.builder().build(), "规划", 2, 3, null,
+                List.of(), new java.util.HashMap<>(), List.of(first), List.of()).plan().getChapters();
+        var item = plans.get(1);
+        assertNotNull(item.getPlanBinding());
+        assertEquals(2, item.getPlanBinding().dependsOn().size(), item.getPlanBinding().toString());
+        assertEquals(List.of(bound.definitions().get(0).eventId()), item.getPlanBinding().eventRefs());
+        assertFalse(JSON.toJSONString(item).contains("premiseRefs"));
+        var view = NarrativeReplay.through(List.of(first), 1);
+        assertFalse(PlanImpactPolicy.analyze(item, view, CharacterStateProjector.project(List.of(first), 3),
+                java.util.Set.of()).hasHardConflict());
+        String ref = first.getCharacterEffects().get(0).factId();
+        String changed = "苏青撤回寻找手册的承诺。";
+        var second = bindNew(2, changed, List.of(explicit("苏青", Kind.COMMITMENT, "寻找手册",
+                State.WITHDRAWN, "寻找手册", changed, ref)), List.of(first));
+        var secondMs = new ChapterManuscript(2, second.getTitle(), changed);
+        second.setNarrativeFrame(NarrativeFrameBuilder.build(view, second, secondMs, List.of(), List.of(), List.of(), "v1"));
+        var history = List.of(first, second);
+        var impact = PlanImpactPolicy.analyze(item, NarrativeReplay.through(history, 2),
+                CharacterStateProjector.project(history, 3), java.util.Set.of());
+        assertTrue(impact.findings().stream().anyMatch(f -> "CHARACTER_PREMISE_INVALIDATED".equals(f.code())));
+
+        when(llm.invoke(any(), any(), any(), anyString(), any())).thenReturn("""
+                {"chapters":[{"chapterNo":3,"schemaVersion":2,"title":"独行","goal":"陈林自己寻找手册",
+                 "premiseRefs":["E1"],"endingHook":"拿到钥匙","chapterType":"normal",
+                 "scenes":[{"id":"alone","characters":["陈林","管理员"],"intention":"陈林借钥匙",
+                 "resistance":"管理员要求登记","outcome":"陈林拿到钥匙","function":"寻找"}]}]}
+                """);
+        var result = new EffectivePlanService().prepare(new EffectivePlanService.PrepareRequest(
+                null, null, item, history, null, null, null, config.getNarrative(), false, new java.util.HashMap<>(),
+                (old, report, guidance) -> planner.planSegment(null, PromptContext.builder().build(), guidance,
+                        3, 3, null, List.of(), new java.util.HashMap<>(), history, List.of()).plan().getChapters().get(0)));
+        assertEquals(EffectivePlanService.ResolutionStatus.REPLANNED_L2, result.status(), result.blockReason());
+        assertEquals("陈林自己寻找手册", result.effectiveItem().getGoal());
+        assertEquals(1, result.effectiveItem().getPlanBinding().dependsOn().size());
+    }
+
+    @Test
+    void replanPremiseCatalogKeepsStillValidOriginalPremiseBeyondTopSixRecentEvents() {
+        List<ChapterSummaryEntity> history = new ArrayList<>();
+        String text1 = "老周立下旧账核查问题。";
+        var ms1 = new ChapterManuscript(1, "第1章", text1);
+        var s1 = ChapterSummaryEntity.builder().chapterNo(1).title("第1章").manuscriptHash(ms1.hash())
+                .eventCandidates(List.of(new EventCandidate(null, EventChange.Kind.OPEN, "旧账是否造假", text1,
+                        "EXPLICIT_NARRATION", null, null, null, null, null, null, null))).build();
+        var empty = NarrativeReplay.through(history, 0);
+        var b1 = EventEvidenceBinder.bind(history, empty, s1, ms1);
+        String oldEventId = b1.definitions().get(0).eventId();
+        s1.setNarrativeFrame(NarrativeFrameBuilder.build(empty, s1, ms1, b1.definitions(), b1.changes(), List.of(), "v1"));
+        history.add(s1);
+
+        // 随后 7 章新增 7 条更近的开放事件，原本会把第 1 章的 oldEventId 挤出 limit(6)
+        for (int ch = 2; ch <= 8; ch++) {
+            String body = "第" + ch + "章新问题" + ch + "出现。";
+            var ms = new ChapterManuscript(ch, "第" + ch + "章", body);
+            var prior = NarrativeReplay.through(history, ch - 1);
+            var sum = ChapterSummaryEntity.builder().chapterNo(ch).title("第" + ch + "章").manuscriptHash(ms.hash())
+                    .eventCandidates(List.of(new EventCandidate(null, EventChange.Kind.OPEN, "新问题" + ch + "如何处理", body,
+                            "EXPLICIT_NARRATION", null, null, null, null, null, null, null))).build();
+            var b = EventEvidenceBinder.bind(history, prior, sum, ms);
+            sum.setNarrativeFrame(NarrativeFrameBuilder.build(prior, sum, ms, b.definitions(), b.changes(), List.of(), "v1"));
+            history.add(sum);
+        }
+
+        var llm = mock(LlmInvokeService.class);
+        var planner = new ChapterPlanSegmentPlanner(llm, mock(PlanBranchService.class));
+        var config = new StoryProperties();
+        config.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
+        config.getNarrative().setMaxAutoScope(StoryProperties.NarrativeProperties.AutoScope.L2);
+        var promptCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        when(llm.invoke(any(), any(), any(), promptCaptor.capture(), any())).thenReturn("""
+                {"chapters":[{"chapterNo":9,"schemaVersion":2,"title":"追查旧账","goal":"继续追查旧账",
+                 "premiseRefs":["E1"],"endingHook":"拿到旧账本","chapterType":"normal",
+                 "scenes":[{"id":"s1","characters":["老周","陈林"],"intention":"核对旧账",
+                 "resistance":"库房未开","outcome":"拿到旧账本","function":"推进"}]}]}
+                """);
+        var planned = planner.planSegment(null, PromptContext.builder().build(), "重排", 9, 9, null,
+                List.of(), new java.util.HashMap<>(), history, List.of(), null, null,
+                config.getNarrative(), List.of(oldEventId), null);
+        assertTrue(promptCaptor.getValue().contains("旧账是否造假"), "原计划仍有效的旧事件必须优先置顶进可选目录，不得被 limit(6) 挤出");
+        var boundItem = planned.plan().getChapters().get(0);
+        assertTrue(boundItem.getPlanBinding().eventRefs().contains(oldEventId),
+                "重排选择 E1 应准确绑定回原有效事件 " + oldEventId);
     }
 }

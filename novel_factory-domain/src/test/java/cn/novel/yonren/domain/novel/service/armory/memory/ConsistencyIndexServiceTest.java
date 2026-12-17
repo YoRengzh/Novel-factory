@@ -80,6 +80,20 @@ class ConsistencyIndexServiceTest {
     }
 
     @Test
+    void legacyUseWithoutQuoteStillCountsButMissingAndUnknownDoNotResetTheInterval() {
+        var legacy = com.alibaba.fastjson2.JSON.parseObject(
+                "{\"chapterNo\":2,\"cheatMechanismUsed\":true}", ChapterSummaryEntity.class);
+        var history = List.of(legacy, ChapterSummaryEntity.builder().chapterNo(3).build(),
+                ChapterSummaryEntity.builder().chapterNo(4).cheatMechanismUsed(false).build());
+        var story = mechanismStory("回声寻路", 3);
+
+        assertTrue(service.mechanismUsageIssues(history, story, 4).isEmpty());
+        assertEquals(1, service.mechanismUsageIssues(history, story, 5).size());
+        assertEquals(Boolean.TRUE, legacy.getCheatMechanismUsed());
+        assertNull(legacy.getCheatMechanismEvidence());
+    }
+
+    @Test
     void mechanismIntervalOne_disablesCheckInsteadOfFlaggingEveryChapter() {
         // 间隔 1 表达规划层要求每章使用，不应由机械门禁逐字兜底，
         // 否则 gap % 1 恒为 0 会令未使用章后逐章命中，并与使用额度约束冲突。
@@ -260,6 +274,13 @@ class ConsistencyIndexServiceTest {
         assertTrue(anchor.contains("本书明确允许的认知超前"), "设定允许的认知超前必须保留");
         assertTrue(anchor.contains("特殊能力与表达媒介必须保留"));
         assertTrue(anchor.contains("本书未建立的新能力、新媒介不能临场发明"));
+        assertTrue(anchor.contains("外在行动与表达须符合已确立的生理能力、身份伪装和处境"));
+        assertTrue(anchor.contains("口语词汇、句式条理与社交话语权"));
+        assertTrue(anchor.contains("旁人面对超出该外壳的言行须给出合乎人设与已知信息的真实反应"));
+        assertTrue(anchor.contains("不因外在限制降低内在已确立的认知优势"));
+        String writerAnchor = ConsistencyIndexService.renderWriterTimeAnchor(List.of(ch16, ch25));
+        assertTrue(writerAnchor.contains("外在体能言行遵守生理与身份边界"));
+        assertTrue(writerAnchor.contains("内在认知保留设定已确立的优势"));
         assertTrue(anchor.contains("不规定必须观察几次"), "确认不设固定观察次数");
         assertFalse(anchor.contains("可被他人在事后解读出具体含义"), "不得按载体形式一刀切禁展示");
         assertFalse(anchor.contains("多次重复"), "不得规定固定确认套路");
@@ -318,8 +339,10 @@ class ConsistencyIndexServiceTest {
         assertTrue(ConsistencyIndexService.renderSettingsAgeAnchorIfNoSummaries(
                 null, "以4岁幼童的身份苏醒", null, null).contains("起始年龄：4岁"));
         String anchor = ConsistencyIndexService.renderSettingsAgeAnchor("以4岁幼童的身份苏醒", null, null);
-        assertTrue(anchor.contains("认知与身体能力"));
-        assertTrue(anchor.contains("本书已经确立的年龄、能力、身份和处境"));
+        assertTrue(anchor.contains("外在行动与表达须符合已确立的生理能力、身份伪装和处境"));
+        assertTrue(anchor.contains("口语词汇、句式条理与社交话语权"));
+        assertTrue(anchor.contains("旁人面对超出该外壳的言行须给出合乎人设与已知信息的真实反应"));
+        assertTrue(anchor.contains("不因外在限制降低内在已确立的认知优势"));
     }
 
     @Test

@@ -91,9 +91,7 @@ public class StageBlueprintEntity {
      *   · {@code mainLineByChapter} + 章计划 {@code mainLineAdvance}：横向——"这一章主线做了什么"（防多章雷同）
      *
      *
-     * 为什么只覆盖一个有界窗口：阶段可长达 80 章，一次产出 80 条不现实（易截断）。
-     * 故只要求覆盖 {@code startChapter .. min(endChapter, startChapter + MAINLINE_WINDOW - 1)}，
-     * 批次跑完若有余量，由下一版蓝图续写——与滚动大纲的既有哲学一致。
+     * 首窗随阶段蓝图生成，后续按需续排。已排条目随同一阶段一起持久化，供重启和跨批复用。
      *
      * 老数据为 null，注入与校验一律跳过（**留痕日志**，不静默）。
      */
@@ -120,6 +118,10 @@ public class StageBlueprintEntity {
     private transient Integer pacingLagYears;
     // 终局审查结果（仅收官阶段蓝图写回）：四维核验 + 返工/强制收官标记，随 rolling-outline.json 落盘
     private FinaleAuditEntity finaleAudit;
+
+    /** 阶段多态出口裁决（影子/正式评估结果，不覆盖旧 exitResults 兼容字段）。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision stageDecision;
 
     /**
      * 退出条件核验结果：达成须给出可机械校验的证据（章节号 + 该章摘要内的连续原文引用），
@@ -179,5 +181,19 @@ public class StageBlueprintEntity {
         // 进展说明或放弃理由，可为空
         private String note;
     }
+
+
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String evidenceRangeFingerprint;
+
+
+    /** 新建阶段的显式出口契约。历史蓝图缺省仍使用 exitConditions。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective stageObjective;
+
+
+    /** 仅覆盖发生变化的章位，原行动随修订保留。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private List<cn.novel.yonren.domain.novel.model.valobj.narrative.RouteRevision> routeRevisions;
 
 }

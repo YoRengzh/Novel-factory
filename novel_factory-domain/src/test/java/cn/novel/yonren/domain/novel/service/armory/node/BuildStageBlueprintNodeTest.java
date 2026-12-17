@@ -182,6 +182,110 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
+    void fourAndFiveShareOneLongStageAndNeverReviewAnUnwrittenExit() {
+        var previous = blueprint(1, 1, 3);
+        var command = command(1);
+        command.getStoryContextEntity().setChapterGoal("【第一卷·旧城】（1–210章）：第1–45章（2002年—2008年）建立新关系。");
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(3)
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(3).timePoint("2002年1月1日").build()))
+                .stageBlueprints(List.of(previous)).build();
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON);
+
+        node.prepareBlueprint(command, ctx);
+        var covering = ctx.getStageBlueprint();
+        assertEquals(4, covering.getStartChapter());
+        assertEquals(45, covering.getEndChapter());
+        assertNull(covering.getPacingLagYears(), "本批只写一章，不对全阶段跨度强制跳年");
+        ctx.setChapterOffset(4);
+        node.prepareBlueprint(command, ctx);
+
+        assertSame(covering, ctx.getStageBlueprint());
+        assertEquals(2, ctx.getStageBlueprints().size());
+        verifyNoInteractions(stageExitReviewService);
+        verify(foreshadowSettlementService).reviewStageBreakers(any(), eq(previous), any(), any(), any(), any());
+        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+    }
+
+    @Test
+    void crossVolumeWaitsForWrittenStageBeforeGeneratingNextWindow() {
+        var before = VolumeBlueprintEntity.builder().volumeNo(1).title("前卷").startChapter(1).endChapter(210).build();
+        var after = VolumeBlueprintEntity.builder().volumeNo(2).title("后卷").startChapter(211).endChapter(380).build();
+        var legacy = blueprint(5, 180, 230);
+        legacy.setExitConditions(List.of("取得实证"));
+        legacy.setExitResults(List.of(new StageBlueprintEntity.ExitConditionResult("取得实证", false, null, null, "旧版预核验")));
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(208).volumes(List.of(before, after))
+                .currentVolume(after).stageBlueprints(List.of(legacy)).chapterSummaries(List.of(
+                        ChapterSummaryEntity.builder().chapterNo(208).summary("真正写完的最后一章。").build(),
+                        ChapterSummaryEntity.builder().chapterNo(210).summary("不能用来核验的未来计划。").build())).build();
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON);
+        node.prepareBlueprint(command(5), ctx);
+
+        assertSame(legacy, ctx.getStageBlueprint());
+        assertEquals(180, legacy.getStartChapter());
+        assertEquals(210, legacy.getEndChapter());
+        assertEquals(List.of("取得实证"), legacy.getExitConditions());
+        assertNull(legacy.getExitResults());
+        verifyNoInteractions(llmInvokeService);
+        ctx.setChapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(210).summary("卷末已取得实证。").build()));
+        var next = node.prepareStageAt(command(5), ctx, 210);
+        assertEquals(211, next.getStartChapter());
+        assertEquals(2, next.getVolumeNo());
+        assertEquals("后卷", next.getVolumeTitle());
+        verifyNoInteractions(stageExitReviewService, foreshadowSettlementService);
+        ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
+        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
+        assertTrue(prompts.getAllValues().get(0).contains("第 2 卷《后卷》"));
+        assertTrue(prompts.getAllValues().get(0).contains("卷末已取得实证"));
+        assertFalse(prompts.getAllValues().get(0).contains("不能用来核验的未来计划"));
+    }
+
+    @Test
+    void reusedLegacyStageIsClippedAndBecomesFinalOnlyAtTheBookCap() {
+        var legacy = blueprint(5, 160, 220);
+        legacy.setStoryPhase("NORMAL");
+        legacy.setExitConditions(List.of("取得实证"));
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(178).maxChapterCount(180)
+                .stageBlueprints(List.of(legacy)).build();
+
+        node.prepareBlueprint(command(1), ctx);
+
+        assertSame(legacy, ctx.getStageBlueprint());
+        assertEquals(160, legacy.getStartChapter());
+        assertEquals(180, legacy.getEndChapter());
+        assertEquals("RESOLUTION", legacy.getStoryPhase());
+        assertTrue(legacy.getFinalVolumeDeclared());
+        assertEquals(List.of("取得实证"), legacy.getExitConditions());
+        verifyNoInteractions(llmInvokeService, stageExitReviewService, foreshadowSettlementService);
+    }
+
+    @Test
+    void crossVolumeGeneratesShortFirstTailAndLongerNextStage() {
+        var before = VolumeBlueprintEntity.builder().volumeNo(1).title("前卷").startChapter(1).endChapter(210).build();
+        var after = VolumeBlueprintEntity.builder().volumeNo(2).title("后卷").startChapter(211).endChapter(380).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(208).volumes(List.of(before, after))
+                .currentVolume(after).stageBlueprints(List.of(blueprint(5, 180, 208))).build();
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON);
+
+        node.prepareBlueprint(command(5), ctx);
+
+        var first = ctx.getStageBlueprint();
+        assertEquals(209, first.getStartChapter());
+        assertEquals(210, first.getEndChapter());
+        assertEquals(1, first.getVolumeNo());
+        assertEquals("前卷", first.getVolumeTitle());
+        assertEquals(2, ctx.getStageBlueprints().size());
+        ctx.setChapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(210).summary("前卷实写完结。").build()));
+        var next = node.prepareStageAt(command(5), ctx, 210);
+        assertEquals(211, next.getStartChapter());
+        assertEquals(240, next.getEndChapter());
+        assertEquals(2, next.getVolumeNo());
+        verifyNoInteractions(stageExitReviewService, foreshadowSettlementService);
+    }
+
+    @Test
     void prepare_generatesNewBlueprintAtStageBoundary() {
         // 模拟 LlmInvokeService 真实契约：把实际使用的 prompt 写入传入的 map
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
@@ -341,13 +445,9 @@ class BuildStageBlueprintNodeTest {
 
         node.prepareBlueprint(command(), ctx);
 
-        // 重试产物覆盖 nextChapterNo=11；command() 为百章长篇，链条按标准窗口继续补齐至批次末章
-        assertTrue(ctx.getStageBlueprints().size() > 1, "重试成功后应已追加新蓝图");
-        assertEquals(11, ctx.getStageBlueprint().getStartChapter(),
-                "覆盖 nextChapterNo 的蓝图应为重试成功的那次产出");
-        assertTrue(ctx.getStageBlueprints().stream()
-                        .anyMatch(b -> b.getEndChapter() != null && b.getEndChapter() >= 110),
-                "蓝图链应覆盖批次末章 110");
+        assertEquals(2, ctx.getStageBlueprints().size());
+        assertEquals(11, ctx.getStageBlueprint().getStartChapter());
+        assertEquals(55, ctx.getStageBlueprint().getEndChapter(), "重试成功也不提前生成后续阶段");
     }
 
     @Test
@@ -365,8 +465,8 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_batchSpanningTwoStagesChainsBlueprints() {
-        // 首发批次 25 章：首版蓝图固定覆盖 1-10，剩余 11-25 需链式生成第 2 阶段蓝图
+    void prepare_batchSpanningTwoStagesUsesCommittedProgress() {
+        // 首发批次 25 章：首版蓝图固定覆盖 1-10，11-25 等第 10 章提交后再定稿
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
                 .thenReturn(VALID_BLUEPRINT_JSON, VALID_BLUEPRINT_JSON);
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
@@ -375,21 +475,29 @@ class BuildStageBlueprintNodeTest {
 
         node.prepareBlueprint(command(25), ctx);
 
-        assertEquals(2, ctx.getStageBlueprints().size());
+        assertEquals(1, ctx.getStageBlueprints().size());
         StageBlueprintEntity first = ctx.getStageBlueprints().get(0);
         assertEquals(1, first.getStageNo());
         assertEquals(1, first.getStartChapter());
         assertEquals(10, first.getEndChapter());
-        StageBlueprintEntity second = ctx.getStageBlueprints().get(1);
+        assertSame(first, ctx.getStageBlueprint());
+        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        ctx.setChapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(10).summary("双方已作出新的约定。").build()));
+        first.setExitResults(List.of(new StageBlueprintEntity.ExitConditionResult("达成约定", true, 10, "已作出新的约定", null)));
+        var second = node.prepareStageAt(command(25), ctx, 10);
+        assertSame(first, ctx.getStageBlueprints().get(0));
+        assertSame(second, ctx.getStageBlueprints().get(1));
+        assertEquals(0, ctx.getChapterOffset());
         assertEquals(2, second.getStageNo());
         assertEquals(11, second.getStartChapter());
-        // 全书 25 章：第 2 阶段起点 11 距末章不足一个标准窗长，终点强制钳制到全书末章
-        assertEquals(25, second.getEndChapter());
-        // 默认蓝图 = 覆盖批次首章的蓝图（第 1 阶段）
-        assertSame(first, ctx.getStageBlueprint());
-        // 2 版蓝图 × (主蓝图 + 伏笔排期补采) = 4：
-        // 排期表不是 StageBlueprintEntity 的字段，主 prompt 产不出，**补采即其常规产出路径**
-        verify(llmInvokeService, times(4)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        // 第 25 章只是批次末章，不强制阶段收束，模型给出的第 55 章仍合法。
+        assertEquals(55, second.getEndChapter());
+        assertSame(second, ctx.getStageBlueprint());
+        verifyNoInteractions(stageExitReviewService);
+        ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
+        verify(llmInvokeService, times(4)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
+        assertTrue(prompts.getAllValues().get(2).contains("双方已作出新的约定"));
+        assertTrue(prompts.getAllValues().get(2).contains("已达成：达成约定"));
     }
 
     @Test
@@ -485,6 +593,7 @@ class BuildStageBlueprintNodeTest {
                 });
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .chapterOffset(10)
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(10).summary("本阶段末章已写完。").build()))
                 .stageBlueprints(new ArrayList<>(List.of(previous)))
                 .build();
 
@@ -528,6 +637,7 @@ class BuildStageBlueprintNodeTest {
                 });
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .chapterOffset(20)
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(20).summary("最后一章已写完。").build()))
                 .stageBlueprints(new ArrayList<>(List.of(previous)))
                 .build();
 
@@ -918,6 +1028,7 @@ class BuildStageBlueprintNodeTest {
         var started = new java.util.concurrent.CountDownLatch(1);
         var cancelled = new java.util.concurrent.CountDownLatch(1);
         var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(10).job(job)
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(10).summary("实际阶段末章。").build()))
                 .storyDir(java.nio.file.Path.of("story"))
                 .stageBlueprints(new ArrayList<>(List.of(previous))).build();
         when(foreshadowSettlementService.reviewStageBreakers(any(), eq(previous), any(), any(), any(), any()))
