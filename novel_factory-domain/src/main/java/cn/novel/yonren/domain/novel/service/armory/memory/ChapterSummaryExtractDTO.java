@@ -19,7 +19,7 @@ public class ChapterSummaryExtractDTO {
     private String summary;
     private List<String> verifiableDetails;
     private List<ChapterSummaryEntity.StateEntry> characterStates;
-    private List<ChapterSummaryEntity.StateEntry> itemStates;
+    private List<ItemState> itemStates;
     private List<ChapterSummaryEntity.StateEntry> factionStates;
     private List<ChapterSummaryEntity.SeedEntry> foreshadowSeeds;
     private List<ChapterSummaryEntity.ForeshadowResolutionClaim> foreshadowResolutionClaims;
@@ -28,6 +28,7 @@ public class ChapterSummaryExtractDTO {
     private cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock storyClock;
     private String cultivationRealm;
     private Boolean cheatMechanismUsed;
+    private String cheatMechanismEvidence;
     private List<ChapterSummaryEntity.ConsistencyFact> consistencyFacts;
     private List<String> continuityConflicts;
 
@@ -37,12 +38,30 @@ public class ChapterSummaryExtractDTO {
     private List<ChapterSummaryEntity.CharacterBeat> characterBeats;
     private List<CharacterEffect> characterEffects;
 
-    public ChapterSummaryEntity toEntity() {
-        return ChapterSummaryEntity.builder()
+    /**
+     * 物品状态提取项：在通用状态条目基础上允许模型显式声明历史物品身份引用。
+     * priorName 指向已确认物品，transition 表达 CONTINUED/CHANGED/CONFLICT；
+     * 二者缺省即旧格式，按既有名称键照旧处理，不做近似合并。
+     */
+    @Data
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class ItemState {
+        private String name;
+        private String status;
+        private String evidence;
+        private String priorName;
+        private String transition;
+
+        public ChapterSummaryEntity.StateEntry toEntry() {
+            return new ChapterSummaryEntity.StateEntry(name, status, evidence);
+        }
+    }
+
+    ChapterSummaryEntity toEntity(List<ChapterSummaryEntity> history, int chapterNo) {
+        var result = ChapterSummaryEntity.builder()
                 .summary(summary)
                 .verifiableDetails(verifiableDetails)
                 .characterStates(characterStates)
-                .itemStates(itemStates)
                 .factionStates(factionStates)
                 .foreshadowingNew(foreshadowingNew)
                 .foreshadowSeeds(foreshadowSeeds)
@@ -53,10 +72,13 @@ public class ChapterSummaryExtractDTO {
                 .storyClock(storyClock)
                 .cultivationRealm(cultivationRealm)
                 .cheatMechanismUsed(cheatMechanismUsed)
+                .cheatMechanismEvidence(cheatMechanismEvidence)
                 .consistencyFacts(consistencyFacts)
                 .continuityConflicts(continuityConflicts)
                 .characterBeats(characterBeats)
                 .characterEffects(characterEffects)
                 .build();
+        ItemStateBinding.bind(result, itemStates, history, chapterNo);
+        return result;
     }
 }

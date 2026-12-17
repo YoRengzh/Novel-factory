@@ -21,8 +21,23 @@ public class ChapterSummaryEntity {
 
     // 章节号
     private Integer chapterNo;
-    // 章节标题
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient java.util.List<cn.novel.yonren.domain.novel.model.valobj.narrative.EventCandidate> eventCandidates;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @com.alibaba.fastjson2.annotation.JSONField(serialize = false, deserialize = false)
+    private transient java.util.Map<String, String> eventReferenceTable;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private java.util.List<String> narrativePending;
+    /** 分级叙事诊断（候选拒收 / 事件依赖失效 / 阶段证据失效 / 历史损坏），旧摘要为 null 时省略。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private java.util.List<cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeDiagnostic> narrativeDiagnostics;
+    // 章节标题（以正式稿标题为准）
     private String title;
+    // 计划原标题（正式稿改题时留作溯源；旧摘要为 null 时省略）
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String plannedTitle;
     // 150-200 字核心剧情摘要
     private String summary;
     // 本章结束时状态发生变化（或首次登场）的角色状态
@@ -82,8 +97,11 @@ public class ChapterSummaryEntity {
     private String timePoint;
     // 主角当前真实境界（如"炼气一层"）：随摘要滚动更新，记忆前缀置顶锁定，治境界数值瞬移
     private String cultivationRealm;
-    // 仅故事设定存在金手指时记录本章是否实际使用或有意义提及
+    // 本章核心机制是否产生实际作用；null 表示未核实。老摘要的既有布尔值照旧读取。
     private Boolean cheatMechanismUsed;
+    // 新摘要确认使用时，保存本版正文逐字连续引文（≤40 字）；老档可缺失，不回迁历史。
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String cheatMechanismEvidence;
     // 时间线/伤情/术语/关键数字候选；证据不匹配者隔离，不进入一致性索引
     private List<ConsistencyFact> consistencyFacts;
     private List<ConsistencyFact> pendingConsistencyFacts;
@@ -95,6 +113,9 @@ public class ChapterSummaryEntity {
     private boolean partial;
     // 本章正文有效字符数（机械统计，非模型输出）：密度信号数据源，老数据为 null
     private Integer validChars;
+    // 本章正式正文字符串长度（机械统计，供跨批阶段报告复算总字数；老数据缺省为 null）
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private Integer contentLength;
 
     /** 对白行占比（机械统计，0~1）：含「」“”引号的非空行 / 全部非空行。
      *  与关系/互动投影互补，让正文中人物互动的密度成为可观测指标。 */
@@ -194,6 +215,10 @@ public class ChapterSummaryEntity {
     /** 本章收尾手法；老摘要为 null。 */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ClosingMove closingMove;
+
+    /** 本章增量叙事帧（事件变化、阶段裁决与前缀链哈希）；老摘要与 OFF 模式为 null。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame narrativeFrame;
 
     /**
      * 三账本归属：挂起层（pendingFacts）是三本账混合后的扁平列表，

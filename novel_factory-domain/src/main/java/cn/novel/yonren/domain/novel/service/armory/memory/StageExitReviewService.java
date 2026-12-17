@@ -3,8 +3,13 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
+import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import cn.novel.yonren.domain.novel.service.armory.quality.ExitConditionPolicy;
@@ -613,9 +618,584 @@ public class StageExitReviewService {
         }
     }
 
+    /** 多态核验输出载体：区分 MET / REFUTED / UNKNOWN / CONFLICT */
+    public record PolymorphicReviewResult(
+            List<StageDecision.ConditionEvaluation> evaluations,
+            List<StageBlueprintEntity.ExitConditionResult> legacyResults,
+            boolean serviceUnavailable) {
+    }
+
+    /** 卷出口观察核验结果 */
+    public record VolumeReviewResult(
+            List<VolumeBlueprintEntity.ExitConditionResult> legacyResults,
+            List<StageDecision.ConditionEvaluation> evaluations,
+            boolean serviceUnavailable) {
+    }
+
+    private static final BeanOutputConverter<PolymorphicReviewOutput> POLY_CONVERTER = new BeanOutputConverter<>(
+            PolymorphicReviewOutput.class,
+            JsonMapper.builder()
+                    .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+                    .enable(JsonReadFeature.ALLOW_JAVA_COMMENTS)
+                    .enable(JsonReadFeature.ALLOW_TRAILING_COMMA)
+                    .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .build());
+
+    private static final String POLYMORPHIC_SYSTEM_PROMPT = """
+            你是小说流水线的多态证据审计员，负责核验目标条件当前属于 MET（已证实）、REFUTED（有明确反证）、UNKNOWN（证据不足/未提及）或 CONFLICT（正反证据冲突）。
+            1. 未出现某句预期台词或章节未提及该事，一律判 UNKNOWN，绝不能因此判为 REFUTED。
+            2. 判 MET 时必须给出正文中逐字存在的支持引文 evidence（≤80字）。
+            3. 判 REFUTED 时必须给出正文中明确否定原前提的反证引文 counterEvidence（≤80字）。
+            4. 判 CONFLICT 时必须同时给出支持引文与反证引文。
+            5. 逐项按输入顺序返回相同的 conditionId，复合条件的各分句重复该编号。信念、传言和单方意愿不能替代客观结果。
+            6. 宁严勿松，只依据给定文本判定，禁止编造。""";
+
+    /**
+     * 多态核验目标条件：复用 STAGE_EXIT_REVIEW 路由与独立解析器，按原子分句校验证据与 UTF-16 偏移，
+     * 绝不因异常或条数不齐默认为 MET 或 REFUTED。
+     */
+    public PolymorphicReviewResult reviewPolymorphic(StoryVO.Module module,
+                                                     StageObjective objective,
+                                                     List<ChapterSummaryEntity> summaries,
+                                                     Map<Integer, String> chapterTextByNo,
+                                                     Map<String, String> promptSink) {
+        if (objective == null || objective.conditions() == null || objective.conditions().isEmpty()) {
+            return new PolymorphicReviewResult(List.of(), List.of(), false);
+        }
+        List<StageObjective.ConditionSpec> specs = objective.conditions();
+        List<String> descriptions = specs.stream()
+                .map(s -> StringUtils.defaultString(s.description()))
+                .toList();
+        AtomPlan plan = planAtoms(descriptions);
+
+        Map<Integer, ChapterSummaryEntity> summaryMap = indexSummariesByChapter(summaries, objective);
+        Map<Integer, String> rawSourceByChapter = new java.util.TreeMap<>();
+        Map<Integer, EvidenceRef.SourceType> sourceTypeByChapter = new HashMap<>();
+        if (chapterTextByNo != null) {
+            for (Map.Entry<Integer, String> entry : chapterTextByNo.entrySet()) {
+                if (entry.getKey() != null && StringUtils.isNotBlank(entry.getValue())
+                        && inObjectiveWindow(entry.getKey(), objective)) {
+                    rawSourceByChapter.put(entry.getKey(), entry.getValue());
+                    sourceTypeByChapter.put(entry.getKey(), EvidenceRef.SourceType.MANUSCRIPT);
+                }
+            }
+        }
+        for (Map.Entry<Integer, ChapterSummaryEntity> entry : summaryMap.entrySet()) {
+            if (!rawSourceByChapter.containsKey(entry.getKey())) {
+                String mem = chapterMemoryText(entry.getValue());
+                if (StringUtils.isNotBlank(mem)) {
+                    rawSourceByChapter.put(entry.getKey(), mem);
+                    sourceTypeByChapter.put(entry.getKey(), EvidenceRef.SourceType.SUMMARY_MEMORY);
+                }
+            }
+        }
+
+        if (module == null || rawSourceByChapter.isEmpty()) {
+            return unavailablePolymorphicResult(specs, "证据核验跳过：缺少模型配置或章节文本");
+        }
+
+        try {
+            String baseUserPrompt = buildPolymorphicPrompt(objective, specs, plan, rawSourceByChapter);
+            if (promptSink != null) {
+                promptSink.put("poly-system", POLYMORPHIC_SYSTEM_PROMPT);
+                promptSink.put("poly-user", baseUserPrompt);
+            }
+            String failureReason = "核验输出无法解析或条数不齐";
+            String retryHint = null;
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                String prompt = retryHint == null ? baseUserPrompt : baseUserPrompt + "\n\n【格式纠偏重试】\n" + retryHint;
+                String raw = llmGateway.complete(module, LlmCall.builder()
+                        .systemPrompt(POLYMORPHIC_SYSTEM_PROMPT)
+                        .userPrompt(prompt)
+                        .label("poly-exit-review-" + StringUtils.defaultString(objective.objectiveId())
+                                + (attempt > 1 ? "-retry" : ""))
+                        .scene(ModelScene.STAGE_EXIT_REVIEW)
+                        .build());
+                PolymorphicReviewOutput output = JsonParseFallback.parse(raw, this::readPolymorphicOutput);
+                if (output == null || output.getResults() == null || output.getResults().size() != plan.atoms.size()) {
+                    String actualDesc = output == null ? "JSON解析返回null"
+                            : (output.getResults() == null ? "results字段为null" : "实际返回" + output.getResults().size() + "条");
+                    log.warn("多态条件核验第 {}/2 次输出格式/条数不齐（期望 {} 条，{}，rawLen={}，preview={}）",
+                            attempt, plan.atoms.size(), actualDesc,
+                            raw == null ? 0 : raw.length(), previewForLog(raw));
+                    failureReason = "核验输出无法解析或条数不齐";
+                    retryHint = "你上一次输出不合要求（" + actualDesc + "，期望严格 " + plan.atoms.size()
+                            + " 条）。严禁按 conditionId 合并多个分句，请严格按编号 1.." + plan.atoms.size()
+                            + " 逐条输出 JSON 对象，chapterNo/counterChapterNo 必须为纯整数或 null，不要输出 Markdown。";
+                    continue;
+                }
+                String idMismatch = findConditionIdMismatch(specs, plan, output.getResults());
+                if (idMismatch != null) {
+                    log.warn("多态条件核验第 {}/2 次条件编号不匹配（{}，rawLen={}，preview={}）",
+                            attempt, idMismatch, raw == null ? 0 : raw.length(), previewForLog(raw));
+                    failureReason = "核验条件编号与输入顺序不匹配";
+                    retryHint = "你上一次输出的 conditionId 与输入顺序不一致（" + idMismatch
+                            + "）。请严格按【待核验条目】顺序逐条返回不含方括号的原始 conditionId，共 " + plan.atoms.size() + " 条。";
+                    continue;
+                }
+                return alignPolymorphic(specs, plan, output.getResults(), rawSourceByChapter, sourceTypeByChapter, summaryMap);
+            }
+            log.warn("多态条件核验 2 次尝试均未通过结构校验（期望 {} 条），降级为 UNKNOWN：{}",
+                    plan.atoms.size(), failureReason);
+            return unavailablePolymorphicResult(specs, failureReason);
+        } catch (Exception e) {
+            LlmErrorClassifier.rethrowControlSignal(e);
+            log.warn("多态条件核验异常（fail-soft 记 UNKNOWN），objective={}: {}",
+                    objective.objectiveId(), e.getMessage());
+            return unavailablePolymorphicResult(specs, "核验服务异常：" + e.getMessage());
+        }
+    }
+
+    /**
+     * 零额外调用把既有 StageExitReview 布尔结果确定性转为多态评估：
+     * {@code met=true} → {@code MET}（带 EvidenceRef），{@code met=false} 或 null → {@code UNKNOWN}（绝不误判为 REFUTED）。
+     */
+    public static List<StageDecision.ConditionEvaluation> fromLegacyResults(
+            StageObjective objective,
+            List<StageBlueprintEntity.ExitConditionResult> legacyResults,
+            List<ChapterSummaryEntity> summaries) {
+        if (objective == null || objective.conditions() == null || objective.conditions().isEmpty()) {
+            return List.of();
+        }
+        Map<Integer, ChapterSummaryEntity> summaryByChapter = new HashMap<>();
+        if (summaries != null) {
+            for (ChapterSummaryEntity s : summaries) {
+                if (s != null && s.getChapterNo() != null) {
+                    summaryByChapter.put(s.getChapterNo(), s);
+                }
+            }
+        }
+        List<StageDecision.ConditionEvaluation> evals = new ArrayList<>(objective.conditions().size());
+        int legacySize = legacyResults == null ? 0 : legacyResults.size();
+        boolean[] used = new boolean[legacySize];
+        for (int i = 0; i < objective.conditions().size(); i++) {
+            StageObjective.ConditionSpec spec = objective.conditions().get(i);
+            StageBlueprintEntity.ExitConditionResult legacy = matchLegacyResult(spec, i, legacyResults, used);
+            if (legacy != null && Boolean.TRUE.equals(legacy.getMet())) {
+                List<EvidenceRef> refs = List.of();
+                if (legacy.getChapterNo() != null && StringUtils.isNotBlank(legacy.getEvidence())) {
+                    ChapterSummaryEntity s = summaryByChapter.get(legacy.getChapterNo());
+                    refs = List.of(new EvidenceRef(
+                            legacy.getChapterNo(),
+                            s == null ? null : s.getManuscriptHash(),
+                            EvidenceRef.SourceType.SUMMARY_MEMORY,
+                            "legacy-exit-review",
+                            null,
+                            null,
+                            legacy.getEvidence(),
+                            "EXPLICIT_NARRATION",
+                            spec.scope()));
+                }
+                evals.add(new StageDecision.ConditionEvaluation(
+                        spec.conditionId(), spec.revision(), spec.description(), spec.kind(),
+                        ConditionVerdict.MET, refs, legacy.getNote(),
+                        legacy.getMetAtoms(), legacy.getTotalAtoms()));
+            } else {
+                String reason = legacy == null ? "尚未核验" : StringUtils.defaultIfBlank(legacy.getNote(), "未提供充分支持证据");
+                evals.add(new StageDecision.ConditionEvaluation(
+                        spec.conditionId(), spec.revision(), spec.description(), spec.kind(),
+                        ConditionVerdict.UNKNOWN, List.of(), reason,
+                        legacy == null ? null : legacy.getMetAtoms(),
+                        legacy == null ? null : legacy.getTotalAtoms()));
+            }
+        }
+        return evals;
+    }
+
+    private static StageBlueprintEntity.ExitConditionResult matchLegacyResult(
+            StageObjective.ConditionSpec spec,
+            int index,
+            List<StageBlueprintEntity.ExitConditionResult> legacyResults,
+            boolean[] used) {
+        if (legacyResults == null || legacyResults.isEmpty()) {
+            return null;
+        }
+        String targetDesc = spec == null || spec.description() == null ? null : spec.description().trim();
+        if (StringUtils.isNotBlank(targetDesc)) {
+            for (int j = 0; j < legacyResults.size(); j++) {
+                if (used[j]) {
+                    continue;
+                }
+                StageBlueprintEntity.ExitConditionResult candidate = legacyResults.get(j);
+                if (candidate != null && candidate.getCondition() != null
+                        && candidate.getCondition().trim().equals(targetDesc)) {
+                    used[j] = true;
+                    return candidate;
+                }
+            }
+        }
+        if (index < legacyResults.size() && !used[index]) {
+            used[index] = true;
+            return legacyResults.get(index);
+        }
+        return null;
+    }
+
+    /** 卷末出口观察核验：复用多态核验管道，产出现有 VolumeBlueprintEntity.ExitConditionResult 与多态评估。 */
+    public VolumeReviewResult reviewVolumeExitConditions(StoryVO.Module module,
+                                                           VolumeBlueprintEntity volume,
+                                                           List<ChapterSummaryEntity> summaries,
+                                                           Map<Integer, String> chapterTextByNo,
+                                                           Map<String, String> promptSink) {
+        if (volume == null || volume.getVolumeExitConditions() == null || volume.getVolumeExitConditions().isEmpty()) {
+            return new VolumeReviewResult(List.of(), List.of(), false);
+        }
+        StageObjective objective = StageObjective.fromLegacyVolume(volume);
+        PolymorphicReviewResult poly = reviewPolymorphic(module, objective, summaries, chapterTextByNo, promptSink);
+        List<VolumeBlueprintEntity.ExitConditionResult> volumeResults = new ArrayList<>();
+        for (StageBlueprintEntity.ExitConditionResult item : poly.legacyResults()) {
+            volumeResults.add(VolumeBlueprintEntity.ExitConditionResult.builder()
+                    .condition(item.getCondition())
+                    .met(item.getMet())
+                    .evidence(item.getEvidence())
+                    .note(item.getNote())
+                    .build());
+        }
+        return new VolumeReviewResult(volumeResults, poly.evaluations(), poly.serviceUnavailable());
+    }
+
+    private PolymorphicReviewResult alignPolymorphic(
+            List<StageObjective.ConditionSpec> specs,
+            AtomPlan plan,
+            List<PolymorphicAtomItem> items,
+            Map<Integer, String> rawSourceByChapter,
+            Map<Integer, EvidenceRef.SourceType> sourceTypeByChapter,
+            Map<Integer, ChapterSummaryEntity> summaryMap) {
+        int atomCount = plan.atoms.size();
+        ConditionVerdict[] atomVerdicts = new ConditionVerdict[atomCount];
+        List<List<EvidenceRef>> atomRefs = new ArrayList<>(atomCount);
+        String[] atomNotes = new String[atomCount];
+
+        Map<Integer, String> normalizedByChapter = new HashMap<>();
+        for (Map.Entry<Integer, String> entry : rawSourceByChapter.entrySet()) {
+            normalizedByChapter.put(entry.getKey(), EvidenceMatch.normalize(entry.getValue()));
+        }
+
+        for (int i = 0; i < atomCount; i++) {
+            PolymorphicAtomItem item = items.get(i);
+            ConditionVerdict rawVerdict = parseVerdict(item == null ? null : item.getVerdict());
+            String note = item == null ? "模型未返回该条判定" : item.getReason();
+
+            EvidenceRef supportRef = null;
+            EvidenceRef counterRef = null;
+            if (item != null && StringUtils.isNotBlank(item.getEvidence())) {
+                supportRef = verifyAndLocateEvidence(
+                        item.getChapterNo(), item.getEvidence(), "SUPPORT",
+                        rawSourceByChapter, normalizedByChapter, sourceTypeByChapter, summaryMap);
+            }
+            if (item != null && StringUtils.isNotBlank(item.getCounterEvidence())) {
+                Integer counterChapter = item.getCounterChapterNo() != null ? item.getCounterChapterNo() : item.getChapterNo();
+                counterRef = verifyAndLocateEvidence(
+                        counterChapter, item.getCounterEvidence(), "COUNTER",
+                        rawSourceByChapter, normalizedByChapter, sourceTypeByChapter, summaryMap);
+            }
+            boolean hasValidSupport = supportRef != null;
+            boolean hasValidCounter = counterRef != null;
+
+            ConditionVerdict verified;
+            List<EvidenceRef> selectedRefs;
+            if (rawVerdict == ConditionVerdict.MET) {
+                if (hasValidSupport) {
+                    verified = ConditionVerdict.MET;
+                    selectedRefs = List.of(supportRef);
+                } else {
+                    verified = ConditionVerdict.UNKNOWN;
+                    selectedRefs = List.of();
+                    note = "支持证据校验失败（非正文逐字子串），降级 UNKNOWN";
+                }
+            } else if (rawVerdict == ConditionVerdict.REFUTED) {
+                if (hasValidCounter) {
+                    verified = ConditionVerdict.REFUTED;
+                    selectedRefs = List.of(counterRef);
+                } else {
+                    verified = ConditionVerdict.UNKNOWN;
+                    selectedRefs = List.of();
+                    note = "反证引文校验失败（非正文逐字子串），降级 UNKNOWN";
+                }
+            } else if (rawVerdict == ConditionVerdict.CONFLICT) {
+                if (hasValidSupport && hasValidCounter) {
+                    verified = ConditionVerdict.CONFLICT;
+                    selectedRefs = List.of(supportRef, counterRef);
+                } else if (hasValidSupport) {
+                    verified = ConditionVerdict.MET;
+                    selectedRefs = List.of(supportRef);
+                } else if (hasValidCounter) {
+                    verified = ConditionVerdict.REFUTED;
+                    selectedRefs = List.of(counterRef);
+                } else {
+                    verified = ConditionVerdict.UNKNOWN;
+                    selectedRefs = List.of();
+                    note = "正反引文均校验失败，降级 UNKNOWN";
+                }
+            } else {
+                verified = ConditionVerdict.UNKNOWN;
+                selectedRefs = List.of();
+            }
+            atomVerdicts[i] = verified;
+            atomRefs.add(selectedRefs);
+            atomNotes[i] = note;
+        }
+
+        List<StageDecision.ConditionEvaluation> evals = new ArrayList<>(specs.size());
+        List<StageBlueprintEntity.ExitConditionResult> legacy = new ArrayList<>(specs.size());
+        for (int ci = 0; ci < specs.size(); ci++) {
+            StageObjective.ConditionSpec spec = specs.get(ci);
+            int[] range = plan.ranges.get(ci);
+            int total = range[1] - range[0] + 1;
+            int metCount = 0;
+            boolean hasConflict = false;
+            boolean hasRefuted = false;
+            List<EvidenceRef> combinedRefs = new ArrayList<>();
+            String firstGapNote = null;
+            for (int i = range[0]; i <= range[1]; i++) {
+                combinedRefs.addAll(atomRefs.get(i));
+                if (atomVerdicts[i] == ConditionVerdict.MET) {
+                    metCount++;
+                } else if (atomVerdicts[i] == ConditionVerdict.CONFLICT) {
+                    hasConflict = true;
+                    if (firstGapNote == null) firstGapNote = atomNotes[i];
+                } else if (atomVerdicts[i] == ConditionVerdict.REFUTED) {
+                    hasRefuted = true;
+                    if (firstGapNote == null) firstGapNote = atomNotes[i];
+                } else if (firstGapNote == null) {
+                    firstGapNote = atomNotes[i];
+                }
+            }
+            ConditionVerdict aggregated = hasConflict ? ConditionVerdict.CONFLICT
+                    : (hasRefuted ? ConditionVerdict.REFUTED
+                    : (metCount == total ? ConditionVerdict.MET : ConditionVerdict.UNKNOWN));
+            String note = aggregated == ConditionVerdict.MET ? null : firstGapNote;
+            evals.add(new StageDecision.ConditionEvaluation(
+                    spec.conditionId(), spec.revision(), spec.description(), spec.kind(),
+                    aggregated, combinedRefs, note, metCount, total));
+
+            boolean metBool = aggregated == ConditionVerdict.MET;
+            EvidenceRef firstRef = combinedRefs.isEmpty() ? null : combinedRefs.get(0);
+            legacy.add(new StageBlueprintEntity.ExitConditionResult(
+                    spec.description(),
+                    metBool,
+                    metBool && firstRef != null ? firstRef.chapterNo() : null,
+                    metBool && firstRef != null ? firstRef.quote() : null,
+                    note,
+                    metCount,
+                    total));
+        }
+        return new PolymorphicReviewResult(evals, legacy, false);
+    }
+
+    private EvidenceRef verifyAndLocateEvidence(Integer chapterNo,
+                                                String rawEvidence,
+                                                String scopeTag,
+                                                Map<Integer, String> rawSourceByChapter,
+                                                Map<Integer, String> normalizedByChapter,
+                                                Map<Integer, EvidenceRef.SourceType> sourceTypeByChapter,
+                                                Map<Integer, ChapterSummaryEntity> summaryMap) {
+        if (chapterNo == null || !normalizedByChapter.containsKey(chapterNo)) {
+            return null;
+        }
+        String evidence = EvidenceMatch.truncate(StringUtils.trimToEmpty(rawEvidence), REVIEW_EVIDENCE_MAX_LENGTH);
+        if (evidence.isEmpty() || !EvidenceMatch.contained(evidence, normalizedByChapter.get(chapterNo))) {
+            return null;
+        }
+        String rawText = rawSourceByChapter.get(chapterNo);
+        int start = rawText == null ? -1 : rawText.indexOf(evidence);
+        Integer startObj = start >= 0 ? start : null;
+        Integer endObj = start >= 0 ? start + evidence.length() : null;
+        ChapterSummaryEntity summary = summaryMap.get(chapterNo);
+        return new EvidenceRef(
+                chapterNo,
+                summary == null ? null : summary.getManuscriptHash(),
+                sourceTypeByChapter.getOrDefault(chapterNo, EvidenceRef.SourceType.SUMMARY_MEMORY),
+                "poly-exit-review",
+                startObj,
+                endObj,
+                evidence,
+                "EXPLICIT_NARRATION",
+                scopeTag);
+    }
+
+    private String buildPolymorphicPrompt(StageObjective objective,
+                                          List<StageObjective.ConditionSpec> specs,
+                                          AtomPlan plan,
+                                          Map<Integer, String> rawSourceByChapter) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("请对照以下章节内容，以四态结论（MET / REFUTED / UNKNOWN / CONFLICT）核验目标（")
+                .append(StringUtils.defaultString(objective.objectiveId()))
+                .append("，核心问题：").append(StringUtils.defaultString(objective.question()))
+                .append("）的各条条件。")
+                .append("\n规则：")
+                .append("\n1. results 数组必须与下方【待核验条目】按编号 1..").append(plan.atoms.size())
+                .append(" 逐条一一对应，条数必须严格等于 ").append(plan.atoms.size())
+                .append("；复合条件已拆成多个同 conditionId 的原子分句，每个分句必须单独输出一条对象，严禁合并相同 conditionId；")
+                .append("\n2. conditionId 填下方方括号内的原始编号（不含方括号，如 C1），verdict 只能为 MET / REFUTED / UNKNOWN / CONFLICT；")
+                .append("\n3. chapterNo 与 counterChapterNo 必须填纯阿拉伯整数或 null（严禁写“第5章”等字符串）；")
+                .append("\n4. evidence / counterEvidence 必须为对应章节文本内的连续逐字原文（≤80 字），找不到则判 UNKNOWN 并填 null；")
+                .append("\n5. 不要输出 Markdown 代码块，不要输出额外解释；示例仅为 JSON 格式示范。")
+                .append("\n\n【待核验条目】（共 ").append(plan.atoms.size()).append(" 条）");
+        int no = 0;
+        for (int ci = 0; ci < specs.size(); ci++) {
+            int[] range = plan.ranges.get(ci);
+            int total = range[1] - range[0] + 1;
+            for (int i = range[0]; i <= range[1]; i++) {
+                no++;
+                sb.append("\n").append(no).append(". [")
+                        .append(specs.get(ci).conditionId()).append("] ")
+                        .append(plan.atoms.get(i));
+                if (total > 1) {
+                    sb.append("　←　原条件「").append(StringUtils.defaultString(specs.get(ci).description()))
+                            .append("」的第 ").append(i - range[0] + 1).append("/").append(total).append(" 个分句");
+                }
+            }
+        }
+        sb.append("\n\n【可核验章节文本】");
+        var ordered = new java.util.TreeMap<>(rawSourceByChapter);
+        long size = ordered.values().stream().mapToLong(text -> text.length() + 32L).sum();
+        if (size <= MAX_RECHECK_PROSE_CHARS) {
+            ordered.forEach((chapter, text) -> sb.append("\n\n=== 第 ").append(chapter).append(" 章 ===\n").append(text));
+        } else {
+            // 先为最新一章的结尾预留空间，其余预算按条件召回早章证据，不能从开篇顺序截断。
+            var last = ordered.pollLastEntry();
+            String tail = StringUtils.right(last.getValue(), MAX_RECHECK_PROSE_CHARS / 3);
+            if (last.getValue().length() > tail.length()) {
+                ordered.put(last.getKey(), last.getValue().substring(0, last.getValue().length() - tail.length()));
+            }
+            var clues = specs.stream().map(s -> new StageBlueprintEntity.ExitConditionResult(
+                    s.description(), false, null, null, null)).toList();
+            int budget = MAX_RECHECK_PROSE_CHARS - tail.length() - 48;
+            sb.append(StringUtils.left(selectRelevantProse(clues, ordered, budget), budget))
+                    .append("\n\n=== 第 ").append(last.getKey()).append(" 章末尾 ===\n").append(tail);
+        }
+        sb.append("\n\n请严格按照以下 JSON 格式输出（results 必须严格包含 ").append(plan.atoms.size()).append(" 条）：\n")
+                .append(POLY_CONVERTER.getFormat());
+        sb.append("\n\n【输出示例】\n")
+                .append("{\"results\":[")
+                .append("{\"conditionId\":\"C1\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"示例连续原文\",\"counterChapterNo\":null,\"counterEvidence\":null,\"reason\":\"命中原文\"},")
+                .append("{\"conditionId\":\"C2\",\"verdict\":\"UNKNOWN\",\"chapterNo\":null,\"evidence\":null,\"counterChapterNo\":null,\"counterEvidence\":null,\"reason\":\"章节文本未提及\"}")
+                .append("]}");
+        return sb.toString();
+    }
+
+    private PolymorphicReviewResult unavailablePolymorphicResult(List<StageObjective.ConditionSpec> specs, String reason) {
+        List<StageDecision.ConditionEvaluation> evals = new ArrayList<>(specs.size());
+        List<StageBlueprintEntity.ExitConditionResult> legacy = new ArrayList<>(specs.size());
+        for (StageObjective.ConditionSpec spec : specs) {
+            evals.add(new StageDecision.ConditionEvaluation(
+                    spec.conditionId(), spec.revision(), spec.description(), spec.kind(),
+                    ConditionVerdict.UNKNOWN, List.of(), reason, 0, 1));
+            legacy.add(new StageBlueprintEntity.ExitConditionResult(
+                    spec.description(), false, null, null, reason, 0, 1));
+        }
+        return new PolymorphicReviewResult(evals, legacy, true);
+    }
+
+    private static Map<Integer, ChapterSummaryEntity> indexSummariesByChapter(
+            List<ChapterSummaryEntity> summaries, StageObjective objective) {
+        Map<Integer, ChapterSummaryEntity> map = new java.util.TreeMap<>();
+        if (summaries == null) {
+            return map;
+        }
+        for (ChapterSummaryEntity s : summaries) {
+            if (s != null && s.getChapterNo() != null && inObjectiveWindow(s.getChapterNo(), objective)) {
+                map.put(s.getChapterNo(), s);
+            }
+        }
+        return map;
+    }
+
+    private static boolean inObjectiveWindow(int chapterNo, StageObjective objective) {
+        if (objective == null || objective.boundary() == null) {
+            return true;
+        }
+        Integer start = objective.boundary().windowStartChapter();
+        Integer end = objective.boundary().windowEndChapter();
+        if (start != null && chapterNo < start) {
+            return false;
+        }
+        return end == null || chapterNo <= end;
+    }
+
+    private static ConditionVerdict parseVerdict(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return ConditionVerdict.UNKNOWN;
+        }
+        try {
+            return ConditionVerdict.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return ConditionVerdict.UNKNOWN;
+        }
+    }
+
+    private PolymorphicReviewOutput readPolymorphicOutput(String raw) {
+        String trimmed = StringUtils.trimToEmpty(raw);
+        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+            try {
+                return POLY_CONVERTER.convert("{\"results\":" + trimmed + "}");
+            } catch (Exception ignored) {
+                // 回退标准转换路径
+            }
+        }
+        try {
+            return POLY_CONVERTER.convert(raw);
+        } catch (Exception e) {
+            throw new IllegalArgumentException(e);
+        }
+    }
+
+    private static String findConditionIdMismatch(List<StageObjective.ConditionSpec> specs,
+                                                  AtomPlan plan,
+                                                  List<PolymorphicAtomItem> items) {
+        for (int ci = 0; ci < specs.size(); ci++) {
+            String expected = normalizeConditionId(specs.get(ci).conditionId());
+            int[] range = plan.ranges.get(ci);
+            for (int i = range[0]; i <= range[1]; i++) {
+                var atom = items.get(i);
+                String actual = atom == null ? null : normalizeConditionId(atom.getConditionId());
+                if (!java.util.Objects.equals(actual, expected)) {
+                    return "index=" + i + ", expected=" + expected + ", actual=" + actual;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeConditionId(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() >= 2 && trimmed.startsWith("[") && trimmed.endsWith("]")) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
+        }
+        return trimmed;
+    }
+
+    private static String previewForLog(String raw) {
+        if (StringUtils.isBlank(raw)) {
+            return "<empty>";
+        }
+        String compact = raw.replace('\r', ' ').replace('\n', ' ').trim();
+        return compact.length() <= 200 ? compact : compact.substring(0, 200) + "...";
+    }
+
     /** 核验输出载体：results 与退出条件逐一下标对齐 */
     @Data
     public static class ExitReviewOutput {
         private List<StageBlueprintEntity.ExitConditionResult> results;
+    }
+
+    @Data
+    public static class PolymorphicReviewOutput {
+        private List<PolymorphicAtomItem> results;
+    }
+
+    @Data
+    public static class PolymorphicAtomItem {
+        private String conditionId;
+        private String verdict;
+        private Integer chapterNo;
+        private String evidence;
+        private Integer counterChapterNo;
+        private String counterEvidence;
+        private String reason;
     }
 }
