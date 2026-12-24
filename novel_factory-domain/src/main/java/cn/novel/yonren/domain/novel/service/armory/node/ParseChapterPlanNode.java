@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.node;
 
+import cn.novel.yonren.domain.novel.service.armory.plan.SceneRecallCatalog;
 import cn.novel.yonren.domain.framework.StrategyHandler;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
@@ -39,7 +40,8 @@ public class ParseChapterPlanNode extends AbstractArmorySupport {
         if (chapterPlanAggregate == null) {
             // 纵深兜底：上游规划器已三级降级，理论不会走到这里
             chapterPlanAggregate = ChapterPlanChecks.parseLenient(dynamicContext.getRawResult());
-            if (chapterPlanAggregate != null) {
+            if (chapterPlanAggregate != null && chapterPlanAggregate.getChapters() != null) {
+                SceneRecallCatalog.bind(chapterPlanAggregate.getChapters(), dynamicContext.getSceneRecallSources());
                 ChapterPlanChecks.projectScenePlans(chapterPlanAggregate);
             }
         }

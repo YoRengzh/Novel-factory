@@ -136,25 +136,7 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_repairsTemplateLoopUsingOneSharedRetry() {
-        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenReturn(repetitiveBlueprint(), "{" + MAINLINE_FIELD + "}");
-        DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
-                .chapterOffset(10).stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10)))).build();
-
-        node.prepareBlueprint(command(45), ctx);
-
-        ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
-        // 蓝图 + 共享的一次返修 + 原有独立伏笔排期调用。
-        verify(llmInvokeService, times(3)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
-        assertTrue(prompts.getAllValues().get(1).contains("套路风险"));
-        assertTrue(prompts.getAllValues().get(1).contains("【待修改的上一版章级推进】"));
-        assertTrue(prompts.getAllValues().get(1).contains("发现电脑故障"));
-        assertEquals("【暗线】首次察觉体内异样", ctx.getStageBlueprint().getMainLineByChapter().get(0).getAdvance());
-    }
-
-    @Test
-    void prepare_templateRiskNeverAddsUnboundedRetryLoop() {
+    void prepare_doesNotTriggerTemplateRepairOrForeshadowScheduleBackfill() {
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
                 .thenReturn(repetitiveBlueprint());
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
@@ -162,7 +144,8 @@ class BuildStageBlueprintNodeTest {
 
         node.prepareBlueprint(command(45), ctx);
 
-        verify(llmInvokeService, times(3)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        // 单轨精简：蓝图直接作为软参考交付，不再触发模板返修或伏笔排期二次补采。
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
         assertNotNull(ctx.getStageBlueprint());
     }
 
@@ -204,7 +187,7 @@ class BuildStageBlueprintNodeTest {
         assertEquals(2, ctx.getStageBlueprints().size());
         verifyNoInteractions(stageExitReviewService);
         verify(foreshadowSettlementService).reviewStageBreakers(any(), eq(previous), any(), any(), any(), any());
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
     }
 
     @Test
@@ -235,7 +218,7 @@ class BuildStageBlueprintNodeTest {
         assertEquals("后卷", next.getVolumeTitle());
         verifyNoInteractions(stageExitReviewService, foreshadowSettlementService);
         ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
         assertTrue(prompts.getAllValues().get(0).contains("第 2 卷《后卷》"));
         assertTrue(prompts.getAllValues().get(0).contains("卷末已取得实证"));
         assertFalse(prompts.getAllValues().get(0).contains("不能用来核验的未来计划"));
@@ -315,21 +298,17 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_collectsForeshadowScheduleWithCarriedItemsWhenBookCapIsMissing() {
+    void prepare_skipsForeshadowScheduleBackfillAndPreservesExistingSchedules() {
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenReturn(VALID_BLUEPRINT_JSON, "{" + SCHEDULE_FIELD + "}");
+                .thenReturn(VALID_BLUEPRINT_JSON);
         DefaultArmoryFactory.DynamicContext ctx = contextWithCarriedSchedule(null);
+        ForeshadowScheduleEntity previous = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
 
         node.prepareBlueprint(command(45), ctx);
 
-        ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
-        assertTrue(prompts.getAllValues().get(1).contains("【上一版已排期、仍在养的长线】"));
-        assertEquals(2, ctx.getForeshadowSchedules().size());
-        ForeshadowScheduleEntity schedule = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
-        assertEquals(2, schedule.getStageNo());
-        assertTrue(schedule.getItems().stream().anyMatch(item -> "失踪账册的来源".equals(item.getIntent())));
-        assertTrue(schedule.getItems().stream().anyMatch(item -> "角色戊是否收角色丙为徒".equals(item.getIntent())));
+        // 单轨精简：跳过把普通剧情硬拆成“埋设/回收章”的伏笔排期补采，仅保留原有记录。
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        assertEquals(List.of(previous), ctx.getForeshadowSchedules());
     }
 
     @Test
@@ -344,23 +323,6 @@ class BuildStageBlueprintNodeTest {
         verify(llmInvokeService).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
         assertEquals(55, ctx.getStageBlueprint().getEndChapter());
         assertEquals(List.of(previous), ctx.getForeshadowSchedules());
-    }
-
-    @Test
-    void prepare_collectsFinalStageScheduleWhenTheOnlyCarryIsParked() {
-        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenReturn(VALID_BLUEPRINT_JSON, "{" + SCHEDULE_FIELD + "}");
-        DefaultArmoryFactory.DynamicContext ctx = contextWithCarriedSchedule(55);
-        var previous = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
-        previous.getItems().get(0).setParkedAtChapter(10);
-
-        node.prepareBlueprint(command(45), ctx);
-
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
-        var schedule = ForeshadowScheduleEntity.latestOf(ctx.getForeshadowSchedules());
-        assertEquals(2, schedule.getStageNo());
-        assertTrue(schedule.getItems().stream().anyMatch(item -> item.parked() && "失踪账册的来源".equals(item.getIntent())));
-        assertTrue(schedule.getItems().stream().anyMatch(item -> "角色戊是否收角色丙为徒".equals(item.getIntent())));
     }
 
     private DefaultArmoryFactory.DynamicContext contextWithCarriedSchedule(Integer bookCap) {
@@ -481,7 +443,7 @@ class BuildStageBlueprintNodeTest {
         assertEquals(1, first.getStartChapter());
         assertEquals(10, first.getEndChapter());
         assertSame(first, ctx.getStageBlueprint());
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
         ctx.setChapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(10).summary("双方已作出新的约定。").build()));
         first.setExitResults(List.of(new StageBlueprintEntity.ExitConditionResult("达成约定", true, 10, "已作出新的约定", null)));
         var second = node.prepareStageAt(command(25), ctx, 10);
@@ -495,9 +457,9 @@ class BuildStageBlueprintNodeTest {
         assertSame(second, ctx.getStageBlueprint());
         verifyNoInteractions(stageExitReviewService);
         ArgumentCaptor<String> prompts = ArgumentCaptor.forClass(String.class);
-        verify(llmInvokeService, times(4)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
-        assertTrue(prompts.getAllValues().get(2).contains("双方已作出新的约定"));
-        assertTrue(prompts.getAllValues().get(2).contains("已达成：达成约定"));
+        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), prompts.capture(), any());
+        assertTrue(prompts.getAllValues().get(1).contains("双方已作出新的约定"));
+        assertTrue(prompts.getAllValues().get(1).contains("已达成：达成约定"));
     }
 
     @Test
@@ -540,8 +502,7 @@ class BuildStageBlueprintNodeTest {
         node.prepareBlueprint(command(45), ctx);
 
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
-        // 共 2 次调用：第 1 次主蓝图、第 2 次伏笔排期补采 ⇒ 内容断言必须取**第 1 次**
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
         String prompt = promptCaptor.getAllValues().get(0);
         // 四件套：原始大纲 + 上一版蓝图（结转） + 近章摘要 + 待回收伏笔
         assertTrue(prompt.contains("主角身世之谜"));
@@ -571,10 +532,13 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_reviewsExitConditionsAndMechanicallyCarriesUnmet() {
+    void prepare_reviewsExitConditionsAndMechanicallyCarriesUnmetInFinalVolume() {
         StageBlueprintEntity previous = blueprint(1, 1, 10);
+        previous.setFinalVolumeDeclared(true);
         previous.setExitConditions(List.of("主角突破至炼气九层"));
         // 外部审计判未达成（证据校验失败）；真实服务会把 prompt 写入 sink，mock 需模拟同一契约
+        when(stageExitReviewService.recheckAgainstChapterText(any(), eq(previous), any(), any(), any()))
+                .thenAnswer(inv -> inv.getArgument(2));
         when(stageExitReviewService.review(any(), eq(previous), any(), any())).thenAnswer(invocation -> {
             Map<String, String> sink = invocation.getArgument(3);
             if (sink != null) {
@@ -602,8 +566,7 @@ class BuildStageBlueprintNodeTest {
         // 核验先于蓝图生成，未达成条件进入生成 prompt 的结转指令
         verify(stageExitReviewService).review(any(), eq(previous), any(), any());
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
-        // 共 2 次：主蓝图 + 伏笔排期补采 ⇒ 取第 1 次
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
         assertTrue(promptCaptor.getAllValues().get(0).contains("未达成：主角突破至炼气九层"));
         // 机械结转：模型未结转（VALID_BLUEPRINT_JSON carriedTasks 为空），缺失即补
         StageBlueprintEntity blueprint = ctx.getStageBlueprint();
@@ -621,11 +584,14 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_unmetConditionReverifiedOnce_thenWrittenOff() {
-        // 退场规则：上一版已把该条件继承注入（= 已重验过一次），本版仍不达成 ⇒ 强制出账，不再注入
+    void prepare_unmetConditionReverifiedOnce_thenWrittenOffInFinalVolume() {
+        // 退场规则（仅收官卷生效）：上一版已把该条件继承注入（= 已重验过一次），本版仍不达成 ⇒ 强制出账，不再注入
         StageBlueprintEntity previous = blueprint(2, 11, 20);
+        previous.setFinalVolumeDeclared(true);
         previous.setExitConditions(List.of("主角突破至炼气九层"));
         previous.setInheritedExitConditions(List.of("主角突破至炼气九层"));
+        when(stageExitReviewService.recheckAgainstChapterText(any(), eq(previous), any(), any(), any()))
+                .thenAnswer(inv -> inv.getArgument(2));
         when(stageExitReviewService.review(any(), eq(previous), any(), any()))
                 .thenReturn(List.of(new StageBlueprintEntity.ExitConditionResult(
                         "主角突破至炼气九层", false, null, null, "境界仍为炼气八层")));
@@ -651,6 +617,33 @@ class BuildStageBlueprintNodeTest {
                 "应记一条『放弃 + 机械出账』结转，交人工复盘裁定");
     }
 
+    @Test
+    void prepare_normalStageDoesNotMechanicallyCarryUnmetExitConditions() {
+        StageBlueprintEntity previous = blueprint(1, 1, 10);
+        previous.setFinalVolumeDeclared(false);
+        previous.setExitConditions(List.of("主角突破至炼气九层"));
+        when(stageExitReviewService.recheckAgainstChapterText(any(), eq(previous), any(), any(), any()))
+                .thenAnswer(inv -> inv.getArgument(2));
+        when(stageExitReviewService.review(any(), eq(previous), any(), any()))
+                .thenReturn(List.of(new StageBlueprintEntity.ExitConditionResult(
+                        "主角突破至炼气九层", false, null, null, "境界仍为炼气八层")));
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON);
+        DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10)
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(10).summary("本阶段末章已写完。").build()))
+                .stageBlueprints(new ArrayList<>(List.of(previous)))
+                .build();
+
+        node.prepareBlueprint(command(45), ctx);
+
+        StageBlueprintEntity blueprint = ctx.getStageBlueprint();
+        assertFalse(blueprint.getExitConditions().contains("主角突破至炼气九层"),
+                "常规非收官卷不再把旧未达成退出条件机械灌入新阶段");
+        assertTrue(blueprint.getCarriedTasks() == null || blueprint.getCarriedTasks().stream()
+                .noneMatch(t -> t.getContent().contains("【未达成退出条件】")));
+    }
+
     /**
      * 悬念档位缺失时的**聚焦补采**：主调用漏了档位表 → 必须再问一次并把结果合并进蓝图。
      *
@@ -659,16 +652,9 @@ class BuildStageBlueprintNodeTest {
      * 锚块不注入、校验跳过、指标不出——整条"主线推进"链路**一声不响地空转**。
      */
     @Test
-    void prepare_repairsMissingSuspenseLadderByFocusedRecall() {
-        // 三次返回：①主蓝图（缺档位表，也缺章级主线推进）②档位表补采 ③章级主线推进补采。
-        // 每次补采都是**独立的一次聚焦调用**——章级推进后，缺失字段会各触发一次。
+    void prepare_skipsSecondaryMainLineBackfillWhenStageBlueprintOmitsMainLine() {
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenReturn("{\"stageGoal\":\"目标\",\"endChapter\":55,\"tasks\":[\"任务\"],\"carriedTasks\":[]}")
-                .thenReturn("{\"coreSuspense\":\"外门何时露出破绽\","
-                        + "\"suspenseLadder\":[\"无人察觉\",\"个别弟子起疑\",\"当众揭穿\"]}")
-                .thenReturn("{" + MAINLINE_FIELD + "}")
-                // 第 4 次：伏笔排期补采（P2b）
-                .thenReturn("{" + SCHEDULE_FIELD + "}");
+                .thenReturn("{\"stageGoal\":\"目标\",\"endChapter\":55,\"tasks\":[\"任务\"],\"carriedTasks\":[]}");
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .chapterOffset(10)
                 .stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10))))
@@ -678,13 +664,8 @@ class BuildStageBlueprintNodeTest {
 
         StageBlueprintEntity blueprint = ctx.getStageBlueprint();
         assertNotNull(blueprint);
-        assertTrue(SuspenseLadderPolicy.usable(blueprint.getSuspenseLadder()),
-                "补采必须把档位表补上，否则推进闸门静默失效");
-        assertEquals(3, blueprint.getSuspenseLadder().size());
-        assertEquals("外门何时露出破绽", blueprint.getCoreSuspense());
-        assertNotNull(blueprint.getMainLineByChapter(), "章级主线推进缺失也必须补采，否则横向校验静默失效");
-        assertFalse(blueprint.getMainLineByChapter().isEmpty());
-        verify(llmInvokeService, times(4))
+        assertEquals("目标", blueprint.getStageGoal());
+        verify(llmInvokeService, times(1))
                 .invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
     }
 
@@ -725,8 +706,7 @@ class BuildStageBlueprintNodeTest {
         assertEquals("外门立身", blueprint.getArcGoal());
         // 当前卷方向锚进入生成 prompt
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
-        // 共 2 次：主蓝图 + 伏笔排期补采 ⇒ 取第 1 次
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
         assertTrue(promptCaptor.getAllValues().get(0).contains("【所属卷方向锚】"));
     }
 
@@ -746,146 +726,11 @@ class BuildStageBlueprintNodeTest {
         assertNull(blueprint.getVolumeNo());
         assertNull(blueprint.getVolumeTitle());
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
-        // 共 2 次：主蓝图 + 伏笔排期补采 ⇒ 取第 1 次
-        verify(llmInvokeService, times(2)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
         assertTrue(!promptCaptor.getAllValues().get(0).contains("【所属卷方向锚】"));
     }
 
     // ===== stageEnd 重锚回填（修正 + 下限口径改造）=====
-
-    /**
-     * 夹具中大纲预算领先正文事实锚；重锚后按事实与窗口增量计算下限。
-     */
-    private static final String REANCHOR_GOAL =
-            "【卷一·试炼】(1-20章)：1-7章 2009年（11岁） 起点；"
-                    + "8-12章 2012-2013年（14-15岁） 初三至中考；13-20章 2014年（16岁） 高中起步。";
-
-    private void invokeRepair(StageBlueprintEntity blueprint, StageBlueprintEntity previous) throws Exception {
-        ChapterSummaryEntity anchor = ChapterSummaryEntity.builder().chapterNo(12).build();
-        anchor.setTimePoint("2010年冬");
-        anchor.setConsistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
-                "NUMBER", "主角年龄", "12岁", null, "正文原句")));
-        var m = BuildStageBlueprintNode.class.getDeclaredMethod("repairStageEndFromOutline",
-                ArmoryCommandEntity.class, StoryContextEntity.class, List.class,
-                StageBlueprintEntity.class, StageBlueprintEntity.class);
-        m.setAccessible(true);
-        m.invoke(node, null,
-                StoryContextEntity.builder().chapterGoal(REANCHOR_GOAL).build(),
-                List.of(anchor), blueprint, previous);
-    }
-
-    /** 无正文锚点（老数据/摘要缺年份）时走无锚路径：用上一阶段声明兜底 */
-    private void invokeRepairNoAnchor(StageBlueprintEntity blueprint, StageBlueprintEntity previous)
-            throws Exception {
-        ChapterSummaryEntity anchor = ChapterSummaryEntity.builder().chapterNo(12).build();
-        anchor.setTimePoint("当日傍晚六点过后"); // 无年份 → 无锚
-        anchor.setConsistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
-                "NUMBER", "修为", "炼气三层", null, "正文原句"))); // 无年龄事实 → 无年龄锚
-        var m = BuildStageBlueprintNode.class.getDeclaredMethod("repairStageEndFromOutline",
-                ArmoryCommandEntity.class, StoryContextEntity.class, List.class,
-                StageBlueprintEntity.class, StageBlueprintEntity.class);
-        m.setAccessible(true);
-        m.invoke(node, null,
-                StoryContextEntity.builder().chapterGoal(REANCHOR_GOAL).build(),
-                List.of(anchor), blueprint, previous);
-    }
-
-    private StageBlueprintEntity blueprint12(String stageEndYear, String stageEndAge) {
-        return StageBlueprintEntity.builder().stageNo(2).startChapter(8).endChapter(12)
-                .stageEndYear(stageEndYear).stageEndAge(stageEndAge).build();
-    }
-
-    /** 中文年龄声明必须被认作有效并保留："十四岁"不得被判无效后覆写 */
-    @Test
-    void repairStageEnd_keepsChineseNumeralAgeDeclaration() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12("2011年", "十四岁");
-
-        invokeRepair(blueprint, null);
-
-        assertEquals("十四岁", blueprint.getStageEndAge(), "14 ≥ 重锚下限 12，有效声明不得覆写");
-        assertEquals("2011年", blueprint.getStageEndYear());
-    }
-
-    /** 年份也可写中文数字（extractYear 统一走 StoryPacing） */
-    @Test
-    void repairStageEnd_keepsChineseNumeralYearDeclaration() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12("二〇一一年", "13岁");
-
-        invokeRepair(blueprint, null);
-
-        assertEquals("二〇一一年", blueprint.getStageEndYear(), "2011 ≥ 重锚下限 2010，不得覆写");
-        assertEquals("13岁", blueprint.getStageEndAge());
-    }
-
-    /** 附加语境（"13岁（初三）"）走搜索兜底 */
-    @Test
-    void repairStageEnd_acceptsAgeWithInlineAnnotation() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12("2011年", "13岁（初三）");
-
-        invokeRepair(blueprint, null);
-
-        assertEquals("13岁（初三）", blueprint.getStageEndAge());
-    }
-
-    /** 低于重锚下限的中文声明照样回填（修正只扩"认得"，不放松校验） */
-    @Test
-    void repairStageEnd_backfillsChineseAgeBelowFloor() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12("2011年", "十一岁");
-
-        invokeRepair(blueprint, null);
-
-        assertEquals("13岁", blueprint.getStageEndAge(), "11 < 下限 12 → 回填段末重锚预算 13");
-    }
-
-    /** 裸数字声明整串口径也认 */
-    @Test
-    void repairStageEnd_acceptsBareNumberAge() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12("2011年", "14");
-
-        invokeRepair(blueprint, null);
-
-        assertEquals("14", blueprint.getStageEndAge(), "14 ≥ 下限 12，裸数字有效声明保留");
-    }
-
-    /**
-     * 单调下限取正文事实锚与重锚预算的较大者，不将未兑现的阶段声明固化为永久下限。
-     * 上一阶段声明仅在无事实锚时兜底。
-     */
-    @Test
-    void repairStageEnd_ignoresPreviousDeclarationWhenAnchorAvailable() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12(null, null);
-        StageBlueprintEntity previous = blueprint12("2013年", "15岁");
-
-        invokeRepair(blueprint, previous);
-
-        assertEquals("2011年", blueprint.getStageEndYear(),
-                "下限取正文锚点 2010 而非上一阶段声明 2013——声明未被正文兑现，不作为本阶段下限");
-        assertEquals("13岁", blueprint.getStageEndAge(), "年龄同款：以实际锚点 12 岁为下限");
-    }
-
-    /** 无锚点时退回旧口径：用上一阶段声明兜底，避免失去倒退保护（老数据/摘要缺年份） */
-    @Test
-    void repairStageEnd_fallsBackToPreviousDeclarationWithoutAnchor() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12(null, null);
-        StageBlueprintEntity previous = blueprint12("2013年", "15岁");
-
-        invokeRepairNoAnchor(blueprint, previous);
-
-        assertEquals("2013年", blueprint.getStageEndYear(), "无锚点时以上一阶段声明为下限，防倒退");
-        assertEquals("15岁", blueprint.getStageEndAge());
-    }
-
-    /** 钳制只抬不降：预算高于前值时仍按预算回填，前值不参与放大 */
-    @Test
-    void repairStageEnd_backfillsBudgetWhenAbovePrevious() throws Exception {
-        StageBlueprintEntity blueprint = blueprint12(null, null);
-        StageBlueprintEntity previous = blueprint12("2009年", "11岁");
-
-        invokeRepair(blueprint, previous);
-
-        assertEquals("2011年", blueprint.getStageEndYear(), "预算 2011 高于前值 2009，取预算");
-        assertEquals("13岁", blueprint.getStageEndAge(), "预算 13 高于前值 11，取预算");
-    }
 
     /**
      * 快进段夹具：小窗口不能提前继承后段完整预算，避免计划年份单向抬升。
@@ -894,52 +739,6 @@ class BuildStageBlueprintNodeTest {
             "【卷二·测试】(131-240章)：221-230章 2012年冬至2013年（14岁） 初三与中考；"
                     + "231-240章 2013年秋至2016年夏（14-17岁） 高中三年（快进段）；"
                     + "【卷三·测试】(241-420章)：241-250章 2016年秋（17岁） 大一新生报到。";
-
-    private StageBlueprintEntity lastRepaired;
-
-    private void invokeRepairOn(String goal, int startChapter, int endChapter,
-                                StageBlueprintEntity previous, Integer anchorYear, Integer anchorAge)
-            throws Exception {
-        ChapterSummaryEntity anchor = ChapterSummaryEntity.builder().chapterNo(startChapter - 1).build();
-        if (anchorYear != null) {
-            anchor.setTimePoint(anchorYear + "年夏");
-        }
-        if (anchorAge != null) {
-            anchor.setConsistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
-                    "NUMBER", "主角年龄", anchorAge + "岁", null, "正文原句")));
-        }
-        StageBlueprintEntity blueprint = StageBlueprintEntity.builder()
-                .stageNo(36).startChapter(startChapter).endChapter(endChapter).build();
-        var m = BuildStageBlueprintNode.class.getDeclaredMethod("repairStageEndFromOutline",
-                ArmoryCommandEntity.class, StoryContextEntity.class, List.class,
-                StageBlueprintEntity.class, StageBlueprintEntity.class);
-        m.setAccessible(true);
-        m.invoke(node, null, StoryContextEntity.builder().chapterGoal(goal).build(),
-                List.of(anchor), blueprint, previous);
-        this.lastRepaired = blueprint;
-    }
-
-    /** 窗口跨进快进段时不得继承下一段预算——按窗口内增量计价，而非终点段的段末 */
-    @Test
-    void repairStageEnd_doesNotInheritFastForwardSegmentBudget() throws Exception {
-        StageBlueprintEntity previous = StageBlueprintEntity.builder()
-                .stageNo(35).startChapter(233).endChapter(237).stageEndYear("2013年").stageEndAge("14岁").build();
-
-        invokeRepairOn(FAST_FORWARD_GOAL, 238, 242, previous, 2012, 12);
-
-        assertEquals("2013年", lastRepaired.getStageEndYear(),
-                "窗口 238-242 只按增量计 1 年（锚点 2012 + 1），不得把快进段末 2016 提前继承");
-    }
-
-    /** 终点段与起点段时间连续（次年接续）时，正常按增量推进 */
-    @Test
-    void repairStageEnd_inheritsContiguousSegmentBudget() throws Exception {
-        String goal = "【卷一·测试】(1-90章)：1-10章 2009年（11岁） 开局；"
-                + "11-20章 2010年（12岁） 六年级；";
-        invokeRepairOn(goal, 8, 12, null, 2009, 11);
-
-        assertEquals("2010年", lastRepaired.getStageEndYear(), "2010 ≤ 2009+1，属自然延续，增量 1 年照常计入");
-    }
 
     // ===== 追进度字段接线（此前是死代码）=====
 
@@ -998,12 +797,9 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_focusedRepairsSkipDynamicReferences() {
+    void prepare_singleBlueprintCallKeepsDynamicReferencesAndNoSecondaryRepair() {
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenReturn("{\"stageNo\":2,\"startChapter\":11,\"endChapter\":55,\"stageGoal\":\"主角筑基\"}",
-                        "{\"coreSuspense\":\"主角何时发现自己被夺舍\",\"suspenseLadder\":[\"a\",\"b\",\"c\"]}",
-                        "{" + MAINLINE_FIELD + "}",
-                        "{" + SCHEDULE_FIELD + "}");
+                .thenReturn("{\"stageNo\":2,\"startChapter\":11,\"endChapter\":55,\"stageGoal\":\"主角筑基\"}");
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .chapterOffset(10).stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10)))).build();
 
@@ -1011,13 +807,9 @@ class BuildStageBlueprintNodeTest {
 
         ArgumentCaptor<cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext> ctxCaptor =
                 ArgumentCaptor.forClass(cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext.class);
-        verify(llmInvokeService, times(4)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT),
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT),
                 ctxCaptor.capture(), anyString(), any());
-        List<cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext> captured = ctxCaptor.getAllValues();
-        assertFalse(captured.get(0).isSkipDynamicReferences(), "主蓝图生成保持动态资料注入");
-        assertTrue(captured.get(1).isSkipDynamicReferences(), "档位补采必须跳过动态资料");
-        assertTrue(captured.get(2).isSkipDynamicReferences(), "主线补采必须跳过动态资料");
-        assertTrue(captured.get(3).isSkipDynamicReferences(), "排期补采必须跳过动态资料");
+        assertFalse(ctxCaptor.getValue().isSkipDynamicReferences(), "主蓝图生成保持动态资料注入");
     }
 
     @Test
@@ -1058,80 +850,82 @@ class BuildStageBlueprintNodeTest {
     }
 
     @Test
-    void prepare_runsIndependentStageRepairsInParallelAndMergesUsedPromptsSafely() {
+    void prepare_recordsPrimaryUsedPromptsWithoutSecondaryMainLineRepair() {
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
                 .thenAnswer(inv -> {
-                    String prompt = inv.getArgument(3);
                     Map<String, String> used = inv.getArgument(4);
-                    if (prompt.contains("伏笔兑现排期表")) {
-                        used.put("schedule-key", "schedule-val");
-                        return "{\"foreshadowSchedule\":["
-                                + "{\"intent\":\"角色戊是否收角色丙为徒\",\"plantChapter\":12,\"payoffChapter\":30},"
-                                + "{\"intent\":\"某科技公司骗局的最终清算\",\"plantChapter\":20,\"payoffChapter\":38}]}";
-                    }
-                    if (prompt.contains("逐章主线推进")) {
-                        used.put("mainline-key", "mainline-val");
-                        return "{" + MAINLINE_FIELD + "}";
-                    }
                     used.put("main-key", "main-val");
-                    return "{\"stageNo\":2,\"startChapter\":11,\"endChapter\":40,\"stageGoal\":\"主角筑基\","
-                            + "\"coreSuspense\":\"主角何时发现自己被夺舍\","
-                            + "\"suspenseLadder\":[\"不知情\",\"察觉\",\"线索\",\"对质\"]}";
+                    return "{\"stageNo\":2,\"startChapter\":11,\"endChapter\":40,\"stageGoal\":\"主角筑基\"}";
                 });
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .chapterOffset(10).stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10)))).build();
 
-        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
-        try {
-            node.setParallelLlmExecutor(pool);
-            node.prepareBlueprint(command(30), ctx);
-        } finally {
-            pool.shutdownNow();
-        }
+        node.prepareBlueprint(command(30), ctx);
 
         assertNotNull(ctx.getStageBlueprint());
-        assertNotNull(ctx.getForeshadowSchedules());
         assertEquals("main-val", ctx.getUsedPromptMap().get("blueprint:main-key"));
-        assertEquals("schedule-val", ctx.getUsedPromptMap().get("blueprint:schedule-key"));
-        assertEquals("mainline-val", ctx.getUsedPromptMap().get("blueprint:mainline-key"));
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
     }
 
     @Test
-    void cancelledParallelScheduleNeverMutatesContextOrPersistsToDisk() throws Exception {
-        var job = new cn.novel.yonren.domain.novel.service.job.GenerationJob("job-cancel-schedule");
-        var mainGenerated = new java.util.concurrent.atomic.AtomicBoolean(false);
-        var scheduleReady = new java.util.concurrent.CountDownLatch(1);
+    void prepare_skipsExternalExitReviewWhenAuditDisabledByDefault() {
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        org.springframework.test.util.ReflectionTestUtils.setField(node, "storyProperties", props);
+        var previous = blueprint(1, 1, 10);
+        previous.setExitConditions(List.of("完成第一阶段目标"));
         when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenAnswer(inv -> {
-                    String prompt = inv.getArgument(3);
-                    if (mainGenerated.compareAndSet(false, true)) {
-                        return "{\"stageNo\":2,\"startChapter\":11,\"endChapter\":40,\"stageGoal\":\"主角筑基\","
-                                + "\"coreSuspense\":\"核心悬念\",\"suspenseLadder\":[\"不知情\",\"察觉\",\"线索\",\"对质\"]}";
-                    }
-                    if (prompt.contains("伏笔兑现排期表")) {
-                        scheduleReady.countDown();
-                        return "{\"foreshadowSchedule\":[{\"intent\":\"废稿伏笔\",\"plantChapter\":12,\"payoffChapter\":30}]}";
-                    }
-                    org.junit.jupiter.api.Assertions.assertTrue(scheduleReady.await(5, java.util.concurrent.TimeUnit.SECONDS));
-                    job.requestCancel();
-                    job.checkActive();
-                    return "{}";
-                });
-        var schedules = new ArrayList<ForeshadowScheduleEntity>();
-        var ctx = DefaultArmoryFactory.DynamicContext.builder()
-                .chapterOffset(10).job(job).storyDir(java.nio.file.Path.of("story"))
-                .stageBlueprints(new ArrayList<>(List.of(blueprint(1, 1, 10))))
-                .foreshadowSchedules(schedules)
+                .thenReturn(VALID_BLUEPRINT_JSON);
+        DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10)
+                .stageBlueprints(new ArrayList<>(List.of(previous)))
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder().chapterNo(10).summary("第10章摘要").build()))
                 .build();
-        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
-        try {
-            node.setParallelLlmExecutor(pool);
-            org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
-                    () -> node.prepareBlueprint(command(30), ctx));
-            assertTrue(schedules.isEmpty(), "取消阶段不得修改共享 foreshadowSchedules");
-            verify(storyRepository, org.mockito.Mockito.never()).writeForeshadowSchedule(any(), any());
-        } finally {
-            pool.shutdownNow();
+
+        node.prepareBlueprint(command(30), ctx);
+
+        verifyNoInteractions(stageExitReviewService);
+        verifyNoInteractions(foreshadowSettlementService);
+        assertEquals(2, ctx.getStageBlueprints().size());
+    }
+
+    @Test
+    void prepare_skipsBreakerSettlementAndLegacyBlueprintForeshadowsWhenAutoExtractDisabledEvenIfAuditEnabled() {
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        props.getAudit().setEnabled(true);
+        props.getSummary().setAutoExtractForeshadow(false);
+        org.springframework.test.util.ReflectionTestUtils.setField(node, "storyProperties", props);
+
+        var previous = blueprint(1, 1, 10);
+        List<ChapterSummaryEntity> summaries = new ArrayList<>();
+        for (int no = 1; no <= 10; no++) {
+            summaries.add(ChapterSummaryEntity.builder().chapterNo(no).title("第" + no + "章").summary("剧情推进。").build());
         }
+        summaries.get(0).setForeshadowingNew(List.of("陈年旧伏笔"));
+        summaries.get(0).setForeshadowSeeds(List.of(new ChapterSummaryEntity.SeedEntry("陈年旧伏笔", null, 5)));
+        when(llmInvokeService.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
+                .thenReturn(VALID_BLUEPRINT_JSON);
+        DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10)
+                .stageBlueprints(new ArrayList<>(List.of(previous)))
+                .chapterSummaries(summaries)
+                .build();
+
+        node.prepareBlueprint(command(45), ctx);
+
+        verifyNoInteractions(foreshadowSettlementService);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        verify(llmInvokeService, times(1)).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), promptCaptor.capture(), any());
+        assertFalse(promptCaptor.getValue().contains("陈年旧伏笔"),
+                "关闭自动伏笔时新阶段蓝图 prompt 不应注入旧自动伏笔账：" + promptCaptor.getValue());
+
+        // 显式开启 autoExtractForeshadow 后恢复阶段清账调用
+        props.getSummary().setAutoExtractForeshadow(true);
+        DefaultArmoryFactory.DynamicContext ctxOn = DefaultArmoryFactory.DynamicContext.builder()
+                .chapterOffset(10)
+                .stageBlueprints(new ArrayList<>(List.of(previous)))
+                .chapterSummaries(summaries)
+                .build();
+        node.prepareBlueprint(command(45), ctxOn);
+        verify(foreshadowSettlementService).reviewStageBreakers(any(), eq(previous), any(), any(), any(), any());
     }
 }

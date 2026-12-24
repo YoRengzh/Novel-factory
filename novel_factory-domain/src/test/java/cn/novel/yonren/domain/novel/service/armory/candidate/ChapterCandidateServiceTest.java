@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.candidate;
 
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedState;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
@@ -292,7 +293,7 @@ class ChapterCandidateServiceTest {
                 ChapterSummaryEntity.builder()
                         .chapterNo(1).title("第1章")
                         .summary("角色癸上线遇到软软，两人配合残血反杀。")
-                        .characterStates(List.of(new ChapterSummaryEntity.StateEntry(
+                        .characterStates(List.of(observedState(
                                 "软软", "尚未确认无月的真实身份", "线上角色'软软'")))
                         .build());
 

@@ -23,4 +23,6 @@ public class StoryGenerateResultAggregate {
     // 本次落盘的故事目录名（docs/workspace/stories 下），续写请求将其填入 resumeStoryDir
     private String storyDirName;
 
+    private String pendingChapterReason;
+
 }

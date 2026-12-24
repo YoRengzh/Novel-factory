@@ -39,6 +39,9 @@ public class BuildVolumeBlueprintNode extends AbstractArmorySupport {
     private BuildStageBlueprintNode buildStageBlueprintNode;
 
     @Resource
+    private GenerateMiniArcNode generateMiniArcNode;
+
+    @Resource
     private RollingOutlineService rollingOutlineService;
 
     @Resource
@@ -49,6 +52,9 @@ public class BuildVolumeBlueprintNode extends AbstractArmorySupport {
 
     @Override
     public StrategyHandler<ArmoryCommandEntity, DefaultArmoryFactory.DynamicContext, StoryGenerateResultAggregate> get(ArmoryCommandEntity requestParameter, DefaultArmoryFactory.DynamicContext dynamicContext) {
+        if (cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode.isMiniArc(dynamicContext.getPlanningMode())) {
+            return generateMiniArcNode;
+        }
         return buildStageBlueprintNode;
     }
 

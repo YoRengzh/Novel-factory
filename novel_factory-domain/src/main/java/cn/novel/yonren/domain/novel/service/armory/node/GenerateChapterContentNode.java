@@ -93,14 +93,17 @@ public class GenerateChapterContentNode extends AbstractArmorySupport {
                 // 不能等到链尾持久化才填（挂起根本走不到链尾）
                 dynamicContext.getJob().setStoryDirName(storyDir.getFileName().toString());
             }
-            var meta = dynamicContext.getMaxChapterCount() == null ? null
-                    : new IStoryRepository.StoryMeta(dynamicContext.getMaxChapterCount());
+            var meta = new IStoryRepository.StoryMeta(
+                    dynamicContext.getMaxChapterCount() == null ? 0 : dynamicContext.getMaxChapterCount(),
+                    dynamicContext.getPlanningMode());
+            boolean persistMeta = dynamicContext.getMaxChapterCount() != null;
             if (enforced) {
-                // 有上限才固化元数据；无上限不预写 0，以免占住 sticky cap 的首次确立机会。
-                storyRepository.ensureGenerationCheckpoint(storyDir, runDir, requestParameter, meta);
+                storyRepository.ensureGenerationCheckpoint(storyDir, runDir, requestParameter,
+                        persistMeta ? meta : null);
             } else {
                 try {
-                    storyRepository.ensureGenerationCheckpoint(storyDir, runDir, requestParameter, meta);
+                    storyRepository.ensureGenerationCheckpoint(storyDir, runDir, requestParameter,
+                            persistMeta ? meta : null);
                 } catch (Exception ce) {
                     log.warn("非严格模式预写设定与元数据失败（不阻塞写作）：{}", ce.getMessage());
                 }

@@ -54,6 +54,7 @@ class GenerateChapterContentNodeTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+        storyProperties.getAudit().setEnabled(true);
     }
 
     @Test

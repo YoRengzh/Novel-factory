@@ -149,4 +149,31 @@ class StoryAuthoringServiceTest {
         return new Entry("forged", Kind.CHARACTER, "林安", Operation.FUTURE_INTENT, "伪当前状态", "下次行动前告别同伴",
                 "作者安排", 1, "forged", "伪证据", chapter, Status.AUTHOR_CORRECTED);
     }
+
+    @Test
+    void dynamicFactCorrectionUsesItsOwnQuoteEvenWhenKeyIsNotInProse() {
+        String quote = "约好周六归还";
+        var manuscript = new ChapterManuscript(1, "借用", "借走钥匙，约好周六归还。");
+        var chapters = Map.of(1, manuscript);
+        var summary = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(manuscript.hash())
+                .arcStart(ChapterSummaryEntity.ArcStart.builder().goal("借钥匙").build())
+                .factChanges(List.of(new ChapterSummaryEntity.ArcFactChange("钥匙-归还日", "AGREEMENT",
+                        "周日归还", "SET", quote, 1))).build();
+        var sources = StoryAuthoringService.sources(List.of(summary), chapters);
+        assertEquals(1, sources.size());
+        var src = sources.get(0);
+        assertEquals(Kind.FACT, src.kind());
+        var view = new StoryAuthoringView(Map.of(), null, BASIS, null, null, sources, 2);
+        var fix = new Entry(null, src.kind(), src.entityName(), Operation.EXTRACTION_CORRECTION, src.currentState(),
+                "周六归还", "日期错误", 1, src.sourceHash(), src.evidence(), 2, Status.AUTHOR_CORRECTED);
+        var preview = StoryAuthoringService.preview(view, new StoryAuthoringPatch(null, BASIS, null, List.of(fix), null),
+                BIBLE, chapters, "freeze");
+        var story = StoryContextEntity.builder().storyAuthoring(preview.candidate()).build();
+        var current = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.current(List.of(summary), 2, null, story);
+        assertEquals("周六归还", current.facts().get(0).getValue());
+        assertEquals("AGREEMENT", current.facts().get(0).getCategory());
+        var later = ChapterSummaryEntity.builder().chapterNo(2).factChanges(List.of(
+                new ChapterSummaryEntity.ArcFactChange("钥匙-归还日", "AGREEMENT", null, "END", "已归还", 2))).build();
+        assertTrue(StoryAuthoringService.sources(List.of(summary, later), chapters).isEmpty());
+    }
 }

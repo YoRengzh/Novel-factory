@@ -229,9 +229,14 @@ public class ChapterAuditService {
         }
 
         log.warn("章节审校彻底失败，chapterNo: {}", globalNo);
-        throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                "第 " + globalNo + " 章审校彻底失败（尝试 " + attempts + " 次，" + diagnostic + "），质量门无法给出结论，本批终止；"
-                        + "此前章节已通过逐章检查点落盘，可在请求中携带 resumeStoryDir 续写补齐后续章节");
+        throw new AuditUnavailable("第 " + globalNo + " 章审校彻底失败（尝试 " + attempts + " 次，" + diagnostic + "）");
+    }
+
+    /** 只标记首审调用或解析耗尽，供质量门区分技术不可用与真实冲突。 */
+    public static final class AuditUnavailable extends AppException {
+        public AuditUnavailable(String message) {
+            super(ResponseCode.UN_ERROR.getCode(), message);
+        }
     }
 
     private AuditResultEntity auditWithDelivery(StoryVO storyVO, ChapterPlanItemEntity item, String content,
@@ -557,8 +562,9 @@ public class ChapterAuditService {
         if (!hasScenes && item.getKeyEvents() != null && !item.getKeyEvents().isEmpty()) {
             sb.append("\n关键事件：").append(joinList(item.getKeyEvents()));
         }
-        sb.append("\n结尾悬念：").append(nullToBlank(item.getEndingHook()))
+        sb.append("\n结尾悬念：").append(nullToBlank(evidence.endingForAudit(item.getEndingHook())))
                 .append("\n章节类型：").append(item.getChapterType() == null ? "normal" : item.getChapterType().getCode());
+        if (evidence.writerEnding() != null) appendActionReviewBoundary(sb);
         if (hasScenes) {
             var displayScenes = evidence.verifiedScenes() != null ? evidence.verifiedScenes() : item.getScenes();
             sb.append("\n\n").append(
@@ -645,9 +651,8 @@ public class ChapterAuditService {
                         ? "仅报胜负而计划要求的决定性过程缺席 → 独立交付核验。"
                         : "只在计划列到的过程未出现，不当成既定事实断档。 ");
         sb.append("\nforeshadow（伏笔健康）")
-                .append("\n- F1 变相泄底：未直接命中【本章禁泄清单】关键词，但线索组合足以让读者推出谜底")
-                .append("（关键词直泄由机械层拦截为 BLOCKING，此处只判变相泄露）")
-                .append("\n- F2 回收缺过程：计划标注\"回收第N章XX\"的事件，正文直接给出谜底而无连接铺垫")
+                .append("\n- F1 违背作者明示保密：仅当作者明确指定某秘密在本章前不得揭露，而正文直接提前写穿时记提醒（不对普通悬念或角色误导自动判错）")
+                .append("\n- F2 回收缺过程：正文回收旧线时直接抛出答案而完全缺乏衔接铺垫")
                 .append("\n- F3 新钩无锚：结尾抛出新谜团，但正文没有任何建立该谜团的细节")
                 .append("\n  样例：通过=回收伏笔时先重现当年物证再揭谜底；")
                 .append(deliveryEnabled
@@ -750,7 +755,7 @@ public class ChapterAuditService {
             issue.setFactEvidenceVerified(false);
             if (!"BLOCKING".equalsIgnoreCase(issue.getSeverity())) continue;
             if (isDeliveryDimension(issue)) {
-                if (!hasDeliveryGapEvidence(issue, normalizedContent, item)) {
+                if (!hasDeliveryGapEvidence(issue, normalizedContent, item, evidence)) {
                     markPending(issue, "节奏或结尾待核对", "只修正有据的交付缺口；已兑现内容不要求改写法或补篇幅。");
                 }
                 continue;
@@ -794,7 +799,8 @@ public class ChapterAuditService {
         return hasSubstantiveText(quote) && DeliveryReviewPolicy.coversPlanEvidence(item, review, quote);
     }
 
-    private static boolean hasDeliveryGapEvidence(ChapterIssueEntity issue, String content, ChapterPlanItemEntity item) {
+    private static boolean hasDeliveryGapEvidence(ChapterIssueEntity issue, String content, ChapterPlanItemEntity item,
+                                                  AuditEvidence evidence) {
         if (item == null || StringUtils.isNotBlank(issue.getFactEvidence())
                 || StringUtils.isBlank(issue.getDescription())
                 || issue.getDescription().stripLeading().startsWith(ChapterIssueEntity.PENDING_FACT_PREFIX)) return false;
@@ -806,7 +812,8 @@ public class ChapterAuditService {
                 : hasOrderedBodyExcerpts(body, content);
         if (!gapBodyValid) return false;
         if ("hook".equalsIgnoreCase(issue.getDimension())) {
-            return continuousQuote(plan, EvidenceMatch.normalize(item.getEndingHook()));
+            if (evidence.writerEnding() != null) return DeliveryReviewPolicy.citesGapObligation(item, plan);
+            return continuousQuote(plan, EvidenceMatch.normalize(evidence.endingForAudit(item.getEndingHook())));
         }
         return DeliveryReviewPolicy.citesGapObligation(item, plan);
     }
@@ -1772,7 +1779,8 @@ public class ChapterAuditService {
         if (!hasScenes && item.getKeyEvents() != null && !item.getKeyEvents().isEmpty()) {
             sb.append("\n关键事件：").append(joinList(item.getKeyEvents()));
         }
-        sb.append("\n结尾悬念：").append(nullToBlank(item.getEndingHook()));
+        sb.append("\n结尾悬念：").append(nullToBlank(evidence.endingForAudit(item.getEndingHook())));
+        if (evidence.writerEnding() != null) appendActionReviewBoundary(sb);
         if (hasScenes) {
             var displayScenes = evidence.verifiedScenes() != null ? evidence.verifiedScenes() : item.getScenes();
             sb.append("\n\n").append(ScenePlanPolicy.renderCompact(displayScenes, evidence.verifiedPlanFacts()));
@@ -1805,6 +1813,12 @@ public class ChapterAuditService {
         }
         sb.append("\n\n【修订稿】\n").append(revisedContent);
         return sb.toString();
+    }
+
+    private static void appendActionReviewBoundary(StringBuilder sb) {
+        sb.append("\n章末提示可以调整表达；固定交付义务仍按独立清单核对。")
+                .append("以当前正文判断行动实际发生的条件、回应和结果。允许角色有依据地改变决定；")
+                .append("若后续行动仍依赖正文已经取消或未取得的结果，引用实际前后相关原句判断。\n");
     }
 
     private static final int MAX_WRITER_REF_CHARS = 2_000;

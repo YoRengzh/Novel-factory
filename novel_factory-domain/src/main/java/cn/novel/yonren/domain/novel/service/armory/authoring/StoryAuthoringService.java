@@ -85,12 +85,18 @@ public final class StoryAuthoringService {
 
     /** 将当前章节范围内的已激活作者条目带入生成提示词。 */
     public static String renderGuidance(StoryContextEntity context, int startChapter, int endChapter) {
+        return renderGuidance(context, startChapter, endChapter, true);
+    }
+
+    public static String renderGuidance(StoryContextEntity context, int startChapter, int endChapter,
+                                        boolean includeCorrections) {
         var active = context == null ? null : context.getStoryAuthoring();
         if (active == null || endChapter < active.effectiveFromChapter()) {
             return "";
         }
         StringBuilder guidance = new StringBuilder();
         for (Entry entry : active.entries()) {
+            if (!includeCorrections && entry.operation() == Operation.EXTRACTION_CORRECTION) continue;
             int fromChapter = Math.max(active.effectiveFromChapter(), entry.effectiveFromChapter());
             if (fromChapter > endChapter) {
                 continue;
@@ -243,8 +249,13 @@ public final class StoryAuthoringService {
                 throw new IllegalStateException("纠正来源正文已经变化或缺失");
             }
             evidence = required(raw.evidence(), MAX_ENTRY_CHARS, "evidence");
-            // 引文存在不证明任意 after；after 自身也须为含对象名的连续原句片段。
-            if (!literalObjectQuote(manuscript.content(), name, evidence)
+            // 动态设定的键是索引，未必逐字出现在正文中。直接用已核对的该条来源原句。
+            if (raw.kind() == Kind.FACT) {
+                if (!evidence.equals(source.evidence()) || !manuscript.content().contains(evidence)
+                        || !evidence.contains(after)) {
+                    throw new IllegalArgumentException("动态设定纠错须从该条来源原句连续摘录");
+                }
+            } else if (!literalObjectQuote(manuscript.content(), name, evidence)
                     || !literalObjectQuote(evidence, name, after)) {
                 throw new IllegalArgumentException("纠正后的内容必须是 evidence 内含对象名的正文连续原句片段，不能据引文推断新事实");
             }
@@ -278,7 +289,9 @@ public final class StoryAuthoringService {
                     ? chapter.hash() : null;
             String evidence = chapter != null && raw.evidence() != null && chapter.content().contains(raw.evidence())
                     ? raw.evidence() : null;
-            boolean verified = hash != null && literalObjectQuote(chapter.content(), raw.name(), raw.state());
+            boolean verified = hash != null && (raw.kind() == Kind.FACT
+                    ? evidence != null && evidence.contains(raw.state())
+                    : literalObjectQuote(chapter.content(), raw.name(), raw.state()));
             String id = "source-" + ChapterManuscript.digest(canonical(raw.kind().name(), raw.name(),
                     String.valueOf(raw.chapter()), hash, raw.state()));
             result.add(new StoryAuthoringSource(id, raw.kind(), raw.name(), raw.state(), raw.chapter(), hash, evidence, verified));
@@ -312,6 +325,16 @@ public final class StoryAuthoringService {
                 for (String text : summary.getForeshadowingNew()) if (!blank(text) && !seeds.contains(text)) {
                     addSource(latest, Kind.FORESHADOW, text, text, null, summary);
                 }
+            }
+        }
+        if (summaries.stream().anyMatch(s -> s.getArcStart() != null)) {
+            Map<Integer, ChapterSummaryEntity> byChapter = new LinkedHashMap<>();
+            for (var summary : summaries) byChapter.put(summary.getChapterNo(), summary);
+            var current = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.view(summaries, 0);
+            for (var fact : current.facts()) {
+                var source = byChapter.get(fact.getChapterNo());
+                if (source == null || blank(fact.getValue())) continue;
+                addSource(latest, Kind.FACT, fact.getKey(), fact.getValue(), fact.getEvidence(), source);
             }
         }
         return latest;
@@ -393,7 +416,8 @@ public final class StoryAuthoringService {
                     || e.sourceChapter() >= e.effectiveFromChapter() || blank(e.before()) || e.before().length() > MAX_ENTRY_CHARS
                     || e.sourceHash() == null || !e.sourceHash().matches(HASH_PATTERN)
                     || !Objects.equals(e.evidence(), required(e.evidence(), MAX_ENTRY_CHARS, "evidence"))
-                    || !literalObjectQuote(e.evidence(), e.entityName(), e.after())) {
+                    || !(e.kind() == Kind.FACT ? e.evidence().contains(e.after())
+                    : literalObjectQuote(e.evidence(), e.entityName(), e.after()))) {
                 throw new IllegalArgumentException("作者纠正缺少有界正文摘录及来源版本");
             }
             total += e.entityName().length() + e.after().length() + e.reason().length()

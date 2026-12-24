@@ -71,9 +71,6 @@ public class BuildChapterPlanPromptNode extends AbstractArmorySupport {
         usedPromptMap.put("system", "你是一名资深网络小说策划编辑。");
 
         dynamicContext.setUsedPromptMap(usedPromptMap);
-        if (!segments.isEmpty()) {
-            planPromptService.ensureMainLineWindow(requestParameter, dynamicContext, segments.get(0));
-        }
         if (segments.size() <= 1) {
             // 单段批次：整批一次规划（与历史行为一致）
             String prompt = planPromptService.buildPlanPrompt(dynamicContext, batchStart, batchEnd,

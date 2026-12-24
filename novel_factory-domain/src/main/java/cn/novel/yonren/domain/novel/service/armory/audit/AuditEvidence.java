@@ -15,9 +15,17 @@ import java.util.stream.Stream;
 public record AuditEvidence(List<String> authorFacts, String timeAnchor, List<String> historyFacts,
                             String backstoryExcerpt, String secrecyPrompt, List<String> secrecyTerms,
                             List<String> supersededHistoryFacts, String mechanismDefinition,
-                            Set<FactReference> verifiedPlanFacts, List<ScenePlan> verifiedScenes) {
+                            Set<FactReference> verifiedPlanFacts, List<ScenePlan> verifiedScenes, String writerEnding) {
     private static final int AUTHOR_SOURCE_EXCERPT = 600;
     private static final int AUTHOR_EXCERPT_LIMIT = 2400;
+
+    public AuditEvidence(List<String> authorFacts, String timeAnchor, List<String> historyFacts,
+                         String backstoryExcerpt, String secrecyPrompt, List<String> secrecyTerms,
+                         List<String> supersededHistoryFacts, String mechanismDefinition,
+                         Set<FactReference> verifiedPlanFacts, List<ScenePlan> verifiedScenes) {
+        this(authorFacts, timeAnchor, historyFacts, backstoryExcerpt, secrecyPrompt, secrecyTerms,
+                supersededHistoryFacts, mechanismDefinition, verifiedPlanFacts, verifiedScenes, null);
+    }
 
     public AuditEvidence(List<String> authorFacts, String timeAnchor, List<String> historyFacts,
                          String backstoryExcerpt, String secrecyPrompt, List<String> secrecyTerms,
@@ -57,7 +65,7 @@ public record AuditEvidence(List<String> authorFacts, String timeAnchor, List<St
 
     public AuditEvidence withVerifiedPlanFacts(Set<FactReference> verified) {
         return new AuditEvidence(authorFacts, timeAnchor, historyFacts, backstoryExcerpt, secrecyPrompt,
-                secrecyTerms, supersededHistoryFacts, mechanismDefinition, verified, verifiedScenes);
+                secrecyTerms, supersededHistoryFacts, mechanismDefinition, verified, verifiedScenes, writerEnding);
     }
 
     /** 仅透传已核验的事实集合与展示用场景，不改动版本绑定所使用的原始计划身份。 */
@@ -67,7 +75,17 @@ public record AuditEvidence(List<String> authorFacts, String timeAnchor, List<St
         }
         List<ScenePlan> scenes = hydrated.resolvedItem() == null ? null : hydrated.resolvedItem().getScenes();
         return new AuditEvidence(authorFacts, timeAnchor, historyFacts, backstoryExcerpt, secrecyPrompt,
-                secrecyTerms, supersededHistoryFacts, mechanismDefinition, hydrated.verifiedReferences(), scenes);
+                secrecyTerms, supersededHistoryFacts, mechanismDefinition, hydrated.verifiedReferences(), scenes, writerEnding);
+    }
+
+    public AuditEvidence withWriterEnding(String ending) {
+        return new AuditEvidence(authorFacts, timeAnchor, historyFacts, backstoryExcerpt, secrecyPrompt,
+                secrecyTerms, supersededHistoryFacts, mechanismDefinition, verifiedPlanFacts, verifiedScenes,
+                StringUtils.defaultString(ending));
+    }
+
+    String endingForAudit(String original) {
+        return writerEnding == null ? original : writerEnding;
     }
 
     boolean supersedes(String quote) {

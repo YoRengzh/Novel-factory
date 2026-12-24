@@ -39,4 +39,11 @@ public final class StoryAuthoringContext {
             }
         }
     }
+    public static String chapterGoal(IStoryRepository repository, Path storyDir) throws Exception {
+        var active = repository.readActiveStoryAuthoring(storyDir);
+        if (active != null && active.settingsOverrides().containsKey("chapterGoal")) {
+            return active.settingsOverrides().get("chapterGoal");
+        }
+        return cn.novel.yonren.types.utils.StoryBibleParser.parse(repository.readStoryBible(storyDir)).chapterGoal();
+    }
 }

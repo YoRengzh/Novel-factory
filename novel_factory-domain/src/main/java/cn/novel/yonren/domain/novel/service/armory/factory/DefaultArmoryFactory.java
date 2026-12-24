@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.factory;
 
+import cn.novel.yonren.domain.novel.model.valobj.plan.SceneRecall;
 import cn.novel.yonren.domain.framework.StrategyHandler;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
@@ -17,6 +18,7 @@ import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.service.armory.memory.RollingOutlineService;
 import cn.novel.yonren.domain.novel.service.armory.node.RootNode;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.annotation.Resource;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -24,6 +26,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.springframework.stereotype.Service;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -75,6 +78,7 @@ public class DefaultArmoryFactory {
      * | job                      | StoryGenerateService 注入                        | worker               | 同步调试路径为 null |
      * | maxChapterCount          | StoryGenerateService（sticky cap）               | 蓝图预算/Persist     | 落盘后不可抬高 |
      * | creativeNotes            | StoryGenerateService 从 command 复制             | 三个规划 prompt      | 作者指令，进 prompt 顶部不裁剪 |
+     * | pendingPlanReviewSnapshots | CallChapterPlanLlmNode / worker 惰性续段按章号暂存 | worker 写前观察      | 仅内存暂存，排除序列化与提示词拼装；写完/取消/替换后释放 |
      *
      */
     @Data
@@ -150,6 +154,11 @@ public class DefaultArmoryFactory {
         private Map<Integer, String> plotStagnationNotices;
         // 与 planSegments 逐一下标对齐的逐段 prompt；仅分段批次非空
         private List<String> planSegmentPrompts;
+        /** LEGACY 当前规划提示实际展示的旧事，随下一段规划替换。 */
+        @Builder.Default
+        private transient Map<String, SceneRecall> sceneRecallSources = Map.of();
+        /** 本书生成模式：创建时确定并固化，续写/重试/编辑均沿用原书模式。 */
+        private String planningMode;
         // 装配好的 prompt
         private String prompt;
         // 模型返回的原始结果
@@ -158,6 +167,8 @@ public class DefaultArmoryFactory {
         private Map<String, String> usedPromptMap;
         // 异步作业（可空）：同步调试路径为 null；取消信号/进度上报/runId 合并均由该字段承载
         private GenerationJob job;
+        // 同步生成也要向树尾说明本章只保留为候选或草稿。
+        private transient String pendingChapterReason;
         // 全书总章数硬上限（完结保护/预算收敛）：由服务层依据 sticky cap 计算，>0 时蓝图规划与截断据此执行
         private Integer maxChapterCount;
         // 文风指纹库（审校全票通过章节的高信息密度句，滚动上限 50）：续写时预载，批内滚动追加并落盘

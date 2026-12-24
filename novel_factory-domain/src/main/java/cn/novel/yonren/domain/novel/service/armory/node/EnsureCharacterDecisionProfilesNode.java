@@ -13,10 +13,14 @@ import org.springframework.stereotype.Service;
 public class EnsureCharacterDecisionProfilesNode extends AbstractArmorySupport {
     @Resource private CharacterProfilePlanningService profiles;
     @Resource private BuildVolumeBlueprintNode next;
+    @Resource private GenerateMiniArcNode generateMiniArcNode;
 
     @Override
     public StrategyHandler<ArmoryCommandEntity, DefaultArmoryFactory.DynamicContext, StoryGenerateResultAggregate> get(
             ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext context) {
+        if (cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode.isMiniArc(context.getPlanningMode())) {
+            return generateMiniArcNode;
+        }
         return next;
     }
 

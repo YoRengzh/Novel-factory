@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.node;
 
+import cn.novel.yonren.domain.novel.service.armory.plan.SceneRecallCatalog;
 import cn.novel.yonren.domain.framework.StrategyHandler;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
@@ -110,6 +111,7 @@ public class CallChapterPlanLlmNode extends AbstractArmorySupport {
                     batchStart, batchEnd, dynamicContext.getStageBlueprint(), rosterNames,
                     dynamicContext.getUsedPromptMap(), dynamicContext.getChapterSummaries(),
                     dynamicContext.getForeshadowSettlements(), job, dynamicContext.getStoryDir());
+            SceneRecallCatalog.bind(planned.plan().getChapters(), dynamicContext.getSceneRecallSources());
             cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy.pruneInactiveRouteBindings(
                     dynamicContext.getStageBlueprints(), dynamicContext.getStageBlueprint(),
                     dynamicContext.getChapterSummaries(), planned.plan().getChapters(), null);
@@ -130,6 +132,7 @@ public class CallChapterPlanLlmNode extends AbstractArmorySupport {
                     segment.startChapter(), segment.endChapter(), segment.blueprint(), rosterNames,
                     dynamicContext.getUsedPromptMap(), dynamicContext.getChapterSummaries(),
                     dynamicContext.getForeshadowSettlements(), job, dynamicContext.getStoryDir());
+            SceneRecallCatalog.bind(parsed.plan().getChapters(), dynamicContext.getSceneRecallSources());
             cn.novel.yonren.domain.novel.service.armory.narrative.EffectiveRoutePolicy.pruneInactiveRouteBindings(
                     dynamicContext.getStageBlueprints(), segment.blueprint(),
                     dynamicContext.getChapterSummaries(), parsed.plan().getChapters(), null);

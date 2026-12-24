@@ -3,17 +3,21 @@ package cn.novel.yonren.domain.novel.service.armory.node;
 import cn.novel.yonren.domain.framework.StrategyHandler;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.service.armory.AbstractArmorySupport;
 import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
+import cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser;
+import cn.novel.yonren.domain.novel.service.armory.plan.StoryPacing;
 import cn.novel.yonren.domain.novel.service.armory.prompt.ChapterGoalWindowPolicy;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 /**
@@ -72,10 +76,11 @@ public class BuildStoryContextNode extends AbstractArmorySupport {
         String mechanismName = features != null && Boolean.TRUE.equals(features.getHasCheatMechanism())
                 ? compact(StringUtils.defaultIfBlank(StoryCommandAssembler.mechanismIdentifier(
                         features.getCheatMechanismName()), "未命名金手指"), 40) : "";
-        int interval = StoryCommandAssembler.effectiveCheatUsageInterval(
+        Integer explicitInterval = StoryCommandAssembler.explicitCheatUsageInterval(
                 features == null ? null : features.getCheatUsageInterval());
-        String usage = interval == 1 ? "每章至少有一次有意义的使用"
-                : "连续 " + interval + " 章内至少有一次有意义的使用";
+        String usage = explicitInterval == null ? "按剧情需要自然体现"
+                : explicitInterval == 1 ? "每章至少有一次有意义的使用"
+                : "连续 " + explicitInterval + " 章内至少有一次有意义的使用";
         if (!mechanismName.isEmpty()) {
             sb.append("核心机制：故事存在金手指/系统「").append(mechanismName).append("」。\n")
               .append("写作纪律：").append(usage).append("；普通提及不计。")
@@ -91,6 +96,67 @@ public class BuildStoryContextNode extends AbstractArmorySupport {
         dynamicContext.setStoryContext(sb.toString());
         dynamicContext.setCorePremiseAnchor(corePremiseAnchor(storyContextEntity, mechanismName, usage));
         return router(requestParameter, dynamicContext);
+    }
+
+    /**
+     * 规划侧精简核心设定块：按本次实际规划的章号区间 [startNo, endNo] 动态裁剪章节目标，
+     * 只放稳定身份/人物档案/当前章段原文，避免长篇背景和远卷大纲把状态快照挤出 8,000 字预算。
+     */
+    public static String renderPlanCoreSetting(StoryContextEntity story, int startNo, int endNo) {
+        return renderPlanCoreSetting(story, startNo, endNo, null);
+    }
+
+    /**
+     * 规划侧精简核心设定块（带全题材进度对齐）：
+     * 传入历史摘要时先做大纲进度对齐，实写落后于章号预算时保留当前实写所处段并隔离后续待跃迁段。
+     */
+    public static String renderPlanCoreSetting(StoryContextEntity story, int startNo, int endNo,
+                                               List<ChapterSummaryEntity> summaries) {
+        if (story == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.isNotBlank(story.getNovel_title())) {
+            sb.append("小说名称：").append(story.getNovel_title().trim()).append("\n");
+        }
+        if (StringUtils.isNotBlank(story.getTheme()) || StringUtils.isNotBlank(story.getStyle()) || StringUtils.isNotBlank(story.getTone())) {
+            sb.append("题材与格调：").append(StringUtils.defaultString(story.getTheme()))
+                    .append(StringUtils.isBlank(story.getStyle()) ? "" : "｜" + story.getStyle().trim())
+                    .append(StringUtils.isBlank(story.getTone()) ? "" : "｜" + story.getTone().trim()).append("\n");
+        }
+        if (StringUtils.isNotBlank(story.getPerspective())) {
+            sb.append("叙述视角：").append(story.getPerspective().trim()).append("\n");
+        }
+        if (StringUtils.isNotBlank(story.getProtagonist())) {
+            sb.append("主人公：").append(story.getProtagonist().trim()).append("\n");
+        }
+        if (StringUtils.isNotBlank(story.getCharacterProfiles())) {
+            sb.append("主要人物（代词与既定事实，全书必须一致，不得改变）\n")
+              .append(story.getCharacterProfiles().trim()).append("\n");
+        }
+        if (StringUtils.isNotBlank(story.getChapterGoal())) {
+            StoryPacing.OutlineAlignment alignment = summaries == null || summaries.isEmpty()
+                    ? null
+                    : StoryPacing.align(OutlineSegmentParser.parse(story.getChapterGoal()), startNo, summaries);
+            sb.append("当前章节目标：")
+              .append(ChapterGoalWindowPolicy.window(story.getChapterGoal(), startNo, endNo, alignment)).append("\n");
+        }
+        return sb.toString().strip();
+    }
+
+    /** 规划侧可裁剪的长背景块（世界观与全书故事概述），与核心设定/状态快照分离竞争预算。 */
+    public static String renderPlanBackground(StoryContextEntity story) {
+        if (story == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (StringUtils.isNotBlank(story.getWorldSetting())) {
+            sb.append("世界观：").append(story.getWorldSetting().trim()).append("\n");
+        }
+        if (StringUtils.isNotBlank(story.getOutline())) {
+            sb.append("故事概述：").append(story.getOutline().trim()).append("\n");
+        }
+        return sb.toString().strip();
     }
 
     private static String corePremiseAnchor(StoryContextEntity story, String mechanismName, String usage) {

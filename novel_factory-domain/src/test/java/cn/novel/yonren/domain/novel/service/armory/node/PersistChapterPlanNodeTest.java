@@ -43,6 +43,26 @@ class PersistChapterPlanNodeTest {
     }
 
     @Test
+    void pendingDraftCannotReachOfficialTailEvenWithoutJob() throws Exception {
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(STORY_DIR)
+                .chapterPlanAggregate(ChapterPlanAggregate.builder().build()).build();
+        ctx.setPendingChapterReason("已保存草稿");
+        assertEquals("已保存草稿", node.doApply(command(), ctx).getPendingChapterReason());
+        org.mockito.Mockito.verifyNoInteractions(storyRepository);
+    }
+
+    @Test
+    void pendingRollingCandidateIsSavedOnlyInItsRun() throws Exception {
+        var plan = ChapterPlanAggregate.builder().storyId("story-1234567890").build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(STORY_DIR).runDir(RUN_DIR)
+                .chapterPlanAggregate(plan).build();
+        ctx.setPendingChapterReason("关键前提待核");
+        assertEquals("关键前提待核", node.doApply(command(), ctx).getPendingChapterReason());
+        verify(storyRepository).writeChapterPlan(RUN_DIR, plan);
+        org.mockito.Mockito.verifyNoMoreInteractions(storyRepository);
+    }
+
+    @Test
     void tailReusesRunDirFromPlanCheckpoint() throws Exception {
         when(storyRepository.createRunDirectory(any(), any())).thenReturn(RUN_DIR);
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()

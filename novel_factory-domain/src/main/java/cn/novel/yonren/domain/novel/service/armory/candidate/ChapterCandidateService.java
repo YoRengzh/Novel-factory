@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.candidate;
 
+import cn.novel.yonren.domain.novel.service.armory.memory.FactAuthority;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
@@ -179,7 +180,7 @@ public class ChapterCandidateService {
                 .content(chapterContent.getContent()).build();
         boolean adopted = false;
         try {
-            Mode deliveryMode = DeliveryReviewPolicy.mode(storyProperties);
+            Mode deliveryMode = DeliveryReviewPolicy.notApplicable(item) ? Mode.OFF : DeliveryReviewPolicy.mode(storyProperties);
             if (deliveryMode != Mode.OFF) {
                 DeliveryReview incumbentReview = DeliveryReviewPolicy.ensureBound(
                         incumbentGate.deliveryReview(), item, ChapterManuscript.of(chapterContent),
@@ -224,7 +225,8 @@ public class ChapterCandidateService {
             ChapterContentEntity best = selected.chapter();
             // 异模型盲评二选一（空响应/解析失败自动重试一次，原始输出留痕供复盘）
             // 盲评必须看到"本章开始时的既知事实"，否则结构上不可能发现事实错误（见 buildFactBaseline 说明）
-            JudgeAttempt attempt = judge(requestParameter.getStoryVO(), item,
+            var judgePlan = hydratedFacts != null && hydratedFacts.resolvedItem() != null ? hydratedFacts.resolvedItem() : item;
+            JudgeAttempt attempt = judge(requestParameter.getStoryVO(), judgePlan,
                     chapterContent.getContent(), best.getContent(), globalNo,
                     buildFactBaseline(summaries, globalNo), renderRegisterBaseline(requestParameter));
             if (attempt.verdict() == null || !"challenger".equals(attempt.verdict().winner())) {
@@ -245,9 +247,11 @@ public class ChapterCandidateService {
             var challengerContext = RewriteContext.scoped(
                     selected.revisionContext() == null ? userPrompt : selected.revisionContext(),
                     selected.systemPrompt(), ChapterManuscript.of(chapterContent), this::checkCancellation, false);
-            GateResult challengerGate = qualityGate.auditAndReviseIfEnabled(
-                    requestParameter, item, chapterContent, summaries, styleStat, globalNo, storyDir, challengerContext,
-                    ledger, metrics);
+            GateResult challengerGate = hydratedFacts == null
+                    ? qualityGate.auditAndReviseIfEnabled(requestParameter, item, chapterContent, summaries, styleStat,
+                            globalNo, storyDir, challengerContext, ledger, metrics)
+                    : qualityGate.auditAndReviseIfEnabled(requestParameter, item, chapterContent, summaries, styleStat,
+                            globalNo, storyDir, challengerContext, ledger, metrics, hydratedFacts);
             if (!verifiedPass(challengerGate)) {
                 log.warn("第 {} 章挑战者复审未获可信通过（grade={}），回退原稿与原审校结论；"
                                 + "废弃候选的结论不记为原稿质量债",
@@ -534,7 +538,7 @@ public class ChapterCandidateService {
             return;
         }
         for (ChapterSummaryEntity.StateEntry state : states) {
-            if (state != null && StringUtils.isNotBlank(state.getName())) {
+            if (FactAuthority.isWorldFact(state)) {
                 sb.append("（").append(state.getName()).append("：")
                         .append(StringUtils.defaultString(state.getStatus())).append("）");
             }

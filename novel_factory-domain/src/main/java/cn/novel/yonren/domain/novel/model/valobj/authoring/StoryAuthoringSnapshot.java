@@ -26,7 +26,7 @@ public record StoryAuthoringSnapshot(int schemaVersion, String revision, String 
         entries = List.copyOf(Objects.requireNonNull(entries));
     }
 
-    public enum Kind { CHARACTER, ITEM, FACTION, FORESHADOW }
+    public enum Kind { CHARACTER, ITEM, FACTION, FORESHADOW, FACT }
     public enum Operation { EXTRACTION_CORRECTION, FUTURE_INTENT }
     public enum Status { AUTHOR_CORRECTED, INTENT }
 
