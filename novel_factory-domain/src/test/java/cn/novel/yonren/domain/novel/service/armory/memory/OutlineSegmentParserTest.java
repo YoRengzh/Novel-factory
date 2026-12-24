@@ -169,4 +169,76 @@ class OutlineSegmentParserTest {
         assertEquals(21, outline.volumes().get(0).volumeNo());
         assertEquals(2, outline.segments().size());
     }
+
+    @Test
+    @DisplayName("全题材元数据增强：公历无年字区间、玄幻阶段标签与自定义纪年解析，且原 9 参构造器兼容")
+    void parse_extractsStageTagAndCustomEraWithoutBreakingLegacy() {
+        String goal = """
+                1-45章（2002年—2008年｜4岁至小学中期）：在老街安稳成长。
+                46-95章（2009-2013｜小学高年级）：进入省城参加竞赛。
+                96-140章（炼气期/外门）：外门打杂与初入修行。
+                141-190章（筑基期/内门）：内门大比崭露头角。
+                191-230章（天启元年—三年）：潜伏京城查案。
+                231-280章（天启五年—十年）：入朝主政变法。
+                281-320章（大衍历100年—120年）：边关历练。
+                321-360章（贞观元年—五年｜长安）：初入太学。
+                361-400章（小学三年级）：日常校园片段。
+                """;
+        OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse(goal);
+
+        var calendar1 = outline.segmentFor(10);
+        assertEquals(2002, calendar1.yearStart());
+        assertEquals(2008, calendar1.yearEnd());
+        assertEquals(4, calendar1.ageStart());
+        assertEquals("（2002年—2008年｜4岁至小学中期）", calendar1.timeLabel());
+        assertEquals("2002年—2008年｜4岁至小学中期", calendar1.stageTag());
+
+        var calendar2 = outline.segmentFor(46);
+        assertEquals(2009, calendar2.yearStart());
+        assertEquals(2013, calendar2.yearEnd());
+        assertEquals("（2009-2013｜小学高年级）", calendar2.timeLabel());
+        assertEquals("2009-2013｜小学高年级", calendar2.stageTag());
+
+        var fantasy1 = outline.segmentFor(100);
+        assertEquals("", fantasy1.timeLabel(), "无公历年/年龄时保持 timeLabel 为空以兼容旧契约");
+        assertNull(fantasy1.yearStart());
+        assertNull(fantasy1.ageStart());
+        assertEquals("炼气期/外门", fantasy1.stageTag());
+        assertNull(fantasy1.eraPrefix());
+
+        var fantasy2 = outline.segmentFor(150);
+        assertEquals("", fantasy2.timeLabel());
+        assertEquals("筑基期/内门", fantasy2.stageTag());
+
+        var era1 = outline.segmentFor(200);
+        assertEquals("", era1.timeLabel());
+        assertEquals("天启元年—三年", era1.stageTag());
+        assertEquals("天启", era1.eraPrefix());
+        assertEquals(1, era1.eraYearStart());
+        assertEquals(3, era1.eraYearEnd());
+
+        var era2 = outline.segmentFor(240);
+        assertEquals("天启", era2.eraPrefix());
+        assertEquals(5, era2.eraYearStart());
+        assertEquals(10, era2.eraYearEnd());
+
+        var era3 = outline.segmentFor(300);
+        assertEquals("大衍历", era3.eraPrefix());
+        assertEquals(100, era3.eraYearStart());
+        assertEquals(120, era3.eraYearEnd());
+
+        var era4 = outline.segmentFor(330);
+        assertEquals("贞观", era4.eraPrefix());
+        assertEquals(1, era4.eraYearStart());
+        assertEquals(5, era4.eraYearEnd());
+
+        var grade = outline.segmentFor(370);
+        assertEquals("小学三年级", grade.stageTag());
+        assertNull(grade.eraPrefix(), "「小学三年级」不得误判为自定义纪年");
+
+        // 原 9 参构造器向后兼容
+        var legacy = new OutlineSegmentParser.OutlineSegment(1, 10, 1, "2002年", 2002, 2002, 4, 4, "开局");
+        assertEquals("", legacy.stageTag());
+        assertNull(legacy.eraPrefix());
+    }
 }

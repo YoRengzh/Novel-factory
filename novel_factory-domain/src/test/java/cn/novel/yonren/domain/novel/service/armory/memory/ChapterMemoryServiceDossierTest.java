@@ -21,9 +21,7 @@ class ChapterMemoryServiceDossierTest {
     private final ChapterMemoryService service = new ChapterMemoryService(new ForeshadowPriorityService());
 
     private ChapterSummaryEntity summary(int chapterNo, String characterName, String status) {
-        ChapterSummaryEntity.StateEntry state = new ChapterSummaryEntity.StateEntry();
-        state.setName(characterName);
-        state.setStatus(status);
+        ChapterSummaryEntity.StateEntry state = FactAuthorityFixtures.observedState(characterName, status, null);
         return ChapterSummaryEntity.builder()
                 .chapterNo(chapterNo)
                 .characterStates(List.of(state))
@@ -88,10 +86,7 @@ class ChapterMemoryServiceDossierTest {
     @Test
     void dossier_relationAndEarlyFact_included() {
         ChapterSummaryEntity first = summary(1, "老陈", "铁匠铺掌柜");
-        ChapterSummaryEntity.ConsistencyFact fact = new ChapterSummaryEntity.ConsistencyFact();
-        fact.setType("INJURY");
-        fact.setSubject("老陈");
-        fact.setValue("左臂被妖兽咬伤");
+        ChapterSummaryEntity.ConsistencyFact fact = FactAuthorityFixtures.observedFact("INJURY", "老陈", "左臂被妖兽咬伤", null, null);
         first.setConsistencyFacts(List.of(fact));
         List<ChapterSummaryEntity> summaries = List.of(first, summary(15, "小陈", "主角"));
 

@@ -59,6 +59,7 @@ public class FinaleReviewService {
      * @param finalStage 收官阶段蓝图（仅当满足完结门禁时调用，exitResults 已就绪）
      * @param openForeshadows 收官区间仍未填的伏笔（buildBreakerForeshadows 结果）
      * @param summaries 全书章节摘要
+     * @param chapterTextByNo 收官区间各章已确认版本正文
      * @param promptSink 实际使用的 system/user prompt 回写容器（供复盘），可为 null
      * @return 审计实体；非收官/区间无摘要/解析失败/四维不齐/异常时返回 null（fail-soft）
      */
@@ -66,8 +67,9 @@ public class FinaleReviewService {
                                     StageBlueprintEntity finalStage,
                                     List<ForeshadowPriorityService.ScoredForeshadow> openForeshadows,
                                     List<ChapterSummaryEntity> summaries,
+                                    Map<Integer, String> chapterTextByNo,
                                     Map<String, String> promptSink) {
-        if (finalStage == null) {
+        if (finalStage == null || chapterTextByNo == null || chapterTextByNo.isEmpty()) {
             return null;
         }
         List<ChapterSummaryEntity> stageSummaries = stageSummaries(finalStage, summaries);
@@ -76,20 +78,42 @@ public class FinaleReviewService {
             return null;
         }
 
-        // 可核验文本 = 剧情摘要 + 三账本状态串（模型引用与机械校验使用同一文本源）
+        // 正式终审使用对应章的正文作为唯一机械校验来源。
         Map<Integer, String> textByChapter = new HashMap<>();
         for (ChapterSummaryEntity summary : stageSummaries) {
-            textByChapter.put(summary.getChapterNo(), chapterMemoryText(summary));
+            String source = chapterTextByNo.get(summary.getChapterNo());
+            if (StringUtils.isNotBlank(source)) textByChapter.put(summary.getChapterNo(), source);
         }
 
+        if (textByChapter.size() != stageSummaries.size()) return null;
+        String userPrompt = buildUserPrompt(finalStage, openForeshadows, stageSummaries, chapterTextByNo);
+        return reviewText(module, userPrompt, textByChapter, promptSink);
+    }
+
+    /** 末幕只消费作者终局方向、当前事实与已提交正文，不依赖阶段蓝图。 */
+    public FinaleAuditEntity reviewMiniArc(StoryVO.Module module, String direction, String facts,
+                                            List<ChapterSummaryEntity> summaries, Map<Integer, String> texts,
+                                            Map<String, String> promptSink) {
+        if (summaries.isEmpty() || summaries.stream().anyMatch(s -> !texts.containsKey(s.getChapterNo()))) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder("【作者终局方向】\n").append(direction)
+                .append("\n").append(facts).append("\n只审查全书结局，小幕目标达成不等于全书完结。");
+        appendReviewRules(sb);
+        sb.append("\n【末幕已提交结果】\n");
+        return reviewText(module, appendChapters(sb, summaries, texts), texts, promptSink);
+    }
+
+    private FinaleAuditEntity reviewText(StoryVO.Module module, String userPrompt, Map<Integer, String> textByChapter,
+                                          Map<String, String> promptSink) {
         try {
             if (promptSink != null) {
                 promptSink.put("system", REVIEW_SYSTEM_PROMPT);
-                promptSink.put("user", buildUserPrompt(finalStage, openForeshadows, stageSummaries));
+                promptSink.put("user", userPrompt);
             }
             String raw = llmGateway.complete(module, LlmCall.builder()
                     .systemPrompt(REVIEW_SYSTEM_PROMPT)
-                    .userPrompt(buildUserPrompt(finalStage, openForeshadows, stageSummaries))
+                    .userPrompt(userPrompt)
                     .label("finale-audit")
                     .scene(ModelScene.FINALE_REVIEW)
                     .build());
@@ -97,13 +121,13 @@ public class FinaleReviewService {
             FinaleAuditOutput output = JsonParseFallback.parse(raw, this::readOutput);
             if (output == null || output.getDimensions() == null
                     || !containsAllDimensions(output.getDimensions())) {
-                log.warn("终局审查输出无法解析或四维不齐，回退 legacy 完结判定");
+                log.warn("终局审查输出无法解析或四维不齐，保留终审待核");
                 return null;
             }
-            return alignAndValidate(finalStage, output, textByChapter);
+            return alignAndValidate(output, textByChapter);
         } catch (Exception e) {
             LlmErrorClassifier.rethrowControlSignal(e);
-            log.warn("终局审查异常，回退 legacy 完结判定（fail-soft），stage: {}", finalStage.getStageNo(), e);
+            log.warn("终局审查异常，保留终审待核", e);
             return null;
         }
     }
@@ -131,22 +155,13 @@ public class FinaleReviewService {
 
     private String buildUserPrompt(StageBlueprintEntity stage,
                                    List<ForeshadowPriorityService.ScoredForeshadow> openForeshadows,
-                                   List<ChapterSummaryEntity> stageSummaries) {
+                                   List<ChapterSummaryEntity> stageSummaries,
+                                   Map<Integer, String> chapterTextByNo) {
         StringBuilder sb = new StringBuilder();
         sb.append("这是收官阶段（第 ").append(stage.getStartChapter()).append("-").append(stage.getEndChapter())
-                .append(" 章，阶段目标：").append(StringUtils.defaultString(stage.getStageGoal())).append("）。")
-                .append("\n请对照给定章节记忆，对下列 4 个维度逐项给出通过与否，维度标识固定为：")
-                .append("\n  FINALE_COMMITMENTS 终局承诺 / FORESHADOW 未回收伏笔 / CHARACTER_FATE 主要角色命运 / WORLD_STATE 终局世界与局面状态")
-                .append("\n规则：")
-                .append("\n1. 4 个维度必须全部输出，dimension 用上述固定标识，顺序不限；")
-                .append("\n2. met=true 必须给出证据：chapterNo 为该事实发生/确立的章节号，")
-                .append("evidence 为该章记忆中支持该结论的连续原文引用（≤80 字，逐字摘录，严禁改写拼接）；")
-                .append("\n3. 证据必须能在对应章节的记忆文本中找到，找不到视为不通过；")
-                .append("\n4. 判定存疑一律 met=false，宁严勿松；")
-                .append("\n5. 不通过时在 reworkTasks 中列出具体缺口处置项（可直接作为后续返工续写的任务）；")
-                .append("\n6. 全局 overall 字段：四维全部通过才为 true；")
-                .append("\n7. 不要输出 Markdown，不要输出解释。")
-                .append("\n\n【终局承诺】")
+                .append(" 章，阶段目标：").append(StringUtils.defaultString(stage.getStageGoal())).append("）。");
+        appendReviewRules(sb);
+        sb.append("\n\n【终局承诺】")
                 .append("\n- 已兑现终局节点 completedFinaleBeats：").append(list(stage.getCompletedFinaleBeats()))
                 .append("；未兑现 remainingFinaleBeats：").append(list(stage.getRemainingFinaleBeats()))
                 .append("\n- 阶段性要求 exitConditions：").append(list(stage.getExitConditions()));
@@ -171,9 +186,31 @@ public class FinaleReviewService {
         }
         sb.append("\n\n【章节记忆（第 ").append(stage.getStartChapter()).append("-")
                 .append(stage.getEndChapter()).append(" 章）】\n");
+        return appendChapters(sb, stageSummaries, chapterTextByNo);
+    }
+
+    private void appendReviewRules(StringBuilder sb) {
+        sb.append("\n请对照给定章节记忆，对下列 4 个维度逐项给出通过与否，维度标识固定为：")
+                .append("\n  FINALE_COMMITMENTS 终局承诺 / FORESHADOW 未回收伏笔 / CHARACTER_FATE 主要角色命运 / WORLD_STATE 终局世界与局面状态")
+                .append("\n规则：")
+                .append("\n1. 4 个维度必须全部输出，dimension 用上述固定标识，顺序不限；")
+                .append("\n2. met=true 必须给出证据：chapterNo 为该事实发生/确立的章节号，")
+                .append("evidence 为该章正文中支持该结论的连续原文引用（≤80 字，逐字摘录，严禁改写拼接）；")
+                .append("有归属的说法和转述只能证明该角色如此说或如此获知。要核实其内容、正式效力与后续结果，需要独立依据。")
+                .append("\n3. 只能引用对应章节正文；找不到时保持终审待核；")
+                .append("\n4. 判定存疑时 met=null，宁严勿松；明确缺口才判 met=false；")
+                .append("\n5. 不通过时在 reworkTasks 中列出具体缺口处置项（可直接作为后续返工续写的任务）；")
+                .append("\n6. 全局 overall 字段：四维全部通过才为 true；")
+                .append("\n7. 不要输出 Markdown，不要输出解释。");
+    }
+
+    private String appendChapters(StringBuilder sb, List<ChapterSummaryEntity> stageSummaries,
+                                  Map<Integer, String> chapterTextByNo) {
         for (ChapterSummaryEntity summary : stageSummaries) {
             sb.append("- 第").append(summary.getChapterNo()).append("章《").append(StringUtils.defaultString(summary.getTitle()))
                     .append("》：").append(chapterMemoryText(summary)).append("\n");
+            sb.append("【第").append(summary.getChapterNo()).append("章正文】\n")
+                    .append(chapterTextByNo.get(summary.getChapterNo())).append("\n");
         }
         sb.append("\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
         return sb.toString();
@@ -191,15 +228,15 @@ public class FinaleReviewService {
                 .filter(d -> d != null && d.getDimension() != null && EXPECTED_DIMENSIONS.contains(d.getDimension()))
                 .map(FinaleAuditEntity.DimensionResult::getDimension)
                 .distinct().count();
-        return distinct == EXPECTED_DIMENSIONS.size();
+        return distinct == EXPECTED_DIMENSIONS.size() && dimensions.size() == distinct
+                && dimensions.stream().allMatch(d -> d.getMet() != null);
     }
 
     /**
-     * 按 dimension 标识对齐 + 机械校验证据（章号越界/该章缺失/引用非原文一律判不通过）；
+     * 按 dimension 标识对齐 + 机械校验证据（声称通过但无法核实引用，终审保持待核）；
      * 四维全通过 → overallPass=true；否则按不通过维 + 未处置伏笔拼装 reworkTasks。
      */
-    private FinaleAuditEntity alignAndValidate(StageBlueprintEntity stage,
-                                               FinaleAuditOutput output,
+    private FinaleAuditEntity alignAndValidate(FinaleAuditOutput output,
                                                Map<Integer, String> textByChapter) {
         // 校验用文本预归一化一次（引号一律统一为半角双引号 + 去空白），与 StageExitReviewService 同口径；
         // ⚠️ 只用于校验——喂给模型的 prompt 仍由 buildUserPrompt 从 stageSummaries 构建原文。
@@ -209,7 +246,11 @@ public class FinaleReviewService {
         }
         Map<String, FinaleAuditEntity.DimensionResult> byDim = new LinkedHashMap<>();
         for (FinaleAuditEntity.DimensionResult model : output.getDimensions()) {
-            byDim.put(model.getDimension(), validateDimension(model, textByChapter, normalizedByChapter));
+            FinaleAuditEntity.DimensionResult dimension = validateDimension(model, textByChapter, normalizedByChapter);
+            if (Boolean.TRUE.equals(model.getMet()) && !Boolean.TRUE.equals(dimension.getMet())) {
+                return null;
+            }
+            byDim.put(model.getDimension(), dimension);
         }
 
         boolean allPass = true;
@@ -242,8 +283,7 @@ public class FinaleReviewService {
                 .note(buildNote(allPass, byDim))
                 .build();
         long met = byDim.values().stream().filter(r -> Boolean.TRUE.equals(r.getMet())).count();
-        log.info("终局审查完成：收官阶段第 {} 章，四维通过 {}/4，overallPass={}",
-                stage.getEndChapter(), met, allPass);
+        log.info("终局审查完成：四维通过 {}/4，overallPass={}", met, allPass);
         return audit;
     }
 
@@ -258,7 +298,7 @@ public class FinaleReviewService {
         if (met) {
             if (chapterNo == null || !textByChapter.containsKey(chapterNo)) {
                 met = false;
-                result.setNote("证据校验失败：章节号越界或该章摘要缺失");
+                result.setNote("证据校验失败：章节号越界或该章来源缺失");
             } else {
                 // 截断到 prompt 约束的字数上限，保住"前缀仍是原文子串"的有效性
                 evidence = EvidenceMatch.truncate(StringUtils.trimToEmpty(evidence),
@@ -269,7 +309,7 @@ public class FinaleReviewService {
                         || !EvidenceMatch.contained(evidence, normalizedByChapter.get(chapterNo))) {
                     met = false;
                     evidence = null;
-                    result.setNote("证据校验失败：引用非该章记忆原文");
+                    result.setNote("证据校验失败：引用非该章允许的证据原文");
                 }
             }
         } else {

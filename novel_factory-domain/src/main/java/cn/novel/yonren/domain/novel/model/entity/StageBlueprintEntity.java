@@ -118,6 +118,20 @@ public class StageBlueprintEntity {
     private transient Integer pacingLagYears;
     // 终局审查结果（仅收官阶段蓝图写回）：四维核验 + 返工/强制收官标记，随 rolling-outline.json 落盘
     private FinaleAuditEntity finaleAudit;
+    // 终审字段仅由章节提交和审查流程签发，生成蓝图不得赋值。
+    private Integer reworkRound;
+    private String completionState;
+    private String finaleBasis;
+    private String finaleObligationHash;
+
+    public static String completionOf(List<StageBlueprintEntity> stages) {
+        if (stages == null) return null;
+        for (int i = stages.size() - 1; i >= 0; i--) {
+            var stage = stages.get(i);
+            if (stage != null && stage.completionState != null) return stage.completionState;
+        }
+        return null;
+    }
 
     /** 阶段多态出口裁决（影子/正式评估结果，不覆盖旧 exitResults 兼容字段）。 */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)

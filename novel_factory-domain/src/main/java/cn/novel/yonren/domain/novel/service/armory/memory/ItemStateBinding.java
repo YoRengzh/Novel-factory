@@ -64,4 +64,51 @@ final class ItemStateBinding {
         }
         summary.setItemStates(new ArrayList<>(accepted.values()));
     }
+
+    /**
+     * 补证救回物品条目的统一身份准入：绝不绕过本章已隔离的身份冲突或重复覆盖已绑定条目。
+     * 返回通过准入的条目列表；未通过的条目留在 rejectedOut 中以便保留在 pendingFacts。
+     */
+    static List<ChapterSummaryEntity.StateEntry> admitRescuedItems(
+            ChapterSummaryEntity summary,
+            List<ChapterSummaryEntity.StateEntry> rescuedItems,
+            List<ChapterSummaryEntity.StateEntry> rejectedOut) {
+        if (rescuedItems == null || rescuedItems.isEmpty()) {
+            return List.of();
+        }
+        Set<String> quarantined = new HashSet<>();
+        if (summary != null && summary.getContinuityConflicts() != null) {
+            for (String conflict : summary.getContinuityConflicts()) {
+                if (conflict == null) continue;
+                int start = conflict.indexOf("物品“");
+                int end = start >= 0 ? conflict.indexOf("”的身份或状态变化未确认", start) : -1;
+                if (start >= 0 && end > start + 3) {
+                    quarantined.add(conflict.substring(start + 3, end).trim());
+                }
+            }
+        }
+        Set<String> existingNames = new HashSet<>();
+        if (summary != null && summary.getItemStates() != null) {
+            for (var existing : summary.getItemStates()) {
+                if (existing != null && StringUtils.isNotBlank(existing.getName())) {
+                    existingNames.add(existing.getName().trim());
+                }
+            }
+        }
+        List<ChapterSummaryEntity.StateEntry> admitted = new ArrayList<>();
+        Set<String> seenInBatch = new HashSet<>();
+        for (var entry : rescuedItems) {
+            if (entry == null || StringUtils.isBlank(entry.getName()) || StringUtils.isBlank(entry.getStatus())) {
+                if (entry != null && rejectedOut != null) rejectedOut.add(entry);
+                continue;
+            }
+            String key = entry.getName().trim();
+            if (quarantined.contains(key) || existingNames.contains(key) || !seenInBatch.add(key)) {
+                if (rejectedOut != null) rejectedOut.add(entry);
+                continue;
+            }
+            admitted.add(entry);
+        }
+        return admitted;
+    }
 }

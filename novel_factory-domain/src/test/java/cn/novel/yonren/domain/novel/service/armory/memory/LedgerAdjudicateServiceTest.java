@@ -48,6 +48,9 @@ class LedgerAdjudicateServiceTest {
     private static final String CONTENT =
             "议事厅里没人说话。周伯通负责协调灵石与人力，断臂绷带透着暗红血迹。他退到一旁。";
 
+    private static final String SUPPORT = "\"evidenceSupport\":{\"version\":1,\"subject\":\"周伯通\","
+            + "\"attribution\":\"EXPLICIT_NARRATION\",\"context\":\"" + CONTENT + "\"}";
+
     private LlmGateway llmGateway;
     private StoryProperties properties;
     private LedgerAdjudicateService service;
@@ -68,7 +71,7 @@ class LedgerAdjudicateServiceTest {
     void rescuesItemWhenQuoteVerifies() {
         ChapterSummaryEntity summary = summaryWithPendingState("character", "phrase-partial");
         stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,"
-                + "\"quote\":\"断臂绷带透着暗红血迹\",\"note\":null}]}");
+                + "\"quote\":\"断臂绷带透着暗红血迹\"," + SUPPORT + ",\"note\":null}]}");
 
         int rescued = service.adjudicate(storyVO(), summary, CONTENT);
 
@@ -135,7 +138,7 @@ class LedgerAdjudicateServiceTest {
     void routesRescuedItemBackToItsOwnAccount() {
         ChapterSummaryEntity summary = summaryWithPendingState("item", "phrase-partial");
         stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,"
-                + "\"quote\":\"断臂绷带透着暗红血迹\",\"note\":null}]}");
+                + "\"quote\":\"断臂绷带透着暗红血迹\"," + SUPPORT + ",\"note\":null}]}");
 
         assertEquals(1, service.adjudicate(storyVO(), summary, CONTENT));
 
@@ -168,7 +171,7 @@ class LedgerAdjudicateServiceTest {
         fact.setValue("右臂重伤");
         summary.setPendingConsistencyFacts(new ArrayList<>(List.of(fact)));
         stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,"
-                + "\"quote\":\"断臂绷带透着暗红血迹\",\"note\":null}]}");
+                + "\"quote\":\"断臂绷带透着暗红血迹\"," + SUPPORT + ",\"note\":null}]}");
 
         assertEquals(1, service.adjudicate(storyVO(), summary, CONTENT));
 
@@ -188,7 +191,7 @@ class LedgerAdjudicateServiceTest {
         summary.setPendingFacts(new ArrayList<>(List.of(
                 pendingState("周伯通"), pendingState("陆沉"))));
         stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,"
-                + "\"quote\":\"断臂绷带透着暗红血迹\",\"note\":null}]}");
+                + "\"quote\":\"断臂绷带透着暗红血迹\"," + SUPPORT + ",\"note\":null}]}");
 
         int rescued = service.adjudicate(storyVO(), summary, CONTENT);
 
@@ -299,7 +302,7 @@ class LedgerAdjudicateServiceTest {
         fabricatedFact.setEvidenceTier(EvidenceMatch.Tier.NO_MATCH.getCode());
         summary.setPendingConsistencyFacts(new ArrayList<>(List.of(partialFact, fabricatedFact)));
 
-        stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,\"quote\":\"断臂绷带透着暗红血迹\"},"
+        stubModel("{\"verdicts\":[{\"index\":1,\"supported\":true,\"quote\":\"断臂绷带透着暗红血迹\"," + SUPPORT + "},"
                 + "{\"index\":2,\"supported\":true,\"quote\":\"夜半时分\"}]}");
         // CONTENT 里没有 "夜半时分"，因此第 2 条走未通过留在挂起层
         int rescued = service.adjudicate(storyVO(), summary, CONTENT);

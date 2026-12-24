@@ -21,8 +21,8 @@ class ConsistencyIndexServiceTest {
         story.setFeatures(features);
         ChapterSummaryEntity summary = ChapterSummaryEntity.builder()
                 .chapterNo(3).summary("夜探废矿").timePoint("寒潮第三日")
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("林越", "左肩重伤，包扎后行动受限", "正文证据")))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("法则解析仪", "冷却中", "系统提示")))
+                .characterStates(List.of(FactAuthorityFixtures.observedState("林越", "左肩重伤，包扎后行动受限", "正文证据")))
+                .itemStates(List.of(FactAuthorityFixtures.observedState("法则解析仪", "冷却中", "系统提示")))
                 .cheatMechanismUsed(true)
                 .build();
 
@@ -247,8 +247,8 @@ class ConsistencyIndexServiceTest {
     void rebuildProjectsVerifiedTermAndNumberFacts() {
         ChapterSummaryEntity summary = ChapterSummaryEntity.builder().chapterNo(8)
                 .consistencyFacts(List.of(
-                        new ChapterSummaryEntity.ConsistencyFact("TERM", "天门关", "天门城", null, "证据"),
-                        new ChapterSummaryEntity.ConsistencyFact("NUMBER", "北境守军", "三千人", "北境", "证据")))
+                        FactAuthorityFixtures.observedFact("TERM", "天门关", "天门城", null, "证据"),
+                        FactAuthorityFixtures.observedFact("NUMBER", "北境守军", "三千人", "北境", "证据")))
                 .build();
         ConsistencyIndexEntity index = service.rebuild(List.of(summary), new StoryVO());
         assertEquals("天门关", index.getTerms().get(0).getCanonical());
@@ -260,7 +260,7 @@ class ConsistencyIndexServiceTest {
     void renderTimeAnchor_rendersLatestStoryTimeAndAgeWithSource() {
         // 时序锚像境界约束一样进入每路 prompt，避免能力与表达媒介提前升级。
         ChapterSummaryEntity ch16 = ChapterSummaryEntity.builder().chapterNo(16).timePoint("正月十六上午")
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                         "NUMBER", "某角色月龄", "十一个月", "角色丙", "证据")))
                 .build();
         ChapterSummaryEntity ch25 = ChapterSummaryEntity.builder().chapterNo(25).timePoint("正月某日下午").build();
@@ -290,7 +290,10 @@ class ConsistencyIndexServiceTest {
     void renderTimeAnchor_returnsEmptyWithoutAgeFact() {
         // 无年龄事实时绝不编造一个年龄塞进 prompt；由装配器整块过滤
         ChapterSummaryEntity onlyTime = ChapterSummaryEntity.builder().chapterNo(3).timePoint("寒潮第三日").build();
-        assertEquals("", ConsistencyIndexService.renderTimeAnchor(List.of(onlyTime)));
+        String anchor = ConsistencyIndexService.renderTimeAnchor(List.of(onlyTime));
+        assertTrue(anchor.contains("【时序锚】"));
+        assertTrue(anchor.contains("寒潮第三日"));
+        assertFalse(anchor.contains("岁"));
         assertEquals("", ConsistencyIndexService.renderTimeAnchor(null));
         assertEquals("", ConsistencyIndexService.renderTimeAnchor(List.of()));
     }
@@ -347,11 +350,7 @@ class ConsistencyIndexServiceTest {
 
     @Test
     void adultAgeAnchorUsesOnlyRulesApplicableToTheCurrentStory() {
-        var age = new ChapterSummaryEntity.ConsistencyFact();
-        age.setType("NUMBER");
-        age.setSubject("角色年龄");
-        age.setScope("工程师");
-        age.setValue("42岁");
+        var age = FactAuthorityFixtures.observedFact("NUMBER", "角色年龄", "42岁", "工程师", "现年42岁");
         var summary = ChapterSummaryEntity.builder().chapterNo(1).consistencyFacts(List.of(age)).build();
 
         String anchor = ConsistencyIndexService.renderTimeAnchor(List.of(summary));
@@ -403,12 +402,12 @@ class ConsistencyIndexServiceTest {
     @Test
     void renderTimeAnchor_picksLatestAgeFactAndFallsBackToSubjectName() {
         ChapterSummaryEntity ch10 = ChapterSummaryEntity.builder().chapterNo(10)
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                         "NUMBER", "某角色月龄", "十个月", "角色丙", "证据")))
                 .build();
         // scope 缺失：人物名从 subject 去掉年龄后缀兜底（"角色丙年龄"→"某角色"）
         ChapterSummaryEntity ch16 = ChapterSummaryEntity.builder().chapterNo(16)
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                         "NUMBER", "角色丙年龄", "十一个月", null, "证据")))
                 .build();
 
@@ -420,10 +419,22 @@ class ConsistencyIndexServiceTest {
     }
 
     @Test
+    void pendingTimePointDoesNotBecomeAnIndexOrWriterAnchor() {
+        var chapter = ChapterSummaryEntity.builder()
+                .chapterNo(1).summary("传闻会在九月开工。")
+                .timePoint("九月").timePointScope("PENDING").build();
+
+        assertTrue(new ConsistencyIndexService().rebuild(List.of(chapter), null).getTimeline().isEmpty());
+        assertEquals("", ConsistencyIndexService.renderTimeAnchor(List.of(chapter)));
+        var baseline = ChapterSummaryEntity.builder().chapterNo(1).build();
+        assertEquals(ConsistencyIndexService.renderWriterTimeAnchor(List.of(baseline)),
+                ConsistencyIndexService.renderWriterTimeAnchor(List.of(chapter)));
+    }
+    @Test
     void renderTimeAnchor_ignoresNonNumberFacts() {
         // 只有 NUMBER 类型的年龄事实才算锚点：TERM 里出现"月龄"字样不应被误采
         ChapterSummaryEntity summary = ChapterSummaryEntity.builder().chapterNo(5)
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                         "TERM", "月龄", "十个月", "角色丙", "证据")))
                 .build();
         assertEquals("", ConsistencyIndexService.renderTimeAnchor(List.of(summary)));
@@ -434,11 +445,11 @@ class ConsistencyIndexServiceTest {
         // #8 第一步：RELATION 事实进入关系台账——同 pair 覆盖旧值（台账回答"现在什么关系"），
         // 首见章号保留在 firstChapter，lastChapter 随更新推进
         ChapterSummaryEntity first = ChapterSummaryEntity.builder().chapterNo(10)
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                         "RELATION", "陆沉与墨璇玑", "结盟", null, "正文证据一")))
                 .build();
         ChapterSummaryEntity second = ChapterSummaryEntity.builder().chapterNo(20)
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                         "RELATION", "陆沉与墨璇玑", "决裂", null, "正文证据二")))
                 .build();
 
@@ -462,7 +473,7 @@ class ConsistencyIndexServiceTest {
         List<ChapterSummaryEntity> summaries = new java.util.ArrayList<>();
         for (int i = 1; i <= 20; i++) {
             summaries.add(ChapterSummaryEntity.builder().chapterNo(i)
-                    .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                    .consistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                             "TERM", "术语" + String.format("%02d", i), "别名" + i, null, "证据")))
                     .build());
         }
@@ -505,7 +516,7 @@ class ConsistencyIndexServiceTest {
         StoryVO story = mechanismStory("星图罗盘", 3);
         ChapterSummaryEntity summary = ChapterSummaryEntity.builder()
                 .chapterNo(4).summary("航道观测")
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("星图罗盘", "校准完毕", "正文")))
+                .itemStates(List.of(FactAuthorityFixtures.observedState("星图罗盘", "校准完毕", "正文")))
                 .build();
 
         ConsistencyIndexEntity index = service.rebuild(List.of(summary), story);

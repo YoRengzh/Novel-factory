@@ -1,5 +1,7 @@
 package cn.novel.yonren.domain.novel.model.entity;
 
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.EvidenceSupport;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -14,7 +16,7 @@ import java.util.List;
  * continuityConflicts 为摘要模型对照当前账本发现的正文偏差（一致性软校验）
  */
 @Data
-@Builder
+@Builder(toBuilder = true)
 @NoArgsConstructor
 @AllArgsConstructor
 public class ChapterSummaryEntity {
@@ -40,6 +42,12 @@ public class ChapterSummaryEntity {
     private String plannedTitle;
     // 150-200 字核心剧情摘要
     private String summary;
+    /**
+     * 截至本章末的覆盖式当前状态快照（唯一权威存储，随 summaries.json 一起提交与回滚，绝不双写独立文件）。
+     * 旧摘要缺省为 null，自动回退旧账本展示。
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private StoryStateSnapshot stateSnapshot;
     // 本章结束时状态发生变化（或首次登场）的角色状态
     private List<StateEntry> characterStates;
     // 本章关键配角的独立行为轨迹；旧摘要缺省为空，兼容既有 summaries.json
@@ -95,6 +103,19 @@ public class ChapterSummaryEntity {
     private List<ForeshadowResolutionClaim> foreshadowResolutionClaims;
     // 本章结束时的时间与地点（时间线连续性锚点）
     private String timePoint;
+    /** CURRENT 仅由唯一正文引文签发，PENDING 不作为日历锚，旧书缺省为 null。 */
+    private String timePointScope;
+
+    /** 未确认、回忆引用或未知的时间只供排查，不能推进续写时钟。 */
+    public boolean hasUnconfirmedTime() {
+        return "PENDING".equalsIgnoreCase(timePointScope)
+                || "REFERENCE".equalsIgnoreCase(timePointScope)
+                || "UNKNOWN".equalsIgnoreCase(timePointScope);
+    }
+
+    public String establishedTimePoint() {
+        return hasUnconfirmedTime() ? null : timePoint;
+    }
     // 主角当前真实境界（如"炼气一层"）：随摘要滚动更新，记忆前缀置顶锁定，治境界数值瞬移
     private String cultivationRealm;
     // 本章核心机制是否产生实际作用；null 表示未核实。老摘要的既有布尔值照旧读取。
@@ -148,7 +169,6 @@ public class ChapterSummaryEntity {
 
     /**
      * 本章的**生成模式**（FREE / RECOVERY；历史章节还可能有已下线的 SCAFFOLDED）。
-     *
      * 落进摘要而非只写日志，是为了让体检能统计模式分布——尤其
      * **非 FREE 占比**（= 兜底路径被吃掉的频率）。
      * 落盘还有个必要原因：{@code StoryJobService} 的健康判停是**读盘重算**的，
@@ -221,6 +241,170 @@ public class ChapterSummaryEntity {
     private cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame narrativeFrame;
 
     /**
+     * 小幕模式：仅幕首章保存当前小幕目标、结束信号与当时的动态设定快照。
+     * 所在章号即起点，最近有效起点至当前章为当前小幕。
+     */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private ArcStart arcStart;
+
+    /** 小幕书仅在显式终审时由末章记录全书状态。 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String completionState;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private FinaleAuditEntity finaleAudit;
+
+    public static String completionOf(List<ChapterSummaryEntity> summaries) {
+        return summaries == null || summaries.isEmpty() ? null : summaries.get(summaries.size() - 1).getCompletionState();
+    }
+
+    /** 经正文核对的章末日期引文，供改稿后从新前文重算时钟。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String timePointEvidence;
+
+    /** 小幕模式：仅当本章写出的变化足以收束当前小幕时填写（必须附正文逐字依据）。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String arcOutcome;
+
+    /** 小幕收束结论的正文逐字依据；未通过程序核对时不入账。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String arcOutcomeEvidence;
+
+    /** 小幕模式：本章发生的持久事实变更（精确键替换或结束）；新整幕流程仅由幕末章统一承载。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private List<ArcFactChange> factChanges;
+
+    /** 新式整幕流程的幕末记录：仅一幕最后一章写入，表明本幕覆盖 [startChapter, 本章] 的实写回顾与稀疏进展。 */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private ArcReview arcReview;
+
+    /** 幕末回顾与可选的实写进展；不保存未来排期或预计跨度。 */
+    @Data
+    @Builder(toBuilder = true)
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ArcReview {
+        private Integer startChapter;
+        private String brief;
+        private List<ArcProgress> progress;
+        /** 本次作者底稿可见片段编号（按编号确定性回取作者原文，不存模型改写世界观）。 */
+        private List<String> bibleUnitIds;
+        /** 底稿片段编号对应的作者原文指纹；作者修订后指纹变化即重新筛选。 */
+        private String bibleSourceHash;
+
+        public List<ArcProgress> progressOrEmpty() {
+            return progress == null ? List.of() : progress;
+        }
+    }
+
+    /** 与某段作者构思有关的一次重要实写结果及其出处定位。 */
+    @Data
+    @Builder(toBuilder = true)
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ArcProgress {
+        /** 关联的大纲段引用或作者原文短句 */
+        private String outlineRef;
+        /** 实际发生了什么（结果性描述） */
+        private String outcome;
+        /** 证据所在实际章节 */
+        private Integer chapterNo;
+        private Integer endChapterNo;
+        /** 起止段号分别相对来源首章、末章（1 起，闭区间） */
+        private Integer paragraphStart;
+        private Integer paragraphEnd;
+        /** 定稿逐字原文摘录 */
+        private String evidence;
+    }
+
+    /** 小幕首章保存的当前幕契约与动态设定快照。 */
+    @Data
+    @Builder(toBuilder = true)
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ArcStart {
+        /** 作者大纲段引用（段起止章或原文片段摘要） */
+        private String outlineRef;
+        /** 当前幕目标 */
+        private String goal;
+        /** 可观察的结束信号/结果标准 */
+        private String resultCriteria;
+        /** 参考跨度（章），仅作提示，不作为自动收束依据 */
+        private Integer estimatedSpan;
+        /** 幕首可选跳时：距上章末的天数偏移（0/空=不跳） */
+        private Integer entryStartOffsetDays;
+        /** 幕首可选跳时的世界内展示时间（明确日期时按公历计算偏移） */
+        private String entryTimeText;
+        /** 幕首整理出的动态设定事实 */
+        private List<BibleFact> bible;
+
+        public List<BibleFact> bibleOrEmpty() {
+            return bible == null ? List.of() : bible;
+        }
+    }
+
+    /** 动态设定表中的一条稳定事实。 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class BibleFact {
+        /** 精确匹配键（旧项无 factId 时原键替换/结束，不做模糊合并） */
+        private String key;
+        /** 栏目：IDENTITY/HOME/ASSET/RELATION/AGREEMENT/OTHER */
+        private String category;
+        /** 当前值 */
+        private String value;
+        /** 确立或最近更新章号 */
+        private Integer chapterNo;
+        /** 正文逐字依据（可为空，作者确认项可无） */
+        private String evidence;
+        /** 来源：MODEL / AUTHOR / PROGRAM */
+        private String source;
+        /** 稳定身份编号（由程序按首次来源章与变更序号分配；旧数据可为空，空时按原键兼容） */
+        private String factId;
+
+        public BibleFact(String key, String category, String value, Integer chapterNo, String evidence, String source) {
+            this(key, category, value, chapterNo, evidence, source, null);
+        }
+
+        public BibleFact copy() {
+            return new BibleFact(key, category, value, chapterNo, evidence, source, factId);
+        }
+    }
+
+    /** 事实变更：SET 替换或新增，END 结束；有 factId 按身份定位，无 factId 按原键兼容。 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ArcFactChange {
+        private String key;
+        private String category;
+        private String value;
+        /** SET / END */
+        private String operation;
+        private String evidence;
+        /** 证据来源起始章号，由程序绑定 */
+        private Integer chapterNo;
+        /** 目标稳定身份（更新已有无 ID 旧项或新增无 ID 兼容项时为空） */
+        private String factId;
+        /** 跨章证据结束章号（单章证据为空） */
+        private Integer endChapterNo;
+        /** 起止段号分别相对来源首章、末章（1 起，闭区间） */
+        private Integer paragraphStart;
+        private Integer paragraphEnd;
+
+        public ArcFactChange(String key, String category, String value, String operation, String evidence,
+                             Integer chapterNo) {
+            this(key, category, value, operation, evidence, chapterNo, null, null, null, null);
+        }
+    }
+
+    /**
      * 三账本归属：挂起层（pendingFacts）是三本账混合后的扁平列表，
      * 裁决入账时必须知道该条原本属于哪一本，否则救回的事实会写错账。
      */
@@ -261,15 +445,20 @@ public class ChapterSummaryEntity {
         private String evidenceTier;
         // 来源账本（AccountKind.code）：仅被隔离条目填充，供裁决层把救回的事实写回原账本
         private String sourceAccount;
+        /** 已定位的叙述层次、归属和原文上下文。历史记录可缺省。 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private EvidenceSupport evidenceSupport;
 
         /**
          * 兼容构造器：evidenceTier / sourceAccount 由证据校验与裁决层回填，构造时无需提供。
          * 保留旧三元签名，避免既有调用点随字段新增而失效
          */
         public StateEntry(String name, String status, String evidence) {
-            this.name = name;
-            this.status = status;
-            this.evidence = evidence;
+            this(name, status, evidence, null, null, null);
+        }
+
+        public StateEntry(String name, String status, String evidence, String evidenceTier, String sourceAccount) {
+            this(name, status, evidence, evidenceTier, sourceAccount, null);
         }
     }
 
@@ -423,17 +612,342 @@ public class ChapterSummaryEntity {
         // 证据档位（EvidenceMatch.Tier.code）：被隔离条目填逐出档供裁决层分流；放宽留痕档
         // （spread / anchored）入账时也填，供观测层统计
         private String evidenceTier;
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private EvidenceSupport evidenceSupport;
 
         /**
          * 兼容构造器：evidenceTier 由证据校验回填，构造时无需提供。
          * 保留旧五元签名，避免既有调用点随字段新增而失效
          */
         public ConsistencyFact(String type, String subject, String value, String scope, String evidence) {
-            this.type = type;
-            this.subject = subject;
-            this.value = value;
-            this.scope = scope;
-            this.evidence = evidence;
+            this(type, subject, value, scope, evidence, null, null);
+        }
+
+        public ConsistencyFact(String type, String subject, String value, String scope, String evidence,
+                               String evidenceTier) {
+            this(type, subject, value, scope, evidence, evidenceTier, null);
+        }
+    }
+
+    /** 截至本章末的覆盖式状态快照：人机皆可读，已完结事项移出归档，人物近况按人名覆盖刷新。 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class StoryStateSnapshot {
+        /** 长期核心档案受控 5 类目（全题材通用，置顶渲染防截断） */
+        public static final List<String> DURABLE_CATEGORIES = List.of(
+                "IDENTITY", "BASE", "RESOURCE", "CAPABILITY", "BOND");
+        public static final int MAX_DURABLE_PER_CATEGORY = 4;
+        public static final int MAX_DURABLE_TOTAL = 12;
+
+        private String currentTime;
+        private String currentPlace;
+        /** 长期核心档案（身份/据点/核心资产/核心能力/核心羁绊）：跨章永久继承，独立物理分层防被近期琐事挤出 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private List<DurableFact> durableFacts;
+        private List<OpenThread> openThreads;
+        private List<String> resolvedMilestones;
+        private List<String> knownFacts;
+        private List<CharacterSnapshot> characterSnapshots;
+        /** 可选：当本章自身未产生有效状态快照、仅携带继承底板时，记录该底板事实的真实来源章；正常本章产出可为 null 或等于本章号 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Integer snapshotSourceChapter;
+        /** 可选：true 表示本章降级或模型未产出有效快照，仅承载已确认长期事实与可靠时钟，不包含本章新确认的人物动作/临时待办/知情范围 */
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        private Boolean carriedOnly;
+
+        @Data
+        @Builder
+        @NoArgsConstructor
+        @AllArgsConstructor
+        public static class DurableFact {
+            private String category;
+            private String key;
+            private String value;
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            private Integer updatedChapter;
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            private Boolean obsolete;
+        }
+
+        @Data
+        @Builder
+        @NoArgsConstructor
+        @AllArgsConstructor
+        public static class OpenThread {
+            private String title;
+            private String status;
+            /** 纯客观起始章号（由程序自动继承维护，只供规划与写手了解跨度，不作机械硬拦截） */
+            private Integer startedChapter;
+        }
+
+        @Data
+        @Builder
+        @NoArgsConstructor
+        @AllArgsConstructor
+        public static class CharacterSnapshot {
+            private String name;
+            private String state;
+            private String knows;
+        }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+        public boolean isCarriedOnly() {
+            return Boolean.TRUE.equals(carriedOnly);
+        }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+        public boolean hasConfirmedFullSnapshot() {
+            return !isCarriedOnly() && hasSubstantiveContent();
+        }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+        public boolean hasSubstantiveContent() {
+            return (durableFacts != null && !durableFacts.isEmpty())
+                    || (openThreads != null && !openThreads.isEmpty())
+                    || (resolvedMilestones != null && !resolvedMilestones.isEmpty())
+                    || (knownFacts != null && !knownFacts.isEmpty())
+                    || (characterSnapshots != null && !characterSnapshots.isEmpty());
+        }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+        public boolean hasContent() {
+            return org.apache.commons.lang3.StringUtils.isNotBlank(currentTime)
+                    || org.apache.commons.lang3.StringUtils.isNotBlank(currentPlace)
+                    || hasSubstantiveContent();
+        }
+
+        public String render(int throughChapter, java.util.Collection<String> focusCast, boolean includeSpan) {
+            return render(throughChapter, focusCast, includeSpan, true);
+        }
+
+        public String render(int throughChapter, java.util.Collection<String> focusCast,
+                             boolean includeSpan, boolean includeOffstageCast) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("【当前故事状态（截至第 ").append(throughChapter).append(" 章）】\n");
+            if (org.apache.commons.lang3.StringUtils.isNotBlank(currentTime)
+                    || org.apache.commons.lang3.StringUtils.isNotBlank(currentPlace)) {
+                sb.append("- 当前时地：")
+                        .append(org.apache.commons.lang3.StringUtils.defaultIfBlank(currentTime, "沿用上章"))
+                        .append("｜")
+                        .append(org.apache.commons.lang3.StringUtils.defaultIfBlank(currentPlace, "沿用上章"))
+                        .append('\n');
+            }
+            if (durableFacts != null && !durableFacts.isEmpty()) {
+                List<DurableFact> renderedDurable = selectDurableFactsForRender(durableFacts, focusCast);
+                if (!renderedDurable.isEmpty()) {
+                    sb.append("【长期核心档案】\n");
+                    for (DurableFact df : renderedDurable) {
+                        sb.append("- [").append(df.getCategory()).append("] ")
+                                .append(df.getKey().trim()).append("：")
+                                .append(df.getValue().trim()).append('\n');
+                    }
+                }
+            }
+            if (openThreads != null && !openThreads.isEmpty()) {
+                sb.append("【未决事项】\n");
+                for (OpenThread t : openThreads) {
+                    if (t == null || org.apache.commons.lang3.StringUtils.isBlank(t.getTitle())) continue;
+                    sb.append("- ").append(t.getTitle().trim());
+                    if (includeSpan && t.getStartedChapter() != null && t.getStartedChapter() > 0) {
+                        int span = Math.max(1, throughChapter - t.getStartedChapter() + 1);
+                        sb.append("（第").append(t.getStartedChapter()).append("章起，已跨").append(span).append("章）");
+                    }
+                    if (org.apache.commons.lang3.StringUtils.isNotBlank(t.getStatus())) {
+                        sb.append("：").append(t.getStatus().trim());
+                    }
+                    sb.append('\n');
+                }
+            }
+            if (knownFacts != null && !knownFacts.isEmpty()) {
+                sb.append("【已知事实与说法归属（数字、材质、约定与关系保持前后一致）】\n");
+                // 读取侧保护：兼容旧存档中的超长快照，最多渲染 20 条；超限时优先保留与未决事项/出场人物相关的事实，再按新近补齐
+                List<String> selectedFacts = selectRelevantFacts(knownFacts, openThreads, focusCast, 20);
+                for (String fact : selectedFacts) {
+                    if (org.apache.commons.lang3.StringUtils.isNotBlank(fact)) {
+                        sb.append("- ").append(fact.trim()).append('\n');
+                    }
+                }
+            }
+            if (characterSnapshots != null && !characterSnapshots.isEmpty()) {
+                java.util.Set<String> focus = new java.util.LinkedHashSet<>();
+                if (focusCast != null) {
+                    focusCast.stream().filter(org.apache.commons.lang3.StringUtils::isNotBlank)
+                            .map(String::trim).forEach(focus::add);
+                }
+                List<CharacterSnapshot> ordered = new java.util.ArrayList<>();
+                if (focus.isEmpty()) {
+                    ordered.addAll(characterSnapshots);
+                } else {
+                    characterSnapshots.stream().filter(c -> c != null && focus.contains(org.apache.commons.lang3.StringUtils.trimToEmpty(c.getName()))).forEach(ordered::add);
+                    if (includeOffstageCast) {
+                        characterSnapshots.stream().filter(c -> c != null && !focus.contains(org.apache.commons.lang3.StringUtils.trimToEmpty(c.getName()))).limit(4).forEach(ordered::add);
+                    }
+                }
+                if (!ordered.isEmpty()) {
+                    sb.append("【人物此刻近况与信息边界】\n");
+                    for (CharacterSnapshot c : ordered) {
+                        if (c == null || org.apache.commons.lang3.StringUtils.isBlank(c.getName())
+                                || org.apache.commons.lang3.StringUtils.isBlank(c.getState())) continue;
+                        sb.append("- ").append(c.getName().trim()).append("：").append(c.getState().trim());
+                        if (org.apache.commons.lang3.StringUtils.isNotBlank(c.getKnows())) {
+                            sb.append("（知情范围：").append(c.getKnows().trim()).append("）");
+                        }
+                        sb.append('\n');
+                    }
+                }
+            }
+            if (resolvedMilestones != null && !resolvedMilestones.isEmpty()) {
+                sb.append("【近期刚完结的大事（已翻篇，不重演）】\n");
+                int from = Math.max(0, resolvedMilestones.size() - 8);
+                for (int i = from; i < resolvedMilestones.size(); i++) {
+                    String m = resolvedMilestones.get(i);
+                    if (org.apache.commons.lang3.StringUtils.isNotBlank(m)) sb.append("- ").append(m.trim()).append('\n');
+                }
+            }
+            return sb.toString().trim();
+        }
+
+        public static List<DurableFact> selectDurableFactsForRender(List<DurableFact> facts) {
+            return selectDurableFactsForRender(facts, null);
+        }
+
+        public static List<DurableFact> selectDurableFactsForRender(
+                List<DurableFact> facts, java.util.Collection<String> focusCast) {
+            if (facts == null || facts.isEmpty()) {
+                return List.of();
+            }
+            java.util.Set<String> focusNames = new java.util.LinkedHashSet<>();
+            if (focusCast != null) {
+                for (String name : focusCast) {
+                    if (org.apache.commons.lang3.StringUtils.isNotBlank(name)) {
+                        String trimmed = name.trim();
+                        if (trimmed.length() >= 2) {
+                            focusNames.add(trimmed);
+                        }
+                    }
+                }
+            }
+            record IndexedFact(DurableFact fact, int originalIndex, boolean focusMatched, int updatedChapter) {}
+            List<IndexedFact> valid = new java.util.ArrayList<>();
+            for (int i = 0; i < facts.size(); i++) {
+                DurableFact f = facts.get(i);
+                if (f == null || Boolean.TRUE.equals(f.getObsolete())
+                        || org.apache.commons.lang3.StringUtils.isBlank(f.getKey())
+                        || org.apache.commons.lang3.StringUtils.isBlank(f.getValue())) {
+                    continue;
+                }
+                String cat = org.apache.commons.lang3.StringUtils.trimToEmpty(f.getCategory())
+                        .toUpperCase(java.util.Locale.ROOT);
+                if (!DURABLE_CATEGORIES.contains(cat)) {
+                    cat = "IDENTITY";
+                }
+                String key = f.getKey().trim();
+                String value = f.getValue().trim();
+                boolean matched = false;
+                if (!focusNames.isEmpty()) {
+                    for (String name : focusNames) {
+                        if (key.contains(name) || value.contains(name)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                int updated = f.getUpdatedChapter() == null ? 0 : f.getUpdatedChapter();
+                valid.add(new IndexedFact(
+                        DurableFact.builder()
+                                .category(cat)
+                                .key(key)
+                                .value(value)
+                                .updatedChapter(f.getUpdatedChapter())
+                                .build(),
+                        i, matched, updated));
+            }
+            if (valid.isEmpty()) {
+                return List.of();
+            }
+            valid.sort((a, b) -> {
+                int cmp = Boolean.compare(b.focusMatched(), a.focusMatched());
+                if (cmp != 0) {
+                    return cmp;
+                }
+                cmp = Integer.compare(b.updatedChapter(), a.updatedChapter());
+                if (cmp != 0) {
+                    return cmp;
+                }
+                return Integer.compare(b.originalIndex(), a.originalIndex());
+            });
+            java.util.Map<String, List<DurableFact>> byCat = new java.util.LinkedHashMap<>();
+            for (String cat : DURABLE_CATEGORIES) {
+                byCat.put(cat, new java.util.ArrayList<>());
+            }
+            int totalPicked = 0;
+            for (IndexedFact item : valid) {
+                if (totalPicked >= MAX_DURABLE_TOTAL) {
+                    break;
+                }
+                List<DurableFact> bucket = byCat.get(item.fact().getCategory());
+                if (bucket.size() < MAX_DURABLE_PER_CATEGORY) {
+                    bucket.add(item.fact());
+                    totalPicked++;
+                }
+            }
+            List<DurableFact> result = new java.util.ArrayList<>(totalPicked);
+            for (List<DurableFact> bucket : byCat.values()) {
+                result.addAll(bucket);
+            }
+            return result;
+        }
+
+        private static List<String> selectRelevantFacts(List<String> facts, List<OpenThread> threads,
+                                                        java.util.Collection<String> focusCast, int limit) {
+            List<String> cleaned = facts.stream()
+                    .filter(org.apache.commons.lang3.StringUtils::isNotBlank)
+                    .map(String::trim)
+                    .toList();
+            if (cleaned.size() <= limit) {
+                return cleaned;
+            }
+            java.util.Set<String> anchors = new java.util.LinkedHashSet<>();
+            if (focusCast != null) {
+                focusCast.stream().filter(org.apache.commons.lang3.StringUtils::isNotBlank)
+                        .map(String::trim).filter(s -> s.length() >= 2).forEach(anchors::add);
+            }
+            if (threads != null) {
+                for (OpenThread t : threads) {
+                    if (t != null && org.apache.commons.lang3.StringUtils.isNotBlank(t.getTitle())) {
+                        String title = t.getTitle().trim();
+                        if (title.length() >= 2) anchors.add(title);
+                    }
+                }
+            }
+            java.util.LinkedHashSet<Integer> picked = new java.util.LinkedHashSet<>();
+            if (!anchors.isEmpty()) {
+                for (int i = cleaned.size() - 1; i >= 0 && picked.size() < limit; i--) {
+                    String f = cleaned.get(i);
+                    for (String anchor : anchors) {
+                        if (f.contains(anchor)) {
+                            picked.add(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (int i = cleaned.size() - 1; i >= 0 && picked.size() < limit; i--) {
+                picked.add(i);
+            }
+            List<Integer> sortedIdx = new java.util.ArrayList<>(picked);
+            java.util.Collections.sort(sortedIdx);
+            List<String> result = new java.util.ArrayList<>(sortedIdx.size());
+            for (int idx : sortedIdx) {
+                result.add(cleaned.get(idx));
+            }
+            return result;
         }
     }
 

@@ -46,7 +46,7 @@ class FinaleReviewServiceTest {
                 + "{\"dimension\":\"WORLD_STATE\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"}]}");
 
         FinaleAuditEntity audit = service.review(module(), stage,
-                List.of(openForeshadow()), summaries(), null);
+                List.of(openForeshadow()), summaries(), Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。", 9, "幽冥谷使者夜袭外门。"), null);
 
         assertEquals(4, audit.getDimensions().size());
         assertTrue(audit.isOverallPass());
@@ -55,7 +55,7 @@ class FinaleReviewServiceTest {
     }
 
     @Test
-    void review_fabricatedEvidenceJudgedUnmet() {
+    void review_fabricatedEvidenceStaysPending() {
         StageBlueprintEntity stage = finalStage();
         stubModel("{\"overall\":false,\"dimensions\":["
                 + "{\"dimension\":\"FINALE_COMMITMENTS\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
@@ -65,21 +65,13 @@ class FinaleReviewServiceTest {
                 + "\"openForeshadows\":[\"魔种未清\"]}");
 
         FinaleAuditEntity audit = service.review(module(), stage,
-                List.of(openForeshadow()), summaries(), null);
+                List.of(openForeshadow()), summaries(), Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。", 9, "幽冥谷使者夜袭外门。"), null);
 
-        assertFalse(audit.isOverallPass());
-        FinaleAuditEntity.DimensionResult fate = audit.getDimensions().stream()
-                .filter(d -> FinaleReviewService.DIM_CHARACTER_FATE.equals(d.getDimension())).findFirst().orElseThrow();
-        // 宁严勿松：引用非该章记忆原文 → 未通过，证据置空
-        assertFalse(fate.getMet());
-        assertNull(fate.getEvidence());
-        assertTrue(fate.getNote().contains("证据校验失败"));
-        // 缺口落入 reworkTasks 供末卷返工
-        assertTrue(audit.getReworkTasks().stream().anyMatch(t -> t.contains("主要角色命运")));
+        assertNull(audit, "编造证据不能制造返工任务");
     }
 
     @Test
-    void review_chapterNoOutOfRangeJudgedUnmet() {
+    void review_chapterNoOutOfRangeStaysPending() {
         StageBlueprintEntity stage = finalStage();
         stubModel("{\"overall\":false,\"dimensions\":["
                 + "{\"dimension\":\"FINALE_COMMITMENTS\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
@@ -88,15 +80,40 @@ class FinaleReviewServiceTest {
                 + "{\"dimension\":\"WORLD_STATE\",\"met\":true,\"chapterNo\":99,\"evidence\":\"气旋一涨\"}]}");
 
         FinaleAuditEntity audit = service.review(module(), stage,
-                List.of(openForeshadow()), summaries(), null);
+                List.of(openForeshadow()), summaries(), Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。", 9, "幽冥谷使者夜袭外门。"), null);
 
+        assertNull(audit, "越界证据的结论仍待核实");
+    }
+
+    @Test
+    void review_unlocatedCommittedEvidenceStaysPending() {
+        stubModel("{\"overall\":true,\"dimensions\":["
+                + "{\"dimension\":\"FINALE_COMMITMENTS\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
+                + "{\"dimension\":\"FORESHADOW\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
+                + "{\"dimension\":\"CHARACTER_FATE\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
+                + "{\"dimension\":\"WORLD_STATE\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"}]}");
+        assertNull(service.review(module(), finalStage(), List.of(), summaries(),
+                Map.of(5, "丹田毫无动静。", 9, "幽冥谷使者夜袭外门。"), null));
+    }
+
+    @Test
+    void review_missingCommittedSourceStaysPending() {
+        assertNull(service.review(module(), finalStage(), List.of(), summaries(),
+                Map.of(5, "丹田气旋一涨。"), null));
+        assertNull(service.review(module(), finalStage(), List.of(), summaries(), Map.of(), null));
+        org.mockito.Mockito.verifyNoInteractions(llmGateway);
+    }
+    @Test
+    void review_knownGapProducesSpecificReworkTask() {
+        stubModel("{\"overall\":false,\"dimensions\":["
+                + "{\"dimension\":\"FINALE_COMMITMENTS\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
+                + "{\"dimension\":\"FORESHADOW\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
+                + "{\"dimension\":\"CHARACTER_FATE\",\"met\":false,\"note\":\"主角尚未找到失散家人\"},"
+                + "{\"dimension\":\"WORLD_STATE\",\"met\":true,\"chapterNo\":9,\"evidence\":\"幽冥谷使者夜袭外门\"}]}");
+        var audit = service.review(module(), finalStage(), List.of(), summaries(),
+                Map.of(5, "丹田气旋一涨。", 9, "幽冥谷使者夜袭外门。"), null);
         assertFalse(audit.isOverallPass());
-        FinaleAuditEntity.DimensionResult world = audit.getDimensions().stream()
-                .filter(d -> FinaleReviewService.DIM_WORLD_STATE.equals(d.getDimension())).findFirst().orElseThrow();
-        assertFalse(world.getMet());
-        assertTrue(world.getNote().contains("越界"));
-        assertTrue(audit.getReworkTasks().stream().anyMatch(t -> t.contains("终局世界与局面状态")));
-        assertFalse(audit.getReworkTasks().stream().anyMatch(t -> t.contains("灾后世界状态")));
+        assertTrue(audit.getReworkTasks().stream().anyMatch(task -> task.contains("主角尚未找到失散家人")));
     }
 
     @Test
@@ -107,7 +124,7 @@ class FinaleReviewServiceTest {
                 + "{\"dimension\":\"FORESHADOW\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"},"
                 + "{\"dimension\":\"CHARACTER_FATE\",\"met\":true,\"chapterNo\":5,\"evidence\":\"气旋一涨\"}]}");
 
-        assertNull(service.review(module(), stage, List.of(), summaries(), null));
+        assertNull(service.review(module(), stage, List.of(), summaries(), Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。", 9, "幽冥谷使者夜袭外门。"), null));
     }
 
     @Test
@@ -115,7 +132,7 @@ class FinaleReviewServiceTest {
         StageBlueprintEntity stage = finalStage();
         when(llmGateway.complete(any(), any(LlmCall.class))).thenThrow(new RuntimeException("timeout"));
 
-        assertNull(service.review(module(), stage, List.of(), summaries(), null));
+        assertNull(service.review(module(), stage, List.of(), summaries(), Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。", 9, "幽冥谷使者夜袭外门。"), null));
     }
 
     @Test
@@ -123,7 +140,7 @@ class FinaleReviewServiceTest {
         StageBlueprintEntity stage = finalStage();
         // 无区间内摘要 → 不可核验
         assertNull(service.review(module(), stage, List.of(),
-                List.of(ChapterSummaryEntity.builder().chapterNo(1).summary("x").build()), null));
+                List.of(ChapterSummaryEntity.builder().chapterNo(1).summary("x").build()), Map.of(), null));
     }
 
     @Test
@@ -136,7 +153,7 @@ class FinaleReviewServiceTest {
                 + "{\"dimension\":\"WORLD_STATE\",\"met\":false,\"note\":\"缺口\"}]}");
         Map<String, String> sink = new HashMap<>();
 
-        service.review(module(), stage, List.of(openForeshadow()), summaries(), sink);
+        service.review(module(), stage, List.of(openForeshadow()), summaries(), Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。", 9, "幽冥谷使者夜袭外门。"), sink);
 
         String user = sink.get("user");
         assertTrue(user.contains("FINALE_COMMITMENTS"));
@@ -184,9 +201,9 @@ class FinaleReviewServiceTest {
                 ChapterSummaryEntity.builder()
                         .chapterNo(9).title("第9章")
                         .summary("幽冥谷使者夜袭外门，被击退后订立盟约。")
-                        .characterStates(List.of(new ChapterSummaryEntity.StateEntry(
+                        .characterStates(List.of(FactAuthorityFixtures.observedState(
                                 "幽冥谷", "公开敌对", "幽冥谷使者夜袭外门")))
-                        .factionStates(List.of(new ChapterSummaryEntity.StateEntry(
+                        .factionStates(List.of(FactAuthorityFixtures.observedState(
                                 "外门", "重建中", "外门开始重建")))
                         .build());
     }

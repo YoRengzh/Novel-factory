@@ -61,6 +61,7 @@ class QualityReviewServiceTest {
         llmGateway = mock(LlmGateway.class);
         storyRepository = mock(IStoryRepository.class);
         properties = new QualityReviewProperties();
+        properties.setEnabled(true);
         properties.setIntervalChapters(10);
         properties.setSampleSize(3);
         properties.setRubricVersion("v1");

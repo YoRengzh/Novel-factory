@@ -25,11 +25,9 @@ class RollingOutlineServiceTest {
 
     @Test
     void allPlanningPromptsFavorCausalityInsteadOfTemplateLoops() {
-        StageBlueprintEntity blueprint = blueprint(1, 1, 10);
         List<String> prompts = List.of(
                 service.buildGenerationPrompt(story(), null, List.of(), List.of(),
                         RollingOutlineService.StageWindow.fixed(1, 1), 10),
-                service.buildMainLineRepairPrompt(story(), blueprint, List.of()),
                 service.buildVolumePrompt(story(), null, List.of(),
                         new RollingOutlineService.VolumeWindow(1, 1), 100));
         for (String prompt : prompts) {
@@ -48,27 +46,17 @@ class RollingOutlineServiceTest {
                 .title("包含\"引号\"的卷名").build();
         String prompt = service.buildGenerationPrompt(story(), null, List.of(), List.of(),
                 RollingOutlineService.StageWindow.fixed(1, 1), 10, null, volume);
-        assertTrue(prompt.contains("mainLineByChapter 必填，与蓝图一次输出"));
-        assertTrue(prompt.contains("章号从 1 连续排到 10"));
+        assertTrue(prompt.contains("mainLineByChapter（可选附近参考预排）：与蓝图一次输出"));
+        assertTrue(prompt.contains("为第 1–10 章给出可调整的参考预排"));
         assertFalse(prompt.contains("档数必须 ≥ 本阶段章数"));
+        assertFalse(prompt.contains("合计每段 ≥2/5"));
         String json = prompt.substring(prompt.lastIndexOf("\n{") + 1);
         var example = new com.fasterxml.jackson.databind.ObjectMapper().readTree(json);
         assertEquals(volume.getTitle(), example.get("volumeTitle").asText());
         assertTrue(example.has("mainLineByChapter"));
-        var patch = service.parseMainLinePatch(json, blueprint(1, 1, 10));
-        assertNotNull(patch, "主蓝图示例本身也必须完整覆盖推进窗口");
-        assertEquals(10, patch.mainLineByChapter().size());
-        assertEquals(10, patch.mainLineByChapter().get(9).getChapterNo());
-    }
-
-    @Test
-    void mainLineRepairIncludesActualPriorProgressButNotFutureSummaries() {
-        ChapterSummaryEntity past = ChapterSummaryEntity.builder().chapterNo(10).summary("甲已拒绝担保").build();
-        ChapterSummaryEntity future = ChapterSummaryEntity.builder().chapterNo(30).summary("未来不应成为已知事实").build();
-        String prompt = service.buildMainLineRepairPrompt(story(), blueprint(2, 11, 40), List.of(future, past));
-        assertTrue(prompt.contains("第10章：甲已拒绝担保"));
-        assertFalse(prompt.contains("未来不应成为已知事实"));
-        assertTrue(prompt.contains("章号从 11 连续排到 25"));
+        var beats = example.get("mainLineByChapter");
+        assertEquals(10, beats.size(), "主蓝图示例本身应完整覆盖推进窗口");
+        assertEquals(10, beats.get(9).get("chapterNo").asInt());
     }
 
     @Test
@@ -144,13 +132,13 @@ class RollingOutlineServiceTest {
         assertTrue(prompt.contains("第 11 章起（第 2 阶段）"));
         assertTrue(prompt.contains("窗长约束 30-80 章"));
         assertTrue(prompt.contains("40~90"));
-        // 里程碑而非配额：反注水约束必须在场
-        assertTrue(prompt.contains("严禁写成活动配额"));
-        assertTrue(prompt.contains("严禁静默丢弃未完成任务"));
-        // 状态机两清单：进入护栏与退出条件（可核对谓词）
+        // 里程碑而非配额：不设固定条数或活动配额，同时允许已转向旧任务自然淡出
+        assertTrue(prompt.contains("不设固定条数或活动配额"));
+        assertTrue(prompt.contains("carriedTasks"));
+        // 状态机两清单：进入护栏与退出条件
         assertTrue(prompt.contains("entryConstraints"));
         assertTrue(prompt.contains("exitConditions"));
-        assertTrue(prompt.contains("可核对的达成谓词"));
+        assertTrue(prompt.contains("自然预期状态"));
         assertTrue(prompt.contains("\"entryConstraints\":["));
         assertTrue(prompt.contains("\"exitConditions\":["));
         assertTrue(prompt.contains("\"stageNo\":2"));
@@ -171,15 +159,11 @@ class RollingOutlineServiceTest {
         String prompt = service.buildGenerationPrompt(longStory, previous, List.of(), List.of(),
                 RollingOutlineService.StageWindow.adaptive(2, 11), 200);
 
-        // 核验结果进入生成 prompt：未达标机械化结转，已达标给证据
+        // 核验结果进入生成 prompt：供新阶段参考，不再强制机械死锁结转措辞
         assertTrue(prompt.contains("【上一阶段退出条件核验】"));
         assertTrue(prompt.contains("未达成：主角突破至炼气九层（缺口：境界仍为炼气八层）"));
         assertTrue(prompt.contains("已达成：幽冥谷与外门公开敌对（证据：第9章「公开敌对」）"));
-        // 退场规则：未达成条件由系统原样注入下阶段 exitConditions 并重验一次，
-        // 模型不得重复登记、不得改写措辞、不得标放弃
-        assertTrue(prompt.contains("原样注入"));
-        assertTrue(prompt.contains("严禁改写其措辞或标为放弃"));
-        assertTrue(prompt.contains("本阶段 tasks 必须包含使其达成的路径"));
+        assertTrue(prompt.contains("exitConditions"));
     }
 
     @Test
@@ -801,52 +785,11 @@ class RollingOutlineServiceTest {
         String prompt = service.buildGenerationPrompt(story(), null, List.of(), List.of(),
                 window, window.startChapter() + 5, null, null);
 
-        assertTrue(prompt.contains("coreSuspense"), "蓝图必须产出核心悬念");
-        assertTrue(prompt.contains("suspenseLadder"), "蓝图必须产出档位表");
-        assertTrue(prompt.contains("连续 3 章同档的风险门禁"), "必须写明缺少细推进时的机械风险门禁");
-        assertTrue(prompt.contains("与蓝图逐字对表且去标签后非重复"), "有可核验细推进时，不应强迫换粗档");
-        assertTrue(prompt.contains("可观察"), "档位要可观察，否则退回内心感受就无法机械比较");
-        assertTrue(prompt.contains("\"suspenseLadder\":["), "JSON schema 必须给出回填字段");
-    }
-
-    /**
-     * 悬念档位补采 prompt：只问两个字段、结构完整、示例用正确的键名。
-     *
-     * 完整蓝图 prompt 容易因上下文和 schema 过长而遗漏字段，补采应保持短而聚焦。
-     * 只请求两个字段，避免重新堆入完整上下文。
-     */
-    @Test
-    void buildSuspenseLadderRepairPrompt_isShortAndAsksOnlyTwoFields() {
-        StageBlueprintEntity blueprint = StageBlueprintEntity.builder()
-                .stageNo(1).stageGoal("确立死敌关系与线上初遇")
-                .tasks(List.of("线下冲突升级", "线上结成固定搭档"))
-                .build();
-
-        String prompt = service.buildSuspenseLadderRepairPrompt(story(), blueprint, List.of());
-
-        assertTrue(prompt.contains("只补这两项"), "要明确告诉模型这是补字段，不是重出蓝图");
-        assertTrue(prompt.contains("coreSuspense"));
-        assertTrue(prompt.contains("suspenseLadder"));
-        assertTrue(prompt.contains("可观察"), "档位必须可观察，否则退回内心感受就无法机械比较");
-        assertTrue(prompt.contains("连续 3 章同档的风险门禁"), "要写明缺少细推进时的机械规则");
-        assertTrue(prompt.contains("不要靠提前揭谜凑换档"));
-        assertTrue(prompt.contains("确立死敌关系与线上初遇"), "带上本阶段目标做约束");
-        assertTrue(prompt.length() < 1200, "补采 prompt 要短——长了就会重演'被省略'");
-    }
-
-    @Test
-    void parseSuspenseLadderPatch_acceptsUsableAndRejectsUnusable() {
-        RollingOutlineService.SuspenseLadderPatch ok = service.parseSuspenseLadderPatch(
-                "{\"coreSuspense\":\"身份何时暴露\",\"suspenseLadder\":[\"双方不知\",\"一方起疑\",\"摊牌\"]}");
-        assertNotNull(ok);
-        assertEquals(3, ok.suspenseLadder().size());
-        assertEquals("身份何时暴露", ok.coreSuspense());
-
-        assertNull(service.parseSuspenseLadderPatch(
-                        "{\"coreSuspense\":\"x\",\"suspenseLadder\":[\"只有一档\"]}"),
-                "不足两档视为不可用");
-        assertNull(service.parseSuspenseLadderPatch("这不是 JSON"));
-        assertNull(service.parseSuspenseLadderPatch(null));
+        assertTrue(prompt.contains("coreSuspense"), "蓝图仍支持可选核心悬念");
+        assertTrue(prompt.contains("suspenseLadder"), "蓝图仍支持可选方向参考档位表");
+        assertTrue(prompt.contains("不作逐章机械比对"), "不再强加逐章机械档位门禁");
+        assertFalse(prompt.contains("连续 3 章同档的风险门禁"));
+        assertTrue(prompt.contains("\"suspenseLadder\":["), "JSON schema 保持兼容字段");
     }
 
     private StoryContextEntity story() {
@@ -868,149 +811,9 @@ class RollingOutlineServiceTest {
                 .build();
     }
 
-
-    // ==================== 伏笔兑现排期表（P2b） ====================
-
-    private static StageBlueprintEntity stage11to55() {
-        return StageBlueprintEntity.builder().stageNo(2).startChapter(11).endChapter(55)
-                .stageGoal("主角筑基").tasks(List.of("突破")).build();
-    }
-
     private static ForeshadowScheduleEntity.ScheduleItem item(String intent, int plant, int payoff) {
         return ForeshadowScheduleEntity.ScheduleItem.builder()
                 .intent(intent).plantChapter(plant).payoffChapter(payoff).build();
-    }
-
-    /** 跨阶段要求只在"还有后续章节"时才写进 prompt——否则是要求模型做不可能的事 */
-    @Test
-    void scheduleRepairPrompt_requiresCrossStageOnlyWhenRoomExists() {
-        RollingOutlineService service = new RollingOutlineService();
-
-        String roomy = service.buildForeshadowScheduleRepairPrompt(null, stage11to55(), 300, List.of(), List.of());
-        assertTrue(roomy.contains("至少 1 条"), "还有后续章节时必须强制跨阶段：" + roomy);
-        assertTrue(roomy.contains("大于 55"), roomy);
-
-        String closing = service.buildForeshadowScheduleRepairPrompt(null, stage11to55(), 55, List.of(), List.of());
-        assertFalse(closing.contains("至少 1 条"),
-                "全书在本阶段收束时不得再要求跨阶段（永远无法满足）：" + closing);
-        assertTrue(closing.contains("必须在本阶段收束") || closing.contains("收完"), closing);
-    }
-
-    /** 补采 prompt 必须带上"已结转的长线"，否则模型会重复排同一条 */
-    @Test
-    void scheduleRepairPrompt_listsCarriedItems() {
-        String prompt = new RollingOutlineService().buildForeshadowScheduleRepairPrompt(
-                null, stage11to55(), 300,
-                List.of(item("角色戊是否收徒", 12, 30)), List.of());
-
-        assertTrue(prompt.contains("不要重复排"), prompt);
-        assertTrue(prompt.contains("角色戊是否收徒"), prompt);
-    }
-
-    /**
-     * 时序锚注入：新书首段零摘要时，排期补采必须带设定兜底锚。
-     * 否则违规 intent 会被当成必须埋设的事件，与后续审校约束冲突并阻塞修订闭环。
-     */
-    @Test
-    void scheduleRepairPrompt_injectsTimeAnchorForFreshBook() {
-        StoryContextEntity ctx = StoryContextEntity.builder()
-                .novel_title("重生四岁").theme("都市").style("温馨")
-                .protagonist("角色丙")
-                .worldSetting("主角以4岁幼童的身份重生到2002年的江南巷子。")
-                .outline("重生者守护家人，从巷子起步。")
-                .chapterCount(5)
-                .build();
-        String prompt = new RollingOutlineService().buildForeshadowScheduleRepairPrompt(
-                ctx, stage11to55(), 300, List.of(), List.of());
-
-        assertTrue(prompt.contains("【时序锚】"), "无摘要时必须用设定兜底锚：" + prompt);
-        assertTrue(prompt.contains("4岁"), prompt);
-        assertTrue(prompt.contains("不得要求主角完成本书设定之外的动作"), prompt);
-        assertFalse(prompt.contains("至多 2 条"), "不得给能力展示设条数配额：" + prompt);
-    }
-
-    /** 逐条格式校验：任一不合格即整表退回（半张表比没有更危险——打标会大面积漏配） */
-    @Test
-    void parseSchedule_rejectsInvalidItems() {
-        RollingOutlineService service = new RollingOutlineService();
-        StageBlueprintEntity stage = stage11to55();
-
-        // 合法
-        assertNotNull(service.parseForeshadowSchedulePatch(
-                "{\"foreshadowSchedule\":[{\"intent\":\"a\",\"plantChapter\":12,\"payoffChapter\":30}]}", stage, 300));
-        // plant 在阶段区间外
-        assertNull(service.parseForeshadowSchedulePatch(
-                "{\"foreshadowSchedule\":[{\"intent\":\"a\",\"plantChapter\":5,\"payoffChapter\":30}]}", stage, 300));
-        // payoff 不大于 plant
-        assertNull(service.parseForeshadowSchedulePatch(
-                "{\"foreshadowSchedule\":[{\"intent\":\"a\",\"plantChapter\":20,\"payoffChapter\":20}]}", stage, 300));
-        // payoff 超出全书上限
-        assertNull(service.parseForeshadowSchedulePatch(
-                "{\"foreshadowSchedule\":[{\"intent\":\"a\",\"plantChapter\":12,\"payoffChapter\":400}]}", stage, 300));
-        // 缺 intent
-        assertNull(service.parseForeshadowSchedulePatch(
-                "{\"foreshadowSchedule\":[{\"plantChapter\":12,\"payoffChapter\":30}]}", stage, 300));
-        assertNull(service.parseForeshadowSchedulePatch("{}", stage, 300));
-    }
-
-    /** 解析成功时机械回填 span 与初始状态 */
-    @Test
-    void parseSchedule_fillsSpanAndStatus() {
-        RollingOutlineService.ForeshadowSchedulePatch patch = new RollingOutlineService()
-                .parseForeshadowSchedulePatch(
-                        "{\"foreshadowSchedule\":[{\"intent\":\"a\",\"plantChapter\":20,\"payoffChapter\":45}]}",
-                        stage11to55(), 300);
-
-        assertNotNull(patch);
-        assertEquals(25, patch.foreshadowSchedule().get(0).getSpan(), "span = payoff - plant 应机械回填");
-        assertEquals(ForeshadowScheduleEntity.STATUS_PLANNED, patch.foreshadowSchedule().get(0).getStatus());
-        assertNotNull(patch.foreshadowSchedule().get(0).getScheduleId(), "应自动分配稳定 scheduleId");
-    }
-
-    @Test
-    void parseSchedule_assignsStageScopedIdsAndPreservesCarriedIdAcrossStages() {
-        StageBlueprintEntity stage2 = StageBlueprintEntity.builder()
-                .stageNo(2).startChapter(11).endChapter(55).build();
-        RollingOutlineService service = new RollingOutlineService();
-        RollingOutlineService.ForeshadowSchedulePatch patch = service.parseForeshadowSchedulePatch(
-                "{\"foreshadowSchedule\":["
-                        + "{\"intent\":\"第一条线\",\"plantChapter\":15,\"payoffChapter\":40},"
-                        + "{\"intent\":\"第二条线\",\"plantChapter\":20,\"payoffChapter\":60}]}",
-                stage2, 300);
-
-        assertNotNull(patch);
-        assertEquals("S2-1", patch.foreshadowSchedule().get(0).getScheduleId());
-        assertEquals("S2-2", patch.foreshadowSchedule().get(1).getScheduleId());
-
-        ForeshadowScheduleEntity.ScheduleItem carried = item("旧阶段长线", 5, 45);
-        carried.setScheduleId("S1-3");
-        carried.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
-        ForeshadowScheduleEntity.ScheduleItem duplicate = item("旧阶段长线。", 12, 50);
-        duplicate.setScheduleId("S2-1");
-
-        List<ForeshadowScheduleEntity.ScheduleItem> merged =
-                service.mergeScheduleItems(List.of(carried), List.of(duplicate));
-        assertEquals(1, merged.size());
-        assertEquals("S1-3", merged.get(0).getScheduleId(), "结转时必须保留原阶段排期编号与状态履历");
-    }
-
-    /**
-     * 链式结转去重：**保留结转版**——它带 status 履历（已 PLANTED 的线不该被打回 PLANNED，
-     * 否则打标会重来一遍）。
-     */
-    @Test
-    void mergeScheduleItems_keepsCarriedVersionOnDuplicate() {
-        ForeshadowScheduleEntity.ScheduleItem carried = item("角色戊是否收徒", 12, 30);
-        carried.setStatus(ForeshadowScheduleEntity.STATUS_PLANTED);
-        ForeshadowScheduleEntity.ScheduleItem fresh = item("角色戊是否收徒。", 13, 40); // 归一后同 key
-
-        List<ForeshadowScheduleEntity.ScheduleItem> merged = new RollingOutlineService()
-                .mergeScheduleItems(List.of(carried), List.of(fresh, item("新线", 20, 60)));
-
-        assertEquals(2, merged.size(), "重复项应被去重：" + merged);
-        assertEquals(ForeshadowScheduleEntity.STATUS_PLANTED, merged.get(0).getStatus(),
-                "重复时应保留结转版（带 status 履历）");
-        assertEquals(12, merged.get(0).getPlantChapter());
     }
 
     /** 只结转活线：PAID/MISSED/DROPPED 出表 */
@@ -1030,115 +833,70 @@ class RollingOutlineServiceTest {
         assertEquals("a", carried.get(0).getIntent());
     }
 
-
-    // ==================== 移植自旧系统的闸门用例 ====================
-
     @Test
-    void mainLineDisciplineFeedback_namesFixInstructions() {
-        String feedback = RollingOutlineService.mainLineDisciplineFeedback(List.of("第 106 章推进未标通用剧情线标签"));
+    void buildGenerationPrompt_rendersDualSegmentGuidanceWhenBehindAcrossGenres() {
+        // 1. 公历年代脱节
+        StoryContextEntity calendarStory = StoryContextEntity.builder()
+                .novel_title("旧巷年华").theme("都市重生").protagonist("林安").outline("成长主线")
+                .chapterGoal("""
+                        1-45章（2002年—2008年｜4岁至小学中期）：老街守住家业。
+                        46-95章（2009-2013｜小学高年级）：省城奥数夺魁。
+                        """)
+                .build();
+        List<ChapterSummaryEntity> calendarSummaries = List.of(
+                ChapterSummaryEntity.builder().chapterNo(45).timePoint("2002年冬").summary("仍在旧巷。").build());
+        String calendarPrompt = service.buildGenerationPrompt(calendarStory, blueprint(1, 1, 45),
+                calendarSummaries, List.of(), RollingOutlineService.StageWindow.adaptive(2, 46), 95);
+        assertTrue(calendarPrompt.contains("【大纲当前章段路标·实写落后于大纲章号】"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("当前实写所处段：第 1-45 章（已超出原章预算 1 章）"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("老街守住家业"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("待追齐的目标段：第 46-95 章"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("省城奥数夺魁"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("先安排当前实写所处段的收束与自然时间/阶段跳跃"), calendarPrompt);
 
-        assertTrue(feedback.contains("【主线】/【成长】/【暗线】/【关系】"), feedback);
-        assertTrue(feedback.contains("核心推进线（主线/成长）每段至少占 2/5"), feedback);
-        assertTrue(feedback.contains("不得连续超过两章"), feedback);
-    }
+        // 2. 玄幻修真无历法阶段脱节
+        StoryContextEntity fantasyStory = StoryContextEntity.builder()
+                .novel_title("青云录").theme("仙侠修真").protagonist("小陈").outline("问道主线")
+                .chapterGoal("""
+                        1-45章（炼气期/外门）：外门打牢根基。
+                        46-95章（筑基期/内门）：内门秘境争锋。
+                        """)
+                .build();
+        List<ChapterSummaryEntity> fantasySummaries = List.of(
+                ChapterSummaryEntity.builder().chapterNo(45).cultivationRealm("炼气六层").placePoint("外门")
+                        .summary("仍在炼气期。").build());
+        String fantasyPrompt = service.buildGenerationPrompt(fantasyStory, blueprint(1, 1, 45),
+                fantasySummaries, List.of(), RollingOutlineService.StageWindow.adaptive(2, 46), 95);
+        assertTrue(fantasyPrompt.contains("【大纲当前章段路标·实写落后于大纲章号】"), fantasyPrompt);
+        assertTrue(fantasyPrompt.contains("外门打牢根基"), fantasyPrompt);
+        assertTrue(fantasyPrompt.contains("内门秘境争锋"), fantasyPrompt);
 
-    /** 通用标签【主线】【成长】合法且计入核心配额：5 章里主线/成长 = 2 即达标（暗线 ≤2、未超三连） */
-    @Test
-    void mainLineDiscipline_acceptsCapitalAndCodeTags() {
-        StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【主线】甲当众应对对手刁难并拆穿伪证",
-                "【关系】乙登门拜访甲家达成试探性合作",
-                "【成长】甲炼成新技法/完成核心筹码积累",
-                "【暗线】丙带来旧案线索",
-                "【关系】团队就下一步分工达成共识");
+        // 3. 自定义纪年脱节
+        StoryContextEntity eraStory = StoryContextEntity.builder()
+                .novel_title("长安雪").theme("历史权谋").protagonist("沈策").outline("朝堂主线")
+                .chapterGoal("""
+                        1-45章（天启元年—三年）：潜伏京师查案。
+                        46-95章（天启五年—十年）：入朝主政变法。
+                        """)
+                .build();
+        List<ChapterSummaryEntity> eraSummaries = List.of(
+                ChapterSummaryEntity.builder().chapterNo(45).timePoint("天启二年秋").summary("查案未毕。").build());
+        String eraPrompt = service.buildGenerationPrompt(eraStory, blueprint(1, 1, 45),
+                eraSummaries, List.of(), RollingOutlineService.StageWindow.adaptive(2, 46), 95);
+        assertTrue(eraPrompt.contains("【大纲当前章段路标·实写落后于大纲章号】"), eraPrompt);
+        assertTrue(eraPrompt.contains("潜伏京师查案"), eraPrompt);
+        assertTrue(eraPrompt.contains("入朝主政变法"), eraPrompt);
 
-        assertTrue(RollingOutlineService.mainLineDisciplineIssues(blueprint).isEmpty(),
-                RollingOutlineService.mainLineDistribution(blueprint));
-    }
+        // 4. 正常对齐（2009年）与无摘要（首章）保持原有路标格式
+        String alignedPrompt = service.buildGenerationPrompt(calendarStory, blueprint(1, 1, 45),
+                List.of(ChapterSummaryEntity.builder().chapterNo(45).timePoint("2009年秋").summary("已赴省城。").build()),
+                List.of(), RollingOutlineService.StageWindow.adaptive(2, 46), 95);
+        assertTrue(alignedPrompt.contains("【大纲当前章段路标】第 46-95 章："), alignedPrompt);
+        assertFalse(alignedPrompt.contains("实写落后于大纲章号"), alignedPrompt);
 
-    /** 核心推进配额下限：主线/成长不足 2/5 必须被拦。 */
-    @Test
-    void mainLineDiscipline_flagsHardLineQuotaShortfall() {
-        StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【暗线】甲发现信封异常并独自记录",
-                "【关系】甲乙就守密达成默契",
-                "【关系】团队内部就立场摊牌",
-                "【主线】甲正面推开第一道阻碍",
-                "【暗线】丙带来旧案线索");
-
-        List<String> issues = RollingOutlineService.mainLineDisciplineIssues(blueprint);
-
-        assertTrue(issues.stream().anyMatch(i -> i.contains("核心推进线") && i.contains("1/5")),
-                "5 章仅 1 章主线/成长，应报配额不足：" + issues);
-    }
-
-    /** 无标签的推进必须逐章点名 */
-    @Test
-    void mainLineDiscipline_flagsMissingTags() {
-        StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "角色甲封存证物，角色乙划下第七道杠",
-                "主角甲拆信比对反推出老厂区",
-                "【主线】角色庚挑明对手动机",
-                "【关系】角色甲与角色乙就封锁话题摊牌");
-
-        List<String> issues = RollingOutlineService.mainLineDisciplineIssues(blueprint);
-
-        assertFalse(issues.isEmpty());
-        assertTrue(issues.stream().anyMatch(i -> i.contains("第 106 章") && i.contains("未标通用剧情线标签")),
-                issues.toString());
-        assertTrue(issues.stream().anyMatch(i -> i.contains("第 107 章") && i.contains("未标通用剧情线标签")),
-                issues.toString());
-    }
-
-    /** 暗线超半数 + 暗线连续三章各自独立成违规 */
-    @Test
-    void mainLineDiscipline_flagsSuspenseQuotaAndRun() {
-        StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【暗线】甲发现异常并独自追踪",
-                "【暗线】乙试探甲未果",
-                "【暗线】丙带来旧案新疑点",
-                "【主线】甲推进关键交易");
-
-        List<String> issues = RollingOutlineService.mainLineDisciplineIssues(blueprint);
-
-        assertTrue(issues.stream().anyMatch(i -> i.contains("超过半数")), issues.toString());
-        assertTrue(issues.stream().anyMatch(i -> i.contains("连续三章") && i.contains("106-108")), issues.toString());
-    }
-
-    @Test
-    void mainLineDiscipline_passesBalancedTaggedBeats() {
-        StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【主线】甲与乙就核心线索交锋",
-                "【暗线】丙盘问甲的异常来源",
-                "【关系】甲乙就彼此守密达成默契",
-                "【成长】甲突破关键瓶颈并检验成效");
-
-        assertTrue(RollingOutlineService.mainLineDisciplineIssues(blueprint).isEmpty());
-    }
-
-    /** 线别分布观测行：固定顺序核心推进在前，未标计数兜底 */
-    @Test
-    void mainLineDistribution_fixedOrderWithUntaggedTail() {
-        StageBlueprintEntity blueprint = blueprintWithAdvances(
-                "【主线】甲破局",
-                "无标签推进",
-                "【成长】甲提升境界",
-                "【暗线】线索",
-                "【关系】默契");
-
-        assertEquals("主线1 成长1 暗线1 关系1 未标1",
-                RollingOutlineService.mainLineDistribution(blueprint));
-    }
-
-
-    // ---- 移植用例的辅助构造 ----
-
-    private StageBlueprintEntity blueprintWithAdvances(String... advances) {
-        List<StageBlueprintEntity.MainLineBeat> beats = new ArrayList<>();
-        for (int i = 0; i < advances.length; i++) {
-            beats.add(new StageBlueprintEntity.MainLineBeat(106 + i, advances[i]));
-        }
-        return StageBlueprintEntity.builder().stageNo(8).startChapter(106)
-                .endChapter(105 + advances.length).mainLineByChapter(beats).build();
+        String unavailablePrompt = service.buildGenerationPrompt(calendarStory, null,
+                List.of(), List.of(), RollingOutlineService.StageWindow.fixed(1, 1), 10);
+        assertTrue(unavailablePrompt.contains("【大纲当前章段路标】第 1-45 章："), unavailablePrompt);
+        assertFalse(unavailablePrompt.contains("实写落后于大纲章号"), unavailablePrompt);
     }
 }

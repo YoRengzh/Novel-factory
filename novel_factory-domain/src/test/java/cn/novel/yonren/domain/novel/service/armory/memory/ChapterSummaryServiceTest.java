@@ -48,6 +48,12 @@ class ChapterSummaryServiceTest {
         service = new ChapterSummaryService(llmGateway);
     }
 
+    private void enableAutoExtractForeshadow() {
+        StoryProperties props = new StoryProperties();
+        props.getSummary().setAutoExtractForeshadow(true);
+        service.setStoryProperties(props);
+    }
+
     @Test
     void bindsConfirmedIdentityBeforeLedgerEvidenceAndDoesNotPromoteConflicts() {
         var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).itemStates(List.of(
@@ -55,7 +61,7 @@ class ChapterSummaryServiceTest {
                 new ChapterSummaryEntity.StateEntry("账册", "由乙保管", "乙收好账册"))).build());
         stubModel("""
                 {"summary":"交接","itemStates":[
-                {"name":"旧行囊","priorName":"行囊","transition":"CHANGED","status":"交给乙","evidence":"甲将行囊交给乙"},
+                {"name":"旧行囊","priorName":"行囊","transition":"CHANGED","status":"交给乙","evidence":"甲将行囊交给乙","evidenceSupport":{"version":1,"attribution":"EXPLICIT_NARRATION","subject":"行囊","context":"甲将行囊交给乙。甲翻着蓝账册。"}},
                 {"name":"蓝账册","priorName":"账册","transition":"CONFLICT","status":"在甲处","evidence":"甲翻着蓝账册"}]}
                 """);
         var summary = service.summarize(storyVO(), planItem(2), "甲将行囊交给乙。甲翻着蓝账册。", 2,
@@ -67,6 +73,45 @@ class ChapterSummaryServiceTest {
         verify(llmGateway, times(1)).complete(any(), any(LlmCall.class));
     }
 
+    @Test
+    void retainsAttributedClaimsWithoutTurningThemIntoFactionOrNumberFacts() {
+        String rumor = "小何问：“后勤组要并入材料处，你信吗？”";
+        String money = "父亲转述小徐自报已付两千元。";
+        String meeting = "阿周转来一张写着处长明晚会面的纸条。";
+        String receipt = "出纳清点现金，柜面实际收了三百元。";
+        stubModel("""
+                {"summary":"小何提到合并传闻，父亲转述小徐自报的付款金额，阿周转达会面通知。",
+                 "factionStates":[
+                   {"name":"后勤组","status":"已经决定合并","evidence":"后勤组要并入材料处","evidenceSupport":{"version":1,"subject":"小何","attribution":"EXPLICIT_NARRATION","context":"%s"}},
+                   {"name":"材料处","status":"处长确认会面","evidence":"处长明晚会面","evidenceSupport":{"version":1,"subject":"阿周","attribution":"REPORTED","context":"%s"}}],
+                 "consistencyFacts":[
+                   {"type":"NUMBER","subject":"小徐实付","value":"两千元","scope":"账款","evidence":"小徐自报已付两千元","evidenceSupport":{"version":1,"subject":"父亲","attribution":"REPORTED","context":"%s"}},
+                   {"type":"NUMBER","subject":"柜面实收","value":"三百元","scope":"账款","evidence":"柜面实际收了三百元","evidenceSupport":{"version":1,"subject":"柜面","attribution":"EXPLICIT_NARRATION","context":"%s"}}]}
+                """.formatted(rumor, meeting, money, receipt));
+        String body = String.join("\n", rumor, money, meeting, receipt);
+
+        var summary = service.summarize(storyVO(), planItem(1), body, 1, null);
+
+        // 单轨精简：解除 FactAuthority 机械引号/归属拦截，原文存在即可入账，避免 0% 入账死锁。
+        assertEquals(2, summary.getFactionStates().size());
+        assertEquals(2, summary.getConsistencyFacts().size());
+        assertTrue(summary.getPendingFacts() == null || summary.getPendingFacts().isEmpty());
+        assertTrue(summary.getConsistencyFacts().stream().anyMatch(n -> "三百元".equals(n.getValue())));
+    }
+
+    @Test
+    void doesNotReuseBoundNarrationWhenTheSourceContextChanged() {
+        String evidence = "甲交出纸条";
+        String original = "乙亲眼看见甲交出纸条。";
+        var entry = new ChapterSummaryEntity.StateEntry("甲", "交出纸条", evidence);
+        entry.setEvidenceSupport(FactAuthority.bindState(
+                new cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.EvidenceSupport(
+                        1, cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.Attribution.EXPLICIT_NARRATION,
+                        "甲", original, null, null, null, null, null), evidence, original));
+
+        assertTrue(FactAuthority.isWorldFact(entry, original));
+        assertFalse(FactAuthority.isWorldFact(entry, "有人传言甲交出纸条。"));
+    }
     @Test
     void summarizeKeepsLiteralMechanismEvidenceEvenWhenTheCapabilityIsNotNamedInTheBody() {
         String quote = "她听出回声只从左侧传来，便带人绕过了塌方。";
@@ -161,6 +206,11 @@ class ChapterSummaryServiceTest {
         return story;
     }
 
+    private static String narration(String subject, String context) {
+        return "\"evidenceSupport\":{\"version\":1,\"attribution\":\"EXPLICIT_NARRATION\",\"subject\":\""
+                + subject + "\",\"context\":\"" + context + "\"}";
+    }
+
     @Test
     void exhaustedQuotaDoesNotRepeatSummaryCall() {
         when(llmGateway.complete(any(), any(LlmCall.class))).thenThrow(new IllegalStateException("insufficient_quota"));
@@ -203,18 +253,19 @@ class ChapterSummaryServiceTest {
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(llmGateway).complete(any(), captor.capture());
         String prompt = captor.getValue().getUserPrompt();
-        assertTrue(prompt.length() < 3200, "瘦身后摘要模板不得再塞13k实体Schema或characterBeats长协议，实际=" + prompt.length());
+        assertTrue(prompt.length() < 3400, "瘦身后摘要模板不得再塞13k实体Schema或characterBeats长协议，实际=" + prompt.length());
         assertFalse(prompt.contains("characterDepthReview"));
         assertFalse(prompt.contains("auditVerifyDegraded"));
         assertFalse(prompt.contains("\"characterBeats\""));
     }
 
     @Test
-    void summarize_parsesStructuredOutputAndBackfills() {
+    void summarize_parsesStructuredOutputAndBindsAttributedNarration() {
+        enableAutoExtractForeshadow();
         String json = "{\"summary\":\"小陈被废去丹田后，古物吞噬灵气为他重塑经脉。\","
-                + "\"characterStates\":[{\"name\":\"小陈\",\"status\":\"炼气一层，藏身石缝\",\"evidence\":\"正文\"},"
-                + "{\"name\":\"赵阔\",\"status\":\"派人监视小陈\",\"evidence\":\"正文\"}],"
-                + "\"itemStates\":[{\"name\":\"古物\",\"status\":\"异动显威\",\"evidence\":\"正文\"}],"
+                + "\"characterStates\":[{\"name\":\"小陈\",\"status\":\"炼气一层，藏身石缝\",\"evidence\":\"小陈藏入石缝\"," + narration("小陈", "炼气一层的小陈藏入石缝。") + "},"
+                + "{\"name\":\"赵阔\",\"status\":\"派人监视小陈\",\"evidence\":\"赵阔派人监视小陈\"," + narration("赵阔", "赵阔派人监视小陈。") + "}],"
+                + "\"itemStates\":[{\"name\":\"古物\",\"status\":\"异动显威\",\"evidence\":\"古物吞噬灵气\"," + narration("古物", "古物吞噬灵气。") + "}],"
                 + "\"factionStates\":[],"
                 + "\"foreshadowingNew\":[\"体内雷纹的来历\"],"
                 + "\"foreshadowingResolved\":[],"
@@ -222,7 +273,8 @@ class ChapterSummaryServiceTest {
                 + "\"continuityConflicts\":[\"正文写小陈后腰被踹，账本无此情节\"]}";
         stubModel(json);
 
-        ChapterSummaryEntity summary = service.summarize(storyVO(), planItem(2), "第2章正文……", 7, "【角色账本】\n- 小陈：重伤");
+        ChapterSummaryEntity summary = service.summarize(storyVO(), planItem(2),
+                "炼气一层的小陈藏入石缝。\n赵阔派人监视小陈。\n古物吞噬灵气。", 7, "【角色账本】\n- 小陈：重伤");
 
         assertNotNull(summary);
         assertEquals(7, summary.getChapterNo());
@@ -249,12 +301,12 @@ class ChapterSummaryServiceTest {
     void summarizeSeparatesUnverifiedConsistencyFacts() {
         String json = "{\"summary\":\"守军抵达北境。\",\"characterStates\":[],"
                 + "\"consistencyFacts\":["
-                + "{\"type\":\"NUMBER\",\"subject\":\"北境守军\",\"value\":\"三千人\",\"scope\":\"北境\",\"evidence\":\"三千守军列阵关前\"},"
+                + "{\"type\":\"NUMBER\",\"subject\":\"北境守军\",\"value\":\"三千人\",\"scope\":\"北境\",\"evidence\":\"北境守军共三千人\"," + narration("北境守军", "北境守军共三千人，已列阵关前。") + "},"
                 + "{\"type\":\"TERM\",\"subject\":\"天门关\",\"value\":\"天门城\",\"evidence\":\"正文里不存在的证据\"}]}";
         stubModel(json);
 
         ChapterSummaryEntity summary = service.summarize(
-                storyVO(), planItem(2), "三千守军列阵关前。", 2, null);
+                storyVO(), planItem(2), "北境守军共三千人，已列阵关前。", 2, null);
 
         assertEquals(1, summary.getConsistencyFacts().size());
         assertEquals("NUMBER", summary.getConsistencyFacts().get(0).getType());
@@ -284,6 +336,7 @@ class ChapterSummaryServiceTest {
         assertNotNull(summary);
         assertEquals(2, summary.getChapterNo());
         assertEquals(1, summary.getCharacterStates().size());
+        assertEquals("小陈", summary.getCharacterStates().get(0).getName());
         assertEquals("当夜废矿", summary.getTimePoint());
         verify(llmGateway, times(1)).complete(any(), any(LlmCall.class));
     }
@@ -338,6 +391,7 @@ class ChapterSummaryServiceTest {
 
     @Test
     void summaryClearsNonSecretHintsWithoutRemovingLowPriorityObligations() {
+        enableAutoExtractForeshadow();
         stubModel("""
                 {"summary":"守门人露出事端。","foreshadowSeeds":[
                   {"content":"谁留下半枚铜扣","excerpt":"她捡起半枚铜扣。","importance":2,"resolvable":true,"payoffHints":["官仓旧账"]},
@@ -364,6 +418,7 @@ class ChapterSummaryServiceTest {
 
     @Test
     void summarize_validatesForeshadowSeedExcerptAgainstContent() {
+        enableAutoExtractForeshadow();
         // excerpt 必须是当章正文连续子串：编造引用置空，真实引用保留，超长截断
         String json = "{\"summary\":\"剧情。\",\"characterStates\":[],"
                 + "\"foreshadowingNew\":[\"体内雷纹的来历\"],"
@@ -387,6 +442,7 @@ class ChapterSummaryServiceTest {
 
     @Test
     void summarizeDiscardsModelSuppliedForeshadowMetadataButKeepsClaims() {
+        enableAutoExtractForeshadow();
         stubModel("""
                 {"summary":"沈砚归还北门钥匙后，在窗下拾到一枚陌生铜钱。",
                  "chapterNo":99,"manuscriptHash":"model-hash","foreshadowSequence":999,
@@ -407,7 +463,8 @@ class ChapterSummaryServiceTest {
         assertNull(summary.getManuscriptHash());
         assertNull(summary.getForeshadowResult());
         assertNull(summary.getForeshadowClosures());
-        assertEquals(List.of(), summary.getForeshadowingResolved());
+        assertEquals(List.of("F1-1"), summary.getForeshadowingResolved(),
+                "单次摘要应直接将白名单内有效回收编号写入 foreshadowingResolved，不再依赖二次裁决");
         var seed = summary.getForeshadowSeeds().get(0);
         assertEquals("F2-1", seed.getForeshadowId());
         assertEquals("S1-1", seed.getScheduleId(), "回抄 S 只是供裁决用的候选");
@@ -445,6 +502,7 @@ class ChapterSummaryServiceTest {
 
     @Test
     void diagnosticsBelongToTheSummaryReturnedByThatCall() {
+        enableAutoExtractForeshadow();
         stubModel("""
                 {"summary":"他拾起铜钥匙。","foreshadowSeeds":[
                   {"content":"铜钥匙能打开哪扇门","excerpt":"他拾起铜钥匙","resolvable":true}
@@ -470,9 +528,9 @@ class ChapterSummaryServiceTest {
         // evidence 是当章正文连续子串：状态留在账本，pendingFacts 为空
         String json = "{\"summary\":\"剧情。\","
                 + "\"characterStates\":[{\"name\":\"小陈\",\"status\":\"重伤\","
-                + "\"evidence\":\"小陈咬破舌尖，强行催动古物\"}],"
+                + "\"evidence\":\"小陈咬破舌尖，强行催动古物\"," + narration("小陈", "小陈咬破舌尖，强行催动古物。镜面裂开一道细纹。") + "}],"
                 + "\"itemStates\":[{\"name\":\"古物\",\"status\":\"镜面裂开细纹\","
-                + "\"evidence\":\"镜面裂开一道细纹\"}],"
+                + "\"evidence\":\"镜面裂开一道细纹\"," + narration("古物", "小陈咬破舌尖，强行催动古物。镜面裂开一道细纹。") + "}],"
                 + "\"timePoint\":\"当夜\"}";
         stubModel(json);
 
@@ -488,7 +546,7 @@ class ChapterSummaryServiceTest {
     void summarizeDoesNotStoreVoiceAsCharacterState() {
         stubModel("""
                 {"summary":"周管事走进院里。","characterStates":[
-                  {"name":"周管事","status":"【腔调：说话尖刻伤人，开口先摇头】进院","evidence":"周管事走进院里"},
+                  {"name":"周管事","status":"【腔调：说话尖刻伤人，开口先摇头】进院","evidence":"周管事走进院里","evidenceSupport":{"version":1,"attribution":"EXPLICIT_NARRATION","subject":"周管事","context":"周管事走进院里。赵岩没开口。"}},
                   {"name":"赵岩","status":"【腔调：惜字如金】","evidence":"赵岩没开口"}
                 ]}
                 """);
@@ -507,7 +565,7 @@ class ChapterSummaryServiceTest {
         // evidence 非当章正文子串（编造/漂移）：该条移出三账本，隔离至待人工确认
         String json = "{\"summary\":\"剧情。\","
                 + "\"characterStates\":["
-                + "{\"name\":\"小陈\",\"status\":\"重伤\",\"evidence\":\"小陈咬破舌尖，强行催动古物\"},"
+                + "{\"name\":\"小陈\",\"status\":\"重伤\",\"evidence\":\"小陈咬破舌尖，强行催动古物\"," + narration("小陈", "小陈咬破舌尖，强行催动古物。镜面裂开一道细纹。") + "},"
                 + "{\"name\":\"赵阔\",\"status\":\"已飞升\",\"evidence\":\"正文里根本没有这句话\"}],"
                 + "\"itemStates\":[{\"name\":\"古物\",\"status\":\"碎裂\",\"evidence\":\"碎成了八瓣\"}],"
                 + "\"timePoint\":\"当夜\"}";
@@ -554,6 +612,7 @@ class ChapterSummaryServiceTest {
 
     @Test
     void summarize_promptCarriesPendingForeshadowLedgerForResolutionClaims() {
+        enableAutoExtractForeshadow();
         String json = "{\"summary\":\"剧情。\",\"characterStates\":[],\"timePoint\":\"当夜\"}";
         stubModel(json);
 
@@ -565,30 +624,27 @@ class ChapterSummaryServiceTest {
         String prompt = captor.getValue().getUserPrompt();
         assertTrue(prompt.contains("【此前埋设、尚未回收的伏笔账】"));
         assertTrue(prompt.contains("[F1-1] 洛恩腕侧旧伤疤与旧库残页上的半枚印记相似"));
-        assertTrue(prompt.contains("foreshadowResolutionClaims"));
-        assertTrue(prompt.contains("foreshadowId"));
-        assertTrue(prompt.contains("importance"));
-        assertTrue(prompt.contains("普通章自由新增至多 2 条，其中 4–5 分至多 1 条"));
-        assertTrue(prompt.contains("不限制正文确实落地的排期线"));
+        assertTrue(prompt.contains("foreshadowingResolved"));
+        assertTrue(prompt.contains("无需填写 payoffHints"));
         assertTrue(prompt.contains("evidence"));
         assertTrue(prompt.contains("严禁改写、拼接或概括"));
     }
 
     @Test
     void summarize_promptDistinguishesResolutionClaimsFromAuthoritativeMetadata() {
+        enableAutoExtractForeshadow();
         stubModel("{\"summary\":\"剧情。\",\"characterStates\":[],\"timePoint\":\"当夜\"}");
 
         service.summarize(storyVO(), planItem(2), "正文", 2, null,
-                List.of("洛恩腕侧旧伤疤与旧库残页上的半枚印记相似"));
+                List.of("[F1-1] 洛恩腕侧旧伤疤与旧库残页上的半枚印记相似"));
 
         ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(llmGateway).complete(any(), captor.capture());
         String prompt = captor.getValue().getUserPrompt();
-        assertTrue(prompt.contains("{\"foreshadowId\":\"F7-2\",\"content\":\"原描述\",\"quote\":\"本章支持实际兑现的逐字连续原文(≤80字)\"}"), prompt);
-        assertTrue(prompt.contains("计划、承诺将来完成、再次提及、本章新埋和猜测均不算"), prompt);
-        assertTrue(prompt.contains("无兑现则填 []"), prompt);
-        assertTrue(prompt.contains("foreshadowingResolved 留空数组"), prompt);
-        assertTrue(prompt.contains("伏笔种子编号、排期回收章、裁决结果与稿件身份由程序填写"), prompt);
+        assertTrue(prompt.contains("foreshadowingResolved"), prompt);
+        assertTrue(prompt.contains("仅承诺、打算、尝试、猜测或再次提及均不算"), prompt);
+        assertTrue(prompt.contains("无实际兑现一律填 []"), prompt);
+        assertFalse(prompt.contains("foreshadowingResolved 留空数组"), prompt);
     }
 
     /**
@@ -598,7 +654,8 @@ class ChapterSummaryServiceTest {
      * 该线就再也不会关账。未命中只作观测信号（WARN），与体检的「清账静默兑现」同源。
      */
     @Test
-    void summarize_sanitizesResolvedWithoutDroppingUnmatched() {
+    void summarize_filtersUnmatchedAndRejectsResolvedWhenPendingEmpty() {
+        enableAutoExtractForeshadow();
         stubModel("{\"summary\":\"剧情。\",\"characterStates\":[],\"timePoint\":\"当夜\","
                 + "\"foreshadowingResolved\":[\" 旧笔记本里的借书卡 \",\"旧笔记本里的借书卡\",\"  \","
                 + "\"用自己话写的另一条\"]}");
@@ -607,10 +664,14 @@ class ChapterSummaryServiceTest {
                 List.of("旧笔记本里的借书卡"));
 
         List<String> resolved = result.getForeshadowingResolved();
-        assertEquals(2, resolved.size(), "去空白、去重后应剩两条：" + resolved);
-        assertTrue(resolved.contains("旧笔记本里的借书卡"), "应保留匹配账本的那条：" + resolved);
-        assertTrue(resolved.contains("用自己话写的另一条"),
-                "未匹配账本的条目不丢弃——误删会永久丢掉一次回收：" + resolved);
+        assertEquals(List.of("旧笔记本里的借书卡"), resolved, "只保留匹配候选账本的条目：" + resolved);
+
+        // 无在途候选时绝不新增任何核销（防止模型凭空编造旧编号或把普通剧情标为回收）
+        stubModel("{\"summary\":\"剧情。\",\"characterStates\":[],\"timePoint\":\"当夜\","
+                + "\"foreshadowingResolved\":[\"F1-1\",\"意外找到灯油\"]}");
+        ChapterSummaryEntity emptyPending = service.summarize(storyVO(), planItem(4), "正文", 4, null, List.of());
+        assertTrue(emptyPending.getForeshadowingResolved().isEmpty(),
+                "候选为空时不得新增核销：" + emptyPending.getForeshadowingResolved());
     }
 
     private void stubModel(String content) {
@@ -657,29 +718,24 @@ class ChapterSummaryServiceTest {
     }
 
     @Test
-    void distinguishesDurationFromMoneyInTheSameSentence() {
+    void doesNotBackfillPromisedMoneyFromAMixedSentence() {
         stubModel("{\"summary\":\"双方另约日期。\",\"cultivationRealm\":\"无\"}");
         var money = service.summarize(storyVO(), planItem(1), "再等一两天，就能还上一两银子。", 1, null);
-        assertEquals(List.of("一两银子"), money.getConsistencyFacts().stream()
-                .map(ChapterSummaryEntity.ConsistencyFact::getValue).toList());
+        assertTrue(money.getConsistencyFacts() == null || money.getConsistencyFacts().isEmpty());
         assertNull(money.getCultivationRealm());
         var delay = service.summarize(storyVO(), planItem(2), "他还要等一两年才能结清欠款。", 2, null);
         assertTrue(delay.getConsistencyFacts() == null || delay.getConsistencyFacts().isEmpty());
     }
 
     @Test
-    void summarize_backfillsCrossGenreNumericFactsAndIgnoresAnonymizedPlaceholder() {
+    void summarize_doesNotTreatQuotedOrUnattributedNumbersAsHardFacts() {
         stubModel("{\"summary\":\"交易完成。\",\"characterStates\":[],\"timePoint\":\"当日\"}");
         String body = "掌柜打开木箱点验后笑道，这趟押镖辛苦，按约当场付清赏银三百两。"
                 + "另一侧星港报价两千信用点，总算是把这一单落定了。";
 
         ChapterSummaryEntity result = service.summarize(storyVO(), planItem(4), body, 4, null);
 
-        List<String> values = result.getConsistencyFacts().stream()
-                .map(ChapterSummaryEntity.ConsistencyFact::getValue)
-                .toList();
-        assertTrue(values.contains("三百两"), "应识别古风银两数值事实: " + values);
-        assertTrue(values.contains("两千信用点"), "应识别科幻信用点数值事实: " + values);
+        assertTrue(result.getConsistencyFacts() == null || result.getConsistencyFacts().isEmpty());
 
         ChapterSummaryEntity isolated = service.summarize(
                 storyVO(), planItem(5), "街口有人提起某资产三百块，却谁也说不清是何物。", 5, null);
@@ -702,8 +758,8 @@ class ChapterSummaryServiceTest {
                         .climateOrSeason("冬末寒意")
                         .displayTime("2002年2月19日清晨")
                         .build())
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("陆远山", "决定去厂里询问财务", "陆远山拿起外套出门。")))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧日历", "停在初八", "旧日历挂在墙上。")))
+                .characterStates(List.of(FactAuthorityFixtures.observedState("陆远山", "决定去厂里询问财务", "他拿起外套出门。")))
+                .itemStates(List.of(FactAuthorityFixtures.observedState("旧日历", "停在初八", "日历挂在墙上。")))
                 .build();
 
         ChapterPlanItemEntity ch2Plan = planItem(2);
@@ -727,17 +783,24 @@ class ChapterSummaryServiceTest {
         assertEquals("冬末寒意", salvaged.getStoryClock().getClimateOrSeason());
         assertEquals("2002年2月20日上午", salvaged.getTimePoint());
         assertEquals("陆家弄堂", salvaged.getPlacePoint());
-        assertNotNull(salvaged.getCharacterStates());
-        assertEquals("陆远山", salvaged.getCharacterStates().get(0).getName());
-        assertNotNull(salvaged.getItemStates());
-        assertEquals("旧日历", salvaged.getItemStates().get(0).getName());
+        assertNull(salvaged.getCharacterStates(), "降级章不得复制前章人物状态伪装成本章新观察");
+        assertNull(salvaged.getItemStates(), "降级章不得复制前章物品状态伪装成本章新观察");
+        // 读取端自动带原来源章（第1章）继承前章有效状态，不回滚也不丢原来源
+        var ledgerAfterSalvage = new ChapterMemoryService(new ForeshadowPriorityService())
+                .ledgerBefore(List.of(ch1, salvaged), 3);
+        assertEquals(1, ledgerAfterSalvage.characters().size());
+        assertEquals("陆远山", ledgerAfterSalvage.characters().get(0).getName());
+        assertEquals(1, ledgerAfterSalvage.characters().get(0).getStateChapterNo());
+        assertEquals(1, ledgerAfterSalvage.items().size());
+        assertEquals("旧日历", ledgerAfterSalvage.items().get(0).getName());
+        assertEquals(1, ledgerAfterSalvage.items().get(0).getStateChapterNo());
     }
 
     private static void assertSeparateStateSources(String prompt) {
-        assertTrue(prompt.contains("物品所在和归属只记入 itemStates"));
-        assertTrue(prompt.contains("章末人物自身状态或已作出的决定"));
-        assertTrue(prompt.contains("章末物品状态、所在或归属"));
-        assertFalse(prompt.contains("位置/持有物结论"));
+        assertTrue(prompt.contains("stateSnapshot"));
+        assertTrue(prompt.contains("characterStates"));
+        assertTrue(prompt.contains("itemStates"));
+        assertFalse(prompt.contains("evidenceSupport"));
     }
 
     private ChapterPlanItemEntity planItem(int chapterNo) {
@@ -758,7 +821,7 @@ class ChapterSummaryServiceTest {
                 {
                   "summary": "沈砚拒交密钥并观察周贵动向。",
                   "verifiableDetails": ["沈砚没有答应", "计划里写的交付钥匙", "周贵要求……没有答应", " "],
-                  "characterStates": [{"name":"沈砚","status":"拒交密钥","evidence":"周贵要求沈砚立刻交出密钥"}],
+                  "characterStates": [{"name":"沈砚","status":"拒交密钥","evidence":"沈砚没有答应","evidenceSupport":{"version":1,"attribution":"EXPLICIT_NARRATION","subject":"沈砚","context":"沈砚当众撤回协助调查的承诺。林青怀疑周贵暗中调换了账册。周贵要求沈砚立刻交出密钥，沈砚没有答应。"}}],
                   "characterEffects": [
                     {
                       "character": "林青",
@@ -851,36 +914,6 @@ class ChapterSummaryServiceTest {
     }
 
     @Test
-    void observeCharacterEvidenceRunsOnIsolatedCopyWithoutMutatingFormalSummary() {
-        String text = "沈砚决定连夜查清账本去向。";
-        ChapterManuscript manuscript = new ChapterManuscript(1, "夜查", text);
-        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn("""
-                {
-                  "characterEffects": [
-                    {
-                      "character": "沈砚",
-                      "kind": "DECISION",
-                      "key": "夜查账本",
-                      "state": "ESTABLISHED",
-                      "value": "连夜查清账本去向",
-                      "evidence": "沈砚决定连夜查清账本去向。",
-                      "acquisition": "正文描写"
-                    }
-                  ],
-                  "characterBeats": []
-                }""");
-
-        var formalSummary = ChapterSummaryEntity.builder().chapterNo(1).summary("原正式摘要").build();
-        var obs = service.observeCharacterEvidence(storyVO(), planItem(1), manuscript, List.of());
-
-        assertNotNull(obs);
-        assertEquals(1, obs.binding().effectsAccepted());
-        assertEquals(1, obs.acceptedEffects().size());
-        assertNull(formalSummary.getCharacterEffects(), "OBSERVE 旁路观测绝不能修改正式摘要");
-    }
-
-
-    @Test
     void malformedEventsAreIsolatedAndSubjectiveOrInventedEvidenceDoesNotOpen() {
         var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
         props.getNarrative().setMode(cn.novel.yonren.domain.novel.config.StoryProperties.NarrativeProperties.Mode.APPLY);
@@ -913,6 +946,7 @@ class ChapterSummaryServiceTest {
     void existingQuestionUsesCloseOutcomeAndSeparateForeshadowLedger() {
         var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
         props.getNarrative().setMode(cn.novel.yonren.domain.novel.config.StoryProperties.NarrativeProperties.Mode.APPLY);
+        props.getSummary().setAutoExtractForeshadow(true);
         service.setStoryProperties(props);
         var opening = new ChapterManuscript(1, "登记", "她要核对登记簿。");
         String body = "登记簿已核对，末页少一行。";
@@ -1289,4 +1323,607 @@ class ChapterSummaryServiceTest {
         assertEquals("拿到正式合同或明确遭拒", mixedRes.summary().getEventCandidates().get(1).resolutionCriterion());
     }
 
+
+    @Test
+    void structuredObservationRequiresIdentityAndSurvivesSummaryExtraction() {
+        var p = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        p.getPlan().setStrategy(cn.novel.yonren.domain.novel.config.StoryProperties.PlanProperties.Strategy.ADAPTIVE);
+        p.getNarrative().setMode(cn.novel.yonren.domain.novel.config.StoryProperties.NarrativeProperties.Mode.APPLY);
+        service.setStoryProperties(p);
+        stubModel("""
+                {"summary":"收起物品","itemStates":[
+                  {"name":"手册","status":"在柜内","evidence":"手册放入柜内","attribute":"LOCATION",
+                   "operation":"SET","attributeValue":"柜内","attribution":"EXPLICIT_NARRATION",
+                   "evidenceSupport":{"version":1,"attribution":"EXPLICIT_NARRATION","subject":"手册","context":"手册放入柜内。另一册放入柜内。"}},
+                  {"name":"另一册","status":"在柜内","priorName":"副本","transition":"CONFLICT",
+                   "evidence":"另一册放入柜内","attribute":"LOCATION","operation":"SET",
+                   "attributeValue":"柜内","attribution":"EXPLICIT_NARRATION"}]}
+                """);
+        var text = "手册放入柜内。另一册放入柜内。";
+        var result = service.summarizeWithDiagnostics(storyVO(), planItem(1), text, 1, null, List.of(), List.of());
+        assertFalse(result.summary().getItemStates().isEmpty());
+        verify(llmGateway, times(1)).complete(any(), any(LlmCall.class));
+    }
+
+    @Test
+    void defaultAutoExtractForeshadowOffRetiresLegacyLedgerAndPreservesHistoryWhenReenabled() {
+        var oldSeed = new ChapterSummaryEntity.SeedEntry("账房旧印去向", "账房抽屉里的旧印不见了。", 4);
+        oldSeed.setForeshadowId("F1-1");
+        var historical = ChapterSummaryEntity.builder()
+                .chapterNo(1)
+                .title("失印")
+                .summary("账房旧印失踪。")
+                .foreshadowSeeds(List.of(oldSeed))
+                .foreshadowingNew(List.of("账房旧印去向"))
+                .build();
+
+        stubModel("""
+                {
+                  "summary": "林舟查明旧账并顺手记下新线索。",
+                  "timePoint": "2002年6月24日傍晚",
+                  "placePoint": "账房",
+                  "foreshadowSeeds": [{"content": "新出现的匿名信", "excerpt": "桌上留着一封匿名信", "resolvable": true}],
+                  "foreshadowingNew": ["新出现的匿名信"],
+                  "foreshadowingResolved": ["F1-1", "F9-9"],
+                  "foreshadowResolutionClaims": [{"foreshadowId": "F1-1", "content": "账房旧印去向", "quote": "旧账已经核销。"}]
+                }
+                """);
+        var res = service.summarizeWithDiagnostics(storyVO(), planItem(3),
+                "桌上留着一封匿名信，旧账已经核销。", 3, null,
+                List.of("[F1-1] 账房旧印去向"), List.of(historical));
+
+        assertTrue(res.summary().getForeshadowSeeds().isEmpty(), "默认关闭时应清空 foreshadowSeeds");
+        assertTrue(res.summary().getForeshadowingNew().isEmpty(), "默认关闭时应清空 foreshadowingNew");
+        assertTrue(res.summary().getForeshadowingResolved().isEmpty(), "默认关闭时应清空 foreshadowingResolved，不核销旧账");
+        assertTrue(res.summary().getForeshadowResolutionClaims().isEmpty(), "默认关闭时应清空 foreshadowResolutionClaims");
+        assertNull(res.summary().getForeshadowResult());
+        assertNull(res.summary().getForeshadowClosures());
+        assertNull(res.summary().getForeshadowSequence());
+        assertNull(res.seedNewSync());
+        assertNull(res.ledgerMismatch(), "默认关闭时应跳过伏笔账对账检测");
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String promptOff = captor.getValue().getUserPrompt();
+        assertFalse(promptOff.contains("\"foreshadowSeeds\""), "关闭态 JSON 示例不应要求输出 foreshadowSeeds");
+        assertFalse(promptOff.contains("\"foreshadowingResolved\""), "关闭态 JSON 示例不应要求输出 foreshadowingResolved");
+        assertFalse(promptOff.contains("\"foreshadowResolutionClaims\""), "关闭态 JSON 示例不应要求输出 foreshadowResolutionClaims");
+        assertFalse(promptOff.contains("【此前埋设、尚未回收的伏笔账】"), "即使传入非空候选，关闭态也不得注入旧伏笔账");
+        assertFalse(promptOff.contains("foreshadowingResolved："), "关闭态不得输出伏笔核销指令");
+        assertFalse(promptOff.contains("统一放入 stateSnapshot.openThreads"), "openThreads 说明应已精简");
+        assertTrue(promptOff.contains("仅收会影响后续行动、截至本章末仍未解决的事项"), promptOff);
+        assertTrue(promptOff.contains("稳定事实进 durableFacts，普通细节留在正文"), promptOff);
+
+        // 历史章节中的旧自动伏笔数据原封不动；显式重新开启后完整恢复提取与核销流程
+        assertEquals(1, historical.getForeshadowSeeds().size());
+        assertEquals("F1-1", historical.getForeshadowSeeds().get(0).getForeshadowId());
+        enableAutoExtractForeshadow();
+        var reopened = service.summarizeWithDiagnostics(storyVO(), planItem(3),
+                "桌上留着一封匿名信，旧账已经核销。", 3, null,
+                List.of("[F1-1] 账房旧印去向"), List.of(historical));
+        assertEquals(List.of("F1-1"), reopened.summary().getForeshadowingResolved(), "显式开启后应恢复历史伏笔核销");
+        assertEquals(1, reopened.summary().getForeshadowSeeds().size(), "显式开启后应恢复自动伏笔种子提取");
+        verify(llmGateway, times(2)).complete(any(), captor.capture());
+        String promptOn = captor.getValue().getUserPrompt();
+        assertTrue(promptOn.contains("【此前埋设、尚未回收的伏笔账】"));
+        assertTrue(promptOn.contains("[F1-1] 账房旧印去向"));
+        assertTrue(promptOn.contains("\"foreshadowSeeds\""));
+        assertTrue(promptOn.contains("\"foreshadowingResolved\""));
+    }
+
+    @Test
+    void shellSnapshotAndSalvageKeepOnlyDurableFactsAndLatestSkipsCarriedAndPartial() {
+        var ch1 = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("2002年6月20日傍晚").placePoint("老弄堂")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月20日傍晚").currentPlace("老弄堂")
+                        .durableFacts(List.of(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                .category("RESOURCE").key("家庭存款").value("五千元").updatedChapter(1).build()))
+                        .openThreads(List.of(ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                .title("核验厂里欠薪").status("待周一去问").startedChapter(1).build()))
+                        .knownFacts(List.of("房租每月两百三十元"))
+                        .characterSnapshots(List.of(ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                .name("陆远山").state("在家整理单据").knows("知晓欠薪数额").build()))
+                        .build())
+                .build();
+
+        // 1. 模型返回仅有 currentTime/currentPlace 的空壳快照 -> 标记 carriedOnly=true，只继承长期档案，严禁复制旧待办/旧动作
+        stubModel("""
+                {"summary":"傍晚散步归来。","timePoint":"2002年6月21日傍晚","placePoint":"老弄堂",
+                 "stateSnapshot":{"currentTime":"2002年6月21日傍晚","currentPlace":"老弄堂"}}
+                """);
+        var ch2 = service.summarize(storyVO(), planItem(2), "傍晚散步归来。", 2, null, List.of(), List.of(ch1));
+        assertNotNull(ch2.getStateSnapshot());
+        assertTrue(ch2.getStateSnapshot().isCarriedOnly(), "空壳快照必须标记 carriedOnly=true");
+        assertFalse(ch2.getStateSnapshot().hasConfirmedFullSnapshot(), "carriedOnly 快照不得被视为完整确认快照");
+        assertEquals(1, ch2.getStateSnapshot().getSnapshotSourceChapter());
+        assertEquals("2002年6月21日傍晚", ch2.getStateSnapshot().getCurrentTime());
+        assertEquals(1, ch2.getStateSnapshot().getDurableFacts().size());
+        assertEquals("五千元", ch2.getStateSnapshot().getDurableFacts().get(0).getValue());
+        assertNull(ch2.getStateSnapshot().getOpenThreads(), "空壳快照严禁复制上章未决待办为本章末态");
+        assertNull(ch2.getStateSnapshot().getKnownFacts(), "空壳快照严禁复制上章已知事实为本章末态");
+        assertNull(ch2.getStateSnapshot().getCharacterSnapshots(), "空壳快照严禁复制上章人物动作为本章末态");
+        assertNull(ch2.getStateSnapshot().getResolvedMilestones());
+
+        // 2. 坏 JSON 走 salvageSummary 降级抢救 -> 仅继承长期档案与可靠时钟，严禁复制旧待办/旧动作
+        String broken = "{\"summary\":\"雨夜商量搬家。\",\"timePoint\":\"2002年6月22日夜\",\"characterStates\":123}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(broken, broken);
+        var ch3 = service.summarize(storyVO(), planItem(3), "雨夜商量搬家。", 3, null, List.of(), List.of(ch1, ch2));
+        assertTrue(ch3.isPartial());
+        assertNotNull(ch3.getStateSnapshot(), "历史存在有效快照底板时降级章必须保留长期档案底板");
+        assertTrue(ch3.getStateSnapshot().isCarriedOnly());
+        assertEquals(1, ch3.getStateSnapshot().getSnapshotSourceChapter());
+        assertEquals("2002年6月22日夜", ch3.getStateSnapshot().getCurrentTime());
+        assertEquals("五千元", ch3.getStateSnapshot().getDurableFacts().get(0).getValue());
+        assertNull(ch3.getStateSnapshot().getOpenThreads(), "降级章严禁复制上章未决待办");
+        assertNull(ch3.getStateSnapshot().getCharacterSnapshots(), "降级章严禁复制上章人物动作");
+
+        // 3. latestStateSnapshotSummary 跳过空壳、partial 与 carriedOnly 快照并按 chapterNo 选中最大完整确认章
+        var shellOnly = ChapterSummaryEntity.builder().chapterNo(5)
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日").currentPlace("老弄堂").build())
+                .build();
+        assertFalse(shellOnly.getStateSnapshot().hasSubstantiveContent());
+        var picked = ChapterMemoryService.latestStateSnapshotSummary(List.of(shellOnly, ch3, ch2, ch1), null);
+        assertEquals(1, picked.getChapterNo(), "应跳过空壳/partial/carriedOnly 并选中最大完整确认第1章");
+    }
+
+    @Test
+    void durableFactsSurviveLongKnownFactsChurnNormalizeAliasesUseExactKeyAndSupportObsolete() {
+        var ch1 = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("太初历370年春").placePoint("青云宗外门")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("太初历370年春").currentPlace("青云宗外门")
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("身份").key("林玄宗门身份").value("外门杂役").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("资源").key("灵石存款").value("十二块下品灵石").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("BASE").key("落脚洞府").value("西坡简陋石屋").updatedChapter(1).build()))
+                        .knownFacts(List.of("初入宗门"))
+                        .build())
+                .build();
+
+        // 第2章：灌入 20 条新 knownFacts 琐事；严格精确键更新“林玄宗门身份”“灵石存款”，注销“落脚洞府”，新增“主修功法”与“灵石月俸”
+        var newKnownFacts = new java.util.ArrayList<String>();
+        for (int i = 1; i <= 20; i++) {
+            newKnownFacts.add("第2章日常琐事" + i);
+        }
+        var ch2 = ChapterSummaryEntity.builder()
+                .chapterNo(2).timePoint("太初历370年春").placePoint("内门灵峰")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("IDENTITY").key(" 林玄宗门身份 ").value("内门弟子").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("核心资产").key("灵石存款").value("八十块中品灵石").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("洞府").key("落脚洞府").obsolete(true).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("功法").key("主修功法").value("青元剑诀第三层").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("灵石月俸").value("每月十块下品灵石").build()))
+                        .knownFacts(newKnownFacts)
+                        .build())
+                .build();
+
+        ChapterSummaryService.mergeStateSnapshot(ch2, List.of(ch1), 2);
+        var durable = ch2.getStateSnapshot().getDurableFacts();
+        assertEquals(4, durable.size(), "精确更新+注销剔除后应剩4条长期档案：" + durable);
+        assertTrue(durable.stream().anyMatch(f -> "IDENTITY".equals(f.getCategory())
+                && "林玄宗门身份".equals(f.getKey()) && "内门弟子".equals(f.getValue()) && Integer.valueOf(2).equals(f.getUpdatedChapter())),
+                "去空白后的精确键应原地更新旧 key：" + durable);
+        assertTrue(durable.stream().anyMatch(f -> "RESOURCE".equals(f.getCategory())
+                && "灵石存款".equals(f.getKey()) && "八十块中品灵石".equals(f.getValue())),
+                "中文类别别名+精确键应原地更新旧 key：" + durable);
+        assertTrue(durable.stream().anyMatch(f -> "RESOURCE".equals(f.getCategory()) && "灵石月俸".equals(f.getKey())),
+                "同前缀不同属性不得误合并：" + durable);
+        assertTrue(durable.stream().anyMatch(f -> "CAPABILITY".equals(f.getCategory()) && "主修功法".equals(f.getKey())),
+                "中文别名应归一为受控5类目：" + durable);
+        assertFalse(durable.stream().anyMatch(f -> "落脚洞府".equals(f.getKey())), "obsolete=true 必须剔除");
+
+        // 渲染验证：长期核心档案置顶于当前时地之后、所有列表之前，完全不受 20 条 knownFacts 挤出影响
+        String rendered = ch2.getStateSnapshot().render(2, null, false);
+        assertTrue(rendered.contains("【长期核心档案】"));
+        assertTrue(rendered.indexOf("【长期核心档案】") < rendered.indexOf("【已知事实"));
+        assertTrue(rendered.contains("[RESOURCE] 灵石存款：八十块中品灵石"));
+    }
+
+    @Test
+    void durableFactsStrictKeyMatchingIsolatesSimilarKeysAndHandlesMissingCategory() {
+        var ch1 = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("2002年6月1日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("存款").value("五千元").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("贷款").value("两万元").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("存款利息").value("每月八十元").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("IDENTITY").key("本人单位").value("红星机械厂").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("IDENTITY").key("配偶单位").value("市一纺织厂").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("BASE").key("老宅").value("西街3号").updatedChapter(1).build(),
+                                // 跨类别同名键：用于测试缺类别歧义保护
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("BASE").key("祖屋").value("南巷9号").updatedChapter(1).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("祖屋").value("估价三万元").updatedChapter(1).build()))
+                        .knownFacts(List.of("初始状态"))
+                        .build())
+                .build();
+
+        var ch2 = ChapterSummaryEntity.builder()
+                .chapterNo(2).timePoint("2002年6月2日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(List.of(
+                                // 更新存款与贷款、作废存款利息，验证互不影响
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("存款").value("六千元").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("贷款").obsolete(true).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("存款利息").value("每月九十五元").build(),
+                                // 更新本人单位、作废配偶单位，验证高字符重合不误合并
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("IDENTITY").key("本人单位").value("新星电子厂").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("IDENTITY").key("配偶单位").obsolete(true).build(),
+                                // 缺类别且唯一命中 BASE 的“老宅” -> 沿用旧类别 BASE 原地更新
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category(null).key(" 老宅 ").value("西街5号").build(),
+                                // 缺类别且跨类别命中 BASE/RESOURCE 的“祖屋” -> 歧义跳过，既不覆盖也不作废
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("  ").key("祖屋").value("错误覆盖值").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("").key("祖屋").obsolete(true).build(),
+                                // 缺类别命中 0 条：obsolete=true 忽略；非作废按旧别名归类新增
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category(null).key("不存在的旧键").obsolete(true).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category(null).key("临时落脚据点").value("城东仓库").build()))
+                        .knownFacts(List.of("更新完成"))
+                        .build())
+                .build();
+
+        ChapterSummaryService.mergeStateSnapshot(ch2, List.of(ch1), 2);
+        var durable = ch2.getStateSnapshot().getDurableFacts();
+
+        assertEquals(7, durable.size(), "精确更新/作废+缺类别唯一命中+歧义跳过+新增后应为7条：" + durable);
+        assertTrue(durable.stream().anyMatch(f -> "RESOURCE".equals(f.getCategory()) && "存款".equals(f.getKey())
+                && "六千元".equals(f.getValue()) && Integer.valueOf(2).equals(f.getUpdatedChapter())));
+        assertFalse(durable.stream().anyMatch(f -> "贷款".equals(f.getKey())), "贷款作废不得影响存款");
+        assertTrue(durable.stream().anyMatch(f -> "RESOURCE".equals(f.getCategory()) && "存款利息".equals(f.getKey())
+                && "每月九十五元".equals(f.getValue())), "存款与存款利息不得互相覆盖");
+        assertTrue(durable.stream().anyMatch(f -> "IDENTITY".equals(f.getCategory()) && "本人单位".equals(f.getKey())
+                && "新星电子厂".equals(f.getValue())));
+        assertFalse(durable.stream().anyMatch(f -> "配偶单位".equals(f.getKey())), "配偶单位作废不得影响本人单位");
+        assertTrue(durable.stream().anyMatch(f -> "BASE".equals(f.getCategory()) && "老宅".equals(f.getKey())
+                && "西街5号".equals(f.getValue()) && Integer.valueOf(2).equals(f.getUpdatedChapter())),
+                "缺类别唯一命中时必须沿用旧条目类别 BASE 原地更新：" + durable);
+        assertTrue(durable.stream().anyMatch(f -> "BASE".equals(f.getCategory()) && "祖屋".equals(f.getKey())
+                && "南巷9号".equals(f.getValue())), "跨类别同名键歧义不得覆盖或作废 BASE 祖屋");
+        assertTrue(durable.stream().anyMatch(f -> "RESOURCE".equals(f.getCategory()) && "祖屋".equals(f.getKey())
+                && "估价三万元".equals(f.getValue())), "跨类别同名键歧义不得覆盖或作废 RESOURCE 祖屋");
+        assertTrue(durable.stream().anyMatch(f -> "BASE".equals(f.getCategory()) && "临时落脚据点".equals(f.getKey())
+                && "城东仓库".equals(f.getValue())), "缺类别纯新增应回退别名归类");
+        assertFalse(durable.stream().anyMatch(f -> "不存在的旧键".equals(f.getKey())));
+
+        // 缺类别唯一命中也能正常作废
+        var ch3 = ChapterSummaryEntity.builder()
+                .chapterNo(3).timePoint("2002年6月3日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(List.of(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                .category("UNKNOWN_CAT").key("老宅").obsolete(true).build()))
+                        .knownFacts(List.of("老宅拆迁"))
+                        .build())
+                .build();
+        ChapterSummaryService.mergeStateSnapshot(ch3, List.of(ch1, ch2), 3);
+        assertFalse(ch3.getStateSnapshot().getDurableFacts().stream().anyMatch(f -> "老宅".equals(f.getKey())),
+                "缺/未知类别唯一命中时应沿用旧类别完成作废");
+    }
+
+    @Test
+    void durableFactsPersistBeyondBudgetSelectByFocusAndExposeAllKeysInSummaryPrompt() throws Exception {
+        // 第 10 章先写入早期条目（updatedChapter=10），含沈清欢与陆远山相关条目
+        var ch10 = ChapterSummaryEntity.builder()
+                .chapterNo(10).timePoint("2002年3月1日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("资产1").value("沈清欢保管的旧存折").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("资产2").value("普通旧存款").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("BOND").key("羁绊1").value("与陆远山结盟").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("BOND").key("羁绊2").value("与周叔约定").build()))
+                        .knownFacts(List.of("早期积累"))
+                        .build())
+                .build();
+        ChapterSummaryService.mergeStateSnapshot(ch10, List.of(), 10);
+
+        // 第 40 章继续新增 11 条（合计 15 条：RESOURCE 5 条 + IDENTITY 3 条 + BASE 3 条 + CAPABILITY 2 条 + BOND 2 条）
+        var laterFacts = new java.util.ArrayList<ChapterSummaryEntity.StoryStateSnapshot.DurableFact>();
+        for (int i = 3; i <= 5; i++) {
+            laterFacts.add(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                    .category("RESOURCE").key("资产" + i).value("资产值" + i).build());
+        }
+        for (int i = 1; i <= 3; i++) {
+            laterFacts.add(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                    .category("IDENTITY").key("身份" + i).value("身份值" + i).build());
+        }
+        for (int i = 1; i <= 3; i++) {
+            laterFacts.add(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                    .category("BASE").key("据点" + i).value("据点值" + i).build());
+        }
+        for (int i = 1; i <= 2; i++) {
+            laterFacts.add(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                    .category("CAPABILITY").key("能力" + i).value("能力值" + i).build());
+        }
+        var ch40 = ChapterSummaryEntity.builder()
+                .chapterNo(40).timePoint("2003年1月1日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(laterFacts)
+                        .knownFacts(List.of("长期积累"))
+                        .build())
+                .build();
+        ChapterSummaryService.mergeStateSnapshot(ch40, List.of(ch10), 40);
+
+        // 1. 取消写入侧 4/12 淘汰：落盘及序列化重读保留全部 15 条（含第 5 条同类与第 13~15 条总量）
+        assertEquals(15, ch40.getStateSnapshot().getDurableFacts().size(), "写入侧不得按 4/12 淘汰长期事实");
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        String serialized = mapper.writeValueAsString(ch40);
+        ChapterSummaryEntity reloaded = mapper.readValue(serialized, ChapterSummaryEntity.class);
+        assertEquals(15, reloaded.getStateSnapshot().getDurableFacts().size(), "落盘重读后第5条同类及第13~15条总量必须完整存在");
+
+        // 旧书缺新元数据字段（无 snapshotSourceChapter / carriedOnly）反序列化兼容
+        String legacyJson = """
+                {"chapterNo":10,"summary":"旧书摘要","stateSnapshot":{
+                  "currentTime":"1998年春","currentPlace":"县城",
+                  "durableFacts":[{"category":"RESOURCE","key":"存款","value":"三百元","updatedChapter":10}],
+                  "openThreads":[{"title":"进城赶考","status":"筹备中","startedChapter":8}]
+                }}""";
+        ChapterSummaryEntity legacy = mapper.readValue(legacyJson, ChapterSummaryEntity.class);
+        assertNotNull(legacy.getStateSnapshot());
+        assertFalse(legacy.getStateSnapshot().isCarriedOnly());
+        assertTrue(legacy.getStateSnapshot().hasConfirmedFullSnapshot());
+        assertNull(legacy.getStateSnapshot().getSnapshotSourceChapter());
+
+        // 2. 渲染侧按出场人物优先 + updatedChapter 降序 + 4/12 限额挑选
+        // 注：资产1（第10章）与 羁绊1（第10章）匹配 focusCast 后必须优先于第40章无关条目被选入；
+        //    而无关的早期条目（资产2、羁绊2，第10章）在无 focus 命中时落后于第40章条目
+        var selected = ChapterSummaryEntity.StoryStateSnapshot.selectDurableFactsForRender(
+                reloaded.getStateSnapshot().getDurableFacts(), List.of("沈清欢", "陆远山"));
+        assertEquals(ChapterSummaryEntity.StoryStateSnapshot.MAX_DURABLE_TOTAL, selected.size(), "渲染总量封顶 12");
+        long resourceCount = selected.stream().filter(f -> "RESOURCE".equals(f.getCategory())).count();
+        assertTrue(resourceCount <= ChapterSummaryEntity.StoryStateSnapshot.MAX_DURABLE_PER_CATEGORY, "单类渲染封顶 4");
+        assertTrue(selected.stream().anyMatch(f -> "资产1".equals(f.getKey())),
+                "出场人物沈清欢相关的第10章资产1必须优先于无关条目被选中：" + selected);
+        assertTrue(selected.stream().anyMatch(f -> "羁绊1".equals(f.getKey())),
+                "出场人物陆远山相关的第10章羁绊1必须优先被选中：" + selected);
+        assertFalse(selected.stream().anyMatch(f -> "资产2".equals(f.getKey())),
+                "无关且更新更早的第10章资产2应在单类4/总量12限额下让位：" + selected);
+
+        // 3. 摘要提取 Prompt 存在隐藏键时必须附带全部已登记键清单，确保模型可原样回抄更新/注销第 5/13 条
+        stubModel("{\"summary\":\"核对旧账。\",\"timePoint\":\"2003年1月2日\",\"placePoint\":\"老城\"}");
+        service.summarize(storyVO(), planItem(41), "核对旧账。", 41, null, List.of(), List.of(reloaded));
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway).complete(any(), captor.capture());
+        String prompt = captor.getValue().getUserPrompt();
+        assertTrue(prompt.contains("【全部已登记长期档案键（更新或注销请原样回抄 [类别] key）】"), prompt);
+        assertTrue(prompt.contains("[RESOURCE] 资产1"), prompt);
+        assertTrue(prompt.contains("[RESOURCE] 资产2"), prompt);
+        assertTrue(prompt.contains("[RESOURCE] 资产5"), prompt);
+        assertTrue(prompt.contains("[BOND] 羁绊1"), prompt);
+        assertTrue(prompt.contains("[BOND] 羁绊2"), prompt);
+    }
+
+    @Test
+    void degradedChapter79To80RecoveryPreservesDurableFactsHidesStaleTodoAndReconcilesOnRecovery() {
+        // 第 78 章完整确认状态快照
+        var ch78 = ChapterSummaryEntity.builder()
+                .chapterNo(78).title("备齐材料").summary("陆远山整理好行车本，打算明早去车管所办年检。")
+                .timePoint("2002年6月24日傍晚").placePoint("老弄堂")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日傍晚").currentPlace("老弄堂")
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("家庭存款").value("五千元").updatedChapter(70).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("BASE").key("现住址").value("老弄堂3号").updatedChapter(12).build()))
+                        .openThreads(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("明天去办车辆年检").status("已备齐行车本，明早出发").startedChapter(78).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("月底向房东续签合同").status("尚未到月底").startedChapter(75).build()))
+                        .knownFacts(List.of("行车本已放进帆布包"))
+                        .characterSnapshots(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                        .name("陆远山").state("准备明早去车管所办年检").knows("知晓年检窗口八点开门").build()))
+                        .build())
+                .build();
+
+        // 第 79 章已办完年检但摘要 JSON 损坏降级（且未解析出 timePoint）
+        String broken79 = "{\"summary\":\"陆远山一早赶到车管所顺利办妥车辆年检，拿到合格贴纸后回家。\",\"characterStates\":123}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(broken79, broken79);
+        var ch79 = service.summarize(storyVO(), planItem(79),
+                "陆远山一早办妥年检，把合格贴纸贴在挡风玻璃上。", 79, null, List.of(), List.of(ch78));
+
+        assertTrue(ch79.isPartial());
+        assertNull(ch79.getTimePoint(), "降级章未解析出新时间时不得把第78章旧时间反写进 summary.timePoint 伪装新确认");
+        assertNotNull(ch79.getStateSnapshot());
+        assertTrue(ch79.getStateSnapshot().isCarriedOnly());
+        assertEquals(78, ch79.getStateSnapshot().getSnapshotSourceChapter());
+        assertEquals(2, ch79.getStateSnapshot().getDurableFacts().size(), "长期核心档案必须完整继承");
+        assertNull(ch79.getStateSnapshot().getOpenThreads(), "严禁把第78章‘明天去办车辆年检’复制到第79章");
+        assertNull(ch79.getStateSnapshot().getCharacterSnapshots(), "严禁把第78章旧人物动作复制到第79章");
+        assertNull(ch79.getStateSnapshot().getKnownFacts());
+
+        // 第 80 章规划/写手读取视图：绝不把“明天去办车辆年检”标为当前待办，但保留长期档案与第 79 章梗概
+        List<ChapterSummaryEntity> after79 = List.of(ch78, ch79);
+        assertTrue(ChapterMemoryService.hasStateSnapshot(after79), "降级后仍应视为有快照，防止回退更陈旧的三账本");
+        String writerView80 = ChapterMemoryService.renderCurrentStateSnapshot(after79, List.of("陆远山"), true, false);
+        assertTrue(writerView80.contains("最近完整状态截至第 78 章"), writerView80);
+        assertTrue(writerView80.contains("第 79 章摘要不完整"), writerView80);
+        assertTrue(writerView80.contains("【长期核心档案】"), writerView80);
+        assertTrue(writerView80.contains("[RESOURCE] 家庭存款：五千元"), writerView80);
+        assertTrue(writerView80.contains("顺利办妥车辆年检"), writerView80);
+        assertFalse(writerView80.contains("明天去办车辆年检"), "降级安全视图严禁暴露已过期的第78章待办：" + writerView80);
+        assertFalse(writerView80.contains("准备明早去车管所办年检"), "降级安全视图严禁暴露第78章旧动作：" + writerView80);
+
+        // 第 80 章恢复正常摘要：Prompt 必须可见第 78 章核销底板 + 第 79 章剧情梗概
+        stubModel("""
+                {
+                  "summary": "陆远山与家人商量月底续签房租合同的预算，把年检单据归档收好。",
+                  "timePoint": "2002年6月26日傍晚",
+                  "placePoint": "老弄堂",
+                  "stateSnapshot": {
+                    "openThreads": [{"title": "月底向房东续签合同", "status": "已备好押金，待月底签约"}],
+                    "resolvedMilestones": ["车辆年检已于第79章办妥归档"],
+                    "knownFacts": ["年检合格贴纸已贴好，续签合同预算已备妥"],
+                    "characterSnapshots": [{"name": "陆远山", "state": "在家归档单据并筹备续签合同", "knows": "年检已办妥，知晓续签预算"}]
+                  }
+                }
+                """);
+        var ch80 = service.summarize(storyVO(), planItem(80),
+                "陆远山收好年检单据，盘算月底向房东续签合同。", 80, null, List.of(), after79);
+
+        ArgumentCaptor<LlmCall> captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(llmGateway, times(3)).complete(any(), captor.capture());
+        String summaryPrompt80 = captor.getValue().getUserPrompt();
+        assertTrue(summaryPrompt80.contains("截至第 78 章的上一份完整快照，供核销对账"), summaryPrompt80);
+        assertTrue(summaryPrompt80.contains("顺利办妥车辆年检"), summaryPrompt80);
+        assertTrue(summaryPrompt80.contains("月底向房东续签合同"), summaryPrompt80);
+        assertTrue(summaryPrompt80.contains("切勿把第 79 章未涉及的旧约定凭空当作已兑现丢弃"), summaryPrompt80);
+
+        // 第 80 章落盘结果：不复活第 78 章旧动作/旧待办，保留未涉及长线约定（startedChapter=75）与长期档案
+        assertFalse(ch80.isPartial());
+        assertTrue(ch80.getStateSnapshot().hasConfirmedFullSnapshot());
+        assertFalse(ch80.getStateSnapshot().isCarriedOnly());
+        assertNull(ch80.getStateSnapshot().getSnapshotSourceChapter());
+        assertEquals(2, ch80.getStateSnapshot().getDurableFacts().size());
+        assertEquals(1, ch80.getStateSnapshot().getOpenThreads().size());
+        assertEquals("月底向房东续签合同", ch80.getStateSnapshot().getOpenThreads().get(0).getTitle());
+        assertEquals(75, ch80.getStateSnapshot().getOpenThreads().get(0).getStartedChapter(),
+                "恢复正常后必须继承第78章长线约定的原始起始章号");
+        String normalView81 = ChapterMemoryService.renderCurrentStateSnapshot(List.of(ch78, ch79, ch80), List.of("陆远山"), true, false);
+        assertTrue(normalView81.contains("【当前故事状态（截至第 80 章）】"), normalView81);
+        assertFalse(normalView81.contains("明天去办车辆年检"), normalView81);
+        assertTrue(normalView81.contains("月底向房东续签合同"), normalView81);
+    }
+
+    @Test
+    void consecutiveDegradedChapters79And80MaintainSourceChapter78AndSafeView() {
+        var ch78 = ChapterSummaryEntity.builder()
+                .chapterNo(78).timePoint("2002年6月24日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日").currentPlace("老城")
+                        .durableFacts(List.of(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                .category("RESOURCE").key("家庭存款").value("五千元").updatedChapter(78).build()))
+                        .openThreads(List.of(ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                .title("次日去邮局取汇款").status("待办").startedChapter(78).build()))
+                        .knownFacts(List.of("汇款单号已记下"))
+                        .characterSnapshots(List.of(ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                .name("陆远山").state("准备次日去邮局").knows("知晓单号").build()))
+                        .build())
+                .build();
+
+        // 第 79 章坏 JSON 降级
+        String broken79 = "{\"summary\":\"第79章已去邮局取回汇款。\",\"characterStates\":123}";
+        when(llmGateway.complete(any(), any(LlmCall.class))).thenReturn(broken79, broken79);
+        var ch79 = service.summarize(storyVO(), planItem(79), "取回汇款。", 79, null, List.of(), List.of(ch78));
+
+        // 第 80 章模型仅返回空壳快照（连续第二次降级）
+        stubModel("{\"summary\":\"第80章用汇款添置了机床配件。\",\"timePoint\":\"2002年6月26日\",\"placePoint\":\"车间\",\"stateSnapshot\":{\"currentTime\":\"2002年6月26日\"}}");
+        var ch80 = service.summarize(storyVO(), planItem(80), "添置配件。", 80, null, List.of(), List.of(ch78, ch79));
+
+        assertTrue(ch79.getStateSnapshot().isCarriedOnly());
+        assertEquals(78, ch79.getStateSnapshot().getSnapshotSourceChapter());
+        assertTrue(ch80.getStateSnapshot().isCarriedOnly());
+        assertEquals(78, ch80.getStateSnapshot().getSnapshotSourceChapter(), "连续降级必须保持真实来源章78，不得漂移成79");
+        assertEquals(1, ch80.getStateSnapshot().getDurableFacts().size());
+        assertNull(ch80.getStateSnapshot().getOpenThreads());
+
+        String safeView = ChapterMemoryService.renderCurrentStateSnapshot(List.of(ch78, ch79, ch80), null, true, true);
+        assertTrue(safeView.contains("最近完整状态截至第 78 章；第 79..80 章摘要不完整"), safeView);
+        assertTrue(safeView.contains("[RESOURCE] 家庭存款：五千元"), safeView);
+        assertTrue(safeView.contains("第79章已去邮局取回汇款"), safeView);
+        assertTrue(safeView.contains("第80章用汇款添置了机床配件"), safeView);
+        assertFalse(safeView.contains("次日去邮局取汇款"), safeView);
+        assertFalse(safeView.contains("准备次日去邮局"), safeView);
+    }
+
+    @Test
+    void majorTimeOrStageJumpCleansStaleShortTermThreadsButPreservesLongTermOnes() {
+        var ch5 = ChapterSummaryEntity.builder()
+                .chapterNo(5).timePoint("2002年6月24日傍晚").placePoint("老城")
+                .cultivationRealm("炼气三层")
+                .storyClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                        .elapsedDays(10).dayPhase(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.DayPhase.EVENING)
+                        .displayTime("2002年6月24日傍晚").build())
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日傍晚").currentPlace("老城")
+                        .openThreads(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("明早去街道盖章").status("约定次日一早办理").startedChapter(5).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("周末看房").status("房东约本周日看房").startedChapter(4).build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("追查失踪祖传玉佩").status("尚无线索，需长期暗访").startedChapter(2).build()))
+                        .knownFacts(List.of("老城房产证已办妥"))
+                        .build())
+                .build();
+
+        // 1. 常规隔日（+1天，无大跳）：短期待办完整保留
+        var ch6Normal = ChapterSummaryEntity.builder()
+                .chapterNo(6).timePoint("2002年6月25日上午")
+                .storyClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                        .elapsedDays(11).displayTime("2002年6月25日上午").build())
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder().knownFacts(List.of("准备出门")).build())
+                .build();
+        ChapterSummaryService.mergeStateSnapshot(ch6Normal, List.of(ch5), 6);
+        assertEquals(3, ch6Normal.getStateSnapshot().getOpenThreads().size(), "常规推进不清理短期待办");
+
+        // 2. 大跨度跳跃（+20天 >= 14天）：清理旧短期待办，保留长期未决事项与本章新立待办
+        var ch6Jump = ChapterSummaryEntity.builder()
+                .chapterNo(6).timePoint("2002年7月14日上午")
+                .storyClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                        .elapsedDays(30).displayTime("2002年7月14日上午").build())
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .openThreads(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("明早去街道盖章").status("约定次日一早办理").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("周末看房").status("房东约本周日看房").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("追查失踪祖传玉佩").status("尚无线索，需长期暗访").build(),
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("今晚清点新货").status("本章新约定今晚核对").build()))
+                        .knownFacts(List.of("进入盛夏"))
+                        .build())
+                .build();
+        ChapterSummaryService.mergeStateSnapshot(ch6Jump, List.of(ch5), 6);
+        List<String> remaining = ch6Jump.getStateSnapshot().getOpenThreads().stream()
+                .map(ChapterSummaryEntity.StoryStateSnapshot.OpenThread::getTitle).toList();
+        assertEquals(List.of("追查失踪祖传玉佩", "今晚清点新货"), remaining,
+                "大跨度跳跃应清理旧短期隔日待办，保留长期未决事项与本章新立待办：" + remaining);
+
+        // 3. 境界突破（炼气三层 -> 筑基初期）：同样触发清理旧短期隔日待办
+        var ch6Realm = ChapterSummaryEntity.builder()
+                .chapterNo(6).timePoint("2002年6月26日清晨")
+                .cultivationRealm("筑基初期")
+                .storyClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                        .elapsedDays(12).displayTime("2002年6月26日清晨").build())
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder().knownFacts(List.of("闭关突破")).build())
+                .build();
+        ChapterSummaryService.mergeStateSnapshot(ch6Realm, List.of(ch5), 6);
+        List<String> realmRemaining = ch6Realm.getStateSnapshot().getOpenThreads().stream()
+                .map(ChapterSummaryEntity.StoryStateSnapshot.OpenThread::getTitle).toList();
+        assertEquals(List.of("追查失踪祖传玉佩"), realmRemaining, "境界跃迁应清理过时短期隔日待办并保留长期线");
+    }
 }

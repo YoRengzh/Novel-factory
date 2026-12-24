@@ -27,6 +27,22 @@ public class ForeshadowScheduleService {
 
     public static final int PLANT_MATCH_WINDOW = 2;
 
+    /** 跨阶段排期按来源编号去重。未实际埋设的构想不自动升级为读者承诺。 */
+    public static List<String> outstandingAtFinale(List<ForeshadowScheduleEntity> schedules) {
+        var gaps = new java.util.LinkedHashSet<String>();
+        for (var line : scheduleLines(schedules)) {
+            var item = line.latest();
+            if (ForeshadowScheduleEntity.STATUS_DROPPED.equals(item.getStatus())) continue;
+            if (line.consistent() && ForeshadowScheduleEntity.STATUS_PAID.equals(item.getStatus())
+                    && item.getActualPayoffChapter() != null) continue;
+            if (item.getActualPlantChapter() != null || StringUtils.isNotBlank(item.getForeshadowId())
+                    || ForeshadowScheduleEntity.STATUS_PLANTED.equals(item.getStatus())) {
+                gaps.add(line.scheduleId() + " " + item.getIntent());
+            }
+        }
+        return List.copyOf(gaps);
+    }
+
     record ScheduleLine(String scheduleId, List<ScheduleItem> copies) {
         ScheduleItem latest() { return copies.get(copies.size() - 1); }
 

@@ -79,31 +79,6 @@ public class ForeshadowSettlementService {
 
     private final ChapterMemoryService chapterMemoryService;
 
-    public List<ForeshadowSettlementEntity.SettlementDecision> settleStageBreakers(StoryVO.Module module,
-                                                                                   StageBlueprintEntity stage,
-                                                                                   String chapterGoal,
-                                                                                   List<ChapterSummaryEntity> summaries,
-                                                                                   List<ForeshadowSettlementEntity> settlementsInOut,
-                                                                                   Map<String, String> promptSink) {
-        return settleStageBreakers(module, stage, chapterGoal, summaries, settlementsInOut, promptSink, null);
-    }
-
-
-    public List<ForeshadowSettlementEntity.SettlementDecision> settleStageBreakers(StoryVO.Module module,
-                                                                                   StageBlueprintEntity stage,
-                                                                                   String chapterGoal,
-                                                                                   List<ChapterSummaryEntity> summaries,
-                                                                                   List<ForeshadowSettlementEntity> settlementsInOut,
-                                                                                   Map<String, String> promptSink,
-                                                                                   List<ForeshadowScheduleEntity> schedules) {
-        List<ForeshadowSettlementEntity.SettlementDecision> decisions = reviewStageBreakers(
-                module, stage, chapterGoal, summaries, promptSink, schedules);
-        if (decisions != null && !decisions.isEmpty()) {
-            applyStageDecisions(stage, summaries, settlementsInOut, decisions);
-        }
-        return decisions;
-    }
-
     public List<ForeshadowSettlementEntity.SettlementDecision> reviewStageBreakers(
             StoryVO.Module module, StageBlueprintEntity stage, String chapterGoal,
             List<ChapterSummaryEntity> summaries, Map<String, String> promptSink,

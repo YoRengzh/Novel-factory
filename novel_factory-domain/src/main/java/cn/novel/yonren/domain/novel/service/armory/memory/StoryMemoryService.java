@@ -11,6 +11,7 @@ import cn.novel.yonren.domain.novel.model.valobj.ScoredVectorPoint;
 import cn.novel.yonren.domain.novel.model.valobj.StoredPoint;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
 import cn.novel.yonren.domain.novel.model.valobj.VectorPoint;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.config.StoryMemoryProperties;
 import cn.novel.yonren.types.enums.ResponseCode;
 import cn.novel.yonren.types.exception.AppException;
@@ -1134,6 +1135,10 @@ public class StoryMemoryService {
                 merged.sort((a, b) -> Double.compare(b.getScore(), a.getScore()));
 
                 List<RecallHit> result = new ArrayList<>();
+                List<ChapterSummaryEntity> committed = storyRepository != null && merged.stream().anyMatch(hit ->
+                        hit.getPayload() != null && isStoryFactHit(hit.getPayload().get("kind")))
+                        ? committedSummaries(storyDir) : List.of();
+                Map<Integer, ChapterManuscript> manuscripts = new HashMap<>();
                 Set<String> seenTexts = new HashSet<>();
                 // 同一章最多贡献两个切块：一章被切成多块时，高分块常是同一段剧情的不同片段，
                 // 全收会让一章占满唤醒预算，把真正需要跨章召回的另一条挤掉。
@@ -1153,20 +1158,26 @@ public class StoryMemoryService {
                     if (onlyKind != null && !onlyKind.equals(payload.get("kind"))) {
                         continue;
                     }
-                    if (!seenTexts.add(text)) {
-                        continue;
-                    }
                     if (minChapterNo != null && KIND_CHAPTER.equals(payload.get("kind"))
                             && isChapterNoAtLeast(payload, minChapterNo)) {
                         continue;
                     }
                     Integer chapterNo = chapterNoOf(payload);
-                    if (chapterNo != null && chapterChunks.getOrDefault(chapterNo, 0) >= maxChunksPerChapter) {
-                        continue;
-                    }
                     // 单条封顶后再试入预算：因 perHitChars <= maxChars，最高分那条必然入选——
                     // 有命中时前缀不会为空 起首条不再"整条放行"，防长命中撑爆预算）
-                    String admitted = text.length() > perHitChars ? truncateTo(text, perHitChars) : text;
+                    if (storyRepository != null && isStoryFactHit(payload.get("kind"))) {
+                    var source = resolveRecallSource(storyDir, payload, committed, manuscripts);
+                    if (source == null) continue;
+                    text = source.text();
+                    chapterNo = source.chapterNo();
+                }
+                if (chapterNo != null && chapterChunks.getOrDefault(chapterNo, 0) >= maxChunksPerChapter) {
+                    continue;
+                }
+                String admitted = truncateTo(text, perHitChars);
+                if (StringUtils.isBlank(admitted) || admitted.length() > perHitChars || !seenTexts.add(admitted)) {
+                        continue;
+                    }
                     if (budget + admitted.length() > maxChars) {
                         // 装不下：跳过本条继续看后续候选（贪心填满预算）。
                         // 旧实现在此处 break——一条大命中会把其后所有候选一并截断（尾部丢失）；
@@ -1179,7 +1190,7 @@ public class StoryMemoryService {
                     }
                     budget += admitted.length();
                     result.add(new RecallHit(admitted, hit.getScore(),
-                            payload.get("kind"), chapterNoOf(payload)));
+                            payload.get("kind"), chapterNo));
                 }
                 if (result.isEmpty()) {
                     log.info("故事记忆检索无命中（topK={}, minScore={}）", properties.getTopK(), properties.getMinScore());
@@ -1220,6 +1231,77 @@ public class StoryMemoryService {
                 attempts, last == null ? "未知原因" : last.getMessage(), last);
         // 降级状态随结果上抛，由调用方落到本章摘要的机械标记 → 体检汇总（见 RecallOutcome 说明）
         return RecallOutcome.degradedOutcome();
+    }
+
+    private static boolean isStoryFactHit(String kind) {
+        return KIND_CHAPTER.equals(kind) || KIND_LEDGER.equals(kind);
+    }
+
+    private List<ChapterSummaryEntity> committedSummaries(Path storyDir) throws InterruptedException {
+        try {
+            List<ChapterSummaryEntity> summaries = storyRepository.readChapterSummaries(storyDir);
+            return summaries == null ? List.of() : summaries;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        } catch (Exception unavailable) {
+            log.warn("无法读取已提交摘要，跳过历史检索命中：{}", unavailable.getMessage());
+            return List.of();
+        }
+    }
+
+    private record RecallSource(int chapterNo, String text) {}
+
+    private RecallSource resolveRecallSource(Path storyDir, Map<String, String> payload, List<ChapterSummaryEntity> history,
+                                       Map<Integer, ChapterManuscript> manuscripts) throws InterruptedException {
+        if (!storyDir.getFileName().toString().equals(payload.get("storyId"))) return null;
+        boolean chapterHit = KIND_CHAPTER.equals(payload.get("kind"));
+        LedgerEntry ledgerEntry = chapterHit ? null : currentLedgerEntry(payload, history);
+        Integer chapterNo = chapterHit ? chapterNoOf(payload) : ledgerEntry == null ? null : ledgerEntry.getStateChapterNo();
+        if (chapterNo == null || chapterNo <= 0) return null;
+        ChapterSummaryEntity summary = history.stream().filter(Objects::nonNull)
+                .filter(s -> chapterNo.equals(s.getChapterNo())).findFirst().orElse(null);
+        if (summary == null || StringUtils.isBlank(summary.getManuscriptHash())) return null;
+        if (chapterHit && !chapterTexts(storyDir, summary).stream().anyMatch(chunk -> chunk.text().equals(payload.get("text")))) {
+            return null;
+        }
+        if (!manuscripts.containsKey(chapterNo)) {
+            manuscripts.put(chapterNo, readRecallManuscript(storyDir, chapterNo));
+        }
+        ChapterManuscript manuscript = manuscripts.get(chapterNo);
+        if (manuscript == null || !summary.getManuscriptHash().equals(manuscript.hash())
+                || payload.get("manuscriptHash") != null && !manuscript.hash().equals(payload.get("manuscriptHash"))) return null;
+        if (ledgerEntry != null) {
+            String context = FactAuthority.sourceContext(ledgerEntry.getEvidence(), manuscript.content());
+            return context == null ? null : new RecallSource(chapterNo, "第" + chapterNo + "章正文：" + context);
+        }
+        return new RecallSource(chapterNo, "第" + chapterNo + "章剧情回顾（待正文独立确认）：" + payload.get("text"));
+    }
+
+    private LedgerEntry currentLedgerEntry(Map<String, String> payload, List<ChapterSummaryEntity> history) {
+        if (StringUtils.isAnyBlank(payload.get("ledgerType"), payload.get("name")) || history.isEmpty()) return null;
+        var ledger = chapterMemoryService.ledgerBefore(history, Integer.MAX_VALUE);
+        List<LedgerEntry> entries = switch (payload.get("ledgerType")) {
+            case "角色" -> ledger.characters();
+            case "物品" -> ledger.items();
+            case "势力" -> ledger.factions();
+            default -> List.of();
+        };
+        return entries.stream().filter(entry -> payload.get("name").equals(entry.getName())
+                && ledgerText(payload.get("ledgerType"), entry).equals(payload.get("text"))).findFirst().orElse(null);
+    }
+
+    private ChapterManuscript readRecallManuscript(Path storyDir, int chapterNo) throws InterruptedException {
+        try {
+            var chapter = storyRepository.readChapter(storyDir, chapterNo);
+            return chapter == null ? null : ChapterManuscript.of(chapter);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        } catch (Exception unavailable) {
+            log.warn("无法读取第 {} 章已提交正文，跳过历史检索命中：{}", chapterNo, unavailable.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -1282,43 +1364,75 @@ public class StoryMemoryService {
         return sb.toString();
     }
 
-    /**
-     * DIRECT 当前仍是每章一次检索，因此这是"章级紧凑查询"，不是按场多次检索。
-     * 只描述当前人物、行动与待解决问题，不带风格和完整宏观背景；进入逐场执行后再按当前段查询。
-     */
-    public String buildSceneQuery(String theme, ChapterPlanItemEntity item, List<String> cast,
-                                  List<String> sceneTexts) {
-        StringBuilder sb = new StringBuilder();
-        if (cast != null && !cast.isEmpty()) {
-            sb.append("涉及人物：").append(String.join("、", cast));
+    /** 无场景的旧章纲沿用人物和目标查询。 */
+    public String buildLegacyPlanQuery(ChapterPlanItemEntity item) {
+        StringBuilder query = new StringBuilder();
+        if (item.getCharacters() != null && !item.getCharacters().isEmpty()) {
+            query.append("涉及人物：").append(String.join("、", item.getCharacters()));
         }
-        if (sceneTexts != null && !sceneTexts.isEmpty()) {
-            if (sb.length() > 0) sb.append("；");
-            sb.append("当前场景：").append(String.join("；", sceneTexts));
+        if (StringUtils.isNotBlank(item.getGoal())) {
+            if (!query.isEmpty()) query.append("；");
+            query.append("本章要完成：").append(item.getGoal());
         }
-        if (item != null && StringUtils.isNotBlank(item.getGoal())) {
-            if (sb.length() > 0) sb.append("；");
-            sb.append("本章要完成：").append(item.getGoal());
-        }
-        if (StringUtils.isNotBlank(theme) && sb.length() > 0) {
-            sb.append("；题材：").append(theme);
-        }
-        return sb.toString();
+        return query.toString();
     }
 
     /** 规划查询串：故事背景 + 阶段蓝图方向（各贡献段有界截断，防整段 storyContext 超出供应商输入上限） */
     public String buildPlanQuery(String storyContext, StageBlueprintEntity blueprint) {
+        return buildPlanQuery(storyContext, blueprint, null);
+    }
+
+    /**
+     * 规划查询串（优先实写动态）：先用上章结果、当前未决事项、出场人物与阶段方向构造查询，
+     * 避免每章都用长设定开头主导召回；冷启动无历史时再回退 storyContext 开头。
+     */
+    public String buildPlanQuery(String storyContext, StageBlueprintEntity blueprint, List<ChapterSummaryEntity> history) {
         StringBuilder sb = new StringBuilder("写作场景：规划章节大纲");
-        if (StringUtils.isNotBlank(storyContext)) {
-            sb.append("；故事背景：")
-                    .append(StringUtils.abbreviate(storyContext.replace('\n', '，').trim(), PLAN_QUERY_CONTEXT_CHARS));
+        ChapterSummaryEntity latest = null;
+        if (history != null && !history.isEmpty()) {
+            for (ChapterSummaryEntity s : history) {
+                if (s != null && s.getChapterNo() != null
+                        && (latest == null || s.getChapterNo() > latest.getChapterNo())) {
+                    latest = s;
+                }
+            }
+        }
+        boolean hasDynamicFocus = false;
+        if (latest != null) {
+            if (StringUtils.isNotBlank(latest.getSummary())) {
+                sb.append("；上章结果：")
+                        .append(StringUtils.abbreviate(latest.getSummary().replace('\n', '，').trim(), 240));
+                hasDynamicFocus = true;
+            }
+            var snap = latest.getStateSnapshot();
+            if (snap != null && snap.getOpenThreads() != null && !snap.getOpenThreads().isEmpty()) {
+                String threads = snap.getOpenThreads().stream()
+                        .filter(Objects::nonNull)
+                        .map(t -> StringUtils.defaultString(t.getTitle())
+                                + (StringUtils.isBlank(t.getStatus()) ? "" : "：" + t.getStatus()))
+                        .filter(StringUtils::isNotBlank)
+                        .limit(4)
+                        .collect(Collectors.joining("；"));
+                if (!threads.isEmpty()) {
+                    sb.append("；当前未决：").append(StringUtils.abbreviate(threads, 240));
+                    hasDynamicFocus = true;
+                }
+            }
         }
         if (blueprint != null) {
-            sb.append("；阶段目标：").append(nullToBlank(blueprint.getStageGoal()));
+            if (StringUtils.isNotBlank(blueprint.getStageGoal())) {
+                sb.append("；阶段目标：").append(nullToBlank(blueprint.getStageGoal()));
+                hasDynamicFocus = true;
+            }
             if (blueprint.getTasks() != null && !blueprint.getTasks().isEmpty()) {
                 sb.append("；阶段任务：").append(StringUtils.abbreviate(
                         String.join("、", blueprint.getTasks()), PLAN_QUERY_TASKS_CHARS));
+                hasDynamicFocus = true;
             }
+        }
+        if (!hasDynamicFocus && StringUtils.isNotBlank(storyContext)) {
+            sb.append("；故事背景：")
+                    .append(StringUtils.abbreviate(storyContext.replace('\n', '，').trim(), PLAN_QUERY_CONTEXT_CHARS));
         }
         return sb.toString();
     }
@@ -1383,8 +1497,8 @@ public class StoryMemoryService {
         StringBuilder text = new StringBuilder();
         text.append("第").append(summary.getChapterNo()).append("章《").append(nullToBlank(summary.getTitle()))
                 .append("》：").append(nullToBlank(summary.getSummary()));
-        if (StringUtils.isNotBlank(summary.getTimePoint())) {
-            text.append("\n时点：").append(summary.getTimePoint());
+        if (StringUtils.isNotBlank(summary.establishedTimePoint())) {
+            text.append("\n时点：").append(summary.establishedTimePoint());
         }
         if (summary.getForeshadowSeeds() != null && !summary.getForeshadowSeeds().isEmpty()) {
             String seeds = summary.getForeshadowSeeds().stream()
@@ -1395,11 +1509,15 @@ public class StoryMemoryService {
                 text.append("\n伏笔埋设：").append(seeds);
             }
         }
+        text.append(ChapterMemoryText.attributedClues(summary));
         Map<String, String> payload = new HashMap<>();
         payload.put("kind", KIND_CHAPTER);
         payload.put("storyId", storyId);
         payload.put("chapterNo", String.valueOf(summary.getChapterNo()));
         payload.put("title", nullToBlank(summary.getTitle()));
+        if (StringUtils.isNotBlank(summary.getManuscriptHash())) {
+            payload.put("manuscriptHash", summary.getManuscriptHash());
+        }
         return chunk(storyId + "#chapter#" + summary.getChapterNo(), text.toString(), payload);
     }
 
@@ -1484,7 +1602,7 @@ public class StoryMemoryService {
             if (StringUtils.isBlank(entry.getName())) {
                 continue;
             }
-            String text = ledgerType + "：" + entry.getName() + "。状态：" + nullToBlank(entry.getStatus());
+            String text = ledgerText(ledgerType, entry);
             Map<String, String> payload = new HashMap<>();
             payload.put("kind", KIND_LEDGER);
             payload.put("storyId", storyId);
@@ -1493,6 +1611,10 @@ public class StoryMemoryService {
             payload.put("text", text);
             texts.add(new MemText(storyId + "#ledger#" + ledgerType + "#" + entry.getName(), text, payload));
         }
+    }
+
+    private static String ledgerText(String ledgerType, LedgerEntry entry) {
+        return ledgerType + "：" + entry.getName() + "。状态：" + StringUtils.defaultString(entry.getStatus());
     }
 
     private List<MemText> bibleTexts(Path storyDir) {
@@ -1597,6 +1719,11 @@ public class StoryMemoryService {
             trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
         return trimmed;
+    }
+
+    /** 故事记忆开关是否显式关闭：关闭时调用方应同时跳过直接原文回查与向量检索。 */
+    public boolean isDisabled() {
+        return properties != null && !properties.isEnabled();
     }
 
     private boolean enabled(StoryVO.Module module, Path storyDir) {

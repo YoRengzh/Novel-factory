@@ -17,6 +17,7 @@ import java.util.List;
 public class ChapterSummaryExtractDTO {
 
     private String summary;
+    private ChapterSummaryEntity.StoryStateSnapshot stateSnapshot;
     private List<String> verifiableDetails;
     private List<ChapterSummaryEntity.StateEntry> characterStates;
     private List<ItemState> itemStates;
@@ -24,6 +25,8 @@ public class ChapterSummaryExtractDTO {
     private List<ChapterSummaryEntity.SeedEntry> foreshadowSeeds;
     private List<ChapterSummaryEntity.ForeshadowResolutionClaim> foreshadowResolutionClaims;
     private String timePoint;
+    private String timePointScope;
+    private String timePointEvidence;
     private String placePoint;
     private cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock storyClock;
     private String cultivationRealm;
@@ -51,15 +54,23 @@ public class ChapterSummaryExtractDTO {
         private String evidence;
         private String priorName;
         private String transition;
+        /** 可选窄范围结构化属性变化（HOLDING / LOCATION / AVAILABILITY），供后续事实增量准入，不强填。 */
+        private String attribute;
+        private String attributeValue;
+        private String relatedEntity;
+        private String operation;
+        private String attribution;
+        private CharacterEffect.EvidenceSupport evidenceSupport;
 
         public ChapterSummaryEntity.StateEntry toEntry() {
-            return new ChapterSummaryEntity.StateEntry(name, status, evidence);
+            return new ChapterSummaryEntity.StateEntry(name, status, evidence, null, null, evidenceSupport);
         }
     }
 
     ChapterSummaryEntity toEntity(List<ChapterSummaryEntity> history, int chapterNo) {
         var result = ChapterSummaryEntity.builder()
                 .summary(summary)
+                .stateSnapshot(stateSnapshot)
                 .verifiableDetails(verifiableDetails)
                 .characterStates(characterStates)
                 .factionStates(factionStates)

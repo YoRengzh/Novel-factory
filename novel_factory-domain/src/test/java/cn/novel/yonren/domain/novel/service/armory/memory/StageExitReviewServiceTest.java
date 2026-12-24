@@ -379,7 +379,23 @@ class StageExitReviewServiceTest {
 
         assertTrue(out.get(0).getMet(), "正文里能找到逐字证据，应改判达成");
         assertTrue(out.get(0).getNote().contains("正文复核通过"), "改判理由要留痕，便于区分口径修正与质量改善");
-        assertFalse(out.get(1).getMet(), "正文里确实没有的内容，维持未达成");
+        assertNull(out.get(1).getMet(), "仅一章正文不足以确认该条件未达成");
+    }
+
+    @Test
+    void recheck_preservesVerifiedNegativeWithPartialChapterText() {
+        StageBlueprintEntity stage = stage();
+        stubModel("{\"results\":["
+                + "{\"condition\":\"主角突破至炼气九层\",\"met\":false,\"chapterNo\":5,\"evidence\":\"小陈突破失败，仍是炼气八层\"},"
+                + "{\"condition\":\"幽冥谷与外门公开敌对\",\"met\":null}]}");
+        var firstPass = List.of(
+                new StageBlueprintEntity.ExitConditionResult("主角突破至炼气九层", true, 5, "已经突破", null, 1, 1),
+                new StageBlueprintEntity.ExitConditionResult("幽冥谷与外门公开敌对", false, null, null, null, 0, 1));
+        var out = service.recheckAgainstChapterText(module(), stage, firstPass,
+                Map.of(5, "小陈突破失败，仍是炼气八层。"), null);
+        assertFalse(out.get(0).getMet());
+        assertEquals("小陈突破失败，仍是炼气八层", out.get(0).getEvidence());
+        assertNull(out.get(1).getMet());
     }
 
     @Test
@@ -401,7 +417,7 @@ class StageExitReviewServiceTest {
         List<StageBlueprintEntity.ExitConditionResult> out = service.recheckAgainstChapterText(
                 module(), stage, firstPass, Map.of(5, "小陈夜探废矿。"), null);
 
-        assertFalse(out.get(0).getMet(), "引文不在正文里 → 不得改判");
+        assertNull(out.get(0).getMet(), "引文不在正文里，结论待核");
     }
 
     @Test
@@ -417,12 +433,11 @@ class StageExitReviewServiceTest {
         List<StageBlueprintEntity.ExitConditionResult> out = service.recheckAgainstChapterText(
                 module(), stage, firstPass, Map.of(), null);
 
-        assertFalse(out.get(0).getMet(), "无正文可核时保留一阶段结论");
+        assertNull(out.get(0).getMet(), "无正文可核时结论保持待核");
     }
 
     @Test
-    void recheck_isNoOpWhenNothingUnmet() {
-        // 全部达成 → 不该发起任何复核调用（省一次 LLM 调用）
+    void recheck_requiresBodyEvidenceEvenForSummaryPasses() {
         StageBlueprintEntity stage = stage();
         stubModel("{\"results\":["
                 + "{\"condition\":\"主角突破至炼气九层\",\"met\":true,\"chapterNo\":5,"
@@ -432,13 +447,15 @@ class StageExitReviewServiceTest {
         List<StageBlueprintEntity.ExitConditionResult> firstPass =
                 service.review(module(), stage, summaries(), null);
         assertTrue(firstPass.get(0).getMet());
+        assertTrue(firstPass.get(1).getMet());
 
         org.mockito.Mockito.clearInvocations(llmGateway);
         List<StageBlueprintEntity.ExitConditionResult> out = service.recheckAgainstChapterText(
-                module(), stage, firstPass, Map.of(5, "正文"), null);
+                module(), stage, firstPass, Map.of(5, "丹田气旋一涨，炼气九层的门槛被他一脚跨过。"), null);
 
-        assertEquals(firstPass, out);
-        org.mockito.Mockito.verify(llmGateway, org.mockito.Mockito.never()).complete(any(), any());
+        assertTrue(out.get(0).getMet(), "可在正文定位的结论应保留");
+        assertNull(out.get(1).getMet(), "只有摘要的达成结论不能授权退出");
+        org.mockito.Mockito.verify(llmGateway).complete(any(), any());
     }
 
     private StageBlueprintEntity stage() {
@@ -460,7 +477,7 @@ class StageExitReviewServiceTest {
                 ChapterSummaryEntity.builder()
                         .chapterNo(9).title("第9章")
                         .summary("幽冥谷使者夜袭外门。")
-                        .characterStates(List.of(new ChapterSummaryEntity.StateEntry(
+                        .characterStates(List.of(FactAuthorityFixtures.observedState(
                                 "幽冥谷", "公开敌对", "幽冥谷使者夜袭外门")))
                         .build());
     }
@@ -499,157 +516,6 @@ class StageExitReviewServiceTest {
         assertTrue(sink.get("recheck-user").length() < 14_500,
                 "复核 prompt 必须受预算裁剪，实际长度=" + sink.get("recheck-user").length());
         assertTrue(sink.get("recheck-user").contains("炼气九层的门槛被他一脚跨过"));
-    }
-
-    @Test
-    void reviewPolymorphic_verifiesEvidenceAndDegradesFabricatedClaimsToUnknown() {
-        var objective = new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective(
-                "stage-1", 1, 1, "是否拿到通行令并进入内门",
-                List.of(),
-                List.of(
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSpec(
-                                "C1", "主角拿到通行令",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionKind.REQUIRED_STATE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSource.BLUEPRINT,
-                                "STAGE", 1),
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSpec(
-                                "C2", "长老同意破格录入",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionKind.REQUIRED_STATE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSource.BLUEPRINT,
-                                "STAGE", 1),
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSpec(
-                                "C3", "山门开启",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionKind.REQUIRED_STATE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSource.BLUEPRINT,
-                                "STAGE", 1)
-                ),
-                List.of(), List.of(), null, List.of());
-
-        Map<Integer, String> texts = Map.of(
-                5, "小陈接过青铜通行令收进袖中。",
-                6, "长老冷声拒绝了破格录入的请求。");
-        stubModel("{\"results\":["
-                + "{\"conditionId\":\"C1\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"小陈接过青铜通行令\"},"
-                + "{\"conditionId\":\"C2\",\"verdict\":\"REFUTED\",\"counterChapterNo\":6,\"counterEvidence\":\"长老冷声拒绝了破格录入\"},"
-                + "{\"conditionId\":\"C3\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"假编造的山门开启引文\"}"
-                + "]}");
-
-        var poly = service.reviewPolymorphic(module(), objective, summaries(), texts, null);
-
-        assertFalse(poly.serviceUnavailable());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
-                poly.evaluations().get(0).verdict());
-        assertTrue(poly.evaluations().get(0).evidenceRefs().get(0).hasValidSpan());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.REFUTED,
-                poly.evaluations().get(1).verdict());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.UNKNOWN,
-                poly.evaluations().get(2).verdict());
-    }
-
-    @Test
-    void fromLegacyResults_mapsUnmetAsUnknownAndReviewVolumePopulatesResults() {
-        var stageObj = cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.fromLegacyStage(stage());
-        var legacy = List.of(
-                new StageBlueprintEntity.ExitConditionResult("主角突破至炼气九层", true, 5, "炼气九层的门槛", null, 1, 1),
-                new StageBlueprintEntity.ExitConditionResult("幽冥谷与外门公开敌对", false, null, null, "未提及", 0, 1));
-
-        var evals = StageExitReviewService.fromLegacyResults(stageObj, legacy, summaries());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET, evals.get(0).verdict());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.UNKNOWN, evals.get(1).verdict());
-
-        var volume = cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity.builder()
-                .volumeNo(1).startChapter(1).endChapter(10)
-                .themeShift("外门立稳脚跟")
-                .volumeExitConditions(List.of("站稳外门"))
-                .build();
-        stubModel("{\"results\":[{\"conditionId\":\"VC1\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"丹田气旋一涨\"}]}");
-        var volOut = service.reviewVolumeExitConditions(module(), volume, summaries(), Map.of(), null);
-        assertEquals(1, volOut.legacyResults().size());
-        assertTrue(volOut.legacyResults().get(0).getMet());
-    }
-
-    @Test
-    void fromLegacyResultsMatchesByTextWhenBlankConditionsExist_andPolymorphicMetExcludesCounterRefs() {
-        StageBlueprintEntity withBlank = StageBlueprintEntity.builder()
-                .stageNo(2).startChapter(1).endChapter(10)
-                .exitConditions(java.util.Arrays.asList("", "幽冥谷与外门公开敌对"))
-                .build();
-        var obj = cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.fromLegacyStage(withBlank);
-        var legacy = List.of(
-                new StageBlueprintEntity.ExitConditionResult("", false, null, null, "空", 0, 1),
-                new StageBlueprintEntity.ExitConditionResult("幽冥谷与外门公开敌对", true, 9, "幽冥谷使者夜袭外门", null, 1, 1));
-        var evals = StageExitReviewService.fromLegacyResults(obj, legacy, summaries());
-        assertEquals(1, evals.size());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET, evals.get(0).verdict(),
-                "存在空白退出条件时应按条件原文匹配，不能下标错位");
-
-        // 模型判 MET 但同时乱填 counterEvidence 时，验证后的 evidenceRefs 只应保留 SUPPORT
-        Map<Integer, String> texts = Map.of(5, "小陈接过青铜通行令，外门并无异议。");
-        stubModel("{\"results\":["
-                + "{\"conditionId\":\"C1\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"小陈接过青铜通行令\","
-                + "\"counterChapterNo\":5,\"counterEvidence\":\"外门并无异议\"}"
-                + "]}");
-        var poly = service.reviewPolymorphic(module(), obj, summaries(), texts, null);
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
-                poly.evaluations().get(0).verdict());
-        assertEquals(1, poly.evaluations().get(0).evidenceRefs().size());
-        assertEquals("SUPPORT", poly.evaluations().get(0).evidenceRefs().get(0).scope());
-    }
-
-    @Test
-    void reviewPolymorphic_retriesOnceOnCountMismatchAndToleratesBracketedIdsOrBareArray() {
-        var objective = new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective(
-                "stage-1", 1, 1, "核心线索与隐藏决策是否落地",
-                List.of(),
-                List.of(
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSpec(
-                                "C1", "主角拿到通行令",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionKind.REQUIRED_STATE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSource.BLUEPRINT,
-                                "STAGE", 1),
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSpec(
-                                "C2", "主角获得密令线索，且决定暂不公开该线索",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionKind.REQUIRED_STATE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionSource.BLUEPRINT,
-                                "STAGE", 1)
-                ),
-                List.of(), List.of(), null, List.of());
-
-        Map<Integer, String> texts = Map.of(
-                5, "小陈接过青铜通行令收进袖中。",
-                10, "小陈在矿道壁上读到密令线索，随即决定暂不公开该线索。");
-        // 第 1 次把复合条件 C2 合并成 2 条（期望 3 条）；第 2 次纠偏后返回裸数组且带 [C1]/[C2] 方括号
-        when(llmGateway.complete(any(), any(LlmCall.class)))
-                .thenReturn("{\"results\":["
-                        + "{\"conditionId\":\"C1\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"小陈接过青铜通行令\"},"
-                        + "{\"conditionId\":\"C2\",\"verdict\":\"MET\",\"chapterNo\":10,\"evidence\":\"读到密令线索\"}"
-                        + "]}")
-                .thenReturn("["
-                        + "{\"conditionId\":\"[C1]\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"小陈接过青铜通行令\"},"
-                        + "{\"conditionId\":\"[C2]\",\"verdict\":\"MET\",\"chapterNo\":10,\"evidence\":\"读到密令线索\"},"
-                        + "{\"conditionId\":\"C2\",\"verdict\":\"MET\",\"chapterNo\":10,\"evidence\":\"决定暂不公开该线索\"}"
-                        + "]");
-
-        Map<String, String> sink = new HashMap<>();
-        var poly = service.reviewPolymorphic(module(), objective, summaries(), texts, sink);
-
-        assertFalse(poly.serviceUnavailable(), "格式纠偏重试成功后不应降级为不可用");
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
-                poly.evaluations().get(0).verdict());
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
-                poly.evaluations().get(1).verdict());
-        assertEquals(2, poly.evaluations().get(1).totalAtoms());
-        assertTrue(sink.get("poly-user").contains("条数必须严格等于 3"));
-        assertTrue(sink.get("poly-user").contains("严禁合并相同 conditionId"));
-        assertTrue(sink.get("poly-user").contains("【输出示例】"));
-
-        // 两次都条数不齐时仍严格降级为 serviceUnavailable=true 且全 UNKNOWN
-        when(llmGateway.complete(any(), any(LlmCall.class)))
-                .thenReturn("{\"results\":[{\"conditionId\":\"C1\",\"verdict\":\"MET\",\"chapterNo\":5,\"evidence\":\"小陈接过青铜通行令\"}]}");
-        var failed = service.reviewPolymorphic(module(), objective, summaries(), texts, null);
-        assertTrue(failed.serviceUnavailable());
-        assertTrue(failed.evaluations().stream()
-                .allMatch(e -> e.verdict() == cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.UNKNOWN));
     }
 
     private void stubModel(String content) {

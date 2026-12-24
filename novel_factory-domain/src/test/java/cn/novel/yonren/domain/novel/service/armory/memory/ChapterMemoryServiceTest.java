@@ -32,9 +32,9 @@ class ChapterMemoryServiceTest {
     @Test
     void stableStateUsesEvidenceFromItsMostRecentMention() {
         var first = ChapterSummaryEntity.builder().chapterNo(1).itemStates(List.of(
-                new ChapterSummaryEntity.StateEntry("卷宗", "已封存", "将卷宗封存"))).build();
+                FactAuthorityFixtures.observedState("卷宗", "已封存", "将卷宗封存"))).build();
         var second = ChapterSummaryEntity.builder().chapterNo(2).itemStates(List.of(
-                new ChapterSummaryEntity.StateEntry("卷宗", "已封存", "封条仍然完好"))).build();
+                FactAuthorityFixtures.observedState("卷宗", "已封存", "封条仍然完好"))).build();
         var latest = service.ledgerBefore(List.of(first, second), 3).items().get(0);
         assertEquals(2, latest.getLastChapterNo());
         assertEquals(2, latest.getStateChapterNo());
@@ -80,7 +80,7 @@ class ChapterMemoryServiceTest {
         for (int count : List.of(8, 64, 256)) {
             var history = java.util.stream.IntStream.rangeClosed(1, count)
                     .mapToObj(no -> ChapterSummaryEntity.builder().chapterNo(no)
-                            .characterStates(List.of(new ChapterSummaryEntity.StateEntry(
+                            .characterStates(List.of(FactAuthorityFixtures.observedState(
                                     "守门人", no == 1 ? "战死" : "出现于码头", "第" + no + "章的引文")))
                             .itemStates(List.of(state("钥匙", "挂在门边")))
                             .factionStates(List.of(state("守军", "退往北岸")))
@@ -207,9 +207,9 @@ class ChapterMemoryServiceTest {
     void ledger_itemAndFactionExtractors() {
         List<ChapterSummaryEntity> summaries = List.of(summary(1, states(state("小陈", "重伤"))));
         summaries.get(0).setItemStates(new ArrayList<>(Arrays.asList(
-                new ChapterSummaryEntity.StateEntry("古物", "首次显威，异动续命", null))));
+                FactAuthorityFixtures.observedState("古物", "首次显威，异动续命", null))));
         summaries.get(0).setFactionStates(new ArrayList<>(Arrays.asList(
-                new ChapterSummaryEntity.StateEntry("幽冥谷", "暗手伸向外门", null))));
+                FactAuthorityFixtures.observedState("幽冥谷", "暗手伸向外门", null))));
 
         List<LedgerEntry> items = service.buildLedger(summaries, ChapterSummaryEntity::getItemStates);
         List<LedgerEntry> factions = service.buildLedger(summaries, ChapterSummaryEntity::getFactionStates);
@@ -257,8 +257,8 @@ class ChapterMemoryServiceTest {
     void ledger_carriesEvidenceFromLatestState() {
         // 证据随状态滚动：最近一次更新的证据成为账本条目的当前证据
         List<ChapterSummaryEntity> summaries = List.of(
-                summary(1, states(new ChapterSummaryEntity.StateEntry("小陈", "重伤", "小陈咬破舌尖，强行催动古物"))),
-                summary(3, states(new ChapterSummaryEntity.StateEntry("小陈", "痊愈", "他咳出一口血，缓缓睁眼"))));
+                summary(1, states(FactAuthorityFixtures.observedState("小陈", "重伤", "小陈咬破舌尖，强行催动古物"))),
+                summary(3, states(FactAuthorityFixtures.observedState("小陈", "痊愈", "他咳出一口血，缓缓睁眼"))));
 
         LedgerEntry lin = byName(service.buildCharacterLedger(summaries), "小陈");
 
@@ -286,8 +286,8 @@ class ChapterMemoryServiceTest {
     void ledger_deathReversalFlagsSuspectAndRendersEvidence() {
         // 死亡→非死亡且无明确复活描写：reversalSuspect 置位，渲染追加存疑标记与证据引用
         List<ChapterSummaryEntity> summaries = List.of(
-                summary(1, states(new ChapterSummaryEntity.StateEntry("王五", "重伤不治身亡", "他咽下最后一口气"))),
-                summary(3, states(new ChapterSummaryEntity.StateEntry("王五", "伤势痊愈", "王五活动了一下手臂"))));
+                summary(1, states(FactAuthorityFixtures.observedState("王五", "重伤不治身亡", "他咽下最后一口气"))),
+                summary(3, states(FactAuthorityFixtures.observedState("王五", "伤势痊愈", "王五活动了一下手臂"))));
 
         LedgerEntry wang = byName(service.buildCharacterLedger(summaries), "王五");
         assertTrue(wang.isReversalSuspect());
@@ -304,8 +304,8 @@ class ChapterMemoryServiceTest {
     void ledger_explicitResurrectionIsNotFlagged() {
         // 有明确复活描写：合法反转剧情，不标记存疑
         List<ChapterSummaryEntity> summaries = List.of(
-                summary(1, states(new ChapterSummaryEntity.StateEntry("王五", "重伤不治身亡", null))),
-                summary(3, states(new ChapterSummaryEntity.StateEntry("王五", "复活归来，伤势尽复", null))));
+                summary(1, states(FactAuthorityFixtures.observedState("王五", "重伤不治身亡", null))),
+                summary(3, states(FactAuthorityFixtures.observedState("王五", "复活归来，伤势尽复", null))));
 
         LedgerEntry wang = byName(service.buildCharacterLedger(summaries), "王五");
 
@@ -473,9 +473,9 @@ class ChapterMemoryServiceTest {
                 summary(1, states(state("小陈", "重伤"))),
                 summary(2, states(state("小陈", "轻伤")))));
         summaries.get(0).setItemStates(new ArrayList<>(Arrays.asList(
-                new ChapterSummaryEntity.StateEntry("古物", "异动显威", null))));
+                FactAuthorityFixtures.observedState("古物", "异动显威", null))));
         summaries.get(1).setItemStates(new ArrayList<>(Arrays.asList(
-                new ChapterSummaryEntity.StateEntry("古物", "异动显威", null))));
+                FactAuthorityFixtures.observedState("古物", "异动显威", null))));
 
         String prefix = service.buildMemoryPrefix(summaries, null, null);
 
@@ -537,10 +537,10 @@ class ChapterMemoryServiceTest {
 
         String prefix = service.buildMemoryPrefix(summaries, null, null);
 
-        // 6 条 4 分伏笔同期滞留 8 章（80 分）全部进硬区，展示上限 5 条，第 6 条回落为内容行仍可见
-        assertTrue(prefix.contains("【硬】伏笔1"));
-        assertTrue(prefix.contains("【硬】伏笔5"));
-        assertTrue(!prefix.contains("【硬】伏笔6"));
+        // 6 条 4 分伏笔同期滞留 8 章（80 分）全部进高优区，展示上限 5 条，第 6 条回落为更早埋设仍可见
+        assertTrue(prefix.contains("（待回应线索）伏笔1"));
+        assertTrue(prefix.contains("（待回应线索）伏笔5"));
+        assertTrue(!prefix.contains("（待回应线索）伏笔6"));
         assertTrue(prefix.contains("（更早埋设）伏笔6"));
     }
 
@@ -558,8 +558,8 @@ class ChapterMemoryServiceTest {
         String prefix = service.buildMemoryPrefix(summaries, null, null);
         List<String> audit = service.buildAuditForeshadowList(summaries);
 
-        assertTrue(prefix.contains("【硬】主线核心谜题"));
-        assertTrue(!prefix.contains("长期未填"));
+        assertTrue(prefix.contains("（待回应线索）主线核心谜题"));
+        assertTrue(!prefix.contains("长期未触及"));
         assertTrue(audit.contains("主线核心谜题"));
     }
 
@@ -573,17 +573,18 @@ class ChapterMemoryServiceTest {
 
         String prefix = service.buildMemoryPrefix(summaries, null, null);
 
-        // 默认 3 档（基础 30）+ 滞留×5：第 1/2 章埋的达 100+ 熔断，第 3~6 章硬区，
-        // 第 7~10 章软区，第 11~15 章背景，第 16 章新埋
+        // 默认 3 档（基础 30）+ 滞留×5：第 1/2 章埋的达 100+ 暂存，第 3~10 章待回应，
+        // 第 11~15 章背景，第 16 章新埋；不再渲染【硬】【软】压迫性指令
         assertTrue(prefix.contains("（上章新埋）伏笔16"));
-        assertTrue(prefix.contains("【硬】伏笔3"));
-        assertTrue(prefix.contains("已悬置多章"), "硬区应带承接指引；规划层语言（必须评估）不得进写手视图");
+        assertTrue(prefix.contains("（待回应线索）伏笔3"));
+        assertTrue(!prefix.contains("【硬】"));
+        assertTrue(!prefix.contains("【软】"));
         assertTrue(!prefix.contains("必须评估"));
-        assertTrue(prefix.contains("【软】伏笔10"));
+        assertTrue(prefix.contains("（待回应线索）伏笔10"));
         assertTrue(prefix.contains("（更早埋设）伏笔11"));
         assertTrue(prefix.contains("（更早埋设）伏笔15"));
-        assertTrue(!prefix.contains("伏笔1（"), "熔断条目不得以任何形式出现（伏笔1 是伏笔10-16 的子串，需带括号锚定）");
-        assertTrue(prefix.contains("另有 2 条伏笔长期未填"));
+        assertTrue(!prefix.contains("）伏笔1\n"), "暂存条目不得直接列出");
+        assertTrue(prefix.contains("另有 2 条长期未触及的旧线索已暂存"));
     }
 
     @Test
@@ -598,10 +599,10 @@ class ChapterMemoryServiceTest {
 
         String prefix = service.buildMemoryPrefix(summaries, null, null);
 
-        // 主线 5 档：50 + 滞留 2 章×5 = 60 → 软区；闲笔 1 档：10 + 10 = 20 → 背景
-        assertTrue(prefix.contains("【软】主线伏笔"));
+        // 主线 5 档：50 + 滞留 2 章×5 = 60 → 待回应；闲笔 1 档：10 + 10 = 20 → 背景
+        assertTrue(prefix.contains("（待回应线索）主线伏笔"));
         assertTrue(prefix.contains("（更早埋设）闲笔伏笔"));
-        assertTrue(!prefix.contains("【软】闲笔伏笔"));
+        assertTrue(!prefix.contains("（待回应线索）闲笔伏笔"));
     }
 
     @Test
@@ -746,10 +747,9 @@ class ChapterMemoryServiceTest {
 
         assertTrue(prefix.contains("【当前卷方向锚】第2卷《北荒试炼》（第101-400章）"));
         assertTrue(prefix.contains("卷主旨：从外门立足转向北荒势力博弈"));
-        assertTrue(prefix.contains("卷承转合：起：夺取试炼名额；承：卷入两族之争；合：以战立威"));
-        assertTrue(prefix.contains("卷级伏笔（滚向卷尾回收）：兽潮背后有人操控；北荒王族的旧盟约"));
-        assertTrue(prefix.contains("【2·本弧】入北荒"), "本弧必须标出，供规划层定位卷内位置");
-        assertTrue(prefix.contains("【1】夺名额"), "非本弧不带标记");
+        assertTrue(prefix.contains("当前弧【2】：入北荒"), "章计划只展示当前卷主旨与当前弧");
+        assertFalse(prefix.contains("夺名额"), "不再向日常规划铺出其他非当前弧");
+        assertFalse(prefix.contains("不得提前透支后续弧的高潮"));
         // 卷 > 弧 > 章：卷方向锚在阶段蓝图之前，阶段蓝图在摘要之前
         assertTrue(prefix.indexOf("【当前卷方向锚】") < prefix.indexOf("【阶段蓝图】"));
         assertTrue(prefix.indexOf("【阶段蓝图】") < prefix.indexOf("【前章剧情摘要】"));
@@ -807,7 +807,7 @@ class ChapterMemoryServiceTest {
         // 当前年龄缺失会削弱能力边界约束，因此每路 prompt 都需要时序锚。
         ChapterSummaryEntity ch16 = summary(16, states(state("角色丙", "十一个月")));
         ch16.setTimePoint("正月十六上午");
-        ch16.setConsistencyFacts(new ArrayList<>(List.of(new ChapterSummaryEntity.ConsistencyFact(
+        ch16.setConsistencyFacts(new ArrayList<>(List.of(FactAuthorityFixtures.observedFact(
                 "NUMBER", "某角色月龄", "十一个月", "角色丙", "证据"))));
 
         List<PromptBudgetGuard.Block> blocks = service.buildMemoryBlocks(
@@ -1023,7 +1023,7 @@ class ChapterMemoryServiceTest {
     @Test
     void futureSchoolStageDoesNotOverrideRecordedAge() {
         ChapterSummaryEntity current = summary(1, states(state("小陈", "十二岁")));
-        current.setConsistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+        current.setConsistencyFacts(List.of(FactAuthorityFixtures.observedFact(
                 "NUMBER", "主角年龄", "十二岁", "小陈", "小陈刚过十二岁生日。")));
         StageBlueprintEntity blueprint = StageBlueprintEntity.builder()
                 .stageNo(1).startChapter(2).endChapter(10).stageGoal("提前进入高一学习").build();
@@ -1209,7 +1209,7 @@ class ChapterMemoryServiceTest {
     }
 
     private ChapterSummaryEntity.StateEntry state(String name, String status) {
-        return new ChapterSummaryEntity.StateEntry(name, status, null);
+        return FactAuthorityFixtures.observedState(name, status, null);
     }
 
     private ChapterSummaryEntity.StateEntry[] states(ChapterSummaryEntity.StateEntry... entries) {
@@ -1245,6 +1245,205 @@ class ChapterMemoryServiceTest {
         assertEquals(List.of("备用钥匙归还"),
                 service.buildPendingForeshadowing(List.of(negatedPlant, negatedClose)),
                 "存在否定冲突时不得误核销");
+    }
+
+    @Test
+    void renderRecallHits_stripsSettledOldForeshadowFromRecalledChapter() {
+        var plantedSeed = new ChapterSummaryEntity.SeedEntry("阁楼暗格藏着什么", "木板下露出一条暗缝。", 3);
+        plantedSeed.setForeshadowId("F2-1");
+        plantedSeed.setResolvable(true);
+        var ch2 = ChapterSummaryEntity.builder().chapterNo(2).title("暗缝").summary("发现阁楼暗缝。")
+                .foreshadowSeeds(List.of(plantedSeed)).foreshadowingNew(List.of("阁楼暗格藏着什么")).build();
+        var ch5 = ChapterSummaryEntity.builder().chapterNo(5).title("开启").summary("打开暗格取出了旧账本。")
+                .foreshadowingResolved(List.of("F2-1")).build();
+
+        var hit = new StoryMemoryService.RecallHit(
+                "第2章《暗缝》\n剧情：发现阁楼暗缝。\n伏笔埋设：阁楼暗格藏着什么", 0.91, "chapter", 2);
+        String prefix = service.buildMemoryPrefix(List.of(ch2, ch5), null, null, null, null, null, List.of(hit));
+
+        assertTrue(prefix.contains("发现阁楼暗缝"), prefix);
+        assertFalse(prefix.contains("伏笔埋设：阁楼暗格藏着什么"), "已收口章节的旧伏笔行不应继续在召回里展示：" + prefix);
+        assertTrue(prefix.contains("旧伏笔已收口"), prefix);
+    }
+
+    @Test
+    void stateSnapshot_gapHidesStaleTodoKeepsDurableFactsAndDoesNotFallBackToLegacyLedger() {
+        var ch78 = ChapterSummaryEntity.builder()
+                .chapterNo(78).title("行前准备").summary("陆远山整理材料准备次日去办年检。")
+                .timePoint("2002年6月24日傍晚").placePoint("老弄堂")
+                .characterStates(List.of(state("陆远山", "旧账本状态：在家准备材料")))
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日傍晚").currentPlace("老弄堂")
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("家庭存款").value("五千元").updatedChapter(70).build()))
+                        .openThreads(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                        .title("明天去办年检").status("待明早办理").startedChapter(78).build()))
+                        .knownFacts(List.of("年检资料已放桌面"))
+                        .characterSnapshots(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                        .name("陆远山").state("正打包明天办年检的资料").knows("知晓窗口时间").build()))
+                        .build())
+                .build();
+        var ch79 = ChapterSummaryEntity.builder()
+                .chapterNo(79).title("办妥年检").summary("陆远山办妥了年检并领回合格证。")
+                .partial(true)
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日傍晚").currentPlace("老弄堂")
+                        .durableFacts(List.of(
+                                ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                        .category("RESOURCE").key("家庭存款").value("五千元").updatedChapter(70).build()))
+                        .snapshotSourceChapter(78)
+                        .carriedOnly(true)
+                        .build())
+                .build();
+
+        List<ChapterSummaryEntity> history = List.of(ch78, ch79);
+        assertTrue(ChapterMemoryService.hasStateSnapshot(history));
+        assertEquals(78, ChapterMemoryService.latestFullSnapshotSummary(history, null).getChapterNo());
+        assertEquals(79, ChapterMemoryService.latestDurableFactsSource(history, null).getChapterNo());
+
+        String rendered = ChapterMemoryService.renderCurrentStateSnapshot(history, List.of("陆远山"), true, false);
+        assertTrue(rendered.contains("最近完整状态截至第 78 章；第 79 章摘要不完整"), rendered);
+        assertTrue(rendered.contains("2002年6月24日傍晚（第78章确认）"), "旧时地必须标注真实来源章78：" + rendered);
+        assertTrue(rendered.contains("老弄堂（第78章确认）"), rendered);
+        assertTrue(rendered.contains("【长期核心档案】"), rendered);
+        assertTrue(rendered.contains("[RESOURCE] 家庭存款：五千元"), rendered);
+        assertTrue(rendered.contains("第 79 章已发生剧情"), rendered);
+        assertTrue(rendered.contains("陆远山办妥了年检并领回合格证"), rendered);
+        assertFalse(rendered.contains("明天去办年检"), "降级安全视图不得输出第78章未决事项：" + rendered);
+        assertFalse(rendered.contains("正打包明天办年检的资料"), "降级安全视图不得输出第78章旧动作：" + rendered);
+        assertFalse(rendered.contains("年检资料已放桌面"), "降级安全视图不得输出第78章旧已知事实：" + rendered);
+
+        // buildMemoryBlocks 不得因为降级而回退到陈旧三账本
+        List<PromptBudgetGuard.Block> blocks = service.buildMemoryBlocks(history, null, null, null, null, null, null, null);
+        String ledgerBlock = blockByLabel(blocks, ChapterMemoryService.LEDGER_BLOCK_LABEL).content();
+        assertTrue(ledgerBlock.contains("【长期核心档案】"), ledgerBlock);
+        assertFalse(ledgerBlock.contains("角色账本·当前状态"), "降级安全视图非空，不得回退旧三账本：" + ledgerBlock);
+    }
+
+    @Test
+    void stateSnapshot_legacyPartialWithCopiedSnapshotIsIsolatedAndLegacyNoSnapshotReturnsEmpty() {
+        // 1. 旧档无快照：hasStateSnapshot=false，渲染返回空串
+        List<ChapterSummaryEntity> noSnap = List.of(summary(1, state("小陈", "重伤")));
+        assertFalse(ChapterMemoryService.hasStateSnapshot(noSnap));
+        assertEquals("", ChapterMemoryService.renderCurrentStateSnapshot(noSnap, null, true, true));
+        assertEquals("", ChapterMemoryService.renderStateSnapshotForSummary(noSnap));
+
+        // 2. 旧档 partial=true 且被旧代码复制了整份快照（carriedOnly=null）：读取层必须识别并隔离旧待办/旧动作
+        var ch78 = ChapterSummaryEntity.builder()
+                .chapterNo(78).timePoint("2002年6月24日").placePoint("老城")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日").currentPlace("老城")
+                        .durableFacts(List.of(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                .category("BASE").key("住址").value("老城南街").updatedChapter(10).build()))
+                        .openThreads(List.of(ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                .title("明天去办年检").status("待办").startedChapter(78).build()))
+                        .characterSnapshots(List.of(ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                .name("陆远山").state("准备明天办年检").build()))
+                        .build())
+                .build();
+        var legacyCopiedPartial79 = ChapterSummaryEntity.builder()
+                .chapterNo(79).title("办完年检").summary("当天上午办完了年检。")
+                .timePoint("2002年6月24日").placePoint("老城")
+                .partial(true)
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("2002年6月24日").currentPlace("老城")
+                        .durableFacts(List.of(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                .category("BASE").key("住址").value("老城南街").updatedChapter(10).build()))
+                        .openThreads(List.of(ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                .title("明天去办年检").status("待办").startedChapter(78).build()))
+                        .characterSnapshots(List.of(ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                .name("陆远山").state("准备明天办年检").build()))
+                        .build())
+                .build();
+
+        List<ChapterSummaryEntity> legacyHistory = List.of(ch78, legacyCopiedPartial79);
+        assertEquals(78, ChapterMemoryService.latestStateSnapshotSummary(legacyHistory, null).getChapterNo(),
+                "读取层必须跳过旧档 partial=true 携带复制快照的章节");
+        String safe = ChapterMemoryService.renderCurrentStateSnapshot(legacyHistory, null, true, true);
+        assertTrue(safe.contains("最近完整状态截至第 78 章；第 79 章摘要不完整"), safe);
+        assertTrue(safe.contains("[BASE] 住址：老城南街"), safe);
+        assertTrue(safe.contains("当天上午办完了年检"), safe);
+        assertFalse(safe.contains("明天去办年检"), "旧档 partial 复制的待办不得泄露：" + safe);
+        assertFalse(safe.contains("准备明天办年检"), "旧档 partial 复制的旧动作不得泄露：" + safe);
+    }
+
+    @Test
+    void stateSnapshot_durableOnlyWithoutFullSnapshotAndRenderForSummaryCapsGapSummariesToRecentThree() {
+        // 1. 仅有 carriedOnly 长期档案（无完整快照）
+        var durableOnly = ChapterSummaryEntity.builder()
+                .chapterNo(3).summary("继续前行。").timePoint("第三日傍晚").placePoint("北岸")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .durableFacts(List.of(ChapterSummaryEntity.StoryStateSnapshot.DurableFact.builder()
+                                .category("IDENTITY").key("身份").value("巡检使").updatedChapter(1).build()))
+                        .carriedOnly(true)
+                        .build())
+                .build();
+        assertTrue(ChapterMemoryService.hasStateSnapshot(List.of(durableOnly)));
+        assertNull(ChapterMemoryService.latestFullSnapshotSummary(List.of(durableOnly), null));
+        String durableView = ChapterMemoryService.renderCurrentStateSnapshot(List.of(durableOnly), null, false, true);
+        assertTrue(durableView.contains("尚无完整状态快照，仅保留已确认长期档案"), durableView);
+        assertTrue(durableView.contains("[IDENTITY] 身份：巡检使"), durableView);
+        assertTrue(durableView.contains("第三日傍晚（第3章确认）"), durableView);
+
+        // 2. 连续 4 章缺口（78 完整，79~82 降级）：renderStateSnapshotForSummary 只附最近 3 章（80~82）梗概并含核销提醒
+        var ch78 = ChapterSummaryEntity.builder()
+                .chapterNo(78).timePoint("第78日").placePoint("镇上")
+                .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                        .currentTime("第78日").currentPlace("镇上")
+                        .openThreads(List.of(ChapterSummaryEntity.StoryStateSnapshot.OpenThread.builder()
+                                .title("追查旧账").status("刚起头").startedChapter(70).build()))
+                        .build())
+                .build();
+        List<ChapterSummaryEntity> longGap = new ArrayList<>();
+        longGap.add(ch78);
+        for (int ch = 79; ch <= 82; ch++) {
+            longGap.add(ChapterSummaryEntity.builder()
+                    .chapterNo(ch).partial(true).summary("第" + ch + "章进展梗概。").build());
+        }
+        String forSummary = ChapterMemoryService.renderStateSnapshotForSummary(longGap);
+        assertTrue(forSummary.contains("截至第 78 章的上一份完整快照，供核销对账"), forSummary);
+        assertTrue(forSummary.contains("第 79..82 章未产出完整状态快照"), forSummary);
+        assertFalse(forSummary.contains("第79章进展梗概"), "缺口梗概最多附最近 3 章：" + forSummary);
+        assertTrue(forSummary.contains("第80章进展梗概"), forSummary);
+        assertTrue(forSummary.contains("第81章进展梗概"), forSummary);
+        assertTrue(forSummary.contains("第82章进展梗概"), forSummary);
+    }
+
+    @Test
+    void autoExtractForeshadowOffOmitsForeshadowBlockAndFiltersRecallLinesWithoutMutatingHistory() {
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        var configured = new ChapterMemoryService(new ForeshadowPriorityService());
+        configured.setStoryProperties(props);
+
+        var openSeed = new ChapterSummaryEntity.SeedEntry("旧阁楼的神秘铁盒", "旧阁楼里藏着一只神秘铁盒。", 4);
+        openSeed.setForeshadowId("F1-1");
+        var ch1 = ChapterSummaryEntity.builder().chapterNo(1).title("旧阁楼").summary("整理旧阁楼找到泛黄账本。")
+                .foreshadowSeeds(List.of(openSeed)).foreshadowingNew(List.of("旧阁楼的神秘铁盒")).build();
+        var ch5 = ChapterSummaryEntity.builder().chapterNo(5).title("盘点").summary("核对当日账目。").build();
+        var recallHit = new StoryMemoryService.RecallHit(
+                "第1章《旧阁楼》\n剧情：整理旧阁楼找到泛黄账本。\n伏笔埋设：旧阁楼的神秘铁盒\n新埋伏笔：铁盒锁孔异样",
+                0.88, "chapter", 1);
+
+        List<PromptBudgetGuard.Block> offBlocks = configured.buildMemoryBlocks(
+                List.of(ch1, ch5), null, null, null, null, null, List.of(recallHit), null);
+        assertTrue(offBlocks.stream().noneMatch(b -> ChapterMemoryService.FORESHADOW_BLOCK_LABEL.equals(b.label())),
+                "默认关闭时 buildMemoryBlocks 不得生成伏笔账块");
+        String offRecall = blockByLabel(offBlocks, "久远唤醒").content();
+        assertTrue(offRecall.contains("整理旧阁楼找到泛黄账本"), offRecall);
+        assertFalse(offRecall.contains("旧阁楼的神秘铁盒"), "关闭时向量命中中的旧自动伏笔行必须过滤：" + offRecall);
+        assertFalse(offRecall.contains("铁盒锁孔异样"), offRecall);
+
+        // 历史摘要数据原封不动；重新开启开关后完整恢复伏笔账块
+        assertEquals(1, ch1.getForeshadowSeeds().size());
+        assertEquals(List.of("旧阁楼的神秘铁盒"), ch1.getForeshadowingNew());
+        props.getSummary().setAutoExtractForeshadow(true);
+        List<PromptBudgetGuard.Block> onBlocks = configured.buildMemoryBlocks(
+                List.of(ch1, ch5), null, null, null, null, null, List.of(recallHit), null);
+        assertTrue(onBlocks.stream().anyMatch(b -> ChapterMemoryService.FORESHADOW_BLOCK_LABEL.equals(b.label())
+                && b.content().contains("旧阁楼的神秘铁盒")), "重新开启后应恢复旧伏笔账读取");
     }
 
     private PromptBudgetGuard.Block blockByLabel(List<PromptBudgetGuard.Block> blocks, String label) {

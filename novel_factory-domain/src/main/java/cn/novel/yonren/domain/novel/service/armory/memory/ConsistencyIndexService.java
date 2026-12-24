@@ -43,23 +43,35 @@ public class ConsistencyIndexService {
         if (summaries == null) return index;
         Map<String, ConsistencyIndexEntity.InjuryEntry> injuries = new LinkedHashMap<>();
         Map<String, ConsistencyIndexEntity.MechanismEntry> mechanisms = new LinkedHashMap<>();
+        int maxChapter = summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null)
+                .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0);
+        var narrativeView = maxChapter > 0
+                ? cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(summaries, maxChapter)
+                : null;
         for (ChapterSummaryEntity summary : summaries) {
             if (summary == null || summary.getChapterNo() == null) continue;
             Integer chapterNo = summary.getChapterNo();
-            if (!blank(summary.getTimePoint())) index.getTimeline().add(new ConsistencyIndexEntity.TimelineEntry(summary.getSummary(), chapterNo, summary.getTimePoint(), null));
+            if (!blank(summary.establishedTimePoint())) {
+                index.getTimeline().add(new ConsistencyIndexEntity.TimelineEntry(
+                        summary.getTitle(), chapterNo, summary.establishedTimePoint(), null));
+            }
             if (Boolean.TRUE.equals(summary.getCheatMechanismUsed()) && cheatRuleEnabled(storyVO)) {
                 String name = storyVO.getFeatures().getCheatMechanismName();
                 if (blank(name)) name = "未命名金手指";
                 mechanisms.put(name, new ConsistencyIndexEntity.MechanismEntry(name, "故事设定机制", true, chapterNo, usageInterval(storyVO)));
             }
             for (ChapterSummaryEntity.StateEntry state : safe(summary.getCharacterStates())) {
-                if (state == null || blank(state.getName()) || blank(state.getStatus()) || !containsInjury(state.getStatus())) continue;
+                if (!FactAuthority.isWorldFact(state) || !containsInjury(state.getStatus())) continue;
                 String key = state.getName() + "#" + injuryLocation(state.getStatus());
                 ConsistencyIndexEntity.InjuryEntry prior = injuries.get(key);
                 injuries.put(key, new ConsistencyIndexEntity.InjuryEntry(state.getName(), injuryLocation(state.getStatus()), injurySeverity(state.getStatus()), prior == null ? chapterNo : prior.getFirstChapter(), state.getStatus(), state.getEvidence()));
             }
             for (ChapterSummaryEntity.StateEntry state : safe(summary.getItemStates())) {
-                if (state == null || blank(state.getName())) continue;
+                if (!FactAuthority.isWorldFact(state)) continue;
+                if (narrativeView != null && narrativeView.isObjectBlockedByBreakpoint(state.getName())) {
+                    continue;
+                }
                 String raw = state.getName() + " " + nullToBlank(state.getStatus());
                 if (isMechanism(raw, storyVO) && cheatRuleEnabled(storyVO)) {
                     mechanisms.put(state.getName(), new ConsistencyIndexEntity.MechanismEntry(
@@ -354,7 +366,7 @@ public class ConsistencyIndexService {
         }
         String timePoint = null;
         Integer timeChapterNo = null;
-        cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock latestClock = null;
+        var latestClock = cn.novel.yonren.domain.novel.service.armory.plan.ContinuityRhythmPolicy.latestClock(summaries, null);
         String ageValue = null;
         Integer ageChapterNo = null;
         String ageSubject = null;
@@ -362,15 +374,12 @@ public class ConsistencyIndexService {
             if (summary == null || summary.getChapterNo() == null) {
                 continue;
             }
-            if (summary.getStoryClock() != null) {
-                latestClock = summary.getStoryClock();
-            }
-            if (!blank(summary.getTimePoint())) {
-                timePoint = summary.getTimePoint();
+            if (!blank(summary.establishedTimePoint())) {
+                timePoint = summary.establishedTimePoint();
                 timeChapterNo = summary.getChapterNo();
             }
             for (ChapterSummaryEntity.ConsistencyFact fact : safe(summary.getConsistencyFacts())) {
-                if (fact == null || blank(fact.getSubject()) || blank(fact.getValue())) {
+                if (!FactAuthority.isWorldFact(fact)) {
                     continue;
                 }
                 if (!"NUMBER".equalsIgnoreCase(nullToBlank(fact.getType()).trim())) {
@@ -387,20 +396,27 @@ public class ConsistencyIndexService {
                 }
             }
         }
-        if (blank(ageValue)) {
+        if (blank(ageValue) && blank(timePoint) && latestClock == null) {
             return "";
         }
         StringBuilder sb = new StringBuilder("【时序锚】");
         if (latestClock != null) {
             sb.append("截至上一章末故事时钟（本章起点）：").append(latestClock.renderLabel())
-                    .append(timeChapterNo == null ? "" : "（第" + timeChapterNo + "章）").append("；");
+                    .append(timeChapterNo == null ? "" : "（第" + timeChapterNo + "章）");
         } else if (!blank(timePoint)) {
             sb.append("截至上一章末故事时间（本章起点）：").append(timePoint)
-                    .append(timeChapterNo == null ? "" : "（第" + timeChapterNo + "章）").append("；");
+                    .append(timeChapterNo == null ? "" : "（第" + timeChapterNo + "章）");
         }
-        sb.append(blank(ageSubject) ? "主角" : ageSubject).append("年龄：").append(ageValue)
-                .append("（第").append(ageChapterNo).append("章摘要记录；请按故事时间推算至本章，不得倒推变小）。\n")
-                .append(anchorConstraints());
+        if (!blank(ageValue)) {
+            if (latestClock != null || !blank(timePoint)) {
+                sb.append("；");
+            }
+            sb.append(blank(ageSubject) ? "主角" : ageSubject).append("年龄：").append(ageValue)
+                    .append("（第").append(ageChapterNo).append("章摘要记录；请按故事时间推算至本章，不得倒推变小）。\n")
+                    .append(anchorConstraints());
+        } else {
+            sb.append("。\n");
+        }
         return sb.toString();
     }
 
@@ -410,7 +426,7 @@ public class ConsistencyIndexService {
             return "";
         }
         String timePoint = null;
-        cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock latestClock = null;
+        var latestClock = cn.novel.yonren.domain.novel.service.armory.plan.ContinuityRhythmPolicy.latestClock(summaries, null);
         String ageValue = null;
         String ageSubject = null;
         Integer ageChapterNo = null;
@@ -418,14 +434,11 @@ public class ConsistencyIndexService {
             if (summary == null || summary.getChapterNo() == null) {
                 continue;
             }
-            if (summary.getStoryClock() != null) {
-                latestClock = summary.getStoryClock();
-            }
-            if (!blank(summary.getTimePoint())) {
-                timePoint = summary.getTimePoint();
+            if (!blank(summary.establishedTimePoint())) {
+                timePoint = summary.establishedTimePoint();
             }
             for (ChapterSummaryEntity.ConsistencyFact fact : safe(summary.getConsistencyFacts())) {
-                if (fact == null || blank(fact.getSubject()) || blank(fact.getValue())) {
+                if (!FactAuthority.isWorldFact(fact)) {
                     continue;
                 }
                 if (!"NUMBER".equalsIgnoreCase(nullToBlank(fact.getType()).trim())
@@ -711,7 +724,7 @@ public class ConsistencyIndexService {
     private void appendConsistencyFacts(ConsistencyIndexEntity index, Map<String, ConsistencyIndexEntity.InjuryEntry> injuries,
                                         ChapterSummaryEntity summary, Integer chapterNo) {
         for (ChapterSummaryEntity.ConsistencyFact fact : safe(summary.getConsistencyFacts())) {
-            if (fact == null || blank(fact.getType()) || blank(fact.getSubject())) continue;
+            if (!FactAuthority.isWorldFact(fact) || blank(fact.getType())) continue;
             switch (fact.getType().trim().toUpperCase(Locale.ROOT)) {
                 case "TIMELINE" -> index.getTimeline().add(new ConsistencyIndexEntity.TimelineEntry(fact.getSubject(), chapterNo, fact.getValue(), fact.getEvidence()));
                 case "INJURY" -> injuries.put(fact.getSubject() + "#" + nullToBlank(fact.getScope()), new ConsistencyIndexEntity.InjuryEntry(fact.getSubject(), fact.getScope(), injurySeverity(nullToBlank(fact.getValue())), chapterNo, fact.getValue(), fact.getEvidence()));

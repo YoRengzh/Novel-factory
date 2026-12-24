@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.memory;
 
+import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.entity.ChapterIssueEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
@@ -14,6 +15,7 @@ import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowIds;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -40,6 +42,7 @@ public class ChapterMemoryService {
 
     /** 近程记忆保留的摘要章数 */
     public static final int RECENT_SUMMARY_COUNT = 5;
+    public static final int WRITER_RECENT_SUMMARY_COUNT = 3;
     /**
      * 上一章结尾原文的近似字数：保留足够的连续原文，让模型承接前章的语感与节奏。
      * 尾段与其他记忆块共同受前缀总额预算约束。
@@ -82,8 +85,19 @@ public class ChapterMemoryService {
 
     private final ForeshadowPriorityService priorityService;
 
+    @Autowired(required = false)
+    private StoryProperties storyProperties;
+
     public ChapterMemoryService(ForeshadowPriorityService priorityService) {
         this.priorityService = priorityService;
+    }
+
+    public void setStoryProperties(StoryProperties storyProperties) {
+        this.storyProperties = storyProperties;
+    }
+
+    private boolean includeAutoForeshadow() {
+        return storyProperties == null || storyProperties.isAutoExtractForeshadowEnabled();
     }
 
     /**
@@ -141,65 +155,12 @@ public class ChapterMemoryService {
     private record LegacyRecovery(String chapter, String content) { }
     private record RecoveryPlan(Set<String> ids, Set<LegacyRecovery> legacy, List<String> limits) { }
 
-    /** 逐字禁令只来自同一条仍在途的核心秘密；所选词同时供提示词与门禁。 */
+    /**
+     * 自动禁泄已退出主链路：模型猜测的 payoffHints 不再转化为写手或审校禁令。
+     * 作者明确写下的保密/揭晓限制继续经 StoryAuthoringService / 故事设定原文传递。
+     */
     public SecrecyGuard buildSecrecyGuard(List<ChapterSummaryEntity> summaries, ChapterPlanItemEntity item) {
-        if (summaries == null || summaries.isEmpty()) return NO_SECRECY;
-        int currentNo = item == null || item.getChapterNo() == null ? 0 : item.getChapterNo();
-        var open = ForeshadowReplay.through(summaries, null, currentNo > 0 ? currentNo - 1 : Integer.MAX_VALUE)
-                .lines().stream().filter(ForeshadowReplay.Line::open).toList();
-        if (open.isEmpty()) return NO_SECRECY;
-
-        Map<Integer, List<ChapterSummaryEntity.SeedEntry>> seedsByChapter = new LinkedHashMap<>();
-        for (ChapterSummaryEntity summary : summaries) {
-            if (summary != null && summary.getChapterNo() != null && summary.getForeshadowSeeds() != null) {
-                seedsByChapter.computeIfAbsent(summary.getChapterNo(), ignored -> new ArrayList<>())
-                        .addAll(summary.getForeshadowSeeds());
-            }
-        }
-        RecoveryPlan recovery = recoveryPlan(item);
-        List<String> keyEvents = item == null || item.getKeyEvents() == null ? List.of()
-                : item.getKeyEvents().stream().filter(StringUtils::isNotBlank)
-                        .map(k -> k.replaceAll("[\\s“”\"「」『』]", "")).toList();
-        record Candidate(ForeshadowReplay.Planting planting, List<String> hints, int affinity) { }
-        List<Candidate> candidates = new ArrayList<>();
-        for (var line : open) {
-            var planting = line.planting();
-            if (!ChapterSummaryService.isCoreForeshadow(planting.importance()) || Boolean.FALSE.equals(planting.resolvable())) continue;
-            // 新摘要未标注兑现义务时已经清空 hints；旧高位 null 的历史登记保留旧行为。
-            if (planting.resolvable() == null && currentNo > 0
-                    && currentNo - planting.chapterNo() < LEGACY_SECRECY_MIN_SPAN) continue;
-            var seed = findSecrecySeed(planting, seedsByChapter.getOrDefault(planting.chapterNo(), List.of()));
-            if (seed == null || seed.getPayoffHints() == null || isAuthorizedRecovery(planting, recovery, currentNo)) continue;
-            String excerpt = StringUtils.firstNonBlank(seed.getExcerpt(), planting.excerpt());
-            List<String> hints = seed.getPayoffHints().stream().filter(StringUtils::isNotBlank).map(String::strip)
-                    .filter(ChapterSummaryService::isSpecificPayoffHint)
-                    .filter(hint -> !isAlreadyDisclosedInExcerpt(excerpt, hint))
-                    .distinct().toList();
-            if (!hints.isEmpty()) candidates.add(new Candidate(planting, hints, keyEventAffinity(keyEvents, planting.content())));
-        }
-        // 文本交叠只决定展示顺序，不能授权揭晓。
-        candidates.sort(Comparator.comparingInt(Candidate::affinity).reversed()
-                .thenComparing((Candidate c) -> c.planting().chapterNo(), Comparator.reverseOrder()));
-        Set<String> keywords = new LinkedHashSet<>();
-        StringBuilder lines = new StringBuilder();
-        for (Candidate candidate : candidates) {
-            List<String> selected = new ArrayList<>();
-            for (String hint : candidate.hints()) {
-                if (keywords.size() == SECRECY_KEYWORD_LIMIT) break;
-                if (keywords.add(hint)) selected.add(hint);
-            }
-            if (!selected.isEmpty()) {
-                lines.append("- ").append(renderWithId(pending(candidate.planting())))
-                        .append("（第").append(candidate.planting().chapterNo()).append("章埋）→ 禁泄：")
-                        .append(String.join("、", selected)).append('\n');
-            }
-            if (keywords.size() == SECRECY_KEYWORD_LIMIT) break;
-        }
-        if (keywords.isEmpty()) return NO_SECRECY;
-        String block = "【本章禁泄清单】以下核心伏笔尚未授权揭晓，其谜底关键词严禁在本章正文出现"
-                + "（程序会逐字扫描，命中即打回修订）：\n" + lines
-                + "可以推进悬念，但不得把它写成定论，或用改述提前透露谜底。";
-        return new SecrecyGuard(List.copyOf(keywords), block);
+        return NO_SECRECY;
     }
 
     private static final Pattern EXCERPT_SENTENCE_SPLIT = Pattern.compile("[。！？；!?;\\r\\n]+");
@@ -427,6 +388,19 @@ public class ChapterMemoryService {
                                                            VolumeBlueprintEntity volume,
                                                            List<StoryMemoryService.RecallHit> recallHits,
                                                            String timeAdvance, LedgerSnapshot ledgerSnapshot) {
+        return buildMemoryBlocks(summaries, prevChapterTail, pendingConflicts, qualityDebts, stageBlueprint,
+                volume, recallHits, timeAdvance, ledgerSnapshot, includeAutoForeshadow());
+    }
+
+    public List<PromptBudgetGuard.Block> buildMemoryBlocks(List<ChapterSummaryEntity> summaries,
+                                                           String prevChapterTail,
+                                                           List<String> pendingConflicts,
+                                                           List<QualityDebtEntity> qualityDebts,
+                                                           StageBlueprintEntity stageBlueprint,
+                                                           VolumeBlueprintEntity volume,
+                                                           List<StoryMemoryService.RecallHit> recallHits,
+                                                           String timeAdvance, LedgerSnapshot ledgerSnapshot,
+                                                           boolean includeAutoForeshadow) {
         LedgerSnapshot ledger = resolveLedger(summaries, ledgerSnapshot);
         List<ChapterSummaryEntity> ordered = ledger.history();
         if (ordered.isEmpty()) {
@@ -493,8 +467,8 @@ public class ChapterMemoryService {
         // 块内条目按重要性降序排，截断只伤最不要紧的那端。
         StringBuilder recent = new StringBuilder("【前章剧情摘要】\n");
         // 最新时点紧随表头：它是本章时间连续性的硬锚（只一行），排尾会在截断时先丢
-        if (ordered.get(ordered.size() - 1).getTimePoint() != null) {
-            recent.append("最新时点：").append(ordered.get(ordered.size() - 1).getTimePoint()).append("\n");
+        if (ordered.get(ordered.size() - 1).establishedTimePoint() != null) {
+            recent.append("最新时点：").append(ordered.get(ordered.size() - 1).establishedTimePoint()).append("\n");
         }
         List<ChapterSummaryEntity> recentWindow = ordered.subList(
                 Math.max(0, ordered.size() - RECENT_SUMMARY_COUNT), ordered.size());
@@ -502,7 +476,8 @@ public class ChapterMemoryService {
             ChapterSummaryEntity s = recentWindow.get(i);
             recent.append("- 第").append(s.getChapterNo()).append("章《")
                     .append(nullToBlank(s.getTitle())).append("》：")
-                    .append(nullToBlank(s.getSummary())).append("\n");
+                    .append(nullToBlank(s.getSummary())).append("\n")
+                    .append(ChapterMemoryText.attributedClues(s));
         }
         // 配角轨迹垫底：块内重要性最低，承担截断
         appendCharacterBeats(recent, ordered);
@@ -510,20 +485,30 @@ public class ChapterMemoryService {
 
         // 久远记忆·相关性唤醒：向量检索注入（窗口外章节 + 账本/设定），分数降序，尾部的命中最低分
         StringBuilder recall = new StringBuilder();
-        renderRecallHits(recall, recallHits);
+        renderRecallHits(recall, recallHits, ordered, includeAutoForeshadow);
         blocks.add(section("久远唤醒", MEMORY_PRIORITY_RECALL, true, recall));
 
-        // 三账本：角色 / 物品 / 势力（活跃条目进前缀，沉寂条目并入沉淀名单防膨胀）
-        StringBuilder ledgerText = new StringBuilder();
-        appendLedger(ledgerText, "角色账本·当前状态", ledger.characters(), latestNo);
-        appendLedger(ledgerText, "物品账本·当前状态", ledger.items(), latestNo);
-        appendLedger(ledgerText, "势力账本·当前状态", ledger.factions(), latestNo);
-        blocks.add(section(LEDGER_BLOCK_LABEL, MEMORY_PRIORITY_LEDGER, true, ledgerText));
+        // 优先使用最新摘要内嵌的覆盖式状态快照（零过期待办、含客观跨度与硬事实）；老书无快照时回退三账本。
+        // 覆盖式快照是下一章事实连续性的主锚，置于与近章摘要同级（priority=2），避免被长背景挤出预算。
+        String snapshotText = renderCurrentStateSnapshot(ordered, null, true);
+        if (StringUtils.isNotBlank(snapshotText)) {
+            blocks.add(section(LEDGER_BLOCK_LABEL, MEMORY_PRIORITY_RECENT, true, new StringBuilder(snapshotText)));
+        } else {
+            // 三账本：角色 / 物品 / 势力（老数据兼容）
+            StringBuilder ledgerText = new StringBuilder();
+            appendLedger(ledgerText, "角色账本·当前状态", ledger.characters(), latestNo);
+            appendLedger(ledgerText, "物品账本·当前状态", ledger.items(), latestNo);
+            appendLedger(ledgerText, "势力账本·当前状态", ledger.factions(), latestNo);
+            blocks.add(section(LEDGER_BLOCK_LABEL, MEMORY_PRIORITY_LEDGER, true, ledgerText));
+        }
 
-        // 伏笔账：新埋减去已回收；动态权重分级渲染（新埋/硬/软/背景/未填），尾部为最低分背景条目
-        StringBuilder foreshadow = new StringBuilder();
-        renderForeshadowing(foreshadow, ordered);
-        blocks.add(section(FORESHADOW_BLOCK_LABEL, MEMORY_PRIORITY_LEDGER, true, foreshadow));
+        // 伏笔账：仅在自动伏笔开关开启时渲染；关闭时旧自动伏笔账彻底退出记忆前缀，不生成该块。
+        if (includeAutoForeshadow) {
+            StringBuilder foreshadow = new StringBuilder();
+            renderForeshadowing(foreshadow, ordered);
+            int foreshadowPriority = StringUtils.isNotBlank(snapshotText) ? MEMORY_PRIORITY_RECALL : MEMORY_PRIORITY_LEDGER;
+            blocks.add(section(FORESHADOW_BLOCK_LABEL, foreshadowPriority, true, foreshadow));
+        }
 
         // 上一章一致性偏差警示（软校验结果回灌，本章以账本为准修正）。
         // 时间欠账条目（带【时间欠账】前缀，ChapterWorker 注入）单独成组：它的修正是
@@ -791,7 +776,7 @@ public class ChapterMemoryService {
                 if (earlyFacts >= 2) {
                     break;
                 }
-                if (fact == null || "RELATION".equalsIgnoreCase(fact.getType())
+                if (!FactAuthority.isWorldFact(fact) || "RELATION".equalsIgnoreCase(fact.getType())
                         || StringUtils.isBlank(fact.getValue())
                         || fact.getSubject() == null || !fact.getSubject().contains(entry.getName())) {
                     continue;
@@ -854,14 +839,94 @@ public class ChapterMemoryService {
         }
     }
 
-    private void renderRecallHits(StringBuilder sb, List<StoryMemoryService.RecallHit> recallHits) {
+    private void renderRecallHits(StringBuilder sb, List<StoryMemoryService.RecallHit> recallHits,
+                                  List<ChapterSummaryEntity> summaries, boolean includeAutoForeshadow) {
         if (recallHits == null || recallHits.isEmpty()) {
             return;
         }
-        sb.append("\n【久远记忆·相关性唤醒】（经相关性检索从较早章节/设定中唤醒，仅供衔接参考；若与本章场景无关可忽略）\n");
+        Set<Integer> settledForeshadowChapters = includeAutoForeshadow ? settledForeshadowChapters(summaries) : Set.of();
+        List<String> lines = new ArrayList<>();
         for (StoryMemoryService.RecallHit hit : recallHits) {
-            sb.append("- ").append(hit.text().replace('\n', '；')).append("\n");
+            String rendered = sanitizeRecallHitText(hit, settledForeshadowChapters, includeAutoForeshadow);
+            if (StringUtils.isNotBlank(rendered)) {
+                lines.add(rendered);
+            }
         }
+        if (lines.isEmpty()) {
+            return;
+        }
+        sb.append(includeAutoForeshadow
+                ? "\n【久远记忆·相关性唤醒】（经相关性检索从较早章节/设定中唤醒，仅作历史经过参考；若其中提及的旧伏笔或事项已在最新状态/摘要中完结，切勿重新当作未决问题重启，无关可忽略）\n"
+                : "\n【久远记忆·相关性唤醒】（经相关性检索从较早章节/设定中唤醒，仅作历史经过参考；若其中提及的事项已在最新状态/摘要中完结，切勿重新当作未决问题重启，无关可忽略）\n");
+        for (String line : lines) {
+            sb.append("- ").append(line).append("\n");
+        }
+    }
+
+    /** 找出曾经埋设过伏笔、且当前所有伏笔均已收口的章节号集合，用于在召回展示时避免旧伏笔被当成未决问题催收。 */
+    private static Set<Integer> settledForeshadowChapters(List<ChapterSummaryEntity> summaries) {
+        if (summaries == null || summaries.isEmpty()) {
+            return Set.of();
+        }
+        Set<Integer> planted = new LinkedHashSet<>();
+        Set<Integer> stillOpen = new LinkedHashSet<>();
+        for (ForeshadowReplay.Line line : ForeshadowReplay.replay(summaries).lines()) {
+            int ch = line.planting().chapterNo();
+            planted.add(ch);
+            if (line.open()) {
+                stillOpen.add(ch);
+            }
+        }
+        planted.removeAll(stillOpen);
+        return planted;
+    }
+
+    private static String sanitizeRecallHitText(StoryMemoryService.RecallHit hit,
+                                                Set<Integer> settledForeshadowChapters,
+                                                boolean includeAutoForeshadow) {
+        if (hit == null || StringUtils.isBlank(hit.text())) {
+            return "";
+        }
+        String raw = hit.text();
+        if (!includeAutoForeshadow) {
+            List<String> kept = new ArrayList<>();
+            for (String line : raw.split("\\R")) {
+                String trimmed = StringUtils.trimToEmpty(line);
+                if (trimmed.isEmpty() || isLegacyAutoForeshadowRecallLine(trimmed)) {
+                    continue;
+                }
+                kept.add(trimmed);
+            }
+            return String.join("；", kept);
+        }
+        boolean settledChapter = hit.chapterNo() != null && settledForeshadowChapters.contains(hit.chapterNo());
+        if (!settledChapter) {
+            return raw.replace('\n', '；');
+        }
+        List<String> kept = new ArrayList<>();
+        boolean strippedForeshadow = false;
+        for (String line : raw.split("\\R")) {
+            String trimmed = StringUtils.trimToEmpty(line);
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (isLegacyAutoForeshadowRecallLine(trimmed)) {
+                strippedForeshadow = true;
+                continue;
+            }
+            kept.add(trimmed);
+        }
+        String joined = String.join("；", kept);
+        if (strippedForeshadow) {
+            return joined.isEmpty()
+                    ? "第" + hit.chapterNo() + "章旧伏笔均已收口（历史经过）"
+                    : joined + "（注：该章旧伏笔已收口，仅作历史经过）";
+        }
+        return joined;
+    }
+
+    private static boolean isLegacyAutoForeshadowRecallLine(String trimmed) {
+        return trimmed.startsWith("伏笔埋设") || trimmed.startsWith("新埋伏笔") || trimmed.startsWith("新伏笔");
     }
 
     /**
@@ -879,8 +944,12 @@ public class ChapterMemoryService {
      * 调用方据此降级为人名核验跳过（见 validateDialogueCarriage 的池不足口径）。
      */
     public List<String> characterRoster(List<ChapterSummaryEntity> summaries) {
-        return buildLedger(summaries, ChapterSummaryEntity::getCharacterStates, true).stream()
-                .map(LedgerEntry::getName)
+        return (summaries == null ? List.<ChapterSummaryEntity>of() : summaries).stream()
+                .filter(Objects::nonNull)
+                .filter(summary -> summary.getCharacterStates() != null)
+                .flatMap(summary -> summary.getCharacterStates().stream())
+                .filter(Objects::nonNull)
+                .map(ChapterSummaryEntity.StateEntry::getName)
                 .filter(StringUtils::isNotBlank)
                 .distinct()
                 .toList();
@@ -993,7 +1062,361 @@ public class ChapterMemoryService {
                         + facts;
     }
 
+    /**
+     * 取 {@code < beforeChapterNo} 中最大章号的完整确认状态快照摘要：
+     * 跳过 {@code partial == true} 与 {@code carriedOnly == true} 及空壳快照，防止旧档或降级章复制快照冒充当前态。
+     */
+    public static ChapterSummaryEntity latestFullSnapshotSummary(List<ChapterSummaryEntity> summaries,
+                                                                 Integer beforeChapterNo) {
+        if (summaries == null || summaries.isEmpty()) {
+            return null;
+        }
+        ChapterSummaryEntity best = null;
+        int bestOrder = Integer.MIN_VALUE;
+        for (int i = 0; i < summaries.size(); i++) {
+            ChapterSummaryEntity s = summaries.get(i);
+            if (s == null || s.isPartial() || s.getStateSnapshot() == null
+                    || !s.getStateSnapshot().hasConfirmedFullSnapshot()) {
+                continue;
+            }
+            Integer chNo = s.getChapterNo();
+            if (beforeChapterNo != null && (chNo == null || chNo >= beforeChapterNo)) {
+                continue;
+            }
+            int order = chNo != null ? chNo : i;
+            if (best == null || order >= bestOrder) {
+                best = s;
+                bestOrder = order;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 取 {@code < beforeChapterNo} 中最近含非空有效 {@code durableFacts} 的摘要（包含 {@code carriedOnly} 或完整快照）。
+     */
+    public static ChapterSummaryEntity latestDurableFactsSource(List<ChapterSummaryEntity> summaries,
+                                                                Integer beforeChapterNo) {
+        if (summaries == null || summaries.isEmpty()) {
+            return null;
+        }
+        ChapterSummaryEntity best = null;
+        int bestOrder = Integer.MIN_VALUE;
+        for (int i = 0; i < summaries.size(); i++) {
+            ChapterSummaryEntity s = summaries.get(i);
+            if (s == null || s.getStateSnapshot() == null
+                    || !hasValidDurableFacts(s.getStateSnapshot().getDurableFacts())) {
+                continue;
+            }
+            Integer chNo = s.getChapterNo();
+            if (beforeChapterNo != null && (chNo == null || chNo >= beforeChapterNo)) {
+                continue;
+            }
+            int order = chNo != null ? chNo : i;
+            if (best == null || order >= bestOrder) {
+                best = s;
+                bestOrder = order;
+            }
+        }
+        return best;
+    }
+
+    private static boolean hasValidDurableFacts(
+            List<ChapterSummaryEntity.StoryStateSnapshot.DurableFact> facts) {
+        if (facts == null || facts.isEmpty()) {
+            return false;
+        }
+        for (var f : facts) {
+            if (f != null && !Boolean.TRUE.equals(f.getObsolete())
+                    && StringUtils.isNotBlank(f.getKey()) && StringUtils.isNotBlank(f.getValue())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 统一入口（兼容保留）：按 chapterNo（过滤 {@code < beforeChapterNo}）取最大章号且具备完整确认状态快照的摘要。
+     * 跳过 {@code partial}、{@code carriedOnly} 与空壳快照，也不受输入列表乱序影响。
+     */
+    public static ChapterSummaryEntity latestStateSnapshotSummary(List<ChapterSummaryEntity> summaries,
+                                                                  Integer beforeChapterNo) {
+        return latestFullSnapshotSummary(summaries, beforeChapterNo);
+    }
+
     /** 共用末态事实，不带面向具体提示词的标题或写作指令。 */
+    /** 从最新有效摘要渲染覆盖式当前状态快照；老书无快照时返回空串以便回退旧账本。 */
+    public static String renderCurrentStateSnapshot(List<ChapterSummaryEntity> summaries,
+                                                    java.util.Collection<String> focusCast,
+                                                    boolean includeSpan) {
+        return renderCurrentStateSnapshot(summaries, focusCast, includeSpan, true);
+    }
+
+    public static String renderCurrentStateSnapshot(List<ChapterSummaryEntity> summaries,
+                                                    java.util.Collection<String> focusCast,
+                                                    boolean includeSpan,
+                                                    boolean includeOffstageCast) {
+        if (summaries == null || summaries.isEmpty()) {
+            return "";
+        }
+        int latestNo = latestChapterNo(summaries);
+        ChapterSummaryEntity latestFull = latestFullSnapshotSummary(summaries, null);
+        ChapterSummaryEntity latestDurable = latestDurableFactsSource(summaries, null);
+        if (latestFull == null && latestDurable == null) {
+            return "";
+        }
+        // 正常无缺口：最新章本身就是完整确认快照
+        if (latestFull != null && (latestFull.getChapterNo() == null || latestFull.getChapterNo() >= latestNo)) {
+            int no = latestFull.getChapterNo() == null ? summaries.size() : latestFull.getChapterNo();
+            return latestFull.getStateSnapshot().render(no, focusCast, includeSpan, includeOffstageCast);
+        }
+        // 仅有已确认长期档案、无完整快照
+        if (latestFull == null) {
+            int displayLatest = latestNo > 0 ? latestNo
+                    : (latestDurable.getChapterNo() == null ? summaries.size() : latestDurable.getChapterNo());
+            StringBuilder sb = new StringBuilder();
+            sb.append("【当前故事状态（截至第 ").append(displayLatest)
+                    .append(" 章；尚无完整状态快照，仅保留已确认长期档案）】\n");
+            appendReliableTimePlaceLine(sb, summaries, null);
+            appendDurableFactsSection(sb, latestDurable.getStateSnapshot().getDurableFacts(), focusCast);
+            List<ChapterSummaryEntity> recentSummaries = recentGapSummaries(summaries, 0, displayLatest, 3);
+            if (!recentSummaries.isEmpty()) {
+                sb.append("【近期已发生剧情（以此处最新结果为准）】\n");
+                appendGapSummaryLines(sb, recentSummaries);
+            }
+            return sb.toString().trim();
+        }
+        // 存在缺口（latestFull.chapterNo < latestChapterNo）：渲染降级安全视图，隐藏未确认旧动作/旧待办/旧知情
+        int sourceNo = latestFull.getChapterNo();
+        String gapRange = formatChapterRange(sourceNo + 1, latestNo);
+        StringBuilder sb = new StringBuilder();
+        sb.append("【当前故事状态（最近完整状态截至第 ").append(sourceNo).append(" 章；")
+                .append(gapRange).append("摘要不完整，未确认旧动作已隐藏）】\n");
+        appendReliableTimePlaceLine(sb, summaries, latestFull);
+        List<ChapterSummaryEntity.StoryStateSnapshot.DurableFact> durableFacts =
+                latestDurable != null && latestDurable.getStateSnapshot() != null
+                        ? latestDurable.getStateSnapshot().getDurableFacts()
+                        : latestFull.getStateSnapshot().getDurableFacts();
+        appendDurableFactsSection(sb, durableFacts, focusCast);
+        List<ChapterSummaryEntity> gapSummaries = recentGapSummaries(summaries, sourceNo, latestNo, 3);
+        if (!gapSummaries.isEmpty()) {
+            sb.append("【").append(gapRange).append("已发生剧情（以此处最新结果为准）】\n");
+            appendGapSummaryLines(sb, gapSummaries);
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * 摘要提取专用状态快照渲染（供 {@link ChapterSummaryService} 生成下一章摘要时对账使用）：
+     * - 无缺口：渲染上一章快照，若存在被渲染预算（单类 4 / 总量 12）隐藏的已登记长期档案键，追加全量键清单供回抄；
+     * - 有缺口：渲染最近完整快照作核销底板 + 附缺口章可用剧情梗概与对账提醒，防止恢复正常后既不复活已办旧动作、也不丢弃未涉及的长线约定。
+     */
+    public static String renderStateSnapshotForSummary(List<ChapterSummaryEntity> summaries) {
+        if (summaries == null || summaries.isEmpty()) {
+            return "";
+        }
+        int latestNo = latestChapterNo(summaries);
+        ChapterSummaryEntity latestFull = latestFullSnapshotSummary(summaries, null);
+        ChapterSummaryEntity latestDurable = latestDurableFactsSource(summaries, null);
+        if (latestFull == null && latestDurable == null) {
+            return "";
+        }
+        if (latestFull != null && (latestFull.getChapterNo() == null || latestFull.getChapterNo() >= latestNo)) {
+            int no = latestFull.getChapterNo() == null ? summaries.size() : latestFull.getChapterNo();
+            StringBuilder sb = new StringBuilder(latestFull.getStateSnapshot().render(no, null, false, true));
+            appendAllDurableFactKeysIfOverflow(sb, latestFull.getStateSnapshot().getDurableFacts(), null);
+            return sb.toString().trim();
+        }
+        if (latestFull == null) {
+            StringBuilder sb = new StringBuilder(renderCurrentStateSnapshot(summaries, null, false, true));
+            appendAllDurableFactKeysIfOverflow(sb, latestDurable.getStateSnapshot().getDurableFacts(), null);
+            return sb.toString().trim();
+        }
+        int sourceNo = latestFull.getChapterNo();
+        String gapRange = formatChapterRange(sourceNo + 1, latestNo);
+        String spanToCurrent = "第 " + (sourceNo + 1) + "–" + (latestNo + 1) + " 章";
+        StringBuilder sb = new StringBuilder();
+        sb.append("（以下为截至第 ").append(sourceNo).append(" 章的上一份完整快照，供核销对账；")
+                .append(gapRange).append("未产出完整状态快照，请结合下方")
+                .append(gapRange).append("剧情与本章正文，将").append(spanToCurrent)
+                .append("已办结的事项移出 openThreads、更新人物近况，切勿把")
+                .append(gapRange).append("未涉及的旧约定凭空当作已兑现丢弃，也切勿把")
+                .append(gapRange).append("已办结的动作复活。）\n");
+        sb.append(latestFull.getStateSnapshot().render(sourceNo, null, false, true));
+        List<ChapterSummaryEntity.StoryStateSnapshot.DurableFact> durableFacts =
+                latestDurable != null && latestDurable.getStateSnapshot() != null
+                        ? latestDurable.getStateSnapshot().getDurableFacts()
+                        : latestFull.getStateSnapshot().getDurableFacts();
+        appendAllDurableFactKeysIfOverflow(sb, durableFacts, null);
+        List<ChapterSummaryEntity> gapSummaries = recentGapSummaries(summaries, sourceNo, latestNo, 3);
+        if (!gapSummaries.isEmpty()) {
+            sb.append("\n【").append(gapRange).append("已发生剧情（以此处最新结果核销旧待办）】\n");
+            appendGapSummaryLines(sb, gapSummaries);
+        }
+        return sb.toString().trim();
+    }
+
+    private static String formatChapterRange(int from, int to) {
+        return from >= to ? ("第 " + to + " 章") : ("第 " + from + ".." + to + " 章");
+    }
+
+    private static void appendDurableFactsSection(
+            StringBuilder sb,
+            List<ChapterSummaryEntity.StoryStateSnapshot.DurableFact> facts,
+            java.util.Collection<String> focusCast) {
+        if (facts == null || facts.isEmpty()) {
+            return;
+        }
+        List<ChapterSummaryEntity.StoryStateSnapshot.DurableFact> rendered =
+                ChapterSummaryEntity.StoryStateSnapshot.selectDurableFactsForRender(facts, focusCast);
+        if (rendered.isEmpty()) {
+            return;
+        }
+        sb.append("【长期核心档案】\n");
+        for (var df : rendered) {
+            sb.append("- [").append(df.getCategory()).append("] ")
+                    .append(df.getKey().trim()).append("：")
+                    .append(df.getValue().trim()).append('\n');
+        }
+    }
+
+    private static void appendAllDurableFactKeysIfOverflow(
+            StringBuilder sb,
+            List<ChapterSummaryEntity.StoryStateSnapshot.DurableFact> facts,
+            java.util.Collection<String> focusCast) {
+        if (facts == null || facts.isEmpty()) {
+            return;
+        }
+        List<String> allKeys = new ArrayList<>();
+        for (var f : facts) {
+            if (f == null || Boolean.TRUE.equals(f.getObsolete())
+                    || StringUtils.isBlank(f.getKey()) || StringUtils.isBlank(f.getValue())) {
+                continue;
+            }
+            String cat = StringUtils.trimToEmpty(f.getCategory()).toUpperCase(java.util.Locale.ROOT);
+            if (!ChapterSummaryEntity.StoryStateSnapshot.DURABLE_CATEGORIES.contains(cat)) {
+                cat = "IDENTITY";
+            }
+            allKeys.add("[" + cat + "] " + f.getKey().trim());
+        }
+        if (allKeys.isEmpty()) {
+            return;
+        }
+        int renderedCount = ChapterSummaryEntity.StoryStateSnapshot.selectDurableFactsForRender(facts, focusCast).size();
+        if (allKeys.size() > renderedCount) {
+            sb.append("\n【全部已登记长期档案键（更新或注销请原样回抄 [类别] key）】")
+                    .append(String.join("、", allKeys));
+        }
+    }
+
+    private static void appendReliableTimePlaceLine(StringBuilder sb,
+                                                    List<ChapterSummaryEntity> summaries,
+                                                    ChapterSummaryEntity latestFull) {
+        List<ChapterSummaryEntity> sortedDesc = summaries.stream()
+                .filter(Objects::nonNull)
+                .sorted(Comparator.comparing(ChapterSummaryEntity::getChapterNo,
+                        Comparator.nullsFirst(Comparator.naturalOrder())).reversed())
+                .toList();
+
+        String timeText = null;
+        Integer timeChapter = null;
+        // 1. 优先非 partial 章的已确认主叙事时间，或降级章自身独立解析出（不同于旧完整快照）的明确时间
+        String fullSnapTime = latestFull != null && latestFull.getStateSnapshot() != null
+                ? StringUtils.trimToNull(latestFull.getStateSnapshot().getCurrentTime()) : null;
+        for (ChapterSummaryEntity s : sortedDesc) {
+            String t = StringUtils.trimToNull(s.establishedTimePoint());
+            if (t == null) continue;
+            if (!s.isPartial() || !Objects.equals(t, fullSnapTime)) {
+                timeText = t;
+                timeChapter = s.getChapterNo();
+                break;
+            }
+        }
+        if (timeText == null && latestFull != null && latestFull.getStateSnapshot() != null
+                && StringUtils.isNotBlank(latestFull.getStateSnapshot().getCurrentTime())) {
+            timeText = latestFull.getStateSnapshot().getCurrentTime().trim();
+            timeChapter = latestFull.getChapterNo();
+        }
+        if (timeText == null) {
+            for (ChapterSummaryEntity s : sortedDesc) {
+                if (s.getStoryClock() != null && StringUtils.isNotBlank(s.getStoryClock().getDisplayTime())
+                        && !s.isPartial()) {
+                    timeText = s.getStoryClock().getDisplayTime().trim();
+                    timeChapter = s.getChapterNo();
+                    break;
+                }
+            }
+        }
+
+        String placeText = null;
+        Integer placeChapter = null;
+        String fullSnapPlace = latestFull != null && latestFull.getStateSnapshot() != null
+                ? StringUtils.trimToNull(latestFull.getStateSnapshot().getCurrentPlace()) : null;
+        for (ChapterSummaryEntity s : sortedDesc) {
+            String p = StringUtils.trimToNull(s.getPlacePoint());
+            if (p == null) continue;
+            if (!s.isPartial() || !Objects.equals(p, fullSnapPlace)) {
+                placeText = p;
+                placeChapter = s.getChapterNo();
+                break;
+            }
+        }
+        if (placeText == null && latestFull != null && latestFull.getStateSnapshot() != null
+                && StringUtils.isNotBlank(latestFull.getStateSnapshot().getCurrentPlace())) {
+            placeText = latestFull.getStateSnapshot().getCurrentPlace().trim();
+            placeChapter = latestFull.getChapterNo();
+        }
+
+        if (timeText != null || placeText != null) {
+            sb.append("- 最近确认时地：");
+            if (timeText != null) {
+                sb.append(timeText);
+                if (timeChapter != null) {
+                    sb.append("（第").append(timeChapter).append("章确认）");
+                }
+            } else {
+                sb.append("未确认");
+            }
+            sb.append("｜");
+            if (placeText != null) {
+                sb.append(placeText);
+                if (placeChapter != null) {
+                    sb.append("（第").append(placeChapter).append("章确认）");
+                }
+            } else {
+                sb.append("未确认");
+            }
+            sb.append('\n');
+        }
+    }
+
+    private static List<ChapterSummaryEntity> recentGapSummaries(List<ChapterSummaryEntity> summaries,
+                                                                 int afterChapterNo,
+                                                                 int throughChapterNo,
+                                                                 int limit) {
+        List<ChapterSummaryEntity> gaps = summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null
+                        && s.getChapterNo() > afterChapterNo
+                        && s.getChapterNo() <= throughChapterNo
+                        && StringUtils.isNotBlank(s.getSummary()))
+                .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
+                .toList();
+        if (gaps.size() <= limit) {
+            return gaps;
+        }
+        return gaps.subList(gaps.size() - limit, gaps.size());
+    }
+
+    private static void appendGapSummaryLines(StringBuilder sb, List<ChapterSummaryEntity> gapSummaries) {
+        for (ChapterSummaryEntity gap : gapSummaries) {
+            sb.append("- 第").append(gap.getChapterNo()).append("章");
+            if (StringUtils.isNotBlank(gap.getTitle())) {
+                sb.append("《").append(gap.getTitle().trim()).append("》");
+            }
+            sb.append("：").append(gap.getSummary().trim()).append('\n');
+        }
+    }
+
     public String renderLedgerEdgeFacts(List<ChapterSummaryEntity> summaries) {
         return renderLedgerEdgeFacts(summaries, null);
     }
@@ -1006,8 +1429,8 @@ public class ChapterMemoryService {
         }
         ChapterSummaryEntity latest = ordered.get(ordered.size() - 1);
         StringBuilder sb = new StringBuilder();
-        if (StringUtils.isNotBlank(latest.getTimePoint())) {
-            sb.append("- 时间与地点：").append(latest.getTimePoint()).append("\n");
+        if (StringUtils.isNotBlank(latest.establishedTimePoint())) {
+            sb.append("- 时间与地点：").append(latest.establishedTimePoint()).append("\n");
         }
         String realm = ledger.realmDisabled() ? null : latestCultivationRealm(ordered);
         if (StringUtils.isNotBlank(realm)) {
@@ -1093,9 +1516,39 @@ public class ChapterMemoryService {
                         && (beforeChapter == null || summary.getChapterNo() < beforeChapter))
                 .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
                 .toList();
+        List<LedgerEntry> items = mergeLedger(history, ChapterSummaryEntity::getItemStates, false);
+        items = isolateItemBreakpoints(history, items);
         return new LedgerSnapshot(history, mergeLedger(history, ChapterSummaryEntity::getCharacterStates, true),
-                mergeLedger(history, ChapterSummaryEntity::getItemStates, false),
+                items,
                 mergeLedger(history, ChapterSummaryEntity::getFactionStates, false), false);
+    }
+
+    /**
+     * 阻止旧物品账本穿透 v2 事实断点（END/SUSPEND）：
+     * 若某物品已有试点属性处于断点待核或明确终止状态，禁止旧账继续把过时状态作为当前可断言事实灌入规划或写手。
+     */
+    private static List<LedgerEntry> isolateItemBreakpoints(List<ChapterSummaryEntity> history,
+                                                            List<LedgerEntry> rawItems) {
+        if (history == null || history.isEmpty() || rawItems == null || rawItems.isEmpty()) {
+            return rawItems;
+        }
+        int through = history.get(history.size() - 1).getChapterNo();
+        var view = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(history, through);
+        if (view.factStates().isEmpty()) {
+            return rawItems;
+        }
+        List<LedgerEntry> filtered = new ArrayList<>(rawItems.size());
+        for (LedgerEntry entry : rawItems) {
+            if (entry != null && view.isObjectBlockedByBreakpoint(entry.getName())) {
+                // 仅保留断点状态提示，剥离已失效旧状态与旧引文，阻断通过旧账绕回写手
+                filtered.add(new LedgerEntry(entry.getName(), "【当前属性已终止或待核，禁止沿用旧状态】",
+                        entry.getFirstChapterNo(), entry.getLastChapterNo(), null,
+                        null, false, through));
+            } else {
+                filtered.add(entry);
+            }
+        }
+        return filtered;
     }
 
     /** 由 {@link #ledgerBefore} 从同一段已提交历史生成渲染用摘要和三本账。 */
@@ -1138,7 +1591,7 @@ public class ChapterMemoryService {
                 continue;
             }
             for (ChapterSummaryEntity.StateEntry state : states) {
-                if (state == null || StringUtils.isBlank(state.getName()) || StringUtils.isBlank(state.getStatus())) {
+                if (!FactAuthority.isWorldFact(state)) {
                     continue;
                 }
                 String name = state.getName().trim();
@@ -1416,9 +1869,15 @@ public class ChapterMemoryService {
         return tail.trim();
     }
 
+    /** 统一判断历史摘要中是否存在可用的覆盖式状态快照（含降级后仅保留长期档案的快照，避免回退到陈旧三账本）。 */
+    public static boolean hasStateSnapshot(List<ChapterSummaryEntity> summaries) {
+        return latestFullSnapshotSummary(summaries, null) != null
+                || latestDurableFactsSource(summaries, null) != null;
+    }
+
     /**
-     * 渲染卷方向锚节：卷号/区间 + 卷主旨 + 卷承转合 + 卷级伏笔 + 卷内弧清单（标记本弧位置）。
-     * 卷级承诺（seeds）本就要求滚向卷尾回收——规划层看不到，就会一路漏到卷末清账才补救
+     * 渲染卷方向锚节：仅保留当前卷标题/区间、卷主旨与当前弧目标，
+     * 不再每章铺出本卷全部后续弧、整卷伏笔和“禁止提前消费后弧”统一禁令（完整卷结构只给阶段蓝图使用）。
      */
     private void renderVolumeDirection(StringBuilder sb, VolumeBlueprintEntity volume, StageBlueprintEntity blueprint) {
         if (volume == null) {
@@ -1430,40 +1889,35 @@ public class ChapterMemoryService {
         if (StringUtils.isNotBlank(volume.getThemeShift())) {
             sb.append("卷主旨：").append(volume.getThemeShift()).append("\n");
         }
-        if (volume.getBeats() != null && !volume.getBeats().isEmpty()) {
-            sb.append("卷承转合：").append(String.join("；", volume.getBeats())).append("\n");
-        }
-        if (volume.getSeeds() != null && !volume.getSeeds().isEmpty()) {
-            sb.append("卷级伏笔（滚向卷尾回收）：").append(String.join("；", volume.getSeeds())).append("\n");
-        }
         if (volume.getArcPlan() != null && !volume.getArcPlan().isEmpty()) {
             Integer currentArcNo = blueprint == null ? null : blueprint.getArcNo();
-            sb.append("卷内弧清单（本弧已标出）：");
             for (VolumeBlueprintEntity.ArcPlan arc : volume.getArcPlan()) {
                 if (arc == null || StringUtils.isBlank(arc.getOneLineGoal())) {
                     continue;
                 }
-                sb.append("【").append(arc.getArcNo());
-                if (Objects.equals(currentArcNo, arc.getArcNo())) {
-                    sb.append("·本弧");
+                if (currentArcNo == null || Objects.equals(currentArcNo, arc.getArcNo())) {
+                    sb.append("当前弧【").append(arc.getArcNo()).append("】：").append(arc.getOneLineGoal()).append("\n");
+                    break;
                 }
-                sb.append("】").append(arc.getOneLineGoal()).append("；");
             }
-            sb.append("\n本弧只推进所在卷的当前阶段，不得提前透支后续弧的高潮；")
-                    .append("卷级伏笔由章节计划按剧情相关性安排，滚向卷尾回收。\n");
         }
     }
 
     /**
-     * 已有本章主线时，整阶段的任务细目和旧结转评语不能充当入场记忆。
-     * 保留方向和结转原文（含冻结限制），不改动落盘蓝图或排期。
+     * 始终保留同一份精简阶段方向（不再因某章有/无附近预排而突然隐藏或恢复全部阶段任务，
+     * 避免预排结束时规划输入结构突变）。附近预排只作补充，不取代阶段目标与任务。
      */
     public static StageBlueprintEntity chapterDirection(StageBlueprintEntity stage, int chapter) {
-        if (stage == null || stage.getMainLineByChapter() == null || stage.getMainLineByChapter().stream()
-                .noneMatch(beat -> beat != null && Integer.valueOf(chapter).equals(beat.getChapterNo())
-                        && StringUtils.isNotBlank(beat.getAdvance()))) return stage;
-        var direction = StageBlueprintEntity.builder().stageNo(stage.getStageNo()).arcNo(stage.getArcNo())
-                .startChapter(stage.getStartChapter()).endChapter(stage.getEndChapter()).stageGoal(stage.getStageGoal());
+        if (stage == null) {
+            return null;
+        }
+        var direction = StageBlueprintEntity.builder()
+                .stageNo(stage.getStageNo())
+                .arcNo(stage.getArcNo())
+                .startChapter(stage.getStartChapter())
+                .endChapter(stage.getEndChapter())
+                .stageGoal(stage.getStageGoal())
+                .tasks(stage.getTasks());
         if (stage.getCarriedTasks() != null) {
             direction.carriedTasks(stage.getCarriedTasks().stream().filter(java.util.Objects::nonNull)
                     .map(t -> new StageBlueprintEntity.CarriedTaskEntity(t.getContent(), t.getStatus(), null)).toList());
@@ -1576,20 +2030,16 @@ public class ChapterMemoryService {
         int hardShown = Math.min(MAX_HARD_LINES, hard.size());
         for (int i = 0; i < hardShown; i++) {
             ForeshadowPriorityService.ScoredForeshadow s = hard.get(i);
-            String note = "已悬置多章：剧情自然触及则顺势承接，未触及不得强行提起；"
-                    + "涉及具体物品时先对照上方物品账本的当前状态，严禁状态冲突"
-                    + "（已藏起/埋起/交出的物品不得凭空回到场景中）";
-            appendForeshadowLine(sb, s, true, "【硬】", note);
+            appendForeshadowLine(sb, s, true, "（待回应线索）", null);
         }
 
         int softShown = Math.min(MAX_SOFT_LINES, soft.size());
         for (int i = 0; i < softShown; i++) {
             ForeshadowPriorityService.ScoredForeshadow s = soft.get(i);
-            String note = "剧情自然触及的场合可顺手承接，不做要求";
-            appendForeshadowLine(sb, s, true, "【软】", note);
+            appendForeshadowLine(sb, s, true, "（待回应线索）", null);
         }
 
-        // 硬/软超限的溢出条目回落到内容行池（保持可见，仅省去原文与说明），与背景共用一个封顶
+        // 超限的溢出条目回落到内容行池（保持可见，仅省去原文与说明），与背景共用一个封顶
         List<ForeshadowPriorityService.ScoredForeshadow> contentLines = new ArrayList<>();
         for (int i = hardShown; i < hard.size(); i++) {
             contentLines.add(hard.get(i));
@@ -1605,12 +2055,12 @@ public class ChapterMemoryService {
         }
         int bgSunk = contentLines.size() - bgShown;
         if (bgSunk > 0) {
-            sb.append("- 另有 ").append(bgSunk).append(" 条伏笔暂未逐条展示，剧情需要时可依前情摘要唤醒\n");
+            sb.append("- 另有 ").append(bgSunk).append(" 条较早线索未逐条展开\n");
         }
         if (breaker > 0) {
-            sb.append("- 另有 ").append(breaker).append(" 条伏笔长期未填（剧情长期未触达），已冻结暂停自动安排，留待阶段出口裁决兑现或弃置\n");
+            sb.append("- 另有 ").append(breaker).append(" 条长期未触及的旧线索已暂存\n");
         }
-        sb.append("（伏笔回收由章节计划按剧情相关性安排，仅在自然触及时兑现，严禁为清账强行回收）\n");
+        sb.append("（以上为尚未回答的旧线索，仅在与当前情节自然相关时顺势承接，不要求清账或逐条回应）\n");
         log.info("第{}章伏笔分级: 新埋{} 硬{} 软{} 背景{} 未填{}",
                 latestNo, fresh.size(), hard.size(), soft.size(), background.size(), breaker);
     }

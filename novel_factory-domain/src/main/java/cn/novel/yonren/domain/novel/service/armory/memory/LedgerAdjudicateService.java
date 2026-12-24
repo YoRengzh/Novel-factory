@@ -2,6 +2,7 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect.EvidenceSupport;
 import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.valobj.ForeshadowChapterResult;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
@@ -108,14 +109,14 @@ public class LedgerAdjudicateService {
         // 不可裁决项（如 NO_MATCH 反编造逐出留痕）必须原样保留在挂起层，不得随 writeBack 抹除
         if (pendingStates != null) {
             for (ChapterSummaryEntity.StateEntry entry : pendingStates) {
-                if (entry != null && !adjudicable(entry.getEvidenceTier())) {
+                if (entry != null && !adjudicable(entry.getEvidenceTier(), entry.getEvidenceSupport())) {
                     remainStates.add(entry);
                 }
             }
         }
         if (pendingFacts != null) {
             for (ChapterSummaryEntity.ConsistencyFact fact : pendingFacts) {
-                if (fact != null && !adjudicable(fact.getEvidenceTier())) {
+                if (fact != null && !adjudicable(fact.getEvidenceTier(), fact.getEvidenceSupport())) {
                     remainFacts.add(fact);
                 }
             }
@@ -125,6 +126,19 @@ public class LedgerAdjudicateService {
         for (Item item : batch) {
             Verdict verdict = verdicts.get(item.index());
             boolean supported = verdict != null && Boolean.TRUE.equals(verdict.getSupported());
+            if (!supported && verdict != null && verdict.getEvidenceSupport() != null) {
+                String clueQuote = EvidenceMatch.truncate(verdict.getQuote(), QUOTE_MAX_LENGTH);
+                EvidenceSupport clue = FactAuthority.bindState(verdict.getEvidenceSupport(), clueQuote, content);
+                if (FactAuthority.isAttributed(clue)) {
+                    if (item.state() != null) {
+                        item.state().setEvidence(clueQuote);
+                        item.state().setEvidenceSupport(clue);
+                    } else {
+                        item.fact().setEvidence(clueQuote);
+                        item.fact().setEvidenceSupport(clue);
+                    }
+                }
+            }
             String quote = supported
                     ? EvidenceMatch.truncate(verdict.getQuote(), QUOTE_MAX_LENGTH)
                     : null;
@@ -137,25 +151,30 @@ public class LedgerAdjudicateService {
                     log.warn("账本裁决声称有据但未给出可核对引文（按不支持处理），chapterNo: {}, 条目: {}",
                             summary.getChapterNo(), item.name());
                 } else {
-                    EvidenceMatch.Tier tier = EvidenceMatch.classify(quote, content);
-                    if (tier.isAccepted()) {
-                        if (item.state() != null) {
-                            // 先取来源账本再消费标记：顺序反了会让所有条目都落到角色账本（已由测试守住）
+                    EvidenceSupport support = item.state() != null
+                            ? FactAuthority.bindState(verdict.getEvidenceSupport(), quote, content)
+                            : FactAuthority.bindConsistency(item.fact(), verdict.getEvidenceSupport(), quote, content);
+                    if (support != null && item.state() != null) {
+                        item.state().setEvidence(quote);
+                        item.state().setEvidenceSupport(support);
+                        if (FactAuthority.isWorldFact(item.state())) {
                             ChapterSummaryEntity.AccountKind kind = accountOf(item.state());
-                            item.state().setEvidence(quote);
                             item.state().setEvidenceTier(ADJUDICATED_TIER);
                             item.state().setSourceAccount(null);
                             rescuedStates.computeIfAbsent(kind, k -> new ArrayList<>()).add(item.state());
-                        } else {
-                            item.fact().setEvidence(quote);
+                            continue;
+                        }
+                    } else if (support != null) {
+                        item.fact().setEvidence(quote);
+                        item.fact().setEvidenceSupport(support);
+                        if (FactAuthority.isWorldFact(item.fact())) {
                             item.fact().setEvidenceTier(ADJUDICATED_TIER);
                             rescuedFacts.add(item.fact());
+                            continue;
                         }
-                        continue;
                     }
-                    // 模型声称有据但引文过不了机械校验：这是「裁决层想放水后被门挡住」的信号，必须告警
                     smuggled++;
-                    log.warn("账本裁决引文未通过机械校验（按不支持处理），chapterNo: {}, 条目: {}",
+                    log.warn("账本裁决引文未获事实权限，chapterNo: {}, 条目: {}",
                             summary.getChapterNo(), item.name());
                 }
             }
@@ -326,7 +345,7 @@ public class LedgerAdjudicateService {
         int index = 0;
         if (pendingStates != null) {
             for (ChapterSummaryEntity.StateEntry entry : pendingStates) {
-                if (entry != null && adjudicable(entry.getEvidenceTier())) {
+                if (entry != null && adjudicable(entry.getEvidenceTier(), entry.getEvidenceSupport())) {
                     items.add(new Item(++index, label(entry.getSourceAccount()), entry.getName(),
                             entry.getStatus(), entry.getEvidence(), entry.getEvidenceTier(),
                             entry, null));
@@ -335,7 +354,7 @@ public class LedgerAdjudicateService {
         }
         if (pendingFacts != null) {
             for (ChapterSummaryEntity.ConsistencyFact fact : pendingFacts) {
-                if (fact == null || !adjudicable(fact.getEvidenceTier())) {
+                if (fact == null || !adjudicable(fact.getEvidenceTier(), fact.getEvidenceSupport())) {
                     continue;
                 }
                 String claim = StringUtils.defaultString(fact.getSubject())
@@ -351,9 +370,9 @@ public class LedgerAdjudicateService {
      * 是否可交裁决：短语部分命中（机械已判无可再放宽的部分），或一致性事实完全未附证据者。
      * NO_MATCH 明确排除——它是反编造门唯一保留的逐出通道
      */
-    private static boolean adjudicable(String tierCode) {
-        return StringUtils.isBlank(tierCode)
-                || EvidenceMatch.Tier.PHRASE_PARTIAL.getCode().equals(tierCode);
+    private static boolean adjudicable(String tierCode, EvidenceSupport support) {
+        return !FactAuthority.isAttributed(support) && (StringUtils.isBlank(tierCode)
+                || EvidenceMatch.Tier.PHRASE_PARTIAL.getCode().equals(tierCode));
     }
 
     private static ChapterSummaryEntity.AccountKind accountOf(ChapterSummaryEntity.StateEntry entry) {
@@ -378,16 +397,16 @@ public class LedgerAdjudicateService {
         return "角色";
     }
 
-    /** 回写：救回条目追加到对应账本，其余原样留在挂起层（空列表写 null，保持原有落盘形态） */
+    /** 回写：救回条目经统一身份准入后追加到对应账本，未通过者原样留在挂起层（空列表写 null，保持原有落盘形态） */
     private void writeBack(ChapterSummaryEntity summary,
                            Map<ChapterSummaryEntity.AccountKind, List<ChapterSummaryEntity.StateEntry>> rescuedStates,
                            List<ChapterSummaryEntity.ConsistencyFact> rescuedFacts,
                            List<ChapterSummaryEntity.StateEntry> remainStates,
                            List<ChapterSummaryEntity.ConsistencyFact> remainFacts) {
         if (!rescuedStates.isEmpty()) {
-            appendStates(summary, ChapterSummaryEntity.AccountKind.CHARACTER, rescuedStates);
-            appendStates(summary, ChapterSummaryEntity.AccountKind.ITEM, rescuedStates);
-            appendStates(summary, ChapterSummaryEntity.AccountKind.FACTION, rescuedStates);
+            appendStates(summary, ChapterSummaryEntity.AccountKind.CHARACTER, rescuedStates, remainStates);
+            appendStates(summary, ChapterSummaryEntity.AccountKind.ITEM, rescuedStates, remainStates);
+            appendStates(summary, ChapterSummaryEntity.AccountKind.FACTION, rescuedStates, remainStates);
         }
         if (!rescuedFacts.isEmpty()) {
             summary.setConsistencyFacts(append(summary.getConsistencyFacts(), rescuedFacts));
@@ -400,13 +419,20 @@ public class LedgerAdjudicateService {
 
     private void appendStates(ChapterSummaryEntity summary,
                               ChapterSummaryEntity.AccountKind kind,
-                              Map<ChapterSummaryEntity.AccountKind, List<ChapterSummaryEntity.StateEntry>> rescued) {
+                              Map<ChapterSummaryEntity.AccountKind, List<ChapterSummaryEntity.StateEntry>> rescued,
+                              List<ChapterSummaryEntity.StateEntry> remainStates) {
         List<ChapterSummaryEntity.StateEntry> additions = rescued.get(kind);
         if (additions == null || additions.isEmpty()) {
             return;
         }
         switch (kind) {
-            case ITEM -> summary.setItemStates(append(summary.getItemStates(), additions));
+            case ITEM -> {
+                List<ChapterSummaryEntity.StateEntry> admitted =
+                        ItemStateBinding.admitRescuedItems(summary, additions, remainStates);
+                if (!admitted.isEmpty()) {
+                    summary.setItemStates(append(summary.getItemStates(), admitted));
+                }
+            }
             case FACTION -> summary.setFactionStates(append(summary.getFactionStates(), additions));
             default -> summary.setCharacterStates(append(summary.getCharacterStates(), additions));
         }
@@ -432,7 +458,8 @@ public class LedgerAdjudicateService {
                 .append("\n2. quote 必须是本章正文中逐字出现的连续片段（≤")
                 .append(QUOTE_MAX_LENGTH).append(" 字），严禁改写、拼接、跨段组合或概括；")
                 .append("系统会做子串匹配机械校验，校验不过的条目一律按「不支持」处理；")
-                .append("\n3. 结论包含多个要点时，quote 只需支撑其中最核心、最可核实的那一项；")
+                .append("\n3. supported=true 须有原文旁白直接支撑完整结论，并附 evidenceSupport，其中 version=1、attribution=EXPLICIT_NARRATION、subject=原文所指的实体名、context=包含 quote 的完整连续正文段落。")
+                .append("人物说法、自报数字、转述、通知、假想和推断只可作为有归属的线索，不能据此救回客观状态。若能定位说法，可提供 quote 和对应 DIRECT_STATEMENT、REPORTED、HYPOTHETICAL 或 INFERRED_ACTION 的 evidenceSupport；subject 填说话者或转述者。")
                 .append("\n4. 正文中找不到支持该结论的原文时，supported 必须为 false 且 quote 为 null，")
                 .append("不得勉强引用——错判为支持会污染后续所有章节的记忆；")
                 .append("\n5. 不要输出 Markdown，不要输出解释。")
@@ -448,7 +475,7 @@ public class LedgerAdjudicateService {
         sb.append("\n\n请严格按照以下 JSON 格式输出：\n").append(CONVERTER.getFormat());
         sb.append("\n\n【输出示例】\n")
                 .append("{\"verdicts\":[")
-                .append("{\"index\":1,\"supported\":true,\"quote\":\"角色甲把信物拍在桌角\",\"note\":null},")
+                .append("{\"index\":1,\"supported\":true,\"quote\":\"角色甲把信物拍在桌角\",\"evidenceSupport\":{\"version\":1,\"attribution\":\"EXPLICIT_NARRATION\",\"subject\":\"角色甲\",\"context\":\"角色甲把信物拍在桌角。\"},\"note\":null},")
                 .append("{\"index\":2,\"supported\":false,\"quote\":null,\"note\":\"正文中无支撑该结论的原文\"}")
                 .append("]}");
         return sb.toString();
@@ -487,6 +514,7 @@ public class LedgerAdjudicateService {
         private Boolean supported;
         /** supported=true 时给出的逐字引文（≤50 字），须再经 EvidenceMatch 校验才算通过 */
         private String quote;
+        private EvidenceSupport evidenceSupport;
         /** 不支持时的简短说明 */
         private String note;
     }

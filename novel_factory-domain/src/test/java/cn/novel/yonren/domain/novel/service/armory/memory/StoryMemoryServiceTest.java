@@ -815,20 +815,9 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
     }
 
     @Test
-    void sceneQueryOmitsGenreAndStyleButKeepsCastAndScene() {
-        var item = ChapterPlanItemEntity.builder().chapterNo(7).goal("拿到盐账副本")
-                .scenes(List.of(new cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan(
-                        "s-1", List.of("沈砚"), "向账房先生追问盐账", "对方推说不知", List.of(),
-                        "被赶出来", "推进", List.of(), "账房", null)))
-                .build();
-
-        String query = service.buildSceneQuery("悬疑", item, List.of("沈砚", "账房先生"),
-                List.of("向账房先生追问盐账；阻碍：对方推说不知"));
-
-        assertTrue(query.contains("沈砚"));
-        assertTrue(query.contains("向账房先生追问盐账"));
-        assertTrue(query.contains("拿到盐账副本"));
-        assertFalse(query.contains("风格"), "场景级查询不把风格算进语义相似度");
+    void legacyPlanQueryKeepsCastAndGoal() {
+        var item = ChapterPlanItemEntity.builder().characters(List.of("沈砚", "账房先生")).goal("拿到盐账副本").build();
+        assertEquals("涉及人物：沈砚、账房先生；本章要完成：拿到盐账副本", service.buildLegacyPlanQuery(item));
     }
 
     @Test
@@ -1335,6 +1324,8 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
         when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
         List<ChapterSummaryEntity> summaries = threeChapters().subList(0, 2);
+        var manuscript = new cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript(1, "一", "甲");
+        summaries.get(0).setManuscriptHash(manuscript.hash());
         var m = module();
         m.getEmbeddingApi().setModel("emb-v1");
         m.getEmbeddingApi().setDimensions(8);
@@ -1345,6 +1336,7 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
 
         var repo = mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
         when(repo.readChapterSummaries(storyDir)).thenReturn(summaries);
+        when(repo.readChapter(storyDir, 1)).thenReturn(manuscript.toChapter());
         org.springframework.test.util.ReflectionTestUtils.setField(service, "storyRepository", repo);
         m.getEmbeddingApi().setDimensions(4);
         var degraded = service.retrieveWithOutcome(m, storyDir, "检索线索", null, null);
@@ -1356,11 +1348,14 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         m.getEmbeddingApi().setDimensions(8);
         m.getEmbeddingApi().setModel("emb-v2");
         when(vectorStore.search(anyString(), any(), anyInt())).thenReturn(List.of(
-                ScoredVectorPoint.builder().id("p1").score(0.9).payload(Map.of("kind", "chapter", "chapterNo", "1", "text", "旧章线索")).build()));
+                ScoredVectorPoint.builder().id("stale").score(0.99).payload(Map.of("kind", "chapter", "storyId", storyDir.getFileName().toString(), "chapterNo", "1", "text", "第1章《一》：旧章脏片段", "manuscriptHash", manuscript.hash())).build(),
+                ScoredVectorPoint.builder().id("p1").score(0.9).payload(Map.of("kind", "chapter", "storyId", storyDir.getFileName().toString(), "chapterNo", "1", "text", "第1章《一》：甲", "manuscriptHash", manuscript.hash())).build()));
 
         var recovered = service.retrieveWithOutcome(m, storyDir, "检索线索", null, null);
         assertFalse(recovered.degraded());
         assertEquals(1, recovered.hits().size());
+        assertTrue(recovered.hits().get(0).text().contains("甲"));
+        assertFalse(recovered.hits().get(0).text().contains("旧章脏片段"));
         verify(vectorStore).clear(collection);
     }
 
