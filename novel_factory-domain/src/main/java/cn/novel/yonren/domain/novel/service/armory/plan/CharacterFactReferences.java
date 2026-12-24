@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
+import cn.novel.yonren.domain.novel.service.armory.memory.FactAuthority;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.character.CharacterEffect;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
@@ -111,7 +112,7 @@ public final class CharacterFactReferences {
                     || state.getStatus() == null || state.getStatus().isBlank()
                     || state.getEvidence() == null || state.getEvidence().isBlank()) continue;
             String name = state.getName().strip();
-            if (!seenNames.add(name) || skipNames.contains(name)) continue;
+            if (!seenNames.add(name) || skipNames.contains(name) || !FactAuthority.isWorldFact(state)) continue;
             FactReference reference = new FactReference(ledger, summary.getChapterNo(),
                     summary.getManuscriptHash(), name,
                     "LEGACY/" + state.getStatus().strip(), state.getEvidence().strip());

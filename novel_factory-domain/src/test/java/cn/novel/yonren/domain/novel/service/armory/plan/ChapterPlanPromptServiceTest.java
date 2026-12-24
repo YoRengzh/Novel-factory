@@ -137,16 +137,17 @@ class ChapterPlanPromptServiceTest {
         assertFalse(prompt.contains("早一版的详情"));
         assertTrue(prompt.contains("第4章：交还登记卡"));
         assertFalse(prompt.contains("第7章：查出门后的秘密"));
+        assertFalse(prompt.contains("不要将下列内容写进本段"));
         var direction = ChapterMemoryService.chapterDirection(blueprint, 4);
         assertEquals("调查门后的秘密", direction.getStageGoal());
-        assertNull(direction.getTasks());
+        assertEquals(List.of("领取第二份许可"), direction.getTasks());
         assertEquals("保持静默期", direction.getCarriedTasks().get(0).getContent());
         assertNull(direction.getCarriedTasks().get(0).getNote());
         assertEquals("未取得第一份许可", blueprint.getCarriedTasks().get(0).getNote());
-        assertSame(blueprint, ChapterMemoryService.chapterDirection(blueprint, 5));
+        assertEquals("调查门后的秘密", ChapterMemoryService.chapterDirection(blueprint, 5).getStageGoal());
+        assertEquals(List.of("领取第二份许可"), ChapterMemoryService.chapterDirection(blueprint, 5).getTasks());
         String multi = service.buildPlanPrompt(ctx, 4, 5, blueprint, false, null, null);
         assertTrue(multi.contains("第7章：查出门后的秘密"));
-        assertTrue(prompt.contains("只得到线索的延续尚未完成的部分"));
     }
 
     @Test
@@ -162,12 +163,31 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        assertTrue(prompt.startsWith("【开篇黄金三章契约】"));
+        assertFalse(prompt.contains("【开篇黄金三章契约】"), "移除通用黄金三章硬模板");
         assertTrue(prompt.contains("故事上下文"));
         assertTrue(prompt.contains("【前情记忆标记】"));
         assertTrue(prompt.contains("chapterNo 从 3 开始连续递增"));
         assertTrue(prompt.contains("\"chapterNo\":3"));
         assertTrue(prompt.contains("这是续写批次"));
+    }
+
+    @Test
+    void onlyExposeRecallSourcesWhileCatalogFitsThisPrompt() {
+        var source = ChapterSummaryEntity.builder().chapterNo(1).itemStates(List.of(
+                new ChapterSummaryEntity.StateEntry("座钟", "尚未修好", "座钟送进铺子。"))).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().chapterOffset(2).storyContext("城中")
+                .chapterSummaries(List.of(source, ChapterSummaryEntity.builder().chapterNo(2).build())).build();
+        when(storyMemoryService.buildPlanQuery(any(), any(), any())).thenReturn("取回座钟");
+        String prompt = service.buildPlanPrompt(ctx);
+        assertTrue(prompt.contains("R1 第1章 座钟｜尚未修好"));
+        assertEquals("座钟送进铺子。", ctx.getSceneRecallSources().get("R1").evidence());
+        budgetProperties.setPlanPrefixChars(10);
+        assertFalse(service.buildPlanPrompt(ctx).contains("R1 第1章"));
+        assertTrue(ctx.getSceneRecallSources().isEmpty());
+        budgetProperties.setPlanPrefixChars(8000);
+        when(storyMemoryService.isDisabled()).thenReturn(true);
+        assertFalse(service.buildPlanPrompt(ctx).contains("R1 第1章"));
+        assertTrue(ctx.getSceneRecallSources().isEmpty());
     }
 
     @Test
@@ -183,12 +203,13 @@ class ChapterPlanPromptServiceTest {
                 cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext.builder().theme("现实").build(),
                 blueprint, List.of(previous), 3, 3);
         assertEquals(3, query.getChapterNo());
+        assertTrue(query.isSkipDynamicReferences(), "章节规划默认跳过冗余动态教材，压低规划输入开销");
         assertTrue(query.getChapterBrief().contains("已退回门钥匙"));
         assertTrue(query.getChapterBrief().contains("两人各自搬家"));
     }
 
     @Test
-    void buildPlanPrompt_suppliesConciseLastChapterEndingAndStateWithoutHashNoise() throws Exception {
+    void buildPlanPrompt_suppliesLastChapterEndingWithoutPromotingLegacyState() throws Exception {
         ReflectionTestUtils.setField(service, "chapterMemoryService",
                 new ChapterMemoryService(new ForeshadowPriorityService()));
         var selectedSummary = ChapterSummaryEntity.builder().chapterNo(1).title("浅采")
@@ -203,8 +224,8 @@ class ChapterPlanPromptServiceTest {
         String prompt = service.buildPlanPrompt(context, 2, 2, null, false, null, null);
 
         assertTrue(prompt.contains("【上一章实际落点】"));
-        assertTrue(prompt.contains("章末物品状态：浅采牌｜持有，仅限外围"));
-        assertTrue(prompt.contains("章末人物状态：苏尘｜已回到外门东厢"));
+        assertFalse(prompt.contains("章末物品状态：浅采牌｜持有，仅限外围"));
+        assertFalse(prompt.contains("章末人物状态：苏尘｜已回到外门东厢"));
         assertTrue(prompt.contains("苏尘把浅采牌贴身收好。"));
         assertFalse(prompt.contains("【可引用的正式事实】"), "不再向规划灌入 64 位 SHA-256 JSON 垃圾块");
         assertFalse(prompt.contains("【人物状态】"), "不再向规划重复注入 4k 人物事实表");
@@ -249,9 +270,7 @@ class ChapterPlanPromptServiceTest {
         String opening = service.buildPlanPrompt(ctx, 1, 5, null, false, null, null);
         String continuation = service.buildPlanPrompt(ctx, 4, 6, null, false, null, null);
 
-        assertTrue(opening.contains("【开篇黄金三章契约】仅适用本段的第 1–3 章"));
-        assertTrue(opening.contains("最迟第 3 章交付"));
-        assertTrue(opening.contains("\"chapterPayoff\""));
+        assertFalse(opening.contains("【开篇黄金三章契约】"), "不再强加通用黄金三章破局/回报硬模板");
         assertFalse(opening.contains("【盲评反馈·"));
         assertFalse(continuation.contains("【开篇黄金三章契约】"));
         assertTrue(continuation.contains("【盲评反馈·规划参考，不是既成事实】\n第 1–3 章抽评"));
@@ -272,10 +291,8 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx, 8, 8, null, false, null, null);
 
-        assertTrue(prompt.contains("【核心伏笔编号】仅供指向同一条已埋伏笔，列出不代表本段可揭晓"));
-        assertTrue(prompt.contains("F7-2：账簿缺去一页"));
-        assertTrue(prompt.contains("【本章回收 F7-2】（示例"));
-        assertTrue(prompt.contains("\"subtext\":\"内心｜角色A｜"));
+        assertFalse(prompt.contains("本段不得兑现"));
+        assertFalse(prompt.contains("不要将下列内容写进本段"));
     }
 
     @Test
@@ -306,12 +323,13 @@ class ChapterPlanPromptServiceTest {
 
         assertTrue(prompt.contains("【大纲节奏刻度】"));
         assertTrue(prompt.contains("本次规划从第 3 章起，止于第 4 章"));
-        assertTrue(prompt.contains("当前阶段蓝图覆盖第 3–12 章"));
+        assertTrue(prompt.contains("阶段窗口：第 3–12 章（含本章余 10 章）"));
         assertTrue(prompt.contains("阶段目标：当前阶段目标"));
         assertFalse(prompt.contains("过期阶段目标"));
-        assertTrue(prompt.contains("已有实写摘要 2/45 章"));
-        assertTrue(prompt.contains("第 1 章末至第 2 章末实推 2 天"));
-        assertTrue(prompt.contains("不按章数线性分摊故事时间"));
+        assertTrue(prompt.contains("段内已写 2/45 章"));
+        assertTrue(prompt.contains("原段目标：在老街取得第一份证据。"));
+        assertTrue(prompt.contains("第 1 章末至第 2 章末可信跨度 2 天"));
+        assertTrue(prompt.contains("选择这次最值得展开的部分"));
     }
 
     @Test
@@ -322,8 +340,8 @@ class ChapterPlanPromptServiceTest {
                     .chapterSummaries(List.of(dated(1, "2004年2月28日"), dated(2, untrusted)))
                     .build();
             String prompt = service.buildPlanPrompt(ctx, 3, 3, null, false, null, null);
-            assertTrue(prompt.contains("已有实写摘要 2/45 章"));
-            assertFalse(prompt.contains("章末实推"), untrusted);
+            assertTrue(prompt.contains("段内已写 2/45 章"));
+            assertFalse(prompt.contains("可信跨度"), untrusted);
         }
     }
 
@@ -409,12 +427,11 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        // 评估制：硬级必须逐条评估（相关则回收、无关需说明理由），但不强排——反注水
-        assertTrue(prompt.contains("标【硬】的条目"));
-        assertTrue(prompt.contains("必须逐条显式评估"));
-        assertTrue(prompt.contains("与本章场景无关：一句理由"));
-        assertTrue(prompt.contains("标【软】的条目"));
-        assertTrue(prompt.contains("每章合计至多安排 1 条回收"));
+        // 解除硬软伏笔逐条表态与回收数量上限，改为自然承接
+        assertFalse(prompt.contains("标【硬】的条目"));
+        assertFalse(prompt.contains("必须逐条显式评估"));
+        assertFalse(prompt.contains("每章合计至多安排 1 条回收"));
+        assertTrue(prompt.contains("未决线索仅在与本章情节自然相关时顺势承接"));
     }
 
     @Test
@@ -429,7 +446,7 @@ class ChapterPlanPromptServiceTest {
 
         assertFalse(prompt.contains("【禁止对称出场】"));
         assertFalse(prompt.contains("两次危机之间必须"));
-        assertTrue(prompt.contains("多方冲突的出场顺序、信息差与时间差按情境决定"));
+        assertTrue(prompt.contains("不设固定场数或对白配额"));
     }
 
     @Test
@@ -442,12 +459,8 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        assertTrue(prompt.contains("区分入场事实与场内新知"));
-        assertTrue(prompt.contains("时点、数量和归属在各字段保持一致"));
         assertFalse(prompt.contains("反复敲桌"));
-        assertTrue(prompt.contains("禁止替写手预写比喻台词、固定小动作")
-                || prompt.contains("禁止替写手预写具体比喻台词、固定小动作")
-                || prompt.contains("严禁替写手预写比喻台词、固定小动作"));
+        assertTrue(prompt.contains("不替写手写死台词或动作微操"));
         assertFalse(prompt.contains("【FactReference 元素形状】"));
         assertFalse(prompt.contains("【VerificationObligation 元素形状】"));
         assertFalse(prompt.contains("\"voiceAndTics\""));
@@ -479,10 +492,13 @@ class ChapterPlanPromptServiceTest {
             assertTrue(chapter.path("scenes").isArray());
             assertEquals(1, chapter.path("scenes").size());
             for (JsonNode scene : chapter.path("scenes")) {
-                assertTrue(scene.path("entryStates").isArray());
-                assertTrue(scene.path("entryStates").isEmpty(), "无完整来源时不得示范历史事实");
-                assertFalse(scene.path("causality").has("actors"), "精简示例不再强迫填充 actors 微操槽位");
+                assertFalse(scene.has("entryStates"), "精简示例不再要求模型输出空 entryStates 数组");
+                assertFalse(scene.has("causality"), "精简示例不再强迫填充 causality 微操槽位");
+                assertTrue(scene.has("intention"));
+                assertTrue(scene.has("function"));
+                assertFalse(scene.has("outcome"), "默认场景示例留给写手自然落笔，不预设死板 outcome");
             }
+            assertFalse(chapter.has("endingHook"), "默认章纲示例不附带自动 endingHook");
         }
     }
 
@@ -496,11 +512,10 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        // 蓝图任务只作方向语境：自然推进可写入计划，严禁配额化注水或提前透支高潮
+        // 蓝图任务只作方向参考：顺着真实前情自然推进
         assertTrue(prompt.contains("【阶段蓝图】"));
-        assertTrue(prompt.contains("方向语境"));
-        assertTrue(prompt.contains("无需每章都推进任务"));
-        assertTrue(prompt.contains("严禁为凑任务强行编造事件"));
+        assertTrue(prompt.contains("仅作方向参考"));
+        assertTrue(prompt.contains("不要重演已发生过的戏"));
     }
 
     @Test
@@ -523,9 +538,8 @@ class ChapterPlanPromptServiceTest {
         assertTrue(prompt.contains("本段只规划第 11 章至第 17 章（共 7 章）"));
         assertTrue(prompt.contains("chapterNo 从 11 开始连续递增"));
         assertTrue(prompt.contains("\"chapterNo\":11"));
-        // 末段承担全书收束要求
-        assertTrue(prompt.contains("只有收官卷的最后一章才标 finale"));
-        assertTrue(prompt.contains("remainingFinaleBeats 必须在正文中全部完成"));
+        // 末段承担全书收束提示
+        assertTrue(prompt.contains("仅收官卷末章可标 finale"));
     }
 
     @Test
@@ -633,46 +647,6 @@ class ChapterPlanPromptServiceTest {
         String prompt = service.buildPlanPrompt(ctx, 1, 10, blueprint(1, 1, 10), true, null, null);
 
         assertFalse(prompt.contains("【阶段进入护栏】"));
-    }
-
-    @Test
-    void settlementRecovery_capsInjectionAndPrioritizesMostStagnant() {
-        // 15 条限期回收（埋设章号 1~15），注入上限 12：取滞留最久（章号最小）的 12 条，余 3 条留池
-        List<ForeshadowSettlementEntity.SettlementDecision> decisions = new ArrayList<>();
-        for (int ch = 1; ch <= 15; ch++) {
-            decisions.add(ForeshadowSettlementEntity.SettlementDecision.builder()
-                    .content("未填伏笔" + ch).chapterNo(ch)
-                    .decision(ForeshadowSettlementEntity.DECISION_RECOVER).reason("连接点" + ch)
-                    .build());
-        }
-        List<ForeshadowSettlementEntity> settlements = List.of(ForeshadowSettlementEntity.builder()
-                .stageNo(4).stageEndChapter(60).decisions(decisions).build());
-
-        StringBuilder sb = new StringBuilder();
-        ChapterPlanPromptService.appendSettlementRecovery(sb, settlements, 61);
-
-        String prompt = sb.toString();
-        assertTrue(prompt.contains("【卷末清账·限期回收】"));
-        assertTrue(prompt.contains("未填伏笔1（第1章埋设；连接点：连接点1）"));
-        assertTrue(prompt.contains("未填伏笔12（第12章埋设；连接点：连接点12）"));
-        assertFalse(prompt.contains("未填伏笔13（第13章埋设"));
-        assertTrue(prompt.contains("另有 3 条经裁决可自然兑现的未填伏笔本段暂不安排"));
-    }
-
-    @Test
-    void settlementRecovery_otherSegmentStartGetsNothing() {
-        // 结算阶段末章 60 只对起点 61 的段生效；起点 62（段中/无对应结算）不注入
-        List<ForeshadowSettlementEntity> settlements = List.of(ForeshadowSettlementEntity.builder()
-                .stageNo(4).stageEndChapter(60)
-                .decisions(List.of(ForeshadowSettlementEntity.SettlementDecision.builder()
-                        .content("未填伏笔").chapterNo(4)
-                        .decision(ForeshadowSettlementEntity.DECISION_RECOVER).reason("连接点").build()))
-                .build());
-
-        StringBuilder sb = new StringBuilder();
-        ChapterPlanPromptService.appendSettlementRecovery(sb, settlements, 62);
-
-        assertTrue(sb.isEmpty());
     }
 
     @Test
@@ -801,7 +775,7 @@ class ChapterPlanPromptServiceTest {
     // ---- 悬念推进锚：主线原地转圈的结构性防线 ----
 
     @Test
-    void buildPlanPrompt_injectsSuspenseLadderAnchorAndSchema() {
+    void buildPlanPrompt_doesNotInjectRigidSuspenseLadderOrVerbatimRules() {
         List<String> ladder = List.of("双方都不知道对方身份", "一方起疑并留下物证", "双方各持证据", "身份被公开摊牌");
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
                 .storyContext("故事上下文")
@@ -814,16 +788,14 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx);
 
-        assertTrue(prompt.contains("【悬念推进锚】"), "档位表必须摆到规划那一刻");
-        assertTrue(prompt.contains("双方的真实身份何时暴露"), "核心悬念要一并给出");
-        assertTrue(prompt.contains("1. 双方都不知道对方身份"), "档位要带序呈现，模型才能按序回填");
-        assertTrue(prompt.contains("不得连续 3 章"), "规则要写明，否则模型不知道会被机械驳回");
-        assertTrue(prompt.contains("suspenseBeat"), "要求段与 schema 都要有该字段");
-        assertTrue(prompt.contains("\"suspenseBeat\":\"档位表原文之一\""), "JSON schema 必须回填字段");
+        // 单轨精简：撤除静态档位表逐字照抄约束，改为自然承接真实前情与软参考。
+        assertFalse(prompt.contains("【悬念推进锚】"));
+        assertFalse(prompt.contains("不得连续 3 章"));
+        assertTrue(prompt.contains("【阶段蓝图】与附近预排仅作方向参考"));
     }
 
     @Test
-    void buildPlanPrompt_allowsVerifiedFineProgressWithoutForcingRungChangeOrBeatPadding() {
+    void buildPlanPrompt_treatsMainLineBeatsAsSoftReferenceWithoutForcingVerbatimCopy() {
         StageBlueprintEntity blueprint = StageBlueprintEntity.builder()
                 .stageNo(1).startChapter(1).endChapter(80)
                 .suspenseLadder(List.of("双方不知", "一方持证", "公开摊牌"))
@@ -837,19 +809,10 @@ class ChapterPlanPromptServiceTest {
 
         String prompt = service.buildPlanPrompt(ctx, 1, 3, blueprint, false, null, null);
 
-        assertTrue(prompt.contains("允许多章同档"), prompt);
-        assertTrue(prompt.contains("mainLineAdvance 已与蓝图逐字对表"), prompt);
-        assertTrue(prompt.contains("去掉章号/线名/档位"), prompt);
-        assertTrue(prompt.contains("mainLineAdvance 只作蓝图原文追溯"), prompt);
-        assertTrue(prompt.contains("已经兑现的从人物选择和结果的后果出发"), prompt);
-        assertTrue(prompt.contains("intention/resistance/outcome 写清承接后的行动、阻力和结果"), prompt);
-        assertTrue(prompt.contains("function 或 causality.steps[].because 交代调整依据"), prompt);
         assertTrue(prompt.contains("第1章：林舟拿到带封印的账册"), prompt);
-        assertTrue(prompt.contains("不要给 suspenseBeat 追加文字"), prompt);
-        assertTrue(prompt.contains("无蓝图或缺少可核验细推进时保留原门禁"), prompt);
-        assertFalse(prompt.contains("宁可让悬念早一点挑明"), prompt);
-        assertFalse(prompt.contains("在档位原文**之后**附本章独有的推进子项"), prompt);
-        assertFalse(prompt.contains("**相邻两章的 suspenseBeat 不得逐字相同**"), prompt);
+        assertTrue(prompt.contains("可选参考"), prompt);
+        assertFalse(prompt.contains("蓝图逐字对表"), prompt);
+        assertFalse(prompt.contains("不要将下列内容写进本段"), prompt);
     }
 
     @Test
@@ -923,11 +886,11 @@ class ChapterPlanPromptServiceTest {
         ChapterPlanPromptService.appendMainLineBlock(sb, blueprint, 11, 13);
         String text = sb.toString();
 
-        assertTrue(text.contains("【章级主线推进】"), text);
-        assertTrue(text.contains("第11章：首次察觉异样"), text);
-        assertTrue(text.contains("第13章：确认识海被侵"), text);
-        assertFalse(text.contains("第14章"), "段外章节不得渲染：" + text);
-        assertTrue(text.contains("逐字取自"), "必须写明是照抄而非自由发挥：" + text);
+        assertTrue(text.contains("【蓝图附近预排（仅供参考与启发，不要求逐字照抄）】"), text);
+        assertTrue(text.contains("参考第11章：首次察觉异样"), text);
+        assertTrue(text.contains("参考第13章：确认识海被侵"), text);
+        assertTrue(text.contains("参考第14章：本段之外，不该渲染"), "软参考窗口包含邻近后两章以把握走向：" + text);
+        assertFalse(text.contains("逐字取自"), "单轨软参考不再要求机械照抄：" + text);
     }
 
     /** 蓝图无该字段（老数据/补采失败）→ 整块不出现；不能提一个不存在的块让模型去猜 */
@@ -1011,46 +974,6 @@ class ChapterPlanPromptServiceTest {
         return List.of(ForeshadowScheduleEntity.builder().stageNo(1).items(new ArrayList<>(List.of(items))).build());
     }
 
-    /**
-     * 三块各自的触发条件：本段必埋（且**本段不得兑现**）、本段必兑、**逾期补收**。
-     *
-     * 「本段不得兑现」这半句是把 D3 的抽象要求落成可执行约束的关键——* 否则段计划看到"本段要埋 X"的第一反应就是顺手收掉。
-     */
-    @Test
-    void scheduleBlock_rendersThreeSections() {
-        StringBuilder sb = new StringBuilder();
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(
-                sched("角色戊是否收徒", 22, 35, ForeshadowScheduleEntity.STATUS_PLANNED),
-                sched("某科技公司骗局清算", 18, 23, ForeshadowScheduleEntity.STATUS_PLANTED),
-                sched("陆周氏旧锁承诺", 12, 19, ForeshadowScheduleEntity.STATUS_PLANTED)), 21, 25);
-        String text = sb.toString();
-
-        assertTrue(text.contains("必须埋设"), text);
-        assertTrue(text.contains("本段不得兑现"), "必须明确禁止本段兑现：" + text);
-        assertTrue(text.contains("必须兑现"), text);
-        assertTrue(text.contains("逾期补收"), text);
-        assertTrue(text.contains("角色戊是否收徒"), text);
-    }
-
-    /**
-     * **逾期线必须每段持续注入**（B2）：payoff 落在本段之后的 PLANTED 线若不注入，
-     * 它下一段就掉出视野、只能等阶段出口——而阶段可长达 30-80 章。
-     */
-    @Test
-    void sameSegmentPlantingHonorsItsPayoffInsteadOfBeingMisclassifiedAsLongTerm() {
-        for (int[] schedule : new int[][]{{21, 21}, {21, 25}, {23, 23}, {24, 25}}) {
-            StringBuilder sb = new StringBuilder();
-            ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(
-                    sched("同段线索", schedule[0], schedule[1], ForeshadowScheduleEntity.STATUS_PLANNED)), 21, 25);
-            assertTrue(sb.toString().contains("第 " + schedule[1] + " 章兑现"));
-            assertFalse(sb.toString().contains("本段不得兑现"));
-        }
-        StringBuilder future = new StringBuilder();
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(future, schedulesOf(
-                sched("跨段线索", 21, 26, ForeshadowScheduleEntity.STATUS_PLANNED)), 21, 25);
-        assertTrue(future.toString().contains("本段不得兑现"));
-    }
-
     @Test
     void appliedScenePlanDoesNotContainObsoleteWritingQuotas() {
         var context = DefaultArmoryFactory.DynamicContext.builder().storyContext("本书设定")
@@ -1060,206 +983,9 @@ class ChapterPlanPromptServiceTest {
         for (String obsolete : List.of("3-5 字一句", "能力展示节奏·硬约束", "不像孩子", "两次危机之间必须", "【禁止对称出场】")) {
             assertFalse(prompt.contains(obsolete), obsolete);
         }
-        assertTrue(prompt.contains("scenes 是唯一生成源"));
-        assertTrue(prompt.contains("既成事实与能力限制高于预想情节"));
-        assertTrue(prompt.contains("不要求每场转折或付出代价"));
-    }
-
-    @Test
-    void scheduleBlock_persistsOverdueInjection() {
-        StringBuilder sb = new StringBuilder();
-        // 段区间 21-25；该线计划第 19 章收，已逾期
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(
-                sched("一条早已该收的老线", 12, 19, ForeshadowScheduleEntity.STATUS_PLANTED)), 21, 25);
-
-        assertTrue(sb.toString().contains("已逾期"), "逾期线必须每段持续注入：" + sb);
-    }
-
-    /** 无排期表/本段无相关条目 → 整块不出现（老故事行为不变） */
-    @Test
-    void scheduleBlock_absentWhenNothingRelevant() {
-        StringBuilder sb1 = new StringBuilder();
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb1, null, 21, 25);
-        assertEquals("", sb1.toString());
-
-        StringBuilder sb2 = new StringBuilder();
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb2, schedulesOf(
-                sched("与本段无关的线", 40, 45, ForeshadowScheduleEntity.STATUS_PLANNED)), 21, 25);
-        assertEquals("", sb2.toString());
-    }
-
-    /**
-     * 同一条线跨阶段重复保存时，注入前按身份去重并保留最后一条，避免重复占用名额。
-     */
-    @Test
-    void scheduleBlockDoesNotReopenVoidedFOrDropItsSameNamedSibling() {
-        String intent = "主角无意识写出未来年份的日期";
-        var firstSeed = new ChapterSummaryEntity.SeedEntry(intent, null, 3);
-        firstSeed.setForeshadowId("F5-1");
-        var secondSeed = new ChapterSummaryEntity.SeedEntry(intent, null, 3);
-        secondSeed.setForeshadowId("F6-1");
-        var first = ChapterSummaryEntity.builder().chapterNo(5).foreshadowingNew(List.of(intent))
-                .foreshadowSeeds(List.of(firstSeed)).build();
-        var second = ChapterSummaryEntity.builder().chapterNo(6).foreshadowingNew(List.of(intent))
-                .foreshadowSeeds(List.of(secondSeed)).build();
-        var end = ChapterSummaryEntity.builder().chapterNo(20).foreshadowClosures(List.of(
-                ForeshadowSettlementEntity.SettlementDecision.builder().chapterNo(5).foreshadowId("F5-1")
-                        .content(intent).decision(ForeshadowSettlementEntity.DECISION_VOID).build())).build();
-        var a = sched(intent, 5, 18, ForeshadowScheduleEntity.STATUS_PLANTED);
-        a.setForeshadowId("F5-1");
-        var b = sched(intent, 6, 19, ForeshadowScheduleEntity.STATUS_PLANTED);
-        b.setForeshadowId("F6-1");
-        var sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(b, a), 21, 25, Set.of(),
-                ForeshadowReplay.replay(List.of(first, second, end)), Set.of());
-
-        assertTrue(sb.toString().contains("原计划第19章收"), sb.toString());
-        assertFalse(sb.toString().contains("第18章"), sb.toString());
-    }
-
-    @Test
-    void scheduleBlock_dedupesSameIntentAcrossBlocks() {
-        List<ForeshadowScheduleEntity> twoBlocks = List.of(
-                ForeshadowScheduleEntity.builder().stageNo(1).items(new ArrayList<>(List.of(
-                        sched("主角无意识写出未来年份的日期", 5, 19,
-                                ForeshadowScheduleEntity.STATUS_PLANTED)))).build(),
-                ForeshadowScheduleEntity.builder().stageNo(2).items(new ArrayList<>(List.of(
-                        sched("主角无意识写出未来年份的日期", 5, 17,
-                                ForeshadowScheduleEntity.STATUS_PLANTED)))).build());
-        StringBuilder sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, twoBlocks, 21, 25);
-
-        String text = sb.toString();
-        int at = text.indexOf("主角无意识写出未来年份的日期");
-        assertTrue(at >= 0, "逾期条目必须注入：" + text);
-        assertEquals(-1, text.indexOf("主角无意识写出未来年份的日期", at + 1),
-                "同一 intent 跨块出现只应注入一次：" + text);
-        assertTrue(text.contains("第17章"), "同键时应保留最后一条（payoff 17 在块 2）：" + text);
-        assertFalse(text.contains("第19章"), "被覆盖的那条不应出现：" + text);
-    }
-
-    /**
-     * 去重必须发生在**条数上限之前**：否则上限仍会被重复项吃满，其它线进不了注入。
-     * 样本复刻实测形态（5 条重复 + 6 条独立 = 11 条，上限 8）。
-     */
-    @Test
-    void scheduleBlock_overdueLimitNotConsumedByDuplicates() {
-        List<ForeshadowScheduleEntity.ScheduleItem> items = new ArrayList<>();
-        for (int i = 0; i < 5; i++) {
-            items.add(sched("主角无意识写出未来年份的日期", 5, 19,
-                    ForeshadowScheduleEntity.STATUS_PLANTED));
-        }
-        for (int i = 1; i <= 6; i++) {
-            items.add(sched("第" + i + "条独立的线", 5, 19,
-                    ForeshadowScheduleEntity.STATUS_PLANTED));
-        }
-        StringBuilder sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb,
-                schedulesOf(items.toArray(new ForeshadowScheduleEntity.ScheduleItem[0])), 21, 25);
-
-        String text = sb.toString();
-        assertTrue(text.contains("第1条独立的线"), text);
-        assertTrue(text.contains("第6条独立的线"),
-                "7 条不同条目应全部装进 8 条上限——去重前的实现只能装下前 3 条：" + text);
-    }
-
-    /**
-     * 与【卷末清账·限期回收】块去重：同一条线被两块各说一遍时，保留结算块那条
-     * （它带连接点信息，对规划更有用），排期块让位。
-     */
-    @Test
-    void scheduleBlock_skipsIntentsAlreadyListedBySettlement() {
-        String content = "主角无意识写出未来年份的日期";
-        List<ForeshadowSettlementEntity> settlements = List.of(ForeshadowSettlementEntity.builder()
-                .stageNo(1)
-                .stageEndChapter(20)
-                .decisions(new ArrayList<>(List.of(ForeshadowSettlementEntity.SettlementDecision.builder()
-                        .content(content).chapterNo(5)
-                        .decision(ForeshadowSettlementEntity.DECISION_RECOVER)
-                        .reason("第95章已由角色甲点出").build())))
-                .build());
-        StringBuilder sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb,
-                schedulesOf(sched(content, 5, 19, ForeshadowScheduleEntity.STATUS_PLANTED)), 21, 25,
-                ChapterPlanPromptService.settlementListedIntents(settlements, 21));
-
-        assertEquals("", sb.toString(), "结算块已列出的线不应在排期块重复下令：" + sb);
-    }
-
-    /**
-     * 逾期 ≥ 30 章时停止自动补收，进入待裁定块，避免每段重复安排同一事项。
-     */
-    @Test
-    void scheduleBlock_suspendsChronicallyOverdueInsteadOfReordering() {
-        StringBuilder sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(
-                sched("主角无意识写出未来年份的日期", 5, 45, ForeshadowScheduleEntity.STATUS_PLANTED),
-                sched("蓝玻璃石子信物", 9, 26, ForeshadowScheduleEntity.STATUS_PLANTED)), 96, 100);
-
-        String text = sb.toString();
-        assertTrue(text.contains("逾期挂起·待人工裁定"), text);
-        assertTrue(text.contains("已逾期 51 章"), "必须写明逾期了多少章：" + text);
-        assertTrue(text.contains("本段不再自动安排"), text);
-        assertFalse(text.contains("本段必须补收"), "挂起项不得再带「必须补收」的命令：" + text);
-    }
-
-    /** 未达挂起阈值的逾期线仍走「必须补收」——挂起只针对慢性欠账，不放过普通逾期 */
-    @Test
-    void scheduleBlock_stillOrdersRecoveryBelowSuspendThreshold() {
-        StringBuilder sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(
-                sched("一条刚过期的线", 5, 49, ForeshadowScheduleEntity.STATUS_PLANTED)), 51, 55);
-
-        String text = sb.toString();
-        assertTrue(text.contains("逾期补收"), text);
-        assertTrue(text.contains("本段必须补收"), text);
-        assertFalse(text.contains("逾期挂起·待人工裁定"),
-                "只逾期 2 章的线不该被挂起（尾句的豁免说明不算）：" + text);
-    }
-
-    /**
-     * 长线在养仍明确点名，但不下达回收指令，避免被误当成遗忘事项。
-     */
-    @Test
-    void scheduleBlock_showsParkedLongLinesWithoutOrderingRecovery() {
-        ForeshadowScheduleEntity.ScheduleItem parked = sched("主角无意识写出未来年份的日期", 5, 45,
-                ForeshadowScheduleEntity.STATUS_PLANTED);
-        parked.setParkedAtChapter(100);
-        StringBuilder sb = new StringBuilder();
-
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(parked,
-                sched("另一条刚过期的线", 5, 49, ForeshadowScheduleEntity.STATUS_PLANTED)), 51, 55);
-
-        String text = sb.toString();
-        assertTrue(text.contains("长线在养·本段不主动安排"), text);
-        assertTrue(text.contains("主角无意识写出未来年份的日期"), "在养项仍要点名（否则会被当忘了）：" + text);
-        assertFalse(text.contains("《主角无意识写出未来年份的日期》（原计划"),
-                "在养项不得再进逾期桶被要求补收：" + text);
-        assertTrue(text.contains("另一条刚过期的线"), "其它线照常催收：" + text);
-    }
-
-    /** 在养必须压过「逾期挂起」：前者是有意为之、后者是待人工裁定，两者不该同时出现 */
-    @Test
-    void scheduleBlock_parkedLineNeverFallsIntoOverdueOrSuspended() {
-        ForeshadowScheduleEntity.ScheduleItem parked = sched("主角无意识写出未来年份的日期", 5, 45,
-                ForeshadowScheduleEntity.STATUS_PLANTED);
-        parked.setParkedAtChapter(95);
-        StringBuilder sb = new StringBuilder();
-
-        // 逾期 51 章：若不看在养标记，这本该落进「逾期挂起」
-        ChapterPlanPromptService.appendForeshadowScheduleBlock(sb, schedulesOf(parked), 96, 100);
-
-        String text = sb.toString();
-        assertTrue(text.contains("长线在养"), text);
-        assertFalse(text.contains("■ **逾期挂起·待人工裁定**"),
-                "在养项不该再进挂起块（尾句的豁免说明不算）：" + text);
-        assertFalse(text.contains("本段必须补收"), "在养项不该再被催收：" + text);
+        assertTrue(prompt.contains("【场景构思】"));
+        assertTrue(prompt.contains("既成事实与人物的年龄、身份、已知信息边界高于预想情节"));
+        assertFalse(prompt.contains("必须推动实质性局面变化"));
     }
 
     @Test
@@ -1271,12 +997,16 @@ class ChapterPlanPromptServiceTest {
         String schemaPrefix = ChapterPlanPromptService.PLAN_SCHEMA_MARKER + ":";
         var mapper = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         JsonNode example = mapper.readTree(prompt.substring(prompt.indexOf(schemaPrefix) + schemaPrefix.length()).trim());
-        JsonNode causality = example.path("chapters").get(0).path("scenes").get(0).path("causality");
-        assertFalse(causality.has("verificationObligations"));
-        assertFalse(causality.has("actors"));
-        assertTrue(causality.path("steps").isArray());
-        assertFalse(causality.path("steps").get(0).has("because"));
-        assertFalse(causality.path("steps").get(0).has("requires"));
+        JsonNode scene = example.path("chapters").get(0).path("scenes").get(0);
+        assertFalse(scene.has("causality"), "精简示例不再强迫输出 causality/steps/actors 样板");
+        assertFalse(scene.has("entryStates"));
+        assertFalse(scene.has("milestoneRefs"));
+        assertFalse(example.path("chapters").get(0).has("suspenseBeat"));
+        assertTrue(scene.has("intention"));
+        assertTrue(scene.has("resistance"));
+        assertTrue(scene.has("function"));
+        assertFalse(scene.has("outcome"));
+        assertFalse(example.path("chapters").get(0).has("endingHook"));
     }
 
     // ==================== 对白坍缩反馈块 ====================
@@ -1335,24 +1065,187 @@ class ChapterPlanPromptServiceTest {
         String prompt = service.buildPlanPrompt(ctx, 16, 20, blueprint, false, null, null);
 
         assertFalse(prompt.contains("多数场景应由人物当面的对话/冲突/协作承载"), prompt);
-        assertTrue(prompt.contains("按场景重要性展开起因、行动、回应和结果"), prompt);
-        assertTrue(prompt.contains("不为场景数量、轮次或通用字数目标制造内容"), prompt);
-        // 输出示例必须以场景为权威来源，并带上 schemaVersion=2。
+        assertTrue(prompt.contains("不设固定场数或对白配额"), prompt);
         assertTrue(prompt.contains("\"schemaVersion\":2"), "输出示例必须声明 v2 场景契约：" + prompt);
-        assertTrue(prompt.contains("\"scenes\":[{\"id\":\"ch-"), "输出示例必须含 scenes 字段：" + prompt);
-        assertTrue(prompt.contains("scenes 是唯一生成源"), prompt);
-        assertTrue(prompt.contains("禁止双份独立生成"), prompt);
-        assertFalse(prompt.contains("【逐章人物驱动推演】"));
+        assertTrue(prompt.contains("\"scenes\":[{\"id\":\"ch-"), "输出示例必须含轻量 scenes 构思：" + prompt);
+        assertTrue(prompt.contains("【场景构思】"), prompt);
+        assertFalse(prompt.contains("【人物驱动构思】"));
 
         String singlePrompt = service.buildPlanPrompt(ctx, 16, 16, blueprint, false, null, null);
-        assertTrue(singlePrompt.contains("【逐章人物驱动推演】"));
-        assertTrue(singlePrompt.contains("先确定谁眼下最急、凭已知信息先做哪一步"));
-        assertTrue(singlePrompt.contains("必须推动实质性局面变化"));
+        assertTrue(singlePrompt.contains("【人物驱动构思】"));
+        assertFalse(singlePrompt.contains("2-3 场轻量构思"), "单章不再给 2-3 场与 1-3 场互相冲突的场数要求");
+        assertFalse(singlePrompt.contains("1-3 场轻量构思"));
+        assertFalse(singlePrompt.contains("收束余韵与下批引子"), "单章不附带多章批末引子话术");
+        assertTrue(singlePrompt.contains("自由决定场数与展开方式"));
+        assertFalse(singlePrompt.contains("必须推动实质性局面变化"));
         for (String planPrompt : List.of(prompt, singlePrompt)) {
             assertFalse(planPrompt.contains("【人物状态】"));
-            assertTrue(planPrompt.contains("禁止替写手预写比喻台词、固定小动作"));
+            assertTrue(planPrompt.contains("不替写手写死台词或动作微操"));
             assertFalse(planPrompt.contains("voiceAndTics 与 tactic 均可省略"));
             assertFalse(planPrompt.contains("绝不把真实目的直白当台词念出来"));
         }
+    }
+
+    @Test
+    void unifiedPromptDoesNotDemandVerbatimScheduleOrBlockFutureMilestones() {
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        props.getPlan().setStrategy(cn.novel.yonren.domain.novel.config.StoryProperties.PlanProperties.Strategy.ADAPTIVE);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "storyProperties", props);
+        var stage = StageBlueprintEntity.builder().stageNo(3).startChapter(16).endChapter(20)
+                .mainLineByChapter(List.of(
+                        new StageBlueprintEntity.MainLineBeat(16, "预定走向"),
+                        new StageBlueprintEntity.MainLineBeat(17, "下章软参考")))
+                .suspenseLadder(List.of("不知","起疑","确认")).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().stageBlueprint(stage)
+                .chapterSummaries(new ArrayList<>()).build();
+        String prompt = service.buildPlanPrompt(ctx, 16, 16, stage, false, null, null);
+        assertTrue(prompt.contains("第16章：预定走向"), "单章滚动也应看到本章蓝图软参考");
+        assertFalse(prompt.contains("不要将下列内容写进本段"), "不再把后几章里程碑作为禁写黑名单");
+        assertFalse(prompt.contains("蓝图逐字对表"));
+    }
+
+    @Test
+    void buildPlanPrompt_alignsDesyncedOutlineAcrossCalendarFantasyAndCustomEra() {
+        // 1. 公历年代脱节：第 46 章实写停在 2002 年 4 岁 vs 大纲 46-95章（2009-2013｜小学高年级）
+        StoryContextEntity calendarStory = StoryContextEntity.builder()
+                .novel_title("旧巷时光").theme("都市重生")
+                .chapterGoal("""
+                        1-45章（2002年—2008年｜4岁至小学中期）：在旧巷稳住家业。
+                        46-95章（2009-2013｜小学高年级）：省城求学参赛。
+                        """)
+                .build();
+        var ch45Calendar = ChapterSummaryEntity.builder().chapterNo(45).timePoint("2002年冬夜")
+                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("NUMBER", "主角年龄", "4岁", "主角", "4岁")))
+                .build();
+        var calendarCtx = DefaultArmoryFactory.DynamicContext.builder()
+                .storyContextEntity(calendarStory)
+                .chapterSummaries(List.of(ch45Calendar))
+                .build();
+        String calendarPrompt = service.buildPlanPrompt(calendarCtx, 46, 46, null, false, null, null);
+        assertTrue(calendarPrompt.contains("【当前实写所处大纲段（第1-45章）】"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("在旧巷稳住家业"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("【后续待跃迁目标段（第46-95章，尚未进入）】"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("当前实写所处段：第 1–45 章（已超出原章预算 1 章）"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("按章号对应的目标段：第 46–95 章"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("进度对齐依据：公历年份轴：实写停留在 2002 年，落后于目标段起始 2009 年"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("避免提前引入未到期的年代、年龄、境界或身份设定"), calendarPrompt);
+        assertTrue(calendarPrompt.contains("不要把前序段已完成事件再次分配"), calendarPrompt);
+        assertEquals(1, calendarPrompt.split("已超出原章预算", -1).length - 1, "超期提示只应出现一次：" + calendarPrompt);
+        assertFalse(calendarPrompt.contains("优先安排明确的时间跳跃或阶段转场"), "不给规划追加强跳/追赶命令：" + calendarPrompt);
+        assertFalse(calendarPrompt.contains("避免继续碎步原地滞留"), calendarPrompt);
+        assertFalse(calendarPrompt.contains("切勿在未完成自然时间或阶段跃迁前"), calendarPrompt);
+
+        // 1b. 第 81 章实写停在 2002 年 vs 目标段起点 2009 年：进度落后清晰可见、偏差说明合并为单份且无追赶命令
+        var ch80Calendar = ChapterSummaryEntity.builder().chapterNo(80).timePoint("2002年6月26日（周三）傍晚")
+                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("NUMBER", "主角年龄", "4岁", "主角", "4岁")))
+                .build();
+        var ch81Ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .storyContextEntity(calendarStory)
+                .chapterSummaries(List.of(ch80Calendar))
+                .build();
+        String ch81Prompt = service.buildPlanPrompt(ch81Ctx, 81, 81, null, false, null, null);
+        assertTrue(ch81Prompt.contains("【当前实写所处大纲段（第1-45章）】"), ch81Prompt);
+        assertTrue(ch81Prompt.contains("【后续待跃迁目标段（第46-95章，尚未进入）】"), ch81Prompt);
+        assertTrue(ch81Prompt.contains("当前实写所处段：第 1–45 章（已超出原章预算 36 章）"), ch81Prompt);
+        assertTrue(ch81Prompt.contains("按章号对应的目标段：第 46–95 章"), ch81Prompt);
+        assertTrue(ch81Prompt.contains("实写停留在 2002 年，落后于目标段起始 2009 年"), ch81Prompt);
+        assertEquals(1, ch81Prompt.split("已超出原章预算", -1).length - 1, ch81Prompt);
+        assertFalse(ch81Prompt.contains("优先收束并安排自然时间/阶段推进"), ch81Prompt);
+        assertFalse(ch81Prompt.contains("优先安排明确的时间跳跃或阶段转场"), ch81Prompt);
+        assertFalse(ch81Prompt.contains("【防错位与推进提醒】"), ch81Prompt);
+
+        // 2. 玄幻修真无历法阶段脱节：炼气六层/外门 vs 筑基期/内门
+        StoryContextEntity fantasyStory = StoryContextEntity.builder()
+                .novel_title("青云录").theme("仙侠修真")
+                .chapterGoal("""
+                        1-45章（炼气期/外门）：外门打牢根基。
+                        46-95章（筑基期/内门）：内门秘境历练。
+                        """)
+                .build();
+        var fantasyCtx = DefaultArmoryFactory.DynamicContext.builder()
+                .storyContextEntity(fantasyStory)
+                .chapterSummaries(List.of(ChapterSummaryEntity.builder()
+                        .chapterNo(45).cultivationRealm("炼气六层").placePoint("外门").build()))
+                .build();
+        String fantasyPrompt = service.buildPlanPrompt(fantasyCtx, 46, 46, null, false, null, null);
+        assertTrue(fantasyPrompt.contains("当前实写所处段：第 1–45 章（已超出原章预算 1 章）"), fantasyPrompt);
+        assertTrue(fantasyPrompt.contains("外门打牢根基"), fantasyPrompt);
+        assertTrue(fantasyPrompt.contains("【后续待跃迁目标段"), fantasyPrompt);
+
+        // 3. 自定义古风纪年脱节：天启二年 vs 天启五年—十年
+        StoryContextEntity eraStory = StoryContextEntity.builder()
+                .novel_title("长安雪").theme("历史权谋")
+                .chapterGoal("""
+                        1-45章（天启元年—三年）：潜伏京师查案。
+                        46-95章（天启五年—十年）：入朝主政变法。
+                        """)
+                .build();
+        var eraCtx = DefaultArmoryFactory.DynamicContext.builder()
+                .storyContextEntity(eraStory)
+                .chapterSummaries(List.of(dated(45, "天启二年秋")))
+                .build();
+        String eraPrompt = service.buildPlanPrompt(eraCtx, 46, 46, null, false, null, null);
+        assertTrue(eraPrompt.contains("当前实写所处段：第 1–45 章（已超出原章预算 1 章）"), eraPrompt);
+        assertTrue(eraPrompt.contains("天启"), eraPrompt);
+
+        // 4. 正常对齐（2009 年）：保持原有作者大纲段格式
+        var alignedCtx = DefaultArmoryFactory.DynamicContext.builder()
+                .storyContextEntity(calendarStory)
+                .chapterSummaries(List.of(dated(45, "2009年秋")))
+                .build();
+        String alignedPrompt = service.buildPlanPrompt(alignedCtx, 46, 46, null, false, null, null);
+        assertTrue(alignedPrompt.contains("作者大纲段：第 46–95 章"), alignedPrompt);
+        assertFalse(alignedPrompt.contains("【当前实写所处大纲段"), alignedPrompt);
+    }
+
+    @Test
+    void autoExtractForeshadowOffOmitsLegacyForeshadowsInPlanWhileKeepingAuthorGuidanceAndSummaries() {
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        var realMemory = new ChapterMemoryService(new ForeshadowPriorityService());
+        realMemory.setStoryProperties(props);
+        ReflectionTestUtils.setField(service, "chapterMemoryService", realMemory);
+        ReflectionTestUtils.setField(service, "storyProperties", props);
+
+        var oldSeed = new ChapterSummaryEntity.SeedEntry("旧阁楼铜铃暗记", "旧阁楼里挂着一枚铜铃。", 4);
+        oldSeed.setForeshadowId("F1-1");
+        var ch1 = ChapterSummaryEntity.builder().chapterNo(1).title("旧阁楼").summary("整理旧阁楼与书架。")
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧座钟", "放在厅堂", "厅堂里立着旧座钟。")))
+                .foreshadowSeeds(List.of(oldSeed)).foreshadowingNew(List.of("旧阁楼铜铃暗记")).build();
+        var ch5 = ChapterSummaryEntity.builder().chapterNo(5).title("盘账").summary("核对月度账目。").build();
+
+        when(storyMemoryService.isDisabled()).thenReturn(false);
+        when(storyMemoryService.buildPlanQuery(any(), any(), any())).thenReturn("旧座钟");
+        when(storyMemoryService.retrieve(any(), any(), any(), any(), any())).thenReturn(List.of(
+                new StoryMemoryService.RecallHit("第1章《旧阁楼》\n剧情：整理旧阁楼。\n伏笔埋设：旧阁楼铜铃暗记",
+                        0.9, StoryMemoryService.KIND_CHAPTER, 1)));
+
+        var authorEntry = new cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Entry(
+                "e-1",
+                cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Kind.FORESHADOW,
+                "南码头密信",
+                cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Operation.FUTURE_INTENT,
+                null, "第6章由作者手工引出南码头密信", "作者手工安排", null, null, null, 6,
+                cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Status.INTENT);
+        var authoring = new cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot(
+                2, "rev-1", "h1", 1, java.util.Map.of(), List.of(authorEntry), null);
+        var story = StoryContextEntity.builder().novel_title("旧城记").storyAuthoring(authoring).build();
+
+        var ctx = DefaultArmoryFactory.DynamicContext.builder()
+                .storyContextEntity(story)
+                .chapterSummaries(List.of(ch1, ch5))
+                .build();
+
+        // 默认关闭：规划 prompt 无旧自动伏笔账与旧伏笔召回，保留正常摘要、物品旧事与作者手工安排
+        String offPrompt = service.buildPlanPrompt(ctx, 6, 6, null, false, null, null);
+        assertFalse(offPrompt.contains("旧阁楼铜铃暗记"), "默认关闭时规划 prompt 不应含旧自动伏笔账或旧伏笔召回：" + offPrompt);
+        assertTrue(offPrompt.contains("核对月度账目"), "近章正常摘要应完整保留");
+        assertTrue(offPrompt.contains("旧座钟"), "正常物品旧事召回应完整保留");
+        assertTrue(offPrompt.contains("第6章由作者手工引出南码头密信"), "作者手工安排必须保留");
+
+        // 显式开启：历史摘要数据完好，旧自动伏笔账与召回均可完整恢复
+        props.getSummary().setAutoExtractForeshadow(true);
+        String onPrompt = service.buildPlanPrompt(ctx, 6, 6, null, false, null, null);
+        assertTrue(onPrompt.contains("旧阁楼铜铃暗记"), "显式开启后应恢复旧自动伏笔账与召回：" + onPrompt);
+        assertTrue(onPrompt.contains("第6章由作者手工引出南码头密信"));
     }
 }

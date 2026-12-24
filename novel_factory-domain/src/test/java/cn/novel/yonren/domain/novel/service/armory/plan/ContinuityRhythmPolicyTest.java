@@ -396,4 +396,302 @@ class ContinuityRhythmPolicyTest {
         ContinuityRhythmPolicy.bindSummaryClockAndMoves(valid, ch9, List.of(prev));
         assertEquals("王国历四零七年春末午后", valid.getTimePoint());
     }
+
+    @Test
+    void pendingSummaryDateDoesNotReplaceThePlannedClockOrCreateAnAnchor() {
+        var pending = ChapterSummaryEntity.builder().chapterNo(1)
+                .timePoint("翌日夜里").timePointScope("PENDING").build();
+        assertNull(ContinuityRhythmPolicy.latestClock(List.of(pending), 2));
+
+        var item = ChapterPlanItemEntity.builder().chapterNo(1).timeAdvance("清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(pending, item, List.of());
+        // PENDING 时间不采用未兑现计划日期造假时钟，也不进入 latestClock
+        assertNull(pending.getStoryClock().getDisplayTime());
+        assertNull(ContinuityRhythmPolicy.latestClock(List.of(pending), 2));
+
+        var noTime = ChapterPlanItemEntity.builder().chapterNo(1).build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(pending, noTime, List.of());
+        assertNull(pending.getStoryClock().getDisplayTime());
+    }
+    @Test
+    void isolatedDocumentDateDoesNotOverrideExplicitRelativeClock() {
+        var first = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("2026年5月1日").build();
+        var second = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
+                .chapterNo(2).timePoint("2026年8月6日")
+                .storyClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                        .displayTime("次日").elapsedDays(1).build()).build();
+        var history = java.util.List.of(first, second);
+        org.junit.jupiter.api.Assertions.assertEquals(1, ContinuityRhythmPolicy.latestClock(history, 3).getElapsedDays());
+        org.junit.jupiter.api.Assertions.assertEquals(cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.of(2026, 5, 2),
+                ContinuityRhythmPolicy.latestDate(history, 3));
+        second.getStoryClock().setDisplayTime("2026年8月6日");
+        org.junit.jupiter.api.Assertions.assertEquals(cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate.of(2026, 8, 6),
+                ContinuityRhythmPolicy.latestDate(history, 3));
+    }
+
+    @Test
+    void preserveCalendarPrecision_gregorianGuardsAgainstYearAndDateLoss() {
+        // 2002年6月24日是周一
+        ChapterSummaryEntity ch1 = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("2002年6月24日上午")
+                .storyClock(StoryClock.builder().elapsedDays(10).dayPhase(DayPhase.MORNING)
+                        .displayTime("2002年6月24日上午").build())
+                .build();
+
+        // 1. 中文/阿拉伯月日缺年份 -> 补齐 YYYY年M月D日 并同步 elapsedDays
+        ChapterSummaryEntity ch2CnMd = ChapterSummaryEntity.builder().chapterNo(2).timePoint("六月二十四日傍晚六点").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch2CnMd,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(ch1));
+        assertEquals("2002年6月24日傍晚六点", ch2CnMd.getTimePoint());
+        assertEquals("2002年6月24日傍晚六点", ch2CnMd.getStoryClock().getDisplayTime());
+        assertEquals(10, ch2CnMd.getStoryClock().getElapsedDays());
+
+        ChapterSummaryEntity ch2NumMd = ChapterSummaryEntity.builder().chapterNo(2).timePoint("6月25日清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch2NumMd,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(ch1));
+        assertEquals("2002年6月25日清晨", ch2NumMd.getTimePoint());
+        assertEquals(11, ch2NumMd.getStoryClock().getElapsedDays());
+
+        // 2. 仅星期+时段（周三傍晚）-> 从周一(6/24)对齐首个周三(6/26)并更新 elapsedDays (+2)
+        ChapterSummaryEntity ch3Weekday = ChapterSummaryEntity.builder().chapterNo(3).timePoint("周三傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch3Weekday,
+                ChapterPlanItemEntity.builder().chapterNo(3).build(), List.of(ch1));
+        assertEquals("2002年6月26日（周三）傍晚", ch3Weekday.getTimePoint());
+        assertEquals(12, ch3Weekday.getStoryClock().getElapsedDays());
+
+        // 计划 delta=9 且星期吻合（下周三 7/3）-> 优先对齐计划目标
+        ChapterSummaryEntity ch3NextWed = ChapterSummaryEntity.builder().chapterNo(3).timePoint("周三傍晚").build();
+        ChapterPlanItemEntity planNextWed = ChapterPlanItemEntity.builder().chapterNo(3)
+                .continuity(ChapterContinuity.builder().mode(ContinuityMode.TIME_SKIP).deltaDays(9).build())
+                .build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch3NextWed, planNextWed, List.of(ch1));
+        assertEquals("2002年7月3日（周三）傍晚", ch3NextWed.getTimePoint());
+        assertEquals(19, ch3NextWed.getStoryClock().getElapsedDays());
+
+        // 3. 相对推进词（次日清晨）-> 补全 YYYY年M月D日 前缀
+        ChapterSummaryEntity ch4Rel = ChapterSummaryEntity.builder().chapterNo(4).timePoint("次日清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch4Rel,
+                ChapterPlanItemEntity.builder().chapterNo(4).build(), List.of(ch1));
+        assertEquals("2002年6月25日清晨", ch4Rel.getTimePoint());
+        assertEquals(11, ch4Rel.getStoryClock().getElapsedDays());
+
+        // 4. 纯时段且同日（delta=0）-> 补全 prevDate 前缀
+        ChapterSummaryEntity ch5Phase = ChapterSummaryEntity.builder().chapterNo(5).timePoint("深夜").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch5Phase,
+                ChapterPlanItemEntity.builder().chapterNo(5).build(), List.of(ch1));
+        assertEquals("2002年6月24日深夜", ch5Phase.getTimePoint());
+        assertEquals(10, ch5Phase.getStoryClock().getElapsedDays());
+
+        // 5. 跨年 12月 -> 1月 自动 year+1
+        ChapterSummaryEntity dec = ChapterSummaryEntity.builder()
+                .chapterNo(10).timePoint("2002年12月30日晚")
+                .storyClock(StoryClock.builder().elapsedDays(100).dayPhase(DayPhase.NIGHT)
+                        .displayTime("2002年12月30日晚").build())
+                .build();
+        ChapterSummaryEntity jan = ChapterSummaryEntity.builder().chapterNo(11).timePoint("1月2日清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(jan,
+                ChapterPlanItemEntity.builder().chapterNo(11).build(), List.of(dec));
+        assertEquals("2003年1月2日清晨", jan.getTimePoint());
+        assertEquals(103, jan.getStoryClock().getElapsedDays());
+
+        // 6. 显式跨年大跳词绝不强拼旧年份
+        ChapterSummaryEntity nextYear = ChapterSummaryEntity.builder().chapterNo(12).timePoint("次年春初").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(nextYear,
+                ChapterPlanItemEntity.builder().chapterNo(12).build(), List.of(dec));
+        assertEquals("次年春初", nextYear.getTimePoint());
+    }
+
+    @Test
+    void preserveCalendarPrecision_supportsXianxiaAncientStardateAndNoCalendarGenres() {
+        // 1. 玄幻纪年：大衍历三百零五年春
+        ChapterSummaryEntity xianxiaPrev = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("大衍历三百零五年春")
+                .storyClock(StoryClock.builder().elapsedDays(0).dayPhase(DayPhase.MORNING)
+                        .displayTime("大衍历三百零五年春").build())
+                .build();
+        ChapterSummaryEntity xianxiaSameDay = ChapterSummaryEntity.builder().chapterNo(2).timePoint("傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(xianxiaSameDay,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(xianxiaPrev));
+        assertEquals("大衍历三百零五年春傍晚", xianxiaSameDay.getTimePoint());
+
+        ChapterSummaryEntity xianxiaNextDay = ChapterSummaryEntity.builder().chapterNo(2).timePoint("次日清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(xianxiaNextDay,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(xianxiaPrev));
+        assertEquals("大衍历三百零五年春，次日清晨", xianxiaNextDay.getTimePoint());
+
+        ChapterSummaryEntity xianxiaSkipYears = ChapterSummaryEntity.builder().chapterNo(3).timePoint("数年后深秋").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(xianxiaSkipYears,
+                ChapterPlanItemEntity.builder().chapterNo(3).build(), List.of(xianxiaPrev));
+        assertEquals("数年后深秋", xianxiaSkipYears.getTimePoint(), "跨年大跳词不得强拼旧纪年");
+
+        // 2. 古风年号：贞观三年三月初三傍晚
+        ChapterSummaryEntity ancientPrev = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("贞观三年三月初三傍晚")
+                .storyClock(StoryClock.builder().elapsedDays(0).dayPhase(DayPhase.EVENING)
+                        .displayTime("贞观三年三月初三傍晚").build())
+                .build();
+        ChapterSummaryEntity ancientLostEra = ChapterSummaryEntity.builder().chapterNo(2).timePoint("三月初四午后").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ancientLostEra,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(ancientPrev));
+        assertEquals("贞观三年三月初四午后", ancientLostEra.getTimePoint());
+
+        ChapterSummaryEntity ancientLostMonth = ChapterSummaryEntity.builder().chapterNo(3).timePoint("初五夜里").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ancientLostMonth,
+                ChapterPlanItemEntity.builder().chapterNo(3).build(), List.of(ancientPrev));
+        assertEquals("贞观三年三月初五夜里", ancientLostMonth.getTimePoint());
+
+        // 3. 星历：星历2145年3月5日 -> 丢纪年 3月6日午后 补回星历纪年（不误当公历）
+        ChapterSummaryEntity starPrev = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("星历2145年3月5日")
+                .storyClock(StoryClock.builder().elapsedDays(0).dayPhase(DayPhase.NOON)
+                        .displayTime("星历2145年3月5日").build())
+                .build();
+        ChapterSummaryEntity starLostEra = ChapterSummaryEntity.builder().chapterNo(2).timePoint("3月6日午后").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(starLostEra,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(starPrev));
+        assertEquals("星历2145年3月6日午后", starLostEra.getTimePoint());
+
+        // 4. 纯天数/无历法（无限流/悬疑）：绝不强造公历或虚构纪年
+        ChapterSummaryEntity dungeonPrev = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("副本第3夜")
+                .storyClock(StoryClock.builder().elapsedDays(2).dayPhase(DayPhase.NIGHT)
+                        .displayTime("副本第3夜").build())
+                .build();
+        ChapterSummaryEntity dungeonNext = ChapterSummaryEntity.builder().chapterNo(2).timePoint("次日清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(dungeonNext,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(dungeonPrev));
+        assertEquals("次日清晨", dungeonNext.getTimePoint(), "纯天数无历法题材绝不强造公历或虚构纪年");
+    }
+
+    @Test
+    void preserveCalendarPrecision_relativeWeekdaysAppointmentsConflictsAndReplay() {
+        // 基准：2002年6月26日（周三），elapsedDays = 56
+        ChapterSummaryEntity chWed = ChapterSummaryEntity.builder()
+                .chapterNo(80).timePoint("2002年6月26日（周三）傍晚")
+                .storyClock(StoryClock.builder().elapsedDays(56).dayPhase(DayPhase.EVENING)
+                        .displayTime("2002年6月26日（周三）傍晚").build())
+                .build();
+
+        // 1. 裸星期：周五傍晚 -> 6月28日（+2天）
+        ChapterSummaryEntity fri = ChapterSummaryEntity.builder().chapterNo(81).timePoint("周五傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(fri,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("2002年6月28日（周五）傍晚", fri.getTimePoint());
+        assertEquals(58, fri.getStoryClock().getElapsedDays());
+
+        // 2. 下周三傍晚 -> 7月3日（+7天），且绝无残留“下”字
+        ChapterSummaryEntity nextWed = ChapterSummaryEntity.builder().chapterNo(81).timePoint("下周三傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(nextWed,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("2002年7月3日（周三）傍晚", nextWed.getTimePoint());
+        assertEquals(63, nextWed.getStoryClock().getElapsedDays());
+
+        // 3. 两周后周三 / 两周后的周三 -> 7月10日（+14天），同一推进量只算一次且无残留前缀
+        ChapterSummaryEntity twoWeeks1 = ChapterSummaryEntity.builder().chapterNo(81).timePoint("两周后周三傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(twoWeeks1,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("2002年7月10日（周三）傍晚", twoWeeks1.getTimePoint());
+        assertEquals(70, twoWeeks1.getStoryClock().getElapsedDays());
+
+        ChapterSummaryEntity twoWeeks2 = ChapterSummaryEntity.builder().chapterNo(81).timePoint("两周后的周三清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(twoWeeks2,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("2002年7月10日（周三）清晨", twoWeeks2.getTimePoint());
+        assertEquals(70, twoWeeks2.getStoryClock().getElapsedDays());
+
+        // 4. 周日说下周一（2002-06-30 周日 -> 2002-07-01 周一，+1天）
+        ChapterSummaryEntity chSun = ChapterSummaryEntity.builder()
+                .chapterNo(80).timePoint("2002年6月30日晚")
+                .storyClock(StoryClock.builder().elapsedDays(60).dayPhase(DayPhase.NIGHT)
+                        .displayTime("2002年6月30日晚").build())
+                .build();
+        ChapterSummaryEntity nextMon = ChapterSummaryEntity.builder().chapterNo(81).timePoint("下周一清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(nextMon,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chSun));
+        assertEquals("2002年7月1日（周一）清晨", nextMon.getTimePoint());
+        assertEquals(61, nextMon.getStoryClock().getElapsedDays());
+
+        // 5. 跨年相对周（2002-12-29 周日 -> 下周三 = 2003-01-01，+3天）
+        ChapterSummaryEntity chDecSun = ChapterSummaryEntity.builder()
+                .chapterNo(90).timePoint("2002年12月29日晚")
+                .storyClock(StoryClock.builder().elapsedDays(120).dayPhase(DayPhase.NIGHT)
+                        .displayTime("2002年12月29日晚").build())
+                .build();
+        ChapterSummaryEntity crossYearWed = ChapterSummaryEntity.builder().chapterNo(91).timePoint("下周三清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(crossYearWed,
+                ChapterPlanItemEntity.builder().chapterNo(91).build(), List.of(chDecSun));
+        assertEquals("2003年1月1日（周三）清晨", crossYearWed.getTimePoint());
+        assertEquals(123, crossYearWed.getStoryClock().getElapsedDays());
+
+        // 6. 约定日期不把章末推进到下周三
+        ChapterSummaryEntity appointSameDay = ChapterSummaryEntity.builder()
+                .chapterNo(81).timePoint("当晚约好下周三去县城").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(appointSameDay,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertTrue(appointSameDay.getTimePoint().startsWith("2002年6月26日"), appointSameDay.getTimePoint());
+        assertTrue(!appointSameDay.getTimePoint().contains("7月3日"), appointSameDay.getTimePoint());
+        assertEquals(56, appointSameDay.getStoryClock().getElapsedDays());
+
+        ChapterSummaryEntity appointOnly = ChapterSummaryEntity.builder()
+                .chapterNo(81).timePoint("约好下周三傍晚去县城").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(appointOnly,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("约好下周三傍晚去县城", appointOnly.getTimePoint());
+        assertEquals(56, appointOnly.getStoryClock().getElapsedDays());
+
+        // 7. 无法唯一解析（天数与星期冲突 / 本周回退）保留原文不编造
+        ChapterSummaryEntity conflict = ChapterSummaryEntity.builder().chapterNo(81).timePoint("三天后周二傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(conflict,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("三天后周二傍晚", conflict.getTimePoint());
+        assertEquals(56, conflict.getStoryClock().getElapsedDays());
+
+        ChapterSummaryEntity thisWeekPast = ChapterSummaryEntity.builder().chapterNo(81).timePoint("本周一傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(thisWeekPast,
+                ChapterPlanItemEntity.builder().chapterNo(81).build(), List.of(chWed));
+        assertEquals("本周一傍晚", thisWeekPast.getTimePoint());
+        assertEquals(56, thisWeekPast.getStoryClock().getElapsedDays());
+
+        // 8. 非公历（玄幻/古风）不受公历星期规则干扰
+        ChapterSummaryEntity xianxiaPrev = ChapterSummaryEntity.builder()
+                .chapterNo(1).timePoint("大衍历三百零五年春")
+                .storyClock(StoryClock.builder().elapsedDays(10).dayPhase(DayPhase.MORNING)
+                        .displayTime("大衍历三百零五年春").build())
+                .build();
+        ChapterSummaryEntity xianxiaWeek = ChapterSummaryEntity.builder().chapterNo(2).timePoint("下周三傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(xianxiaWeek,
+                ChapterPlanItemEntity.builder().chapterNo(2).build(), List.of(xianxiaPrev));
+        assertTrue(!xianxiaWeek.getTimePoint().contains("2002年"), xianxiaWeek.getTimePoint());
+
+        // 9. 计划已有 plannedDelta 优先对齐裸星期
+        ChapterSummaryEntity plannedWed = ChapterSummaryEntity.builder().chapterNo(81).timePoint("周三傍晚").build();
+        ChapterPlanItemEntity planDelta7 = ChapterPlanItemEntity.builder().chapterNo(81)
+                .continuity(ChapterContinuity.builder().mode(ContinuityMode.TIME_SKIP).deltaDays(7).build())
+                .build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(plannedWed, planDelta7, List.of(chWed));
+        assertEquals("2002年7月3日（周三）傍晚", plannedWed.getTimePoint());
+        assertEquals(63, plannedWed.getStoryClock().getElapsedDays());
+
+        // 10. 模拟回放 78 -> 79 -> 80 章累计天数保持 53、54、56 不漂移
+        ChapterSummaryEntity ch78 = ChapterSummaryEntity.builder()
+                .chapterNo(78).timePoint("2002年6月24日傍晚")
+                .storyClock(StoryClock.builder().elapsedDays(53).dayPhase(DayPhase.EVENING)
+                        .displayTime("2002年6月24日傍晚").build())
+                .build();
+        ChapterSummaryEntity ch79 = ChapterSummaryEntity.builder().chapterNo(79).timePoint("次日清晨").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch79,
+                ChapterPlanItemEntity.builder().chapterNo(79).build(), List.of(ch78));
+        assertEquals("2002年6月25日清晨", ch79.getTimePoint());
+        assertEquals(54, ch79.getStoryClock().getElapsedDays());
+
+        ChapterSummaryEntity ch80 = ChapterSummaryEntity.builder().chapterNo(80).timePoint("周四傍晚").build();
+        ContinuityRhythmPolicy.bindSummaryClockAndMoves(ch80,
+                ChapterPlanItemEntity.builder().chapterNo(80).build(), List.of(ch78, ch79));
+        assertEquals("2002年6月27日（周四）傍晚", ch80.getTimePoint());
+        assertEquals(56, ch80.getStoryClock().getElapsedDays());
+
+        StoryClock replayed = ContinuityRhythmPolicy.latestClock(List.of(ch78, ch79, ch80), 81);
+        assertEquals(56, replayed.getElapsedDays());
+    }
 }

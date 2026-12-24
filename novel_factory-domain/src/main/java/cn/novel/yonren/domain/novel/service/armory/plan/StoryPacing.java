@@ -4,8 +4,12 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,6 +57,483 @@ public final class StoryPacing {
             map.put((char) ('０' + i), i);
         }
         return Map.copyOf(map);
+    }
+
+    private static final Pattern STAGE_TOKEN_SPLIT = Pattern.compile("[/|｜、，,·—\\-–~～－至到\\s]+");
+    private static final Pattern PURE_YEAR_OR_AGE_TOKEN = Pattern.compile(
+            "^(?:[0-9]{1,4}年?|[0-9一二三四五六七八九十]{1,3}岁)$");
+    private static final String STAGE_STRUCTURAL_SUFFIXES = "期境阶篇段";
+
+    // ==================== 全题材统一进度对齐 ====================
+
+    public enum AlignmentStatus {
+        ALIGNED, BEHIND, AHEAD, UNAVAILABLE
+    }
+
+    /**
+     * 全题材大纲进度对齐结果：区分“按章号对应的目标段”与“实写实际所处的有效段”，
+     * 防止裸章号硬切导致未到期的年代、年龄、境界或身份被提前灌入当下场景。
+     */
+    public record OutlineAlignment(AlignmentStatus status,
+                                   OutlineSegmentParser.OutlineSegment chapterSegment,
+                                   OutlineSegmentParser.OutlineSegment activeSegment,
+                                   OutlineSegmentParser.OutlineSegment nextSegment,
+                                   int overdueChapters,
+                                   String basis,
+                                   String actualSnapshot) {
+        public boolean isBehind() {
+            return status == AlignmentStatus.BEHIND && activeSegment != null;
+        }
+    }
+
+    /**
+     * 全题材统一对齐器：按确定性优先级依次以「公历年份轴 → 通用自定义纪年轴 → 年龄轴 → 阶段标签互斥词元」
+     * 对比最新实写摘要与 chapterNo 对应大纲段；无大纲/无摘要/超纲时 fail-soft 返回 UNAVAILABLE。
+     */
+    public static OutlineAlignment align(OutlineSegmentParser.Outline outline, int chapterNo,
+                                         List<ChapterSummaryEntity> summaries) {
+        if (outline == null || outline.isEmpty() || chapterNo <= 0 || summaries == null || summaries.isEmpty()) {
+            return new OutlineAlignment(AlignmentStatus.UNAVAILABLE, null, null, null, 0, "", "");
+        }
+        OutlineSegmentParser.OutlineSegment chapterSegment = outline.segmentFor(chapterNo);
+        if (chapterSegment == null) {
+            return new OutlineAlignment(AlignmentStatus.UNAVAILABLE, null, null, null, 0, "", "");
+        }
+        List<ChapterSummaryEntity> executed = executedSummariesBefore(summaries, chapterNo);
+        if (executed.isEmpty()) {
+            return new OutlineAlignment(AlignmentStatus.UNAVAILABLE, chapterSegment, chapterSegment,
+                    nextSegmentAfter(outline.segments(), chapterSegment), 0, "", "");
+        }
+        List<OutlineSegmentParser.OutlineSegment> segments = outline.segments();
+        int chapterIdx = indexOfSegment(segments, chapterSegment);
+        OutlineSegmentParser.OutlineSegment defaultNext = nextSegmentAfter(segments, chapterSegment);
+
+        // 1. 公历年份轴
+        Integer actualYear = latestCalendarYear(executed);
+        if (actualYear != null && chapterSegment.yearStart() != null) {
+            String snapshot = buildActualSnapshot(executed, actualYear, null, null, latestAnchorAge(executed));
+            if (actualYear < chapterSegment.yearStart()) {
+                if (chapterIdx > 0) {
+                    OutlineSegmentParser.OutlineSegment active = findPriorByYear(segments, chapterIdx, actualYear);
+                    int overdue = Math.max(0, chapterNo - active.endChapter());
+                    return new OutlineAlignment(AlignmentStatus.BEHIND, chapterSegment, active,
+                            nextSegmentAfter(segments, active), overdue,
+                            "公历年份轴：实写停留在 " + actualYear + " 年，落后于目标段起始 " + chapterSegment.yearStart() + " 年",
+                            snapshot);
+                }
+                return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+            }
+            if (chapterSegment.yearEnd() != null && actualYear > chapterSegment.yearEnd()) {
+                OutlineSegmentParser.OutlineSegment active = findLaterByYear(segments, chapterIdx, actualYear);
+                return new OutlineAlignment(AlignmentStatus.AHEAD, chapterSegment, active,
+                        nextSegmentAfter(segments, active), 0,
+                        "公历年份轴：实写已推进至 " + actualYear + " 年，超前于当前段末 " + chapterSegment.yearEnd() + " 年",
+                        snapshot);
+            }
+            return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+        }
+
+        // 2. 通用自定义纪年轴（古风年号、自定义历法、星历等）
+        if (StringUtils.isNotBlank(chapterSegment.eraPrefix()) && chapterSegment.eraYearStart() != null) {
+            String prefix = chapterSegment.eraPrefix();
+            Integer actualEraYear = latestEraYear(executed, prefix);
+            if (actualEraYear != null) {
+                String snapshot = buildActualSnapshot(executed, null, prefix, actualEraYear, latestAnchorAge(executed));
+                if (actualEraYear < chapterSegment.eraYearStart()) {
+                    if (chapterIdx > 0) {
+                        OutlineSegmentParser.OutlineSegment active = findPriorByEraYear(segments, chapterIdx, prefix, actualEraYear);
+                        int overdue = Math.max(0, chapterNo - active.endChapter());
+                        return new OutlineAlignment(AlignmentStatus.BEHIND, chapterSegment, active,
+                                nextSegmentAfter(segments, active), overdue,
+                                "自定义纪年轴（" + prefix + "）：实写停留在 " + prefix + actualEraYear + " 年，落后于目标段起始 "
+                                        + prefix + chapterSegment.eraYearStart() + " 年",
+                                snapshot);
+                    }
+                    return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+                }
+                if (chapterSegment.eraYearEnd() != null && actualEraYear > chapterSegment.eraYearEnd()) {
+                    OutlineSegmentParser.OutlineSegment active = findLaterByEraYear(segments, chapterIdx, prefix, actualEraYear);
+                    return new OutlineAlignment(AlignmentStatus.AHEAD, chapterSegment, active,
+                            nextSegmentAfter(segments, active), 0,
+                            "自定义纪年轴（" + prefix + "）：实写已推进至 " + prefix + actualEraYear + " 年，超前于当前段末 "
+                                    + prefix + chapterSegment.eraYearEnd() + " 年",
+                            snapshot);
+                }
+                return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+            }
+        }
+
+        // 3. 年龄轴
+        Integer actualAge = latestAnchorAge(executed);
+        if (actualAge != null && chapterSegment.ageStart() != null) {
+            String snapshot = buildActualSnapshot(executed, actualYear, null, null, actualAge);
+            if (actualAge < chapterSegment.ageStart()) {
+                if (chapterIdx > 0) {
+                    OutlineSegmentParser.OutlineSegment active = findPriorByAge(segments, chapterIdx, actualAge);
+                    int overdue = Math.max(0, chapterNo - active.endChapter());
+                    return new OutlineAlignment(AlignmentStatus.BEHIND, chapterSegment, active,
+                            nextSegmentAfter(segments, active), overdue,
+                            "年龄轴：实写年龄 " + actualAge + " 岁，落后于目标段起始 " + chapterSegment.ageStart() + " 岁",
+                            snapshot);
+                }
+                return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+            }
+            if (chapterSegment.ageEnd() != null && actualAge > chapterSegment.ageEnd()) {
+                OutlineSegmentParser.OutlineSegment active = findLaterByAge(segments, chapterIdx, actualAge);
+                return new OutlineAlignment(AlignmentStatus.AHEAD, chapterSegment, active,
+                        nextSegmentAfter(segments, active), 0,
+                        "年龄轴：实写年龄 " + actualAge + " 岁，超前于当前段末 " + chapterSegment.ageEnd() + " 岁",
+                        snapshot);
+            }
+            return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+        }
+
+        // 4. 无历法/纯阶段标签互斥词元交叉比对（零词表硬编码，适配玄幻/星际/权谋等）
+        if (chapterIdx > 0 && StringUtils.isNotBlank(chapterSegment.stageTag())) {
+            Set<String> targetTokens = extractStageTokens(chapterSegment.stageTag());
+            if (!targetTokens.isEmpty()) {
+                String stateText = buildObjectiveStateText(executed);
+                if (StringUtils.isNotBlank(stateText)) {
+                    for (int i = chapterIdx - 1; i >= 0; i--) {
+                        OutlineSegmentParser.OutlineSegment prevSeg = segments.get(i);
+                        if (StringUtils.isBlank(prevSeg.stageTag())) {
+                            continue;
+                        }
+                        Set<String> prevTokens = extractStageTokens(prevSeg.stageTag());
+                        if (prevTokens.isEmpty()) {
+                            continue;
+                        }
+                        Set<String> prevOnly = new LinkedHashSet<>(prevTokens);
+                        prevOnly.removeAll(targetTokens);
+                        Set<String> targetOnly = new LinkedHashSet<>(targetTokens);
+                        targetOnly.removeAll(prevTokens);
+                        if (prevOnly.isEmpty() || targetOnly.isEmpty()) {
+                            continue;
+                        }
+                        List<String> hitPrev = matchedTokens(stateText, prevOnly);
+                        List<String> hitTarget = matchedTokens(stateText, targetOnly);
+                        if (!hitPrev.isEmpty() && hitTarget.isEmpty()) {
+                            int overdue = Math.max(0, chapterNo - prevSeg.endChapter());
+                            String snapshot = buildActualSnapshot(executed, actualYear, null, null, actualAge);
+                            return new OutlineAlignment(AlignmentStatus.BEHIND, chapterSegment, prevSeg,
+                                    nextSegmentAfter(segments, prevSeg), overdue,
+                                    "阶段标签比对：现状命中前序段「" + String.join("/", hitPrev)
+                                            + "」，尚未进入目标段「" + chapterSegment.stageTag() + "」",
+                                    snapshot);
+                        }
+                    }
+                }
+            }
+        }
+
+        String snapshot = buildActualSnapshot(executed, actualYear, null, null, actualAge);
+        return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+    }
+
+    private static List<ChapterSummaryEntity> executedSummariesBefore(List<ChapterSummaryEntity> summaries, int chapterNo) {
+        List<ChapterSummaryEntity> filtered = new ArrayList<>();
+        boolean allNumbered = true;
+        for (ChapterSummaryEntity s : summaries) {
+            if (s == null) {
+                continue;
+            }
+            if (s.getChapterNo() != null) {
+                if (s.getChapterNo() >= chapterNo) {
+                    continue;
+                }
+            } else {
+                allNumbered = false;
+            }
+            filtered.add(s);
+        }
+        if (allNumbered && filtered.size() > 1) {
+            filtered.sort(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo));
+        }
+        return filtered;
+    }
+
+    private static Integer latestCalendarYear(List<ChapterSummaryEntity> executed) {
+        Integer year = latestAnchorYear(executed);
+        if (year != null) {
+            return year;
+        }
+        for (int i = executed.size() - 1; i >= 0; i--) {
+            ChapterSummaryEntity s = executed.get(i);
+            if (s.getStoryClock() != null) {
+                year = parseYear(s.getStoryClock().getDisplayTime());
+                if (year != null) {
+                    return year;
+                }
+            }
+            if (s.getStateSnapshot() != null) {
+                year = parseYear(s.getStateSnapshot().getCurrentTime());
+                if (year != null) {
+                    return year;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Integer latestEraYear(List<ChapterSummaryEntity> executed, String eraPrefix) {
+        for (int i = executed.size() - 1; i >= 0; i--) {
+            ChapterSummaryEntity s = executed.get(i);
+            Integer parsed = OutlineSegmentParser.parseEraYear(s.establishedTimePoint(), eraPrefix);
+            if (parsed != null) {
+                return parsed;
+            }
+            if (s.getStoryClock() != null) {
+                parsed = OutlineSegmentParser.parseEraYear(s.getStoryClock().getDisplayTime(), eraPrefix);
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+            if (s.getStateSnapshot() != null) {
+                parsed = OutlineSegmentParser.parseEraYear(s.getStateSnapshot().getCurrentTime(), eraPrefix);
+                if (parsed != null) {
+                    return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static OutlineSegmentParser.OutlineSegment findPriorByYear(
+            List<OutlineSegmentParser.OutlineSegment> segments, int chapterIdx, int actualYear) {
+        for (int i = chapterIdx - 1; i >= 0; i--) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (seg.yearStart() != null && actualYear >= seg.yearStart()
+                    && (seg.yearEnd() == null || actualYear <= seg.yearEnd())) {
+                return seg;
+            }
+        }
+        for (int i = chapterIdx - 1; i >= 0; i--) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (seg.yearStart() != null && seg.yearStart() <= actualYear) {
+                return seg;
+            }
+        }
+        for (int i = 0; i < chapterIdx; i++) {
+            if (segments.get(i).yearStart() != null) {
+                return segments.get(i);
+            }
+        }
+        return segments.get(chapterIdx - 1);
+    }
+
+    private static OutlineSegmentParser.OutlineSegment findLaterByYear(
+            List<OutlineSegmentParser.OutlineSegment> segments, int chapterIdx, int actualYear) {
+        for (int i = chapterIdx + 1; i < segments.size(); i++) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (seg.yearStart() != null && actualYear >= seg.yearStart()
+                    && (seg.yearEnd() == null || actualYear <= seg.yearEnd())) {
+                return seg;
+            }
+        }
+        return segments.get(chapterIdx);
+    }
+
+    private static OutlineSegmentParser.OutlineSegment findPriorByEraYear(
+            List<OutlineSegmentParser.OutlineSegment> segments, int chapterIdx, String eraPrefix, int actualEraYear) {
+        for (int i = chapterIdx - 1; i >= 0; i--) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (eraPrefix.equals(seg.eraPrefix()) && seg.eraYearStart() != null && actualEraYear >= seg.eraYearStart()
+                    && (seg.eraYearEnd() == null || actualEraYear <= seg.eraYearEnd())) {
+                return seg;
+            }
+        }
+        for (int i = chapterIdx - 1; i >= 0; i--) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (eraPrefix.equals(seg.eraPrefix()) && seg.eraYearStart() != null && seg.eraYearStart() <= actualEraYear) {
+                return seg;
+            }
+        }
+        for (int i = 0; i < chapterIdx; i++) {
+            if (eraPrefix.equals(segments.get(i).eraPrefix()) && segments.get(i).eraYearStart() != null) {
+                return segments.get(i);
+            }
+        }
+        return segments.get(chapterIdx - 1);
+    }
+
+    private static OutlineSegmentParser.OutlineSegment findLaterByEraYear(
+            List<OutlineSegmentParser.OutlineSegment> segments, int chapterIdx, String eraPrefix, int actualEraYear) {
+        for (int i = chapterIdx + 1; i < segments.size(); i++) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (eraPrefix.equals(seg.eraPrefix()) && seg.eraYearStart() != null && actualEraYear >= seg.eraYearStart()
+                    && (seg.eraYearEnd() == null || actualEraYear <= seg.eraYearEnd())) {
+                return seg;
+            }
+        }
+        return segments.get(chapterIdx);
+    }
+
+    private static OutlineSegmentParser.OutlineSegment findPriorByAge(
+            List<OutlineSegmentParser.OutlineSegment> segments, int chapterIdx, int actualAge) {
+        for (int i = chapterIdx - 1; i >= 0; i--) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (seg.ageStart() != null && actualAge >= seg.ageStart()
+                    && (seg.ageEnd() == null || actualAge <= seg.ageEnd())) {
+                return seg;
+            }
+        }
+        for (int i = chapterIdx - 1; i >= 0; i--) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (seg.ageStart() != null && seg.ageStart() <= actualAge) {
+                return seg;
+            }
+        }
+        for (int i = 0; i < chapterIdx; i++) {
+            if (segments.get(i).ageStart() != null) {
+                return segments.get(i);
+            }
+        }
+        return segments.get(chapterIdx - 1);
+    }
+
+    private static OutlineSegmentParser.OutlineSegment findLaterByAge(
+            List<OutlineSegmentParser.OutlineSegment> segments, int chapterIdx, int actualAge) {
+        for (int i = chapterIdx + 1; i < segments.size(); i++) {
+            OutlineSegmentParser.OutlineSegment seg = segments.get(i);
+            if (seg.ageStart() != null && actualAge >= seg.ageStart()
+                    && (seg.ageEnd() == null || actualAge <= seg.ageEnd())) {
+                return seg;
+            }
+        }
+        return segments.get(chapterIdx);
+    }
+
+    private static Set<String> extractStageTokens(String stageTag) {
+        Set<String> tokens = new LinkedHashSet<>();
+        if (StringUtils.isBlank(stageTag)) {
+            return tokens;
+        }
+        for (String raw : STAGE_TOKEN_SPLIT.split(stageTag.strip())) {
+            String token = raw == null ? "" : raw.strip();
+            if (token.length() < 2 || PURE_YEAR_OR_AGE_TOKEN.matcher(token).matches()) {
+                continue;
+            }
+            tokens.add(token);
+            // 3 字阶段词去除通用结构虚字尾缀（如「炼气期」→「炼气」、「外门篇」→「外门」），零题材词表硬编码
+            if (token.length() == 3 && STAGE_STRUCTURAL_SUFFIXES.indexOf(token.charAt(2)) >= 0) {
+                String stem = token.substring(0, 2);
+                if (!PURE_YEAR_OR_AGE_TOKEN.matcher(stem).matches()) {
+                    tokens.add(stem);
+                }
+            }
+        }
+        return tokens;
+    }
+
+    private static String buildObjectiveStateText(List<ChapterSummaryEntity> executed) {
+        StringBuilder sb = new StringBuilder();
+        // 境界取最新非空值（避免旧章过时境界覆盖已突破的最新境界）
+        for (int i = executed.size() - 1; i >= 0; i--) {
+            String realm = executed.get(i).getCultivationRealm();
+            if (StringUtils.isNotBlank(realm)) {
+                sb.append(realm.trim()).append(' ');
+                break;
+            }
+        }
+        // 最新一份状态快照的时地与人物状态
+        for (int i = executed.size() - 1; i >= 0; i--) {
+            ChapterSummaryEntity.StoryStateSnapshot snap = executed.get(i).getStateSnapshot();
+            if (snap == null || !snap.hasContent()) {
+                continue;
+            }
+            if (StringUtils.isNotBlank(snap.getCurrentTime())) {
+                sb.append(snap.getCurrentTime().trim()).append(' ');
+            }
+            if (StringUtils.isNotBlank(snap.getCurrentPlace())) {
+                sb.append(snap.getCurrentPlace().trim()).append(' ');
+            }
+            if (snap.getCharacterSnapshots() != null) {
+                for (ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot cs : snap.getCharacterSnapshots()) {
+                    if (cs != null && StringUtils.isNotBlank(cs.getState())) {
+                        sb.append(cs.getState().trim()).append(' ');
+                    }
+                }
+            }
+            break;
+        }
+        // 最新 3 章地点与最新章人物状态兜底
+        int from = Math.max(0, executed.size() - 3);
+        for (int i = executed.size() - 1; i >= from; i--) {
+            ChapterSummaryEntity s = executed.get(i);
+            if (StringUtils.isNotBlank(s.getPlacePoint())) {
+                sb.append(s.getPlacePoint().trim()).append(' ');
+            }
+            if (i == executed.size() - 1 && s.getCharacterStates() != null) {
+                for (ChapterSummaryEntity.StateEntry st : s.getCharacterStates()) {
+                    if (st != null && StringUtils.isNotBlank(st.getStatus())) {
+                        sb.append(st.getStatus().trim()).append(' ');
+                    }
+                }
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static List<String> matchedTokens(String text, Set<String> candidates) {
+        List<String> hits = new ArrayList<>();
+        for (String token : candidates) {
+            if (text.contains(token)) {
+                hits.add(token);
+            }
+        }
+        return hits;
+    }
+
+    private static String buildActualSnapshot(List<ChapterSummaryEntity> executed,
+                                              Integer actualYear, String eraPrefix, Integer actualEraYear,
+                                              Integer actualAge) {
+        List<String> parts = new ArrayList<>();
+        if (actualYear != null) {
+            parts.add(actualYear + "年");
+        }
+        if (StringUtils.isNotBlank(eraPrefix) && actualEraYear != null) {
+            parts.add(eraPrefix + actualEraYear + "年");
+        }
+        if (actualAge != null) {
+            parts.add(actualAge + "岁");
+        }
+        for (int i = executed.size() - 1; i >= 0; i--) {
+            if (StringUtils.isNotBlank(executed.get(i).getCultivationRealm())) {
+                parts.add(executed.get(i).getCultivationRealm().trim());
+                break;
+            }
+        }
+        for (int i = executed.size() - 1; i >= 0; i--) {
+            ChapterSummaryEntity s = executed.get(i);
+            String place = s.getStateSnapshot() != null && StringUtils.isNotBlank(s.getStateSnapshot().getCurrentPlace())
+                    ? s.getStateSnapshot().getCurrentPlace().trim()
+                    : StringUtils.trimToNull(s.getPlacePoint());
+            if (place != null) {
+                parts.add(place);
+                break;
+            }
+        }
+        return String.join("｜", parts);
+    }
+
+    private static int indexOfSegment(List<OutlineSegmentParser.OutlineSegment> segments,
+                                      OutlineSegmentParser.OutlineSegment target) {
+        for (int i = 0; i < segments.size(); i++) {
+            OutlineSegmentParser.OutlineSegment s = segments.get(i);
+            if (s.startChapter() == target.startChapter() && s.endChapter() == target.endChapter()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static OutlineSegmentParser.OutlineSegment nextSegmentAfter(
+            List<OutlineSegmentParser.OutlineSegment> segments, OutlineSegmentParser.OutlineSegment seg) {
+        if (segments == null || seg == null) {
+            return null;
+        }
+        int idx = indexOfSegment(segments, seg);
+        return idx >= 0 && idx + 1 < segments.size() ? segments.get(idx + 1) : null;
     }
 
     private StoryPacing() {
@@ -153,10 +634,10 @@ public final class StoryPacing {
         }
         for (int i = chapters.size() - 1; i >= 0; i--) {
             ChapterSummaryEntity s = chapters.get(i);
-            if (s == null || StringUtils.isBlank(s.getTimePoint())) {
+            if (s == null || StringUtils.isBlank(s.establishedTimePoint())) {
                 continue;
             }
-            Integer year = parseYear(s.getTimePoint());
+            Integer year = parseYear(s.establishedTimePoint());
             if (year != null) {
                 return year;
             }

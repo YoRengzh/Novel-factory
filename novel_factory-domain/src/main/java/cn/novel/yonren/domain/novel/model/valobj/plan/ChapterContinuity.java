@@ -55,8 +55,17 @@ public class ChapterContinuity {
     /** 本章与上一章的时间承接方式 */
     private ContinuityMode mode;
 
-    /** 相对上一章跨过的天数（IMMEDIATE/SAME_DAY 为 0，TIME_SKIP >= 1） */
+    /** 相对上一章跨过的天数（IMMEDIATE/SAME_DAY 为 0，TIME_SKIP >= 1）；旧链路兼容派生值 */
     private Integer deltaDays;
+
+    /**
+     * 小幕模式的确定性时钟字段：本章开场距上章末的天数偏移（0 表示紧接/同日）。
+     * 与 {@link #spanDays} 同时出现时由程序直接累加，不再叠加 deltaDays。
+     */
+    private Integer startOffsetDays;
+
+    /** 小幕模式：本章内部跨过的天数（0 表示章内不跨日）。 */
+    private Integer spanDays;
 
     /** 本章起始时段 */
     private StoryClock.DayPhase startPhase;

@@ -51,6 +51,54 @@ public final class ContinuityRhythmPolicy {
     /** 阿拉伯或中文数字纪年提取（如 "2002年" / "四零六年" / "四零七年"） */
     private static final Pattern YEAR_TOKEN = Pattern.compile("([0-9]{2,4}|[〇零一二三四五六七八九]{2,4})\\s*年");
 
+    /** 显式跨年大跳词：命中时不强拼旧年份或旧纪年 */
+    private static final Pattern EXPLICIT_CROSS_YEAR_JUMP = Pattern.compile(
+            "(?:次年|翌年|来年|明年|后年|一年后|两年后|三年后|数年后|多年后|数载后|多载后|几载后|几年后|一载后)");
+
+    /** 完整或含年份的公历前缀检测（阿拉伯或中文四位年） */
+    private static final Pattern GREGORIAN_YEAR_PREFIX = Pattern.compile(
+            "(?:\\d{4}|[〇零一二三四五六七八九]{4})\\s*年");
+
+    /** 公历仅月日匹配（阿拉伯或中文数字，用于定位替换并补全 YYYY年M月D日） */
+    private static final Pattern GREGORIAN_MD_FRAGMENT = Pattern.compile(
+            "(\\d{1,2})\\s*月\\s*(\\d{1,2})\\s*[日号]"
+                    + "|(?<![第初廿卅\\d〇零一二三四五六七八九十])(十[一二]|[一二三四五六七八九十])\\s*月\\s*([二三]?十[一二三四五六七八九]?|[一二三四五六七八九])\\s*[日号]");
+
+    /** 相对日期前缀词（用于公历补全后剥离多余相对词，防下游二次推进） */
+    private static final Pattern RELATIVE_DATE_PREFIX = Pattern.compile(
+            "^(?:承接上章)?(?:次日|第二天|隔日|翌日|转天|同日|当日|当天|是日|次晨|当晚)[，,、\\s]*");
+
+    /** 相对推进时长片段（用于公历补全时剥离推进词，保留后续时段） */
+    private static final Pattern RELATIVE_ADVANCE_FRAGMENT = Pattern.compile(
+            "^(?:(?:推进|经过|过去|隔了|隔|过了|相隔|耗时)\\s*)?(?:\\d{1,4}|[一二两三四五六七八九十]{1,3})\\s*(?:天|周|个月|日|月)(?:后|之后|以后)?[，,、\\s]*");
+
+    /** 跨日相对词检测（非公历分支判断同日/跨日用） */
+    private static final Pattern RELATIVE_CROSS_DAY = Pattern.compile(
+            "次日|第二天|隔日|翌日|转天|次晨|(?:\\d{1,4}|[一二两三四五六七八九十]{1,3})\\s*(?:天|日|周|个月|月)(?:后|之后|以后)");
+
+    /** L1 结构化非公历纪年锚（如 "大衍历三百零五年" / "贞观三年" / "星历2145年" / "太初历370年" / "王国历四零七年" / "壬午年"） */
+    private static final String ERA_YEAR_NUM = "(?:元|\\d{1,5}|[〇零一二两三四五六七八九十百千万]{1,7})";
+    private static final Pattern L1_ERA_CALENDAR = Pattern.compile(
+            "(?!公历|西历|阳历|新历|农历|日历|黄历)[\\p{IsHan}]{1,6}(?:历|纪元)\\s*" + ERA_YEAR_NUM + "\\s*年");
+    private static final Pattern L1_GANZHI_YEAR = Pattern.compile(
+            "[甲乙丙丁戊己庚辛壬癸][子丑寅卯辰巳午未申酉戌亥]\\s*年");
+    private static final Pattern L1_REIGN_YEAR = Pattern.compile(
+            "(?<![第\\d〇零一二三四五六七八九十])([\\p{IsHan}]{2,4})\\s*(" + ERA_YEAR_NUM + ")\\s*年");
+    private static final Pattern NON_REIGN_PREFIX = Pattern.compile(
+            "(?:过去|经过|已经|还有|不到|大约|相隔|耗时|持续|闭关|修炼|离开|回到|来到|至今|之前|之后|以前|以后|次年|翌年|来年|明年|去年|今年|当年|那年|某年|第|约莫|整整|足足|一共|将近)");
+
+    /** L2 非公历月/季锚（如 "三月" / "正月" / "霜月" / "春" / "春末" / "深秋"） */
+    private static final Pattern L2_MONTH_ANCHOR = Pattern.compile(
+            "(?:正月|腊月|冬月|霜月|雪月|花月|星月|秋月|寒月|闰[一二三四五六七八九十]{1,2}月"
+                    + "|(?<![个\\d〇零一二两三四五六七八九十])(?:十[一二]|[一二三四五六七八九十]|\\d{1,2})\\s*月(?!\\s*(?:后|之后|以后|内|多)))");
+    private static final Pattern L2_SEASON_ANCHOR = Pattern.compile(
+            "(?:初|仲|季|深|盛|隆|残|晚|暮)?[春夏秋冬](?:初|末|季)?");
+
+    /** L3 非公历日锚（如 "初三" / "初五" / "廿二" / "第6日" / "十五日"） */
+    private static final Pattern L3_DAY_ANCHOR = Pattern.compile(
+            "(?:初[一二三四五六七八九十]|廿[一二三四五六七八九]?|卅|第\\s*(?:\\d{1,2}|[一二三四五六七八九十]{1,3})\\s*[日天]"
+                    + "|(?<![第\\d〇零一二三四五六七八九十])(?:[二三]?十[一二三四五六七八九]?|[一二三四五六七八九]|\\d{1,2})\\s*[日号](?!\\s*(?:后|之后|以后|内|左右|多)))");
+
     private static final Set<String> ANCHOR_STOP_WORDS = Set.of(
             "上一章", "上章", "本章", "这一章", "开头", "结尾", "时候", "继续", "接着", "随后", "直接", "决定", "问题", "事情");
 
@@ -211,25 +259,66 @@ public final class ContinuityRhythmPolicy {
         StoryClock prevClock = latestClock(history, summary.getChapterNo());
         var prevDate = latestDate(history, summary.getChapterNo());
         StoryClock resolved = resolveClock(item, prevClock, prevDate);
+        String actualTime = StringUtils.trimToNull(summary.establishedTimePoint());
         if (resolved != null) {
-            if (StringUtils.isNotBlank(summary.getTimePoint()) && StringUtils.isBlank(resolved.getDisplayTime())) {
-                resolved.setDisplayTime(summary.getTimePoint().trim());
-            } else if (StringUtils.isNotBlank(summary.getTimePoint()) && item != null && item.getContinuity() == null) {
-                // 无结构化 continuity 时尊重摘要实际时间点
-                resolved.setDisplayTime(summary.getTimePoint().trim());
-                DayPhase parsed = StoryClock.parsePhase(summary.getTimePoint());
-                if (parsed.isSpecified()) {
-                    resolved.setDayPhase(parsed);
+            if (summary.hasUnconfirmedTime()) {
+                // 待确认/回忆/未知时间：沿用上一可信时钟，不用未兑现计划日期覆盖正文，也不累推推测天数
+                if (prevClock != null) {
+                    resolved = StoryClock.builder()
+                            .elapsedDays(prevClock.getElapsedDays())
+                            .dayPhase(prevClock.getDayPhase())
+                            .climateOrSeason(StringUtils.defaultIfBlank(resolved.getClimateOrSeason(), prevClock.getClimateOrSeason()))
+                            .displayTime(prevClock.getDisplayTime())
+                            .build();
+                } else {
+                    resolved.setDisplayTime(null);
                 }
-            }
-            boolean shouldOverrideTimePoint = StringUtils.isBlank(summary.getTimePoint());
-            if (!shouldOverrideTimePoint
-                    && item != null && item.getContinuity() != null
-                    && StringUtils.isNotBlank(resolved.getDisplayTime())
-                    && isUnreliableSummaryTimePoint(summary.getTimePoint(), resolved.getDisplayTime(), prevDate)) {
-                shouldOverrideTimePoint = true;
-            }
-            if (shouldOverrideTimePoint && StringUtils.isNotBlank(resolved.getDisplayTime())) {
+            } else if (actualTime != null) {
+                // 正文已给出主叙事章末时间：仅当明显相对「上一章已确认时钟」发生纪年倒流/模糊“某日”时才回退上章时钟，
+                // 绝不用未兑现的计划日期覆盖正文实际时间。
+                if (!"CURRENT".equals(summary.getTimePointScope())
+                        && prevClock != null && StringUtils.isNotBlank(prevClock.getDisplayTime())
+                        && isUnreliableSummaryTimePoint(actualTime, prevClock.getDisplayTime(), prevDate)) {
+                    actualTime = prevClock.getDisplayTime().trim();
+                    summary.setTimePoint(actualTime);
+                }
+                int base = prevClock == null || prevClock.getElapsedDays() == null ? 0 : prevClock.getElapsedDays();
+                int plannedDelta = resolved.getElapsedDays() == null ? 0 : Math.max(0, resolved.getElapsedDays() - base);
+                String prevDisplay = prevClock == null ? null : StringUtils.trimToNull(prevClock.getDisplayTime());
+                PreservedTime preserved = preserveCalendarPrecision(actualTime, prevDate, prevDisplay, plannedDelta, base);
+                if (!actualTime.equals(preserved.displayTime())) {
+                    actualTime = preserved.displayTime();
+                    summary.setTimePoint(actualTime);
+                }
+                var actualDate = preserved.resolvedDate() != null
+                        ? preserved.resolvedDate()
+                        : (preserved.deferredOrRejected() ? null : StoryDate.parseRangeEnd(actualTime, prevDate));
+                if (preserved.resolvedElapsedDays() != null) {
+                    resolved.setElapsedDays(preserved.resolvedElapsedDays());
+                } else if (actualDate != null && prevDate != null && !actualDate.isBefore(prevDate)) {
+                    resolved.setElapsedDays(base + prevDate.daysUntil(actualDate));
+                } else if (!preserved.deferredOrRejected() && prevClock != null
+                        && StoryDate.hasNonDeferredNextDay(actualTime)) {
+                    resolved.setElapsedDays(base + 1);
+                } else if (prevClock != null && item != null && item.getContinuity() != null
+                        && item.getContinuity().getMode() == ContinuityMode.TIME_SKIP
+                        && actualDate == null) {
+                    // 只写到年月时保留明确的跨日量，不把默认的一天当作已发生。
+                    Integer delta = item.getContinuity().getDeltaDays();
+                    resolved.setElapsedDays(delta != null && StoryDate.hasCalendarMonth(actualTime)
+                            ? base + Math.max(0, delta) : base);
+                } else if (preserved.deferredOrRejected() && prevClock != null) {
+                    // 冲突或未来约定语境不采用未兑现推进天数，保底沿用上章累计天数
+                    resolved.setElapsedDays(base);
+                }
+                resolved.setDisplayTime(actualTime);
+                if (!preserved.deferredOrRejected()) {
+                    DayPhase parsedPhase = StoryClock.parsePhase(actualTime);
+                    if (parsedPhase.isSpecified()) {
+                        resolved.setDayPhase(parsedPhase);
+                    }
+                }
+            } else if (!summary.isPartial() && StringUtils.isBlank(summary.getTimePoint()) && StringUtils.isNotBlank(resolved.getDisplayTime())) {
                 summary.setTimePoint(resolved.getDisplayTime());
             }
             summary.setStoryClock(resolved);
@@ -295,6 +384,9 @@ public final class ContinuityRhythmPolicy {
             var chapterDate = i < dates.size() ? dates.get(i) : null;
             int prevElapsed = rolling == null || rolling.getElapsedDays() == null ? 0 : Math.max(0, rolling.getElapsedDays());
             StoryClock current;
+            if (s.hasUnconfirmedTime()) {
+                continue;
+            }
             if (s.getStoryClock() != null) {
                 current = StoryClock.builder()
                         .elapsedDays(s.getStoryClock().getElapsedDays())
@@ -302,22 +394,29 @@ public final class ContinuityRhythmPolicy {
                         .climateOrSeason(s.getStoryClock().getClimateOrSeason())
                         .displayTime(s.getStoryClock().getDisplayTime())
                         .build();
-            } else if (StringUtils.isNotBlank(s.getTimePoint())) {
-                DayPhase phase = StoryClock.parsePhase(s.getTimePoint());
+            } else if (StringUtils.isNotBlank(s.establishedTimePoint())) {
+                DayPhase phase = StoryClock.parsePhase(s.establishedTimePoint());
                 int days = prevElapsed;
-                if (rolling != null && isExplicitNextDay(s.getTimePoint())) {
+                if (rolling != null && isExplicitNextDay(s.establishedTimePoint())) {
                     days += 1;
                 }
                 current = StoryClock.builder()
                         .elapsedDays(days)
                         .dayPhase(phase)
                         .climateOrSeason(rolling == null ? null : rolling.getClimateOrSeason())
-                        .displayTime(s.getTimePoint().trim())
+                        .displayTime(s.establishedTimePoint().trim())
                         .build();
             } else {
                 continue;
             }
 
+            if (chapterDate != null && lastAnchorDate != null) {
+                var claimed = StoryDate.parseAbsolute(current.getDisplayTime(), lastAnchorDate);
+                if (claimed != null && !claimed.equals(chapterDate)
+                        && !chapterDate.equals(StoryDate.parseRangeEnd(current.getDisplayTime(), lastAnchorDate))) {
+                    current.setDisplayTime("日期待核，按相对顺序承接");
+                }
+            }
             if (chapterDate != null) {
                 if (firstAnchorDate == null) {
                     firstAnchorDate = chapterDate;
@@ -346,6 +445,40 @@ public final class ContinuityRhythmPolicy {
         return rolling;
     }
 
+    public static String timeOrderIssue(ChapterPlanItemEntity item, StoryClock previousClock) {
+        if (item == null || item.getContinuity() == null) return null;
+        List<String> violations = new ArrayList<>();
+        collectTimeOrderViolations(item, previousClock, violations);
+        return violations.isEmpty() ? null : String.join("；", violations);
+    }
+
+    private static void collectTimeOrderViolations(ChapterPlanItemEntity item, StoryClock prevClock,
+                                                  List<String> violations) {
+        ChapterContinuity c = item.getContinuity();
+        String ch = Objects.toString(item.getChapterNo(), "?");
+        ContinuityMode mode = c.getMode();
+        int delta = c.getDeltaDays() == null ? 0 : c.getDeltaDays();
+        DayPhase startPhase = c.getStartPhase() == null ? DayPhase.UNSPECIFIED : c.getStartPhase();
+        DayPhase endPhase = c.getEndPhase() == null ? DayPhase.UNSPECIFIED : c.getEndPhase();
+        if ((mode == ContinuityMode.IMMEDIATE || mode == ContinuityMode.SAME_DAY) && delta > 0) {
+            violations.add("第" + ch + "章 continuity.mode=" + mode + " 时 deltaDays 必须为 0（当前=" + delta + "）");
+        }
+        if (mode == ContinuityMode.TIME_SKIP && delta < 1) {
+            violations.add("第" + ch + "章 continuity.mode=TIME_SKIP 时 deltaDays 必须 ≥ 1（当前=" + delta + "）");
+        }
+        if (mode == ContinuityMode.SAME_DAY && prevClock != null && prevClock.getDayPhase() != null
+                && prevClock.getDayPhase().isSpecified() && startPhase.isSpecified()
+                && startPhase.order() < prevClock.getDayPhase().order()) {
+            violations.add("第" + ch + "章同日顺延（SAME_DAY）时间倒流：上章停在 "
+                    + prevClock.getDayPhase().label() + "，本章不能从 " + startPhase.label() + " 起手");
+        }
+        if (startPhase.isSpecified() && endPhase.isSpecified() && endPhase.order() < startPhase.order()
+                && !isExplicitOvernight(item, c)) {
+            violations.add("第" + ch + "章章内时段倒流：startPhase=" + startPhase.label()
+                    + " 晚于 endPhase=" + endPhase.label() + "；跨夜请直接推进至次日或置 endPhase=NIGHT");
+        }
+    }
+
     /**
      * 规划段机械硬校验：返回 null 表示通过，非空为需要带反馈重规划的违规描述。
      *
@@ -354,6 +487,11 @@ public final class ContinuityRhythmPolicy {
     public static String validate(List<ChapterPlanItemEntity> chapters,
                                   List<ChapterSummaryEntity> history,
                                   boolean hardJumpRequired) {
+        return validate(chapters, history, hardJumpRequired, false);
+    }
+
+    static String validate(List<ChapterPlanItemEntity> chapters, List<ChapterSummaryEntity> history,
+                           boolean hardJumpRequired, boolean adaptive) {
         if (chapters == null || chapters.isEmpty()) {
             return null;
         }
@@ -365,6 +503,7 @@ public final class ContinuityRhythmPolicy {
                 .toList();
 
         StoryClock prevClock = latestClock(priorSummaries, startNo);
+        StoryDate prevDate = latestDate(priorSummaries, startNo);
         ChapterSummaryEntity prevSummary = priorSummaries.isEmpty() ? null : priorSummaries.get(priorSummaries.size() - 1);
         ContinuityMode prevMode = prevSummary == null ? null : prevSummary.getContinuityMode();
         DayPhase prevStartPhase = DayPhase.UNSPECIFIED;
@@ -393,8 +532,17 @@ public final class ContinuityRhythmPolicy {
             }
             int ch = item.getChapterNo();
             ChapterContinuity c = item.getContinuity();
+            StoryClock nextClock = resolveClock(item, prevClock, prevDate);
+            String time = firstNonBlank(item.getTimeAdvance(), c == null ? null : c.getDisplayTime());
+            StoryDate endDate = StoryDate.parseRangeEnd(time, prevDate);
+            if (endDate != null && (prevDate == null || !endDate.isBefore(prevDate))) {
+                prevDate = endDate;
+            } else if (prevDate != null && nextClock != null && prevClock != null
+                    && nextClock.getElapsedDays() != null && prevClock.getElapsedDays() != null) {
+                prevDate = prevDate.plusDays(Math.max(0, nextClock.getElapsedDays() - prevClock.getElapsedDays()));
+            }
             if (c == null) {
-                prevClock = resolveClock(item, prevClock);
+                prevClock = nextClock;
                 prevMode = null;
                 prevStartPhase = DayPhase.UNSPECIFIED;
                 prevClosing = null;
@@ -405,28 +553,10 @@ public final class ContinuityRhythmPolicy {
             ContinuityMode mode = c.getMode();
             int delta = c.getDeltaDays() == null ? 0 : c.getDeltaDays();
             DayPhase startPhase = c.getStartPhase() == null ? DayPhase.UNSPECIFIED : c.getStartPhase();
-            DayPhase endPhase = c.getEndPhase() == null ? DayPhase.UNSPECIFIED : c.getEndPhase();
             OpeningMove opening = c.getOpeningMove();
             ClosingMove closing = c.getClosingMove();
 
-            // 1. 算术一致性校验
-            if ((mode == ContinuityMode.IMMEDIATE || mode == ContinuityMode.SAME_DAY) && delta > 0) {
-                violations.add("第" + ch + "章 continuity.mode=" + mode + " 时 deltaDays 必须为 0（当前=" + delta + "）");
-            }
-            if (mode == ContinuityMode.TIME_SKIP && delta < 1) {
-                violations.add("第" + ch + "章 continuity.mode=TIME_SKIP 时 deltaDays 必须 ≥ 1（当前=" + delta + "）");
-            }
-            if (mode == ContinuityMode.SAME_DAY && prevClock != null && prevClock.getDayPhase() != null
-                    && prevClock.getDayPhase().isSpecified() && startPhase.isSpecified()
-                    && startPhase.order() < prevClock.getDayPhase().order()) {
-                violations.add("第" + ch + "章同日顺延（SAME_DAY）时间倒流：上章停在 "
-                        + prevClock.getDayPhase().label() + "，本章不能从 " + startPhase.label() + " 起手");
-            }
-            if (startPhase.isSpecified() && endPhase.isSpecified() && endPhase.order() < startPhase.order()
-                    && !isExplicitOvernight(item, c)) {
-                violations.add("第" + ch + "章章内时段倒流：startPhase=" + startPhase.label()
-                        + " 晚于 endPhase=" + endPhase.label() + "；跨夜请直接推进至次日或置 endPhase=NIGHT");
-            }
+            collectTimeOrderViolations(item, prevClock, violations);
 
             // 2. 禁止连续跨日碎跳
             if (ch > 1 && !hardJumpRequired && item.getChapterType() != ChapterType.TRANSITION
@@ -470,7 +600,7 @@ public final class ContinuityRhythmPolicy {
                 String anchor = StringUtils.trimToEmpty(c.getCarryoverAnchor());
                 if (anchor.length() < 4) {
                     violations.add("第" + ch + "章缺少有效 carryoverAnchor（至少 4 字，说明直接咬住上章结尾哪个人/物/未完动作）");
-                } else if ((mode == ContinuityMode.IMMEDIATE || mode == ContinuityMode.SAME_DAY)
+                } else if (!adaptive && (mode == ContinuityMode.IMMEDIATE || mode == ContinuityMode.SAME_DAY)
                         && !prevEntities.isEmpty() && !sharesAnyToken(anchor, prevEntities)) {
                     violations.add("第" + ch + "章 carryoverAnchor（" + anchor + "）未命中上章结尾人物/物品/地点/核心事项，疑似另起炉灶");
                 }
@@ -487,7 +617,7 @@ public final class ContinuityRhythmPolicy {
             }
 
             // 推进滚动状态供同段下一章检查
-            prevClock = resolveClock(item, prevClock);
+            prevClock = nextClock;
             prevMode = mode;
             prevStartPhase = startPhase;
             prevClosing = closing;
@@ -510,7 +640,7 @@ public final class ContinuityRhythmPolicy {
         return violations.isEmpty() ? null : String.join("；", violations);
     }
 
-    /** 为规划层渲染动态节奏与开尾避让硬约束（全题材通用）。 */
+    /** 为规划层渲染客观时间参考（不再施加连续跳时禁用、强制无缝承接或开尾手法互斥）。 */
     public static String renderPlanningGuidance(List<ChapterSummaryEntity> history, boolean hardJumpRequired) {
         if (history == null || history.isEmpty()) {
             return "";
@@ -523,38 +653,12 @@ public final class ContinuityRhythmPolicy {
         if (ordered.isEmpty()) {
             return "";
         }
-        ChapterSummaryEntity last = ordered.get(ordered.size() - 1);
         StoryClock lastClock = latestClock(ordered, null);
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("\n\n【章间节奏与首尾承接硬约束】");
-        if (lastClock != null) {
-            sb.append("\n- 当前权威时钟基准：").append(lastClock.renderLabel());
+        if (lastClock == null) {
+            return "";
         }
-        if (last.getClosingMove() == ClosingMove.CLIFFHANGER_ACTION
-                || last.getClosingMove() == ClosingMove.UNRESOLVED_DIALOGUE) {
-            sb.append("\n- 上章以 ").append(last.getClosingMove())
-                    .append("（动作/对白悬停）收尾：本章 continuity.mode **必须为 IMMEDIATE**，openingMove 必须直接接住该动作或话头。");
-        } else if (!hardJumpRequired && last.getContinuityMode() == ContinuityMode.TIME_SKIP) {
-            sb.append("\n- 上章已跨日跳接（TIME_SKIP）：本章 **禁止再用 TIME_SKIP**，请选 IMMEDIATE 或 SAME_DAY 把情节演透。");
-        } else if (!hardJumpRequired) {
-            sb.append("\n- 默认优先使用 IMMEDIATE 或 SAME_DAY 保持整块连续性；仅在当前事件明确告一段落且需要推时间时才用 TIME_SKIP。");
-        }
-
-        int from = Math.max(0, ordered.size() - (ATMOSPHERE_WINDOW_SIZE - 1));
-        List<ChapterSummaryEntity> window = ordered.subList(from, ordered.size());
-        boolean usedAtmOpen = window.stream().anyMatch(s -> s.getOpeningMove() == OpeningMove.SCENE_ATMOSPHERE);
-        boolean usedAtmClose = window.stream().anyMatch(s -> s.getClosingMove() == ClosingMove.AMBIENT_AFTERGLOW);
-        if (usedAtmOpen || usedAtmClose) {
-            sb.append("\n- 开尾手法互斥禁用：");
-            if (usedAtmOpen) {
-                sb.append("近 ").append(window.size()).append(" 章已用过 SCENE_ATMOSPHERE，本章**禁止再用环境/景物起手**；");
-            }
-            if (usedAtmClose) {
-                sb.append("近 ").append(window.size()).append(" 章已用过 AMBIENT_AFTERGLOW，本章**禁止再用环境/声音余韵收尾**。");
-            }
-        }
-        return sb.toString();
+        return "\n\n【当前时间参考】\n- 上章结束时间基准：" + lastClock.renderLabel()
+                + "\n- 本章可根据剧情需要自由选择无缝承接、同日顺延、略过过渡或连续跳时，只需与既成时间线保持一致。";
     }
 
     public static String feedback(String issue) {
@@ -731,13 +835,272 @@ public final class ContinuityRhythmPolicy {
         return aliases;
     }
 
+    private record PreservedTime(String displayTime, StoryDate resolvedDate, Integer resolvedElapsedDays,
+                                 boolean deferredOrRejected) {
+        private PreservedTime(String displayTime, StoryDate resolvedDate, Integer resolvedElapsedDays) {
+            this(displayTime, resolvedDate, resolvedElapsedDays, false);
+        }
+    }
+
+    private record EraAnchor(String eraYear, String monthSeason, String dayPart) {
+        boolean hasStructure() {
+            return eraYear != null || monthSeason != null;
+        }
+
+        String eraAndMonthPrefix() {
+            StringBuilder sb = new StringBuilder();
+            if (eraYear != null) sb.append(eraYear);
+            if (monthSeason != null) sb.append(monthSeason);
+            return sb.toString();
+        }
+
+        String dateBase() {
+            StringBuilder sb = new StringBuilder();
+            if (eraYear != null) sb.append(eraYear);
+            if (monthSeason != null) sb.append(monthSeason);
+            if (dayPart != null) sb.append(dayPart);
+            return sb.toString();
+        }
+    }
+
     /**
-     * 判定摘要模型生成的 timePoint 是否明显不可信（应回退到计划权威时钟）：
-     * 1) 含 "某日/某月/某年/某天/某时/未知/不详" 等模糊占位词；
-     * 2) 公历绝对日期早于上章可信锚 prevDate；
-     * 3) 带有明确的阿拉伯或中文纪年数字（如 "四零六年"），且严格小于权威时钟中的纪年（如 "四零七年"），
-     *    常见于摘要把正文回忆/卷宗中的旧案年份错抄成了本章时间点。
+     * 全题材主时钟精度防退化：
+     * - 遇到显式跨年大跳词时不强拼旧年份/旧纪年；
+     * - 公历分支：保留完整公历，补齐缺年份月日（支持 12月→1月 跨年）、星期+时段对齐、相对推进词、同日纯时段；
+     * - 非公历/玄幻/古风/星历分支：保留已有 L1 纪年锚，按缺级补回 prevEraYear / prevMonthSeason / 同日底板；
+     * - 纯天数/无历法：原样保留，绝不强造公历或虚构纪年。
      */
+    static PreservedTime preserveCalendarPrecision(String actualTime,
+                                                   StoryDate prevDate,
+                                                   String prevDisplay,
+                                                   int plannedDelta,
+                                                   int baseElapsedDays) {
+        if (StringUtils.isBlank(actualTime)) {
+            return new PreservedTime(actualTime, null, null);
+        }
+        String trimmed = actualTime.trim();
+        if (EXPLICIT_CROSS_YEAR_JUMP.matcher(trimmed).find()) {
+            return new PreservedTime(trimmed, null, null);
+        }
+
+        // 1. 公历分支：历史有公历日期锚且本章非架空历法/非农历
+        if (prevDate != null && !StoryDate.isFictionalCalendar(trimmed) && !StoryDate.hasLunarMarkers(trimmed)) {
+            // 1a. 已有完整公历年月日或已带明确公历年份 -> 原样保留
+            if (GREGORIAN_YEAR_PREFIX.matcher(trimmed).find()) {
+                StoryDate parsed = StoryDate.parseRangeEnd(trimmed, prevDate);
+                Integer elapsed = parsed != null && !parsed.isBefore(prevDate)
+                        ? baseElapsedDays + prevDate.daysUntil(parsed) : null;
+                return new PreservedTime(trimmed, parsed, elapsed);
+            }
+
+            // 1b. 仅含月日缺年份（如 "六月二十四日傍晚六点" / "6月24日傍晚六点"）-> 补齐 YYYY年M月D日（跨年 12月->1月 自动 year+1）
+            Matcher mdMatcher = GREGORIAN_MD_FRAGMENT.matcher(trimmed);
+            if (mdMatcher.find()) {
+                StoryDate parsed = StoryDate.parseAbsolute(trimmed, prevDate);
+                if (parsed == null || (parsed.isBefore(prevDate) && prevDate.month() >= 11)) {
+                    // 尝试跨年（如 2002-12-30 -> 1月2日，或 2003-12-30 -> 2月29日闰年）
+                    StoryDate nextYearBase = StoryDate.of(prevDate.year() + 1, 1, 1);
+                    StoryDate nextYearParsed = StoryDate.parseAbsolute(trimmed, nextYearBase);
+                    if (nextYearParsed != null && nextYearParsed.month() <= 2 && !nextYearParsed.isBefore(prevDate)) {
+                        parsed = nextYearParsed;
+                    }
+                }
+                if (parsed != null) {
+                    String rebuilt = trimmed.substring(0, mdMatcher.start())
+                            + parsed
+                            + trimmed.substring(mdMatcher.end());
+                    Integer elapsed = !parsed.isBefore(prevDate)
+                            ? baseElapsedDays + prevDate.daysUntil(parsed) : null;
+                    return new PreservedTime(rebuilt, parsed, elapsed);
+                }
+            }
+
+            // 1c. 相对周/天数+星期 或 裸星期（如 "下周三傍晚" / "两周后周三" / "三天后周六" / "周五傍晚"）
+            StoryDate.RelativeWeekdayResolution weekdayRes = StoryDate.resolveRelativeWeekday(trimmed, prevDate, plannedDelta);
+            if (weekdayRes != null) {
+                if (weekdayRes.rejected()) {
+                    return new PreservedTime(trimmed, null, null, true);
+                }
+                if (weekdayRes.hasDate()) {
+                    StoryDate aligned = weekdayRes.resolvedDate();
+                    String rebuilt = buildGregorianFromWeekday(aligned, weekdayRes, trimmed);
+                    return new PreservedTime(rebuilt, aligned, baseElapsedDays + prevDate.daysUntil(aligned));
+                }
+            }
+
+            // 1d. 仅含相对推进词（如 "次日清晨" / "三天后傍晚" / "当晚"）-> 用 StoryDate.advanceFromRelative 补全 YYYY年M月D日 前缀
+            StoryDate relDate = StoryDate.advanceFromRelative(trimmed, prevDate);
+            if (relDate != null) {
+                String rebuilt = buildGregorianFromRelative(relDate, trimmed);
+                Integer elapsed = !relDate.isBefore(prevDate)
+                        ? baseElapsedDays + prevDate.daysUntil(relDate) : null;
+                return new PreservedTime(rebuilt, relDate, elapsed);
+            }
+
+            // 1e. 仅含纯时段且同日（delta == 0）-> 补全 prevDate 前缀（约定语境仅检查约定引导词前的当前时段）
+            int deferredStart = (weekdayRes != null && weekdayRes.hasDeferredOnly())
+                    ? weekdayRes.firstDeferredStart()
+                    : StoryDate.firstDeferredAppointmentStart(trimmed);
+            String phaseProbe = deferredStart >= 0 ? trimmed.substring(0, deferredStart) : trimmed;
+            if (plannedDelta == 0 && StoryClock.parsePhase(phaseProbe).isSpecified()) {
+                return new PreservedTime(prevDate + trimmed, prevDate, baseElapsedDays);
+            }
+            return new PreservedTime(trimmed, null, null, deferredStart >= 0);
+        }
+
+        // 2. 非公历/玄幻/古风/星历分支：prevDate == null 且历史 prevDisplay 含结构化 L1 纪年锚或 L2 月/季锚
+        if (prevDate == null && StringUtils.isNotBlank(prevDisplay)) {
+            EraAnchor prevEra = parseEraAnchor(prevDisplay);
+            if (!prevEra.hasStructure()) {
+                // 纯天数/无历法（如 "副本第3夜"、"昨日傍晚"）-> 绝不强造公历或虚构纪年
+                return new PreservedTime(trimmed, null, null);
+            }
+            EraAnchor curEra = parseEraAnchor(trimmed);
+            // 2a. 本章已有 L1 纪年锚 -> 原样保留
+            if (curEra.eraYear() != null) {
+                return new PreservedTime(trimmed, null, null);
+            }
+            // 2b. 丢纪年但有月/季（如 "三月初三傍晚" / "霜月第6日午后"）-> 补回 prevEraYear
+            if (curEra.monthSeason() != null) {
+                if (prevEra.eraYear() != null) {
+                    return new PreservedTime(prevEra.eraYear() + trimmed, null, null);
+                }
+                return new PreservedTime(trimmed, null, null);
+            }
+            // 2c. 丢纪年与月/季但有日（如 "初五夜里"）-> 补回 prevEraYear + prevMonthSeason
+            if (curEra.dayPart() != null) {
+                String prefix = prevEra.eraAndMonthPrefix();
+                if (!prefix.isEmpty()) {
+                    return new PreservedTime(prefix + trimmed, null, null);
+                }
+                return new PreservedTime(trimmed, null, null);
+            }
+            // 2d. 仅含纯时段或相对词 -> 同日拼回前章日期底板，跨日至少保留 prevEraYear（及月/季锚）前缀
+            boolean crossDay = plannedDelta > 0
+                    || (RELATIVE_CROSS_DAY.matcher(trimmed).find() && !StoryDate.hasNegatedOvernight(trimmed));
+            if (!crossDay) {
+                String basePrefix = prevEra.dateBase();
+                if (!basePrefix.isEmpty()) {
+                    String suffix = stripSameDayRelativeWord(trimmed);
+                    return new PreservedTime(basePrefix + suffix, null, null);
+                }
+            } else {
+                String prefix = prevEra.eraAndMonthPrefix();
+                if (!prefix.isEmpty()) {
+                    return new PreservedTime(prefix + "，" + trimmed, null, null);
+                }
+            }
+        }
+
+        return new PreservedTime(trimmed, null, null);
+    }
+
+    private static String buildGregorianFromWeekday(StoryDate targetDate,
+                                                    StoryDate.RelativeWeekdayResolution resolution,
+                                                    String raw) {
+        String prefix = raw.substring(0, resolution.matchStart()).trim();
+        String matched = raw.substring(resolution.matchStart(), resolution.matchEnd());
+        String suffix = raw.substring(resolution.matchEnd()).trim();
+        if (prefix.isEmpty()) {
+            suffix = suffix.replaceFirst("^[，,、\\s]+", "");
+        }
+        String phaseFallback = "";
+        if (!StoryClock.parsePhase(suffix).isSpecified()) {
+            if (matched.startsWith("当晚")) {
+                phaseFallback = "晚";
+            } else if (matched.startsWith("次晨")) {
+                phaseFallback = "清晨";
+            }
+        }
+        String dateLabel = targetDate + "（" + StoryDate.formatDayOfWeekCn(resolution.matchedDayOfWeek()) + "）";
+        return prefix + dateLabel + phaseFallback + suffix;
+    }
+
+    private static String buildGregorianFromRelative(StoryDate targetDate, String raw) {
+        if (raw.startsWith("次晨")) {
+            String rest = raw.substring(2).trim();
+            return targetDate + (rest.isEmpty() ? "清晨" : (StoryClock.parsePhase(rest).isSpecified() ? rest : "清晨" + rest));
+        }
+        if (raw.startsWith("当晚")) {
+            String rest = raw.substring(2).trim();
+            return targetDate + (rest.isEmpty() ? "晚" : (StoryClock.parsePhase(rest).isSpecified() ? rest : "晚" + rest));
+        }
+        Matcher relPrefix = RELATIVE_DATE_PREFIX.matcher(raw);
+        if (relPrefix.find()) {
+            String rest = raw.substring(relPrefix.end()).trim();
+            return rest.isEmpty() ? targetDate.toString() : targetDate + rest;
+        }
+        Matcher advPrefix = RELATIVE_ADVANCE_FRAGMENT.matcher(raw);
+        if (advPrefix.find()) {
+            String rest = raw.substring(advPrefix.end()).trim();
+            return rest.isEmpty() ? targetDate.toString() : targetDate + rest;
+        }
+        return targetDate + "，" + raw;
+    }
+
+    private static String stripSameDayRelativeWord(String raw) {
+        if (raw.startsWith("当晚")) {
+            String rest = raw.substring(2).trim();
+            return rest.isEmpty() ? "晚" : rest;
+        }
+        String stripped = raw.replaceFirst("^(?:承接上章)?(?:同日|当日|当天|是日)[，,、\\s]*", "").trim();
+        return stripped.isEmpty() ? raw : stripped;
+    }
+
+    private static EraAnchor parseEraAnchor(String text) {
+        if (StringUtils.isBlank(text)) {
+            return new EraAnchor(null, null, null);
+        }
+        String eraYear = null;
+        int afterEraIdx = 0;
+
+        Matcher cal = L1_ERA_CALENDAR.matcher(text);
+        if (cal.find()) {
+            eraYear = cal.group().replaceAll("\\s+", "");
+            afterEraIdx = cal.end();
+        } else {
+            Matcher gz = L1_GANZHI_YEAR.matcher(text);
+            if (gz.find()) {
+                eraYear = gz.group().replaceAll("\\s+", "");
+                afterEraIdx = gz.end();
+            } else {
+                Matcher reign = L1_REIGN_YEAR.matcher(text);
+                while (reign.find()) {
+                    String prefix = reign.group(1);
+                    if (!NON_REIGN_PREFIX.matcher(prefix).find()) {
+                        eraYear = reign.group().replaceAll("\\s+", "");
+                        afterEraIdx = reign.end();
+                        break;
+                    }
+                }
+            }
+        }
+
+        String tail = text.substring(afterEraIdx);
+        String monthSeason = null;
+        int afterMonthIdx = 0;
+        Matcher monthMatcher = L2_MONTH_ANCHOR.matcher(tail);
+        if (monthMatcher.find()) {
+            monthSeason = monthMatcher.group().replaceAll("\\s+", "");
+            afterMonthIdx = monthMatcher.end();
+        } else {
+            Matcher seasonMatcher = L2_SEASON_ANCHOR.matcher(tail);
+            if (seasonMatcher.find()) {
+                monthSeason = seasonMatcher.group().replaceAll("\\s+", "");
+                afterMonthIdx = seasonMatcher.end();
+            }
+        }
+
+        String dayTail = tail.substring(afterMonthIdx);
+        String dayPart = null;
+        Matcher dayMatcher = L3_DAY_ANCHOR.matcher(dayTail);
+        if (dayMatcher.find()) {
+            dayPart = dayMatcher.group().replaceAll("\\s+", "");
+        }
+        return new EraAnchor(eraYear, monthSeason, dayPart);
+    }
+
+    /** 判定摘要模型生成的 timePoint 是否明显不可信（应回退到计划权威时钟）： */
     private static boolean isUnreliableSummaryTimePoint(String summaryTimePoint,
                                                         String authorityDisplayTime,
                                                         StoryDate prevDate) {

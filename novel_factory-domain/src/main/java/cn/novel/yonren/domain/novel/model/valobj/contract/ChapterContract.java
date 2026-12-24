@@ -141,10 +141,9 @@ public record ChapterContract(
     }
 
 
+    /** 章末钩子可选，场景计划通过 keyEvents 提供事件。 */
     public boolean isComplete() {
-        return StringUtils.isNotBlank(dramaticTask)
-                && mustHappen != null && !mustHappen.isEmpty()
-                && StringUtils.isNotBlank(endingImage);
+        return StringUtils.isNotBlank(dramaticTask) && mustHappen != null && !mustHappen.isEmpty();
     }
 
     /** 缺失项（供兜底补全与观测归因） */
@@ -155,9 +154,6 @@ public record ChapterContract(
         }
         if (mustHappen == null || mustHappen.isEmpty()) {
             missing.add("必须事件(keyEvents)");
-        }
-        if (StringUtils.isBlank(endingImage)) {
-            missing.add("结尾落点(endingHook)");
         }
         return missing;
     }

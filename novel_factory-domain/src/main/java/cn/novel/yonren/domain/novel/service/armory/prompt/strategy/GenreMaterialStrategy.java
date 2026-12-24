@@ -40,6 +40,10 @@ public class GenreMaterialStrategy implements PromptRuleStrategy {
         if (PromptContext.isDirectWriter(scene, ctx)) {
             return List.of();
         }
+        // 小幕模式使用作者自身的风格与底稿，不注入题材教材、结构模板或范例。
+        if (ctx != null && ctx.isMiniArcMode()) {
+            return List.of();
+        }
         List<GenreType> genres = GenreType.matching(ctx.getTheme(), ctx.getStyle());
         GenreType primary = genres.isEmpty() ? GenreType.DEFAULT : genres.get(0);
         List<PromptRule> rules = new ArrayList<>();

@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedState;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
@@ -18,11 +19,36 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class FactReferenceSourceTest {
+    @Test
+    void evidenceWindowRequiresUniqueQuoteAndStaysWithinTheParagraph() {
+        assertEquals("她收起纸条，说好明日再来。", FactReferenceSource.uniqueWindow(
+                "昨天的事。\n她收起纸条，说好明日再来。\n第二天。", "明日再来"));
+        assertNull(FactReferenceSource.uniqueWindow("她答应了。\n她答应了。", "她答应了"));
+        assertNull(FactReferenceSource.uniqueWindow("她没答应。", "她已答应"));
+        assertEquals("她听见“咔嗒”一声。", FactReferenceSource.uniqueWindow(
+                "前文。\n她听见“咔嗒”一声。\n后文。", "听见‘咔嗒’一声"));
+        assertEquals("“……稍后再来。”", FactReferenceSource.uniqueWindow("“……稍后再来。”", "“稍后再来。”"));
+        assertNull(FactReferenceSource.uniqueWindow("她有两件。", "她有三件。"));
+        assertNull(FactReferenceSource.uniqueWindow("她有两件。", "。"));
+        assertNull(FactReferenceSource.uniqueWindow("她的声音忽然停下。", "她的……停下。"));
+        assertNull(FactReferenceSource.uniqueWindow("“说 过”。\n“说  过”。", "‘说过’"));
+    }
+
     private final Path story = Path.of("synthetic-story");
 
     private ChapterSummaryEntity summary(int no, String hash, String state, String evidence) {
         return ChapterSummaryEntity.builder().chapterNo(no).manuscriptHash(hash)
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("甲", state, evidence))).build();
+                .characterStates(List.of(observedState("甲", state, evidence, evidence + "。"))).build();
+    }
+
+    @Test
+    void legacySummaryCannotPromoteANarratorsReportEvenWithUniqueUnquotedEvidence() throws Exception {
+        var repository = mock(IStoryRepository.class);
+        var chapter = new ChapterContentEntity(1, "来信", "甲听说乙已交款。");
+        when(repository.readChapter(story, 1)).thenReturn(chapter);
+        var old = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(ChapterManuscript.of(chapter).hash())
+                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("乙", "交款完成", "乙已交款"))).build();
+        assertTrue(FactReferenceSource.select(List.of(old), 2, repository, story, 12).isEmpty());
     }
 
     @Test
@@ -94,13 +120,13 @@ class FactReferenceSourceTest {
     @Test
     void hydrateForWritingCompletesShortRefsAndAutoBindsCastWithoutMutatingOriginalPlan() throws Exception {
         var repository = mock(IStoryRepository.class);
-        var chapter = ChapterContentEntity.builder().chapterNo(1).title("信件").content("甲收到旧信。甲攥着木牌。").build();
+        var chapter = ChapterContentEntity.builder().chapterNo(1).title("信件").content("甲收到旧信。甲攥着木牌。旧木牌的边角还在滴水。").build();
         var hash = ChapterManuscript.of(chapter).hash();
         when(repository.readChapter(story, 1)).thenReturn(chapter);
 
         var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash)
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("甲", "已收信", "甲收到旧信")))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧木牌", "在甲手中", "甲攥着木牌")))
+                .characterStates(List.of(observedState("甲", "已收信", "甲收到旧信", chapter.getContent())))
+                .itemStates(List.of(observedState("旧木牌", "在甲手中", "甲攥着木牌", chapter.getContent())))
                 .build();
         // 简写引用（仅填 ledger/subject/status，无 hash/evidence）+ 伪造状态引用
         FactReference shortValidItem = new FactReference("ITEM", null, null, "旧木牌", "在甲手中", null);
@@ -159,7 +185,7 @@ class FactReferenceSourceTest {
         when(repository.readChapter(story, 1)).thenReturn(ch1);
 
         var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("工资信封", "未拆封，被收回抽屉", "工资信封未拆封，被收回抽屉。")))
+                .itemStates(List.of(observedState("工资信封", "未拆封，被收回抽屉", "工资信封未拆封，被收回抽屉。", ch1.getContent())))
                 .build();
 
         FactReference withTrailingChapter = new FactReference("ITEM", null, null, "工资信封", "未拆封，被收回抽屉（第1章）", null);
@@ -185,8 +211,8 @@ class FactReferenceSourceTest {
         when(repository.readChapter(story, 1)).thenReturn(ch1);
 
         var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("甲", "已收信", "甲收到旧信")))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("铜钥匙", "锁进抽屉", "乙将铜钥匙锁进抽屉")))
+                .characterStates(List.of(observedState("甲", "已收信", "甲收到旧信", ch1.getContent())))
+                .itemStates(List.of(observedState("铜钥匙", "锁进抽屉", "乙将铜钥匙锁进抽屉", ch1.getContent())))
                 .build();
         var selected = FactReferenceSource.select(List.of(summary1), 2, repository, story, FactReferenceSource.COMPACT_CATALOG_LIMIT);
         String catalog = FactReferenceSource.renderCompactCatalog(selected, FactReferenceSource.COMPACT_CATALOG_LIMIT);
@@ -233,7 +259,7 @@ class FactReferenceSourceTest {
         var hash2 = ChapterManuscript.of(ch2).hash();
         when(repository.readChapter(story, 2)).thenReturn(ch2);
         var summary2 = ChapterSummaryEntity.builder().chapterNo(2).manuscriptHash(hash2)
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("丙", "已到镇口", "丙赶到镇口")))
+                .characterStates(List.of(observedState("丙", "已到镇口", "丙赶到镇口", ch2.getContent())))
                 .build();
         var ch3Hydrated = FactReferenceSource.hydrateForWriting(
                 chapters.get(1), List.of(summary1, summary2), 3, repository, story);

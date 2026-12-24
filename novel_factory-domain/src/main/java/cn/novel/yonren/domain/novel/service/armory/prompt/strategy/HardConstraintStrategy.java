@@ -18,7 +18,7 @@ public class HardConstraintStrategy implements PromptRuleStrategy, CriticalPromp
 
     @Override
     public String assetDescription() {
-        return "rules/hard-constraints.md（计划场景另需 rules/plan-targets.md）";
+        return "rules/plan-targets.md（计划）与 rules/hard-constraints.md（正文/修订）";
     }
 
     /** 放 rules/ 目录避开 references 索引扫描，防止与动态资料选择重复注入 */
@@ -33,7 +33,11 @@ public class HardConstraintStrategy implements PromptRuleStrategy, CriticalPromp
         if (PromptContext.isDirectWriter(scene, ctx)) {
             return false;
         }
-        // 三类"要落笔"的场景：计划（把约束落成每章安排）、正文（逐条执行）、修订（不得改坏）
+        // 小幕整幕构想与整幕正文自带短任务说明，不再注入逐章 plan-targets / 旧硬约束模板
+        if (ctx != null && ctx.isMiniArcMode()) {
+            return false;
+        }
+        // 计划只加载规划层专用指引（plan-targets）；正文（非 DIRECT）与修订加载硬约束
         return scene == PromptScene.CHAPTER_PLAN
                 || scene == PromptScene.CHAPTER_CONTENT
                 || scene == PromptScene.CHAPTER_REVISE;
@@ -42,15 +46,16 @@ public class HardConstraintStrategy implements PromptRuleStrategy, CriticalPromp
     @Override
     public List<PromptRule> load(PromptScene scene, PromptContext ctx) {
         List<PromptRule> rules = new java.util.ArrayList<>();
-        String content = fileLoader.load(FILE);
-        if (content != null) {
-            rules.add(new PromptRule("hard-constraints", content, PromptRule.InjectPosition.USER_TAIL));
-        }
         if (scene == PromptScene.CHAPTER_PLAN) {
             String targets = fileLoader.load(PLAN_TARGETS_FILE);
             if (targets != null) {
                 rules.add(new PromptRule("plan-targets", targets, PromptRule.InjectPosition.USER_TAIL));
             }
+            return rules;
+        }
+        String content = fileLoader.load(FILE);
+        if (content != null) {
+            rules.add(new PromptRule("hard-constraints", content, PromptRule.InjectPosition.USER_TAIL));
         }
         return rules;
     }

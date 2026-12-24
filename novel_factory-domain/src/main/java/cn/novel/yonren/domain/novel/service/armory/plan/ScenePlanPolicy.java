@@ -138,6 +138,10 @@ public final class ScenePlanPolicy {
             if (StringUtils.isBlank(scene.outcome()) && StringUtils.isBlank(scene.function())) {
                 violations.add(at + ".outcome 或 function 必须非空");
             }
+            if (StringUtils.isBlank(writerOutcome(scene))
+                    && (hasRecoveryMarker(scene.function()) || hasRecoveryMarker(scene.outcome()))) {
+                violations.add(at + ".outcome 回收登记必须附实际结果");
+            }
             if (StringUtils.isBlank(scene.resistance()) && !quietFunction(scene.function())) {
                 violations.add(at + ".resistance 推进场景需要阻力或 uncertainty（过渡/消化/余韵可无外部冲突）");
             }
@@ -164,6 +168,20 @@ public final class ScenePlanPolicy {
         return List.of("transition", "digestion", "afterglow", "quiet").stream()
                 .anyMatch(type -> value.equals(type) || value.startsWith(type + ":")
                         || value.startsWith(type + "：") || value.startsWith(type + " "));
+    }
+
+    public static boolean hasRecoveryMarker(String text) {
+        return text != null && RECOVERY_MARKER_LINE.matcher(text).find();
+    }
+
+    public static String deliveryGuidance(ChapterPlanItemEntity item) {
+        var binding = item == null ? null : item.getPlanBinding();
+        if (binding == null || binding.requiredDeliveries() == null) return "";
+        StringBuilder text = new StringBuilder("场景是建议。可按人物选择改变结果，未发生的结果不能供后续行动使用。保留作者约束与授权路线。");
+        for (String required : binding.requiredDeliveries()) {
+            if (StringUtils.isNotBlank(required)) text.append("\n本章须交代：").append(required);
+        }
+        return text.toString();
     }
 
     /** 伏笔回收登记只留在权威计划；写手只读实质落点，不删同行叙述或对白。 */
@@ -329,6 +347,8 @@ public final class ScenePlanPolicy {
             return "";
         }
         StringBuilder sb = new StringBuilder("\n\n【场景安排】用这些信息安排人物的反应和本场经过。\n");
+        String guidance = deliveryGuidance(item);
+        if (!guidance.isBlank()) sb.append(guidance).append('\n');
         if (EffectiveRoutePolicy.hasRoute(item)) appendWritingLine(sb, "选择带来的行动", item.getMainLineAdvance());
         int index = 1;
         for (ScenePlan scene : item.getScenes()) {
@@ -344,7 +364,8 @@ public final class ScenePlanPolicy {
             appendWritingLine(sb, "当下想做的事", scene.intention());
             appendWritingLine(sb, "眼前的阻碍", scene.resistance());
             String outcome = writerOutcome(scene);
-            appendWritingLine(sb, "本场落点", StringUtils.defaultIfBlank(outcome, scene.function()));
+            if (StringUtils.isBlank(outcome)) appendWritingLine(sb, "本场作用（结果开放）", scene.function());
+            else appendWritingLine(sb, "本场落点", outcome);
             if (StringUtils.isNotBlank(outcome) && quietFunction(scene.function())
                     && !outcome.trim().equals(scene.function().trim())) {
                 appendWritingLine(sb, "余味与节奏", scene.function());
@@ -632,11 +653,12 @@ public final class ScenePlanPolicy {
     /** 非空场景的 1 基序号，与 LEGACY 写作整理的 scene.number 一致。 */
     public record WriterPayoff(int sceneNumber, String excerpt, String guidance) { }
 
-    /** 写手专用戏底：缺禁泄上下文时省略；缺可信 POV 时只允许本场原有、可回查的可见反应。 */
+    /** 写手专用戏底：不依赖自动禁泄词表，保留在场人物、POV 归属与显式隐匿约束检查。 */
     public static String projectWriterSubtext(ScenePlan scene, String trustedPov, List<String> unrevealedKeywords) {
-        if (scene == null || StringUtils.isBlank(scene.subtext()) || unrevealedKeywords == null) {
+        if (scene == null || StringUtils.isBlank(scene.subtext())) {
             return "";
         }
+        List<String> keywords = unrevealedKeywords == null ? List.of() : unrevealedKeywords;
         String[] lines = scene.subtext().strip().split("\\R");
         if (lines.length > 2) {
             return "";
@@ -650,7 +672,7 @@ public final class ScenePlanPolicy {
             String actor = fields[1].strip();
             String cue = fields[2].strip();
             if (actor.isEmpty() || cue.isEmpty() || !scene.characters().contains(actor)
-                    || permittedWriterCue(line, null, unrevealedKeywords) == null
+                    || permittedWriterCue(line, null, keywords) == null
                     || containsWithheldCue(causality, line)) {
                 continue;
             }
@@ -663,7 +685,7 @@ public final class ScenePlanPolicy {
         if (cues.isEmpty()) return "";
         String projected = "台面下心思与信息差：" + String.join("；", cues)
                 + "（仅作表演指引，不新增事实或任务，不把规划句子原样写成台词；按各自立场写出真实反应。）";
-        return permittedWriterCue(projected, null, unrevealedKeywords) == null ? "" : projected;
+        return permittedWriterCue(projected, null, keywords) == null ? "" : projected;
     }
 
     private static boolean matchesVisibleStep(SceneCausality causality, String actor, String cue) {
@@ -703,6 +725,50 @@ public final class ScenePlanPolicy {
     private static String text(String value) {
         return StringUtils.defaultString(value);
     }
+    /** 只裁剪本版被撤权的用途。计划原件和独立步骤保留，受影响场景的落点留给正文建立。 */
+    public static ChapterPlanItemEntity restrictForWriting(ChapterPlanItemEntity item, Set<String> sites,
+                                                            Set<String> blockedSteps, Set<FactReference> allowed) {
+        if (sites.isEmpty() || item.getScenes() == null) return copyWithScenes(item, item.getScenes());
+        var scenes = new ArrayList<ScenePlan>();
+        for (var scene : item.getScenes()) {
+            String prefix = "s" + (scenes.size() + 1) + ".";
+            boolean affected = sites.stream().anyMatch(key -> key.startsWith(prefix));
+            if (scene == null) {
+                scenes.add(null);
+                continue;
+            }
+            var causal = scene.causality();
+            if (causal != null) {
+                var steps = causal.steps();
+                if (affected && steps != null) {
+                    var kept = new ArrayList<SceneCausality.CausalStep>();
+                    for (int i = 0; i < steps.size(); i++) {
+                        var step = steps.get(i);
+                        String key = prefix + (i + 1);
+                        if (step == null || blockedSteps.contains(key + "a")) continue;
+                        kept.add(blockedSteps.contains(key + "r")
+                                ? new SceneCausality.CausalStep(step.actor(), step.action(), null, null, null, step.requires())
+                                : step);
+                    }
+                    steps = kept;
+                }
+                causal = new SceneCausality(causal.actors(), steps, affected ? null : causal.terms(),
+                        causal.constraints() == null ? null : causal.constraints().stream().filter(allowed::contains).toList(),
+                        causal.verificationObligations(), causal.forbiddenActions());
+            }
+            scenes.add(new ScenePlan(scene.id(), scene.characters(), sites.contains(prefix + "intent") ? null : scene.intention(),
+                    scene.resistance(), scene.entryStates().stream().filter(allowed::contains).toList(),
+                    affected ? null : scene.outcome(), affected ? "本场结果开放，必要条件可由正文建立，未成立时保留尝试或疑问。" : scene.function(),
+                    scene.milestoneRefs(), scene.location(), scene.time(), causal, affected ? null : scene.subtext(), scene.recall()));
+        }
+        var projected = copyWithScenes(item, scenes);
+        normalize(projected);
+        if (sites.contains("goal")) projected.setGoal(null);
+        if (sites.contains("payoff")) projected.setChapterPayoff(null);
+        if (sites.contains("ending")) projected.setEndingHook(null);
+        return projected;
+    }
+
     public static ChapterPlanItemEntity copyWithScenes(ChapterPlanItemEntity src, List<ScenePlan> scenes) {
         return new ChapterPlanItemEntity(
                 src.getChapterNo(),

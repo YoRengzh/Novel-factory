@@ -29,7 +29,8 @@ public class PlotStructureStrategy implements PromptRuleStrategy, CriticalPrompt
 
     @Override
     public boolean supports(PromptScene scene, PromptContext ctx) {
-        return scene == PromptScene.CHAPTER_PLAN;
+        // 规划层已由 rules/plan-targets.md 承载核心软引导，不再默认注入结构诊断教材
+        return false;
     }
 
     @Override

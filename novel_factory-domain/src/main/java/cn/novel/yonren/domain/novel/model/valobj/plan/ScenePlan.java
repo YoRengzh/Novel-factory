@@ -18,7 +18,20 @@ public record ScenePlan(String id, List<String> characters, String intention, St
                         List<FactReference> entryStates, String outcome, String function,
                         List<String> milestoneRefs, String location, String time,
                         @JsonInclude(JsonInclude.Include.NON_NULL) SceneCausality causality,
-                        @JsonInclude(JsonInclude.Include.NON_NULL) String subtext) {
+                        @JsonInclude(JsonInclude.Include.NON_NULL) String subtext,
+                        @JsonInclude(JsonInclude.Include.NON_NULL) SceneRecall recall) {
+
+    public ScenePlan(String id, List<String> characters, String intention, String resistance,
+                     List<FactReference> entryStates, String outcome, String function,
+                     List<String> milestoneRefs, String location, String time, SceneCausality causality, String subtext) {
+        this(id, characters, intention, resistance, entryStates, outcome, function,
+                milestoneRefs, location, time, causality, subtext, null);
+    }
+
+    public ScenePlan withRecall(SceneRecall source) {
+        return new ScenePlan(id, characters, intention, resistance, entryStates, outcome, function,
+                milestoneRefs, location, time, causality, subtext, source);
+    }
 
     /** 保留旧十参、十一参入口；缺省可选字段为 null，不改变旧 JSON/hash。 */
     public ScenePlan(String id, List<String> characters, String intention, String resistance,

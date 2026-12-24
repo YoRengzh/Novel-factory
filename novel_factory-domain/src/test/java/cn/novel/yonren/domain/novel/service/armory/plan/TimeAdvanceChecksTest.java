@@ -45,12 +45,9 @@ class TimeAdvanceChecksTest {
     }
 
     @Test
-    void parseAbsolute_yearMonthOnly() {
-        StoryDate d = StoryDate.parseAbsolute("2012年8月", null);
-
-        assertEquals(2012, d.year());
-        assertEquals(8, d.month());
-        assertEquals(1, d.day(), "只有年月时取 1 号");
+    void yearMonthAloneCannotEstablishACalendarDay() {
+        assertNull(StoryDate.parseAbsolute("2012年8月", null));
+        assertNull(StoryDate.parseAbsolute("2012年8月下旬", StoryDate.of(2012, 7, 4)));
     }
 
     @Test
@@ -419,5 +416,39 @@ class TimeAdvanceChecksTest {
         assertNull(StoryDate.parseRangeEnd("2002年2月29日", null), "平年2月29日非法，不能静默纠偏成2月28日");
         assertNull(StoryDate.parseRangeEnd("霜月初六", null), "架空历法不能强造公历日期");
         assertNull(StoryDate.parseAbsolute("5月18日", null), "无年份锚时不能硬造2000年");
+    }
+
+    @Test
+    void parseAbsolute_supportsChineseGregorianAndRejectsLunarFictionalOrFuzzy() {
+        StoryDate base = StoryDate.of(2002, 6, 20);
+
+        // 标准中文数字公历年月日与月日
+        assertEquals(StoryDate.of(2002, 6, 24), StoryDate.parseAbsolute("二零零二年六月二十四日傍晚", null));
+        assertEquals(StoryDate.of(2002, 6, 24), StoryDate.parseAbsolute("六月二十四日傍晚六点", base));
+        assertEquals(StoryDate.of(2002, 11, 30), StoryDate.parseAbsolute("十一月三十日清晨", base));
+        assertEquals(StoryDate.of(2002, 6, 24), StoryDate.parseAbsolute("公历2002年6月24日", null));
+        assertNull(StoryDate.parseAbsolute("六月二十四日", null), "无年份锚时不编造年份");
+
+        // 农历特征词、架空历法/星历与模糊词一律拒绝
+        assertNull(StoryDate.parseAbsolute("正月初八清晨", base), "农历正月不可当公历");
+        assertNull(StoryDate.parseAbsolute("贞观三年三月初三傍晚", base), "含初三的古风农历不可当公历");
+        assertNull(StoryDate.parseAbsolute("腊月廿三夜", base), "腊月/廿不可当公历");
+        assertNull(StoryDate.parseAbsolute("闰四月十二日", base), "闰月不可当公历");
+        assertNull(StoryDate.parseAbsolute("星历2145年3月5日", null), "星历非公历，不得误当公历");
+        assertNull(StoryDate.parseAbsolute("大衍历三百零五年春", base));
+        assertNull(StoryDate.parseAbsolute("七月某日", base));
+        assertNull(StoryDate.parseAbsolute("某月中旬", base));
+        assertNull(StoryDate.parseAbsolute("次年春天", base));
+    }
+
+    @Test
+    void parseDayOfWeek_parsesChineseWeekdays() {
+        assertEquals(java.time.DayOfWeek.MONDAY, StoryDate.parseDayOfWeek("周一清晨"));
+        assertEquals(java.time.DayOfWeek.WEDNESDAY, StoryDate.parseDayOfWeek("周三傍晚"));
+        assertEquals(java.time.DayOfWeek.FRIDAY, StoryDate.parseDayOfWeek("星期五深夜"));
+        assertEquals(java.time.DayOfWeek.SUNDAY, StoryDate.parseDayOfWeek("周日午后"));
+        assertEquals(java.time.DayOfWeek.SUNDAY, StoryDate.parseDayOfWeek("星期天早上"));
+        assertNull(StoryDate.parseDayOfWeek("傍晚六点"));
+        assertNull(StoryDate.parseDayOfWeek(null));
     }
 }

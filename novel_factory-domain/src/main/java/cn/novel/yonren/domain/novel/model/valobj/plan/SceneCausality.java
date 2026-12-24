@@ -19,10 +19,20 @@ import java.util.List;
 public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
                              Terms terms, List<FactReference> constraints,
                              List<VerificationObligation> verificationObligations,
-                             List<String> forbiddenActions) {
+                             List<String> forbiddenActions, List<LocalUse> localUses) {
+
+    /** 只标出后步实际消费的本章来源，excerpt 用于定位原字段，不是新增事实。 */
+    public record LocalUse(String at, String from, String excerpt, boolean past) {}
+
+    public SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
+                          Terms terms, List<FactReference> constraints,
+                          List<VerificationObligation> verificationObligations, List<String> forbiddenActions) {
+        this(actors, steps, terms, constraints, verificationObligations, forbiddenActions, null);
+    }
+
 
     public SceneCausality withConstraints(List<FactReference> resolved) {
-        return new SceneCausality(actors, steps, terms, resolved, verificationObligations, forbiddenActions);
+        return new SceneCausality(actors, steps, terms, resolved, verificationObligations, forbiddenActions, localUses);
     }
 
     /** 兼容旧计划和调用方；普通场景不自动添加核验义务与禁演约束。 */
@@ -44,6 +54,7 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
         constraints = optionalList(constraints);
         verificationObligations = optionalList(verificationObligations);
         forbiddenActions = optionalList(forbiddenActions);
+        localUses = optionalList(localUses);
     }
 
     /**
@@ -103,7 +114,14 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record CausalStep(String actor, String action, String responder, String response,
-                             String because, List<String> requires, Choice choice) {
+                             String because, List<String> requires, Choice choice,
+                             List<Integer> actionUses, List<Integer> responseUses) {
+        /** 两个 uses 分别指向本场 constraints 的序号（从 1 起），缺省表示未标注。requires 仍是人物事实 ID。 */
+        public CausalStep(String actor, String action, String responder, String response,
+                          String because, List<String> requires, Choice choice) {
+            this(actor, action, responder, response, because, requires, choice, null, null);
+        }
+
         public CausalStep(String actor, String action, String responder, String response,
                           String because, List<String> requires) {
             this(actor, action, responder, response, because, requires, null);
@@ -111,6 +129,8 @@ public record SceneCausality(List<ActorInput> actors, List<CausalStep> steps,
 
         public CausalStep {
             requires = optionalList(requires);
+            actionUses = optionalList(actionUses);
+            responseUses = optionalList(responseUses);
         }
     }
 

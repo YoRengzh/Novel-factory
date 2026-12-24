@@ -439,7 +439,7 @@ class ScenePlanPolicyTest {
         assertTrue(prompt.indexOf("先验印") >= 0 && prompt.indexOf("先验印") < prompt.indexOf("签下欠条"), prompt);
         for (String part : List.of("掌柜的回应：把契纸转过来", "掌柜向江燃提供：半袋米", "回报：三枚铜钱",
                 "验收方式：由江燃验印", "期限：三日内付清", "未达约定时：收回剩余的米", "本场落点：收下半袋米",
-                "余味与节奏：余韵：终于放下内疚", "本场落点：首次发现签名伪造")) {
+                "余味与节奏：余韵：终于放下内疚", "本场作用（结果开放）：首次发现签名伪造")) {
             assertTrue(prompt.contains(part), prompt);
         }
         assertFalse(prompt.contains("试探掌柜是否认识他"));

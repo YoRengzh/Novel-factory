@@ -3,6 +3,7 @@ package cn.novel.yonren.domain.novel.model.valobj.plan;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import org.apache.commons.lang3.StringUtils;
 
+import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -16,7 +17,6 @@ import java.util.regex.Pattern;
 public final class StoryDate implements Comparable<StoryDate> {
 
     private static final Pattern YMD = Pattern.compile("(\\d{4})\\s*年\\s*(\\d{1,2})\\s*月\\s*(\\d{1,2})\\s*[日号]");
-    private static final Pattern YM = Pattern.compile("(\\d{4})\\s*年\\s*(\\d{1,2})\\s*月");
     /**
      * 月日写法：N月M日。**必须排除"某日/某月"**——"七月某日"是模糊表述（不定位具体日期），
      * 若被当成 7 月固定日期解析，会拿链上基准年份拼出一个看似合理实则编造的日期
@@ -48,11 +48,69 @@ public final class StoryDate implements Comparable<StoryDate> {
     /** 模糊日期（不可定位）："七月某日""某月中旬""次年春天"——一律不解析，宁 null 不编造 */
     private static final Pattern FUZZY_DATE = Pattern.compile("(某日|某月|某天|次年|翌年|第二年春|开春|春天|夏天|秋天|冬天|初春|盛夏|深秋|隆冬)");
     /** 架空历法/非公历月名（无四位公历年份时不强造公历日期） */
-    private static final Pattern FICTIONAL_CALENDAR = Pattern.compile("(?:圣历|霜月|雪月|花月|星月|纪元\\s*[一二三四五六七八九十零\\d]+年)");
+    private static final Pattern FICTIONAL_CALENDAR = Pattern.compile(
+            "(?:圣历|霜月|雪月|花月|星月|纪元\\s*[一二三四五六七八九十零〇\\d]+年"
+                    + "|(?!公历|西历|阳历|新历|农历|日历|黄历)[\\p{IsHan}]{1,4}历\\s*(?:元|[0-9〇零一二两三四五六七八九十百千]{1,7})\\s*年)");
+    /** 农历特征词：命中时不将中文月日误当公历解析 */
+    private static final Pattern LUNAR_MARKERS = Pattern.compile(
+            "(?:正月|腊月|冬月|初[一二三四五六七八九十]|廿|闰)");
+    /** 中文/混合公历年月日（如 "二零零二年六月二十四日" / "2002年六月二十四日"） */
+    private static final Pattern CN_YMD = Pattern.compile(
+            "([〇零一二三四五六七八九]{4}|\\d{4})\\s*年\\s*(十[一二]|[一二三四五六七八九十]|\\d{1,2})\\s*月\\s*([二三]?十[一二三四五六七八九]?|[一二三四五六七八九]|\\d{1,2})\\s*[日号]");
+    /** 中文/混合公历年月（如 "二零零二年六月"） */
+    private static final Pattern CN_YM = Pattern.compile(
+            "([〇零一二三四五六七八九]{4}|\\d{4})\\s*年\\s*(十[一二]|[一二三四五六七八九十]|\\d{1,2})\\s*月");
+    /** 中文公历月日（如 "六月二十四日"） */
+    private static final Pattern CN_MD = Pattern.compile(
+            "(?<![第初廿卅\\d〇零一二三四五六七八九十])(十[一二]|[一二三四五六七八九十])\\s*月\\s*([二三]?十[一二三四五六七八九]?|[一二三四五六七八九])\\s*[日号]");
+    /** 星期表达：周一~周日 / 星期一~星期天 */
+    private static final Pattern DAY_OF_WEEK = Pattern.compile("(?:周|星期)([一二三四五六日天])");
+    /**
+     * 相对周/天数 + 星期组合表达（长修饰模式在前、裸星期在后，确保同一推进量只计算一次，
+     * 并返回完整匹配区间供调用方整段替换，不残留“下”“两周后”等前缀）。
+     */
+    private static final Pattern RELATIVE_WEEKDAY_EXPR = Pattern.compile(
+            "(?<past>上(?:上)?(?:个)?(?:周|星期)[一二三四五六日天])"
+                    + "|(?<nWeekPrefix>(?:隔了?|过了?|相隔|经过|过去|推进)\\s*(?<nw1>\\d{1,3}|[一二两三四五六七八九十]{1,3})\\s*(?:个)?(?:周|星期)\\s*(?:后|之后|以后)?\\s*(?:的|[，,、\\s（(])?\\s*(?:周|星期)(?<dow1>[一二三四五六日天])[）)]?)"
+                    + "|(?<nWeekSuffix>(?<![第\\d〇零一二两三四五六七八九十])(?<nw2>\\d{1,3}|[一二两三四五六七八九十]{1,3})\\s*(?:个)?(?:周|星期)\\s*(?:后|之后|以后)\\s*(?:的|[，,、\\s（(])?\\s*(?:周|星期)(?<dow2>[一二三四五六日天])[）)]?)"
+                    + "|(?<next2Week>下下(?:个)?(?:周|星期)(?<dow3>[一二三四五六日天]))"
+                    + "|(?<nextWeek>下(?:个)?(?:周|星期)(?<dow4>[一二三四五六日天]))"
+                    + "|(?<thisWeek>(?:本|这)(?:个)?(?:周|星期)(?<dow5>[一二三四五六日天]))"
+                    + "|(?<nextDayWeek>(?:次日|第二天|隔日|翌日|转天|次晨)\\s*(?:的|[，,、\\s（(])?\\s*(?:周|星期)(?<dow6>[一二三四五六日天])[）)]?)"
+                    + "|(?<sameDayWeek>(?:同日|当日|当晚|当天|是日)\\s*(?:的|[，,、\\s（(])?\\s*(?:周|星期)(?<dow7>[一二三四五六日天])[）)]?)"
+                    + "|(?<nDayPrefix>(?:推进|经过|过去|隔了?|过了?|相隔|耗时)\\s*(?<nd1>\\d{1,3}|[一二两三四五六七八九十]{1,3})\\s*[天日]\\s*(?:后|之后|以后)?\\s*(?:的|[，,、\\s（(])?\\s*(?:周|星期)(?<dow8>[一二三四五六日天])[）)]?)"
+                    + "|(?<nDaySuffix>(?<![第\\d〇零一二两三四五六七八九十])(?<nd2>\\d{1,3}|[一二两三四五六七八九十]{1,3})\\s*[天日]\\s*(?:后|之后|以后)\\s*(?:的|[，,、\\s（(])?\\s*(?:周|星期)(?<dow9>[一二三四五六日天])[）)]?)"
+                    + "|(?<bareWeek>(?:周|星期)(?<dow10>[一二三四五六日天]))");
+    /** 未来约定/待办/引用语境前缀：命中时不将约定日期视作本章末已到达的当前日期 */
+    private static final Pattern DEFERRED_APPOINTMENT_PREFIX = Pattern.compile(
+            "(?:约好|约定|约在|相约|说好|谈好|订好|定好|定于|定在|敲定|商定|预约|打算|计划|准备|拟定|拟于|安排在|安排于|改在|改到|改期至|推迟到|推迟至|延至|延到|预计|预期|承诺|答应|写明|注明|标注)(?:于|在|到|至)?\\s*$");
 
     /** 统一日期区间解析结果（计划与摘要共用同一口径）。 */
     public record DateRange(StoryDate start, StoryDate end, boolean reliable, String basis) {
         public static final DateRange EMPTY = new DateRange(null, null, false, "NONE");
+    }
+
+    /**
+     * 相对周/天数+星期统一解析结果（供 {@link #advanceFromRelative(String, StoryDate)} 与时钟精度防退化共用）：
+     * - {@code resolvedDate}：唯一确定的目标公历日期；冲突、非法回退或仅命中约定语境时为 null；
+     * - {@code matchStart}/{@code matchEnd}：原始文本中需整段替换的相对周/天数+星期区间；
+     * - {@code rejected}：显式周/天数与星期冲突、非法回退或回溯过去（如“三天后周二”“本周一”“上周三”），调用方须保留原文不编造；
+     * - {@code firstDeferredStart}：首个被识别为未来约定引导词的起始下标（未命中为 -1）。
+     */
+    public record RelativeWeekdayResolution(
+            StoryDate resolvedDate,
+            DayOfWeek matchedDayOfWeek,
+            int matchStart,
+            int matchEnd,
+            boolean rejected,
+            int firstDeferredStart) {
+        public boolean hasDate() {
+            return resolvedDate != null;
+        }
+
+        public boolean hasDeferredOnly() {
+            return resolvedDate == null && !rejected && firstDeferredStart >= 0;
+        }
     }
 
     private final LocalDate date;
@@ -105,6 +163,239 @@ public final class StoryDate implements Comparable<StoryDate> {
         return date.getDayOfMonth();
     }
 
+    public DayOfWeek dayOfWeek() {
+        return date.getDayOfWeek();
+    }
+
+    /** 是否命中架空历法或非公历纪年/月名标记。 */
+    public static boolean isFictionalCalendar(String text) {
+        return StringUtils.isNotBlank(text) && FICTIONAL_CALENDAR.matcher(text).find();
+    }
+
+    /** 是否含农历特征词（正月/腊月/冬月/初一~初十/廿/闰）。 */
+    public static boolean hasLunarMarkers(String text) {
+        return StringUtils.isNotBlank(text) && LUNAR_MARKERS.matcher(text).find();
+    }
+
+    /** 解析文本中的星期表达（周[一二三四五六日天] / 星期[一二三四五六日天]）；未命中返回 null。 */
+    public static DayOfWeek parseDayOfWeek(String text) {
+        if (StringUtils.isBlank(text)) {
+            return null;
+        }
+        Matcher m = DAY_OF_WEEK.matcher(text);
+        if (!m.find()) {
+            return null;
+        }
+        return toDayOfWeek(m.group(1));
+    }
+
+    private static DayOfWeek toDayOfWeek(String token) {
+        if (token == null) {
+            return null;
+        }
+        return switch (token) {
+            case "一" -> DayOfWeek.MONDAY;
+            case "二" -> DayOfWeek.TUESDAY;
+            case "三" -> DayOfWeek.WEDNESDAY;
+            case "四" -> DayOfWeek.THURSDAY;
+            case "五" -> DayOfWeek.FRIDAY;
+            case "六" -> DayOfWeek.SATURDAY;
+            case "日", "天" -> DayOfWeek.SUNDAY;
+            default -> null;
+        };
+    }
+
+    /**
+     * 统一解析相对周/相对天数 + 星期（自然周以 ISO 周一=1..周日=7 为起点）：
+     * - 显式周偏移 + 星期（本周/这周/下周/下下周/N周后/隔N周/过N周 + 周X）：按目标周定位目标星期，同一推进量只算一次；
+     * - 显式天数 + 星期（次日/同日/N天后 + 周X）：先按天数推进，仅当结果星期与所写星期一致时采纳，冲突则拒绝返回 null；
+     * - 裸星期（周X/星期X）：若有合法 plannedDelta > 0 且星期吻合优先对齐，否则在 0..6 天内向后找首个匹配星期；
+     * - 约定/待办语境（如“约好下周三”“定于周五”）自动跳过，不把未来约定当成本章末落点；
+     * - 非公历/架空历法/农历/模糊词直接返回 null，不受公历星期规则干扰。
+     */
+    public static RelativeWeekdayResolution resolveRelativeWeekday(String text, StoryDate base, int plannedDelta) {
+        if (StringUtils.isBlank(text) || base == null || FUZZY_DATE.matcher(text).find()
+                || isFictionalCalendar(text) || hasLunarMarkers(text)) {
+            return null;
+        }
+        StoryDate baseMonday = base.plusDays(1 - base.dayOfWeek().getValue());
+        Matcher m = RELATIVE_WEEKDAY_EXPR.matcher(text);
+        int firstDeferredStart = -1;
+        boolean sawPastOnly = false;
+        while (m.find()) {
+            int start = m.start();
+            int end = trimUnmatchedClosingParen(text, start, m.end());
+            int deferredPos = deferredPrefixStart(text, start);
+            if (deferredPos >= 0) {
+                if (firstDeferredStart < 0) {
+                    firstDeferredStart = deferredPos;
+                }
+                continue;
+            }
+            if (m.group("past") != null) {
+                sawPastOnly = true;
+                continue;
+            }
+            if (m.group("nWeekPrefix") != null || m.group("nWeekSuffix") != null) {
+                String nStr = m.group("nw1") != null ? m.group("nw1") : m.group("nw2");
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow1") != null ? m.group("dow1") : m.group("dow2"));
+                int weeks = parseCount(nStr);
+                if (weeks <= 0 || targetDow == null) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                StoryDate candidate = baseMonday.plusDays(weeks * 7 + targetDow.getValue() - 1);
+                if (candidate.isBefore(base)) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                return new RelativeWeekdayResolution(candidate, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("next2Week") != null) {
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow3"));
+                StoryDate candidate = baseMonday.plusDays(14 + targetDow.getValue() - 1);
+                return new RelativeWeekdayResolution(candidate, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("nextWeek") != null) {
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow4"));
+                StoryDate candidate = baseMonday.plusDays(7 + targetDow.getValue() - 1);
+                return new RelativeWeekdayResolution(candidate, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("thisWeek") != null) {
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow5"));
+                StoryDate candidate = baseMonday.plusDays(targetDow.getValue() - 1);
+                if (candidate.isBefore(base)) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                return new RelativeWeekdayResolution(candidate, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("nextDayWeek") != null) {
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow6"));
+                if (hasNegatedOvernight(text)) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                StoryDate candidate = base.plusDays(1);
+                if (candidate.dayOfWeek() != targetDow) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                return new RelativeWeekdayResolution(candidate, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("sameDayWeek") != null) {
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow7"));
+                if (base.dayOfWeek() != targetDow) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                return new RelativeWeekdayResolution(base, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("nDayPrefix") != null || m.group("nDaySuffix") != null) {
+                String nStr = m.group("nd1") != null ? m.group("nd1") : m.group("nd2");
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow8") != null ? m.group("dow8") : m.group("dow9"));
+                int days = parseCount(nStr);
+                if (days <= 0 || targetDow == null) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                StoryDate candidate = base.plusDays(days);
+                if (candidate.dayOfWeek() != targetDow) {
+                    return new RelativeWeekdayResolution(null, targetDow, start, end, true, firstDeferredStart);
+                }
+                return new RelativeWeekdayResolution(candidate, targetDow, start, end, false, firstDeferredStart);
+            }
+            if (m.group("bareWeek") != null) {
+                DayOfWeek targetDow = toDayOfWeek(m.group("dow10"));
+                StoryDate aligned = null;
+                if (plannedDelta > 0) {
+                    StoryDate plannedCand = base.plusDays(plannedDelta);
+                    if (plannedCand.dayOfWeek() == targetDow) {
+                        aligned = plannedCand;
+                    }
+                }
+                if (aligned == null) {
+                    for (int offset = 0; offset <= 6; offset++) {
+                        StoryDate cand = base.plusDays(offset);
+                        if (cand.dayOfWeek() == targetDow) {
+                            aligned = cand;
+                            break;
+                        }
+                    }
+                }
+                return new RelativeWeekdayResolution(aligned, targetDow, start, end, false, firstDeferredStart);
+            }
+        }
+        if (firstDeferredStart >= 0) {
+            return new RelativeWeekdayResolution(null, null, -1, -1, false, firstDeferredStart);
+        }
+        if (sawPastOnly) {
+            return new RelativeWeekdayResolution(null, null, -1, -1, true, -1);
+        }
+        return null;
+    }
+
+    /** 查找文本中首次将相对时间词当作未来约定/待办引导的位置；未命中返回 -1。 */
+    public static int firstDeferredAppointmentStart(String text) {
+        if (StringUtils.isBlank(text)) {
+            return -1;
+        }
+        int earliest = -1;
+        for (Pattern p : List.of(RELATIVE_WEEKDAY_EXPR, REL_NEXT_DAY, ADVANCE)) {
+            Matcher m = p.matcher(text);
+            while (m.find()) {
+                int pos = deferredPrefixStart(text, m.start());
+                if (pos >= 0 && (earliest < 0 || pos < earliest)) {
+                    earliest = pos;
+                }
+            }
+        }
+        return earliest;
+    }
+
+    /** 判断文本中是否存在处于未来约定语境下的“次日/翌日”词且无非约定次日推进。 */
+    public static boolean hasNonDeferredNextDay(String text) {
+        if (StringUtils.isBlank(text) || hasNegatedOvernight(text)) {
+            return false;
+        }
+        Matcher m = REL_NEXT_DAY.matcher(text);
+        while (m.find()) {
+            if (deferredPrefixStart(text, m.start()) < 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int deferredPrefixStart(String text, int matchStart) {
+        if (matchStart <= 0) {
+            return -1;
+        }
+        String before = text.substring(0, matchStart);
+        Matcher m = DEFERRED_APPOINTMENT_PREFIX.matcher(before);
+        return m.find() ? m.start() : -1;
+    }
+
+    private static int trimUnmatchedClosingParen(String text, int start, int end) {
+        if (end > start) {
+            char last = text.charAt(end - 1);
+            if ((last == '）' && text.indexOf('（', start) < 0)
+                    || (last == ')' && text.indexOf('(', start) < 0)) {
+                return end - 1;
+            }
+        }
+        return end;
+    }
+
+    /** 将 DayOfWeek 格式化为中文短称（周一~周日）。 */
+    public static String formatDayOfWeekCn(DayOfWeek dow) {
+        if (dow == null) {
+            return "";
+        }
+        return switch (dow) {
+            case MONDAY -> "周一";
+            case TUESDAY -> "周二";
+            case WEDNESDAY -> "周三";
+            case THURSDAY -> "周四";
+            case FRIDAY -> "周五";
+            case SATURDAY -> "周六";
+            case SUNDAY -> "周日";
+        };
+    }
+
     /** 与另一日期的天数差（本日期 − 另一日期）；负数表示本日期更早 */
     public int daysUntil(StoryDate other) {
         return other == null ? 0 : (int) ChronoUnit.DAYS.between(date, other.date);
@@ -142,8 +433,13 @@ public final class StoryDate implements Comparable<StoryDate> {
         return date.getYear() + "年" + date.getMonthValue() + "月" + date.getDayOfMonth() + "日";
     }
 
+    public static boolean hasCalendarMonth(String text) {
+        return StringUtils.isNotBlank(text) && CN_YM.matcher(text).find()
+                && !isFictionalCalendar(text) && !hasLunarMarkers(text);
+    }
+
     /**
-     * 解析自由文本里的**绝对日期**：完整年月日优先，其次年月（日按 1 号）、再次月日（年按基准补）。
+     * 解析完整年月日或带基准年份的月日。只有年月不能确定日。
      * 取不到返回 null——调用方据此走相对推算或判"无法验收"，不臆造。
      *
      * **模糊日期一律不收**："七月某日""某月中旬""次年春天"这类表述不含可定位的数字，
@@ -155,16 +451,23 @@ public final class StoryDate implements Comparable<StoryDate> {
         if (StringUtils.isBlank(text) || FUZZY_DATE.matcher(text).find()) {
             return null;
         }
+        boolean fictional = FICTIONAL_CALENDAR.matcher(text).find();
+        boolean lunar = LUNAR_MARKERS.matcher(text).find();
+        if (fictional) {
+            return null;
+        }
         Matcher ymd = YMD.matcher(text);
         if (ymd.find()) {
             return ofStrict(num(ymd.group(1)), num(ymd.group(2)), num(ymd.group(3)));
         }
-        Matcher ym = YM.matcher(text);
-        if (ym.find()) {
-            return ofStrict(num(ym.group(1)), num(ym.group(2)), 1);
-        }
-        if (FICTIONAL_CALENDAR.matcher(text).find()) {
-            return null;
+        if (!lunar) {
+            Matcher cnYmd = CN_YMD.matcher(text);
+            if (cnYmd.find()) {
+                int y = parseYearToken(cnYmd.group(1));
+                int m = parseCount(cnYmd.group(2));
+                int d = parseCount(cnYmd.group(3));
+                return ofStrict(y, m, d);
+            }
         }
         Matcher md = MD.matcher(text);
         if (md.find()) {
@@ -172,6 +475,15 @@ public final class StoryDate implements Comparable<StoryDate> {
                 return null;
             }
             return ofStrict(base.year(), num(md.group(1)), num(md.group(2)));
+        }
+        if (!lunar) {
+            Matcher cnMd = CN_MD.matcher(text);
+            if (cnMd.find()) {
+                if (base == null) {
+                    return null;
+                }
+                return ofStrict(base.year(), parseCount(cnMd.group(1)), parseCount(cnMd.group(2)));
+            }
         }
         return null;
     }
@@ -185,7 +497,7 @@ public final class StoryDate implements Comparable<StoryDate> {
         if (StringUtils.isBlank(text) || FUZZY_DATE.matcher(text).find()) {
             return DateRange.EMPTY;
         }
-        if (FICTIONAL_CALENDAR.matcher(text).find() && !YMD.matcher(text).find() && !YM.matcher(text).find()) {
+        if (FICTIONAL_CALENDAR.matcher(text).find()) {
             return DateRange.EMPTY;
         }
         Matcher startPrefix = START_DATE_PREFIX.matcher(text);
@@ -225,7 +537,7 @@ public final class StoryDate implements Comparable<StoryDate> {
             if (rangeEnd != null) {
                 return new DateRange(start, rangeEnd, true, basis);
             }
-            if (start != null) {
+            if (start != null && !hasCalendarMonth(text.substring(beforeEnd.length()))) {
                 return new DateRange(start, start, true, "START_FALLBACK");
             }
             return DateRange.EMPTY;
@@ -264,23 +576,38 @@ public final class StoryDate implements Comparable<StoryDate> {
         if (StringUtils.isBlank(segment) || FUZZY_DATE.matcher(segment).find()) {
             return null;
         }
-        // 1. 完整年月日或年月
+        // 1. 完整年月日
+        boolean lunar = LUNAR_MARKERS.matcher(segment).find();
         Matcher ymd = YMD.matcher(segment);
         if (ymd.find()) {
             return ofStrict(num(ymd.group(1)), num(ymd.group(2)), num(ymd.group(3)));
         }
-        Matcher ym = YM.matcher(segment);
-        if (ym.find()) {
-            return ofStrict(num(ym.group(1)), num(ym.group(2)), 1);
+        if (!lunar) {
+            Matcher cnYmd = CN_YMD.matcher(segment);
+            if (cnYmd.find()) {
+                return ofStrict(parseYearToken(cnYmd.group(1)), parseCount(cnYmd.group(2)), parseCount(cnYmd.group(3)));
+            }
         }
         // 2. 省略年份的月日（支持跨年：如 2002年12月31日晚至1月1日 -> 2003年1月1日）
         Matcher md = MD.matcher(segment);
+        int parsedMonth = -1;
+        int parsedDay = -1;
         if (md.find()) {
+            parsedMonth = num(md.group(1));
+            parsedDay = num(md.group(2));
+        } else if (!lunar) {
+            Matcher cnMd = CN_MD.matcher(segment);
+            if (cnMd.find()) {
+                parsedMonth = parseCount(cnMd.group(1));
+                parsedDay = parseCount(cnMd.group(2));
+            }
+        }
+        if (parsedMonth > 0 && parsedDay > 0) {
             if (anchor == null) {
                 return null;
             }
-            int month = num(md.group(1));
-            int day = num(md.group(2));
+            int month = parsedMonth;
+            int day = parsedDay;
             int year = anchor.year();
             StoryDate sameYear = ofStrict(year, month, day);
             if (sameYear == null) {
@@ -335,7 +662,7 @@ public final class StoryDate implements Comparable<StoryDate> {
      *   · "同日/当日/当晚" → 沿用上一章日期（不推进）；
      *   · "次日/第二天/隔日/翌日" → 上一章 + 1 天；
      *   · "N 天后/N 周后" → 上一章 + 相应天数；
-     *   · 以上都不中 → 保持 null（**不臆造推进**）。
+     *   · 日期不明时用相邻已确认时钟的累计天数差推进。
      *
      *
      * @return 与入参等长的日期列表，无法定位的位次为 null（保留 null 而不是填假值，
@@ -347,10 +674,48 @@ public final class StoryDate implements Comparable<StoryDate> {
         }
         List<StoryDate> resolved = new ArrayList<>(summaries.size());
         StoryDate last = null;
+        Integer previousElapsed = null;
+        StoryDate disputed = null;
         for (ChapterSummaryEntity summary : summaries) {
-            StoryDate current = summary == null ? null : parseRangeEnd(summary.getTimePoint(), last);
-            if (current == null && last != null && summary != null) {
-                current = advanceFromRelative(summary.getTimePoint(), last);
+            if (summary == null || summary.hasUnconfirmedTime()) {
+                resolved.add(null);
+                continue;
+            }
+            String point = summary.getTimePoint();
+            StoryDate current = parseRangeEnd(point, last);
+            if (current == null) current = advanceFromRelative(point, last);
+            var clock = summary.getStoryClock();
+            Integer elapsed = clock == null ? null : clock.getElapsedDays();
+            if (current == null && last != null && elapsed != null && previousElapsed != null
+                    && elapsed > previousElapsed) {
+                current = last.plusDays(elapsed - previousElapsed);
+            }
+            if ("CURRENT".equals(summary.getTimePointScope())) {
+                disputed = null;
+            } else if (last != null && current != null && clock != null) {
+                String display = summary.getStoryClock().getDisplayTime();
+                StoryDate explicit = parseAbsolute(display, last);
+                StoryDate clockDay = advanceFromRelative(display, last);
+                // 只有相对日锚与绝对日冲突且主时钟无明确日期时，隔离单独出现的日期。
+                if (explicit == null && clockDay == null && elapsed != null && previousElapsed != null
+                        && elapsed >= previousElapsed && summary.getContinuityMode() != null
+                        && StringUtils.isNotBlank(display) && FUZZY_DATE.matcher(display).find()) {
+                    clockDay = last.plusDays(elapsed - previousElapsed);
+                }
+                if (explicit == null && clockDay != null && !current.equals(clockDay)) {
+                    disputed = current;
+                    current = clockDay;
+                } else if (current.equals(disputed) && summary.getContinuityMode() != null
+                        && !"TIME_SKIP".equals(summary.getContinuityMode().name())) {
+                    // 旧档接续章照抄争议日期不构成新的跳时依据。
+                    current = last;
+                } else {
+                    disputed = null;
+                }
+            }
+            // 旧章可能保存了回退的累计天数，下一次正常推进不能重复计算已走过的天数。
+            if (elapsed != null && (previousElapsed == null || elapsed > previousElapsed)) {
+                previousElapsed = elapsed;
             }
             resolved.add(current);
             if (current != null) {
@@ -360,19 +725,39 @@ public final class StoryDate implements Comparable<StoryDate> {
         return resolved;
     }
 
-    /** 相对表述 → 基于上一章日期推算；无法判定返回 null（不猜）。模糊表述（"某日""次年"）及否定跨夜同样拒绝 */
+    /** 相对表述 → 基于上一章日期推算；无法判定返回 null（不猜）。模糊表述（"某日""次年"）、约定语境及否定跨夜同样拒绝 */
     public static StoryDate advanceFromRelative(String text, StoryDate base) {
         if (StringUtils.isBlank(text) || base == null || FUZZY_DATE.matcher(text).find()) {
             return null;
         }
-        if (REL_SAME_DAY.matcher(text).find()) {
-            return base;
+        RelativeWeekdayResolution weekday = resolveRelativeWeekday(text, base, 0);
+        if (weekday != null) {
+            if (weekday.rejected()) {
+                return null;
+            }
+            if (weekday.hasDate()) {
+                return weekday.resolvedDate();
+            }
         }
-        if (!hasNegatedOvernight(text) && REL_NEXT_DAY.matcher(text).find()) {
-            return base.plusDays(1);
+        Matcher sameDay = REL_SAME_DAY.matcher(text);
+        while (sameDay.find()) {
+            if (deferredPrefixStart(text, sameDay.start()) < 0) {
+                return base;
+            }
+        }
+        if (!hasNegatedOvernight(text)) {
+            Matcher nextDay = REL_NEXT_DAY.matcher(text);
+            while (nextDay.find()) {
+                if (deferredPrefixStart(text, nextDay.start()) < 0) {
+                    return base.plusDays(1);
+                }
+            }
         }
         Matcher adv = ADVANCE.matcher(text);
-        if (adv.find()) {
+        while (adv.find()) {
+            if (deferredPrefixStart(text, adv.start()) >= 0) {
+                continue;
+            }
             String numStr = adv.group(1) != null ? adv.group(1)
                     : (adv.group(3) != null ? adv.group(3) : adv.group(5));
             String unit = adv.group(2) != null ? adv.group(2)
@@ -392,8 +777,58 @@ public final class StoryDate implements Comparable<StoryDate> {
         return null;
     }
 
+    /** 无公历锚时，只核实原句明确给出的相对天数。月长依赖具体日期。 */
+    public static boolean supportsElapsedDays(String text, int days) {
+        if (days == 1 && hasNonDeferredNextDay(text)) return true;
+        Matcher m = ADVANCE.matcher(text);
+        while (m.find()) {
+            if (deferredPrefixStart(text, m.start()) >= 0) continue;
+            for (int i = 1; i <= 5; i += 2) {
+                if (m.group(i) == null) continue;
+                String unit = m.group(i + 1);
+                if (!unit.endsWith("月") && parseCount(m.group(i)) * ("周".equals(unit) ? 7 : 1) == days) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static int num(String s) {
         return Integer.parseInt(s);
+    }
+
+    private static int parseYearToken(String s) {
+        if (StringUtils.isBlank(s)) {
+            return 0;
+        }
+        if (s.matches("\\d{4}")) {
+            return Integer.parseInt(s);
+        }
+        if (s.length() == 4) {
+            int val = 0;
+            for (int i = 0; i < 4; i++) {
+                int d = switch (s.charAt(i)) {
+                    case '〇', '零' -> 0;
+                    case '一' -> 1;
+                    case '二' -> 2;
+                    case '三' -> 3;
+                    case '四' -> 4;
+                    case '五' -> 5;
+                    case '六' -> 6;
+                    case '七' -> 7;
+                    case '八' -> 8;
+                    case '九' -> 9;
+                    default -> -1;
+                };
+                if (d < 0) {
+                    return 0;
+                }
+                val = val * 10 + d;
+            }
+            return val;
+        }
+        return 0;
     }
 
     private static int parseCount(String s) {

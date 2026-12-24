@@ -35,21 +35,10 @@ class AntiAiToneStrategyTest {
     }
 
     @Test
-    @DisplayName("章节计划只拿结构节：计划措辞会决定正文是否模板化，但描写/对话/节奏条款对规划不成立")
-    void planSceneGetsStructureSectionOnly() {
-        assertTrue(strategy.supports(PromptScene.CHAPTER_PLAN, ctx()));
-        String content = contentOf(PromptScene.CHAPTER_PLAN);
-
-        assertTrue(content.contains("## 一、结构 AI 味"));
-        assertTrue(content.contains("三段式 / 排比三连"));
-        assertTrue(content.contains("适用于计划文本"), "应附作用域说明，避免模型误以为规则缺失");
-        // 只对正文成立的节不得进计划层
-        assertFalse(content.contains("## 三、描写 AI 味"));
-        assertFalse(content.contains("## 四、对话 AI 味"));
-        assertFalse(content.contains("## 六、模式化循环"));
-        // 第七节交叉引用第二/三/五节，只取其一会造成悬空引用，故刻意不连带
-        assertFalse(content.contains("详见第二节"));
-        assertTrue(content.length() < 800, "计划场景的注入量应大幅低于全文，实际 " + content.length() + " 字符");
+    @DisplayName("章节计划不注入正文文风规则：结构化规划 JSON 由 plan-targets 引导，不注入去 AI 味文风条文")
+    void planSceneExcludesProseAntiAiRules() {
+        assertFalse(strategy.supports(PromptScene.CHAPTER_PLAN, ctx()));
+        assertTrue(strategy.load(PromptScene.CHAPTER_PLAN, ctx()).isEmpty());
     }
 
     @Test

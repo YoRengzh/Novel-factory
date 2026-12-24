@@ -29,4 +29,7 @@ public class ArmoryCommandEntity {
 
     /** 本批创作要点（导演通道）：自由文本，注入三个规划 prompt 顶部；自续批原样传递 */
     private String creativeNotes;
+
+    /** 新书规划模式（可选请求覆盖）；已建书以 story-meta.json 固化模式为准。 */
+    private String planningMode;
 }

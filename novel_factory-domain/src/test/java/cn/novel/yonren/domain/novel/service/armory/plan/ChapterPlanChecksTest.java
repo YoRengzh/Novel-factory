@@ -260,16 +260,21 @@ class ChapterPlanChecksTest {
     }
 
     @Test
-    void validate_reportsMissingFieldWithChapterNo() {
-        // 章数正确但某章缺必填字段：报错必须指明章号与缺失字段，便于区分章数问题与字段问题
-        ChapterPlanAggregate aggregate = ChapterPlanAggregate.builder()
-                .chapters(List.of(ChapterPlanItemEntity.builder().chapterNo(4).title("标题").goal("目标").build()))
+    void validate_reportsMissingFieldWithChapterNo_andAllowsGoalOnlyMinimalPlan() {
+        // 极简章纲（有 title + goal，无 scenes/keyEvents）允许通过校验直写
+        ChapterPlanAggregate minimal = ChapterPlanAggregate.builder()
+                .chapters(List.of(ChapterPlanItemEntity.builder().chapterNo(4).schemaVersion(2).title("标题").goal("目标").build()))
                 .build();
+        ChapterPlanChecks.validateSegmentStructure(minimal.getChapters(), 1, 4);
 
+        // 既无 goal 也无 scenes/keyEvents 时仍报错并指明章号与缺失字段
+        ChapterPlanAggregate missingContent = ChapterPlanAggregate.builder()
+                .chapters(List.of(ChapterPlanItemEntity.builder().chapterNo(4).title("标题").build()))
+                .build();
         AppException ex = assertThrows(AppException.class,
-                () -> ChapterPlanChecks.validateSegmentStructure(aggregate.getChapters(), 1, 4));
+                () -> ChapterPlanChecks.validateSegmentStructure(missingContent.getChapters(), 1, 4));
         assertTrue(ex.getInfo().contains("第 4 章"), ex.getInfo());
-        assertTrue(ex.getInfo().contains("keyEvents"), ex.getInfo());
+        assertTrue(ex.getInfo().contains("goal"), ex.getInfo());
     }
 
     @Test

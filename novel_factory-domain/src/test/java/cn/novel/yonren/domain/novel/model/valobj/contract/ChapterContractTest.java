@@ -12,28 +12,21 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * 章节契约与生成模式测试。
- *
- * 背景：正文 prompt 此前把"设定 + 记忆 + 计划 + 十条禁令"平级拼接，模型无法判断优先级。
- * 契约把**任务层**提升为可判定对象，生成模式据此决定给多少脚手架（自由 / 骨架 / 强约束）。
- */
+/** 章节契约与体检记录的生成模式。 */
 class ChapterContractTest {
 
     @Test
-    void completeContractRequiresTaskEventsAndEnding() {
+    void completeContractRequiresTaskAndEventsOnly() {
         assertTrue(contract("目标", List.of("事件甲"), "结尾悬念").isComplete());
-        // endingHook **不在** ValidateChapterPlanNode 的校验项里 ——缺它是真实可发生的
-        assertFalse(contract("目标", List.of("事件甲"), null).isComplete());
+        assertTrue(contract("目标", List.of("事件甲"), null).isComplete());
         assertFalse(contract("目标", List.of(), "结尾悬念").isComplete());
         assertFalse(contract(null, List.of("事件甲"), "结尾悬念").isComplete());
     }
 
     @Test
     void missingPartsNamesWhatIsAbsent() {
-        assertEquals(List.of("结尾落点(endingHook)"),
-                contract("目标", List.of("事件甲"), null).missingParts());
-        assertEquals(List.of("核心任务(goal)", "必须事件(keyEvents)", "结尾落点(endingHook)"),
+        assertTrue(contract("目标", List.of("事件甲"), null).missingParts().isEmpty());
+        assertEquals(List.of("核心任务(goal)", "必须事件(keyEvents)"),
                 contract(null, null, null).missingParts());
         assertTrue(contract("目标", List.of("事件甲"), "悬念").missingParts().isEmpty());
     }
@@ -57,16 +50,9 @@ class ChapterContractTest {
     void modeDecide_prefersFreeOnlyWhenContractComplete() {
         ChapterContract complete = contract("目标", List.of("事件甲"), "悬念");
         assertEquals(GenerationMode.FREE, GenerationMode.decide(complete));
-        // 契约不完整 → 强约束恢复
-        assertEquals(GenerationMode.RECOVERY,
-                GenerationMode.decide(contract("目标", List.of("事件甲"), null)));
+        assertEquals(GenerationMode.FREE, GenerationMode.decide(contract("目标", List.of("事件甲"), null)));
+        assertEquals(GenerationMode.RECOVERY, GenerationMode.decide(contract("目标", List.of(), null)));
         assertEquals(GenerationMode.RECOVERY, GenerationMode.decide(null));
-    }
-
-    @Test
-    void modeFlags() {
-        assertTrue(GenerationMode.RECOVERY.forbidsOutOfPlanElements());
-        assertFalse(GenerationMode.FREE.forbidsOutOfPlanElements());
     }
 
     @Test

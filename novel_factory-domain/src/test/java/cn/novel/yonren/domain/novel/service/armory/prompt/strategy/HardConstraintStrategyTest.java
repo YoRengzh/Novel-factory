@@ -33,9 +33,11 @@ class HardConstraintStrategyTest {
         HardConstraintStrategy strategy = strategyWithBothFiles();
 
         List<PromptRule> planRules = strategy.load(PromptScene.CHAPTER_PLAN, null);
-        assertEquals(2, planRules.size(), "计划场景：硬约束 + 数量目标");
+        assertEquals(1, planRules.size(), "计划场景只加载规划专用指引 plan-targets，不注入正文硬约束");
         assertTrue(planRules.stream().anyMatch(r -> TARGETS_FILE_NAME.equals(r.getName())),
-                "计划场景必须拿到数量目标");
+                "计划场景必须拿到规划指引");
+        assertFalse(planRules.stream().anyMatch(r -> "hard-constraints".equals(r.getName())),
+                "正文硬约束不得再重复注入计划场景");
 
         List<PromptRule> contentRules = strategy.load(PromptScene.CHAPTER_CONTENT, null);
         assertEquals(1, contentRules.size(), "正文场景只给硬约束");
@@ -68,16 +70,15 @@ class HardConstraintStrategyTest {
     }
 
     @Test
-    void missingQuantityTargetsStillKeepsHardConstraints() {
-        // plan-targets 缺失时，计划场景仍应拿到 hard-constraints（两者互不牵连）
+    void missingQuantityTargetsDegradesPlanToEmpty() {
+        // plan-targets 缺失时，计划场景不回退注入正文 hard-constraints
         PromptRuleFileLoader loader = mock(PromptRuleFileLoader.class);
         when(loader.load(HARD)).thenReturn("硬约束正文");
         when(loader.load(TARGETS)).thenReturn(null);
 
         List<PromptRule> rules = new HardConstraintStrategy(loader).load(PromptScene.CHAPTER_PLAN, null);
 
-        assertEquals(1, rules.size());
-        assertTrue(rules.get(0).getContent().contains("硬约束正文"));
+        assertTrue(rules.isEmpty());
     }
 
     @Test

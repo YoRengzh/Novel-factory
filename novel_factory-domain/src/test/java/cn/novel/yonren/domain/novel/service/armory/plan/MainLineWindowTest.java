@@ -60,35 +60,14 @@ class MainLineWindowTest {
     private static StageBlueprintEntity stage(int number, int first, int last) {
         var blueprint = StageBlueprintEntity.builder().stageNo(number).startChapter(first).endChapter(last)
                 .stageGoal("完成本期评审").suspenseLadder(List.of("初步了解", "取得证据", "作出结论")).build();
-        blueprint.setMainLineByChapter(beats(first, RollingOutlineService.mainLineWindowEnd(blueprint)));
+        blueprint.setMainLineByChapter(beats(first, Math.min(last, first + RollingOutlineService.MAINLINE_WINDOW - 1)));
         return blueprint;
     }
 
     @Test
-    void spansWindowsWithoutReplacingExistingRouteOrCrossingStageEnd() {
-        var stage = stage(2, 11, 45);
-        var original = new ArrayList<>(stage.getMainLineByChapter());
-        original.add(new StageBlueprintEntity.MainLineBeat(28, "按修订路线交接"));
-        stage.setMainLineByChapter(original);
-        var context = DynamicContext.builder().chapterSummaries(List.of()).build();
-        var segment = new RollingOutlineService.StageSegment(24, 45, stage);
-        when(llm.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any()))
-                .thenReturn(response(26, 27), response(29, 43), response(44, 45));
-        prompts.ensureMainLineWindow(command, context, segment);
-        prompts.ensureMainLineWindow(command, context, segment);
-        assertEquals(35, stage.getMainLineByChapter().size());
-        assertTrue(stage.getMainLineByChapter().containsAll(original));
-        verify(llm, times(3)).invoke(any(), any(), any(), anyString(), any());
-    }
-
-    @Test
-    void incompleteResponseDefersOnlyMissingRowsAndRetriesAfterRestart() {
+    void uncoveredChaptersPlanDirectlyFromStageGoalWithoutPaidBackfill() {
         var stage = stage(2, 11, 40);
         var context = DynamicContext.builder().chapterSummaries(List.of()).build();
-        when(llm.invoke(any(), any(), any(), anyString(), any()))
-                .thenReturn(response(26, 33), response(28, 40));
-        prompts.ensureMainLineWindow(command, context, new RollingOutlineService.StageSegment(25, 26, stage));
-        prompts.ensureMainLineWindow(command, context, new RollingOutlineService.StageSegment(27, 27, stage));
         assertEquals(beats(11, 25), stage.getMainLineByChapter());
         String prompt = prompts.buildPlanPrompt(context, 27, 27, stage, false, null, null);
         assertFalse(prompt.contains(ChapterPlanPromptService.MAINLINE_REQUIREMENT_MARKER));
@@ -99,10 +78,7 @@ class MainLineWindowTest {
         assertNotNull(ChapterPlanChecks.validateMainLineAdvance(List.of(covered, missing), stage.getMainLineByChapter()));
         missing.setMainLineAdvance("凭空填写的安排");
         assertNotNull(ChapterPlanChecks.validateMainLineAdvance(List.of(missing), stage.getMainLineByChapter()));
-        prompts.ensureMainLineWindow(command, DynamicContext.builder().build(),
-                new RollingOutlineService.StageSegment(28, 28, stage));
-        assertEquals(advance(28), stage.getMainLineByChapter().get(15).getAdvance());
-        verify(llm, times(2)).invoke(any(), any(), any(), anyString(), any());
+        verify(llm, never()).invoke(any(), any(), any(), anyString(), any());
     }
 
     @Test
@@ -111,22 +87,8 @@ class MainLineWindowTest {
         var stages = List.of(stage(1, 1, 10), stage(2, 11, 40), stage(3, 41, 71), stage(4, 72, 130),
                 stage(5, 131, 210), stage(6, 211, 255), stage(7, 256, 300));
         var context = DynamicContext.builder().stageBlueprints(stages).chapterSummaries(new ArrayList<>()).build();
-        var windows = new ArrayList<Integer>();
-        when(llm.invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any())).thenAnswer(inv -> {
-            int first = inv.<PromptContext>getArgument(2).getChapterNo();
-            int last = stages.stream().mapToInt(StageBlueprintEntity::getEndChapter).filter(i -> i >= first)
-                    .findFirst().orElseThrow();
-            int end = Math.min(last, first + RollingOutlineService.MAINLINE_WINDOW - 1);
-            String prompt = inv.getArgument(3);
-            assertTrue(prompt.contains("第 " + first + "–" + end + " 章"));
-            assertTrue(prompt.contains("第" + (first - 1) + "章："));
-            windows.add(first);
-            return response(first, end);
-        });
         when(llm.invoke(any(), eq(PromptScene.CHAPTER_PLAN), any(), anyString(), any())).thenAnswer(inv -> {
             int n = inv.<PromptContext>getArgument(2).getChapterNo();
-            String prompt = inv.getArgument(3);
-            assertTrue(prompt.contains("第" + n + "章：" + advance(n)), "排期缺失 " + n);
             return """
                     {"chapters":[{"chapterNo":%d,"schemaVersion":2,"title":"来件%d","goal":"审核",
                      "mainLineAdvance":"%s","suspenseBeat":"初步了解","chapterType":"normal","timeAdvance":"",
@@ -136,7 +98,6 @@ class MainLineWindowTest {
         });
         for (int n = 1; n <= 300; n++) {
             var segment = outlines.segmentBatch(context.getStageBlueprints(), n, n).get(0);
-            prompts.ensureMainLineWindow(command, context, segment);
             var stage = segment.blueprint();
             String prompt = prompts.buildPlanPrompt(context, n, n, stage, false, null, null);
             var planned = planner.planSegment(command.getStoryVO(), PromptContext.builder().chapterNo(n).build(),
@@ -151,10 +112,7 @@ class MainLineWindowTest {
                         .build();
             }
         }
-        assertEquals(List.of(26, 56, 71, 87, 102, 117, 146, 161, 176, 191, 206, 226, 241, 271, 286), windows);
-        for (var stage : context.getStageBlueprints()) {
-            assertEquals(beats(stage.getStartChapter(), stage.getEndChapter()), stage.getMainLineByChapter());
-        }
+        verify(llm, never()).invoke(any(), eq(PromptScene.STAGE_BLUEPRINT), any(), anyString(), any());
         verify(llm, times(300)).invoke(any(), eq(PromptScene.CHAPTER_PLAN), any(), anyString(), any());
         var view = NarrativeReplay.through(context.getChapterSummaries(), 300);
         assertEquals(25, view.closedEventIds().size());

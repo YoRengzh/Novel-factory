@@ -1,11 +1,11 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
+import cn.novel.yonren.domain.novel.model.valobj.plan.SceneRecall;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowSpanPolicy;
-import cn.novel.yonren.domain.novel.service.armory.quality.PlotStagnationPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.SuspenseLadderPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.NarrativeProgressionPolicy;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
@@ -92,13 +92,22 @@ public final class ChapterPlanChecks {
                             .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                             .enable(com.fasterxml.jackson.databind.DeserializationFeature.READ_UNKNOWN_ENUM_VALUES_AS_NULL)
                             .enable(com.fasterxml.jackson.databind.DeserializationFeature.ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT)
-                            .addMixIn(FactReference.class, FactReferenceTextMixin.class)
+                            .addMixIn(SceneRecall.class, RecallSelectionMixin.class)
+                    .addMixIn(FactReference.class, FactReferenceTextMixin.class)
                             .build());
 
     // 只在模型输出入口放宽字符串，避免 Fastjson2 将委派标注误用为存档对象的构造器。
     private abstract static class FactReferenceTextMixin {
         @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
         public static FactReference fromText(String text) {
+            return null;
+        }
+    }
+
+    // 模型不能自行提供来源章、引文。存档读取仍使用普通的记录构造器。
+    private abstract static class RecallSelectionMixin {
+        @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+        public static SceneRecall fromSelection(com.fasterxml.jackson.databind.JsonNode value) {
             return null;
         }
     }
@@ -171,23 +180,6 @@ public final class ChapterPlanChecks {
                         "章节计划编号重复：" + item.getChapterNo());
             }
         }
-    }
-
-    static List<PlotStagnationPolicy.Finding> validatePlotStagnation(List<ChapterPlanItemEntity> chapters,
-                                                                     List<ChapterSummaryEntity> history) {
-        return PlotStagnationPolicy.checkStagnation(history, chapters);
-    }
-
-    /** 仅供规划重试；正文使用每章单独的简短建议。 */
-    static String plotStagnationFeedback(List<PlotStagnationPolicy.Finding> findings) {
-        if (findings.isEmpty()) {
-            return "";
-        }
-        StringBuilder feedback = new StringBuilder("\n\n【微观事务停滞·规划纠偏】");
-        findings.stream().limit(3).forEach(finding -> feedback.append("\n- ").append(finding.description()));
-        return feedback.append("\n仅修正重复的筹备、查问或等待：承接已写事实，优先在开场或首个相关场景写出这项事务的可见结果、")
-                .append("实质变化或转入新的冲突。不得只替换措辞、换地点或跳日期；不得擅自提前揭谜。其余合规安排保留，输出完整计划。")
-                .toString();
     }
 
     /** 旧入口没有蓝图证据，保留原有门禁，不能仅因 mainLineAdvance 非空就放行。 */
@@ -345,20 +337,22 @@ public final class ChapterPlanChecks {
      * 派生在解析阶段完成，此时为空不代表缺失。旧计划（{@code schemaVersion} 为 null）语义不变。
      */
     private static String missingFields(ChapterPlanItemEntity item) {
-        boolean sceneContract = Integer.valueOf(2).equals(item.getSchemaVersion());
         boolean eventsMissing = item.getKeyEvents() == null || item.getKeyEvents().isEmpty();
         boolean scenesMissing = item.getScenes() == null || item.getScenes().isEmpty();
-        if (StringUtils.isBlank(item.getTitle()) || StringUtils.isBlank(item.getGoal())
-                || (sceneContract ? scenesMissing : eventsMissing)) {
+        boolean hasGoal = StringUtils.isNotBlank(item.getGoal());
+        boolean hasTitle = StringUtils.isNotBlank(item.getTitle());
+        // 放宽校验：允许无 scenes 的极简章纲通过（有 goal 或 scenes 或 keyEvents 之一即可写作）；
+        // 若既缺 goal 又没有任何 scenes/keyEvents 则判缺少可写内容。
+        if (!hasTitle || (!hasGoal && scenesMissing && eventsMissing)) {
             List<String> missing = new ArrayList<>();
-            if (StringUtils.isBlank(item.getTitle())) {
+            if (!hasTitle) {
                 missing.add("title");
             }
-            if (StringUtils.isBlank(item.getGoal())) {
+            if (!hasGoal) {
                 missing.add("goal");
             }
-            if (sceneContract ? scenesMissing : eventsMissing) {
-                missing.add(sceneContract ? "scenes" : "keyEvents");
+            if (scenesMissing && eventsMissing) {
+                missing.add(Integer.valueOf(2).equals(item.getSchemaVersion()) ? "scenes" : "keyEvents");
             }
             return String.join("/", missing);
         }

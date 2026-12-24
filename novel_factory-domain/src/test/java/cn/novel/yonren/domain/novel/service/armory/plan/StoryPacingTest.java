@@ -1,6 +1,7 @@
 package cn.novel.yonren.domain.novel.service.armory.plan;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock;
 import cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser;
 import org.junit.jupiter.api.Test;
 
@@ -359,5 +360,109 @@ class StoryPacingTest {
         assertEquals(2013, StoryPacing.outlineTimeAt(outline, 231, false), "段首");
         assertEquals(2014, StoryPacing.outlineTimeAt(outline, 235, false), "段内 1/3 处");
         assertEquals(2016, StoryPacing.outlineTimeAt(outline, 240, false), "段末");
+    }
+
+    // ==================== 全题材统一进度对齐 align ====================
+
+    @Test
+    void align_calendarDesyncDetectsBehindAndLocatesActiveSegment() {
+        OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse("""
+                1-45章（2002年—2008年｜4岁至小学中期）：在老街立稳脚跟。
+                46-95章（2009-2013｜小学高年级）：进入省城参加竞赛。
+                """);
+        ChapterSummaryEntity ch45 = withAge(45, "2002年冬夜", "主角年龄", "4岁");
+
+        StoryPacing.OutlineAlignment alignment = StoryPacing.align(outline, 46, List.of(ch45));
+
+        assertEquals(StoryPacing.AlignmentStatus.BEHIND, alignment.status());
+        assertTrue(alignment.isBehind());
+        assertEquals(1, alignment.activeSegment().startChapter());
+        assertEquals(45, alignment.activeSegment().endChapter());
+        assertEquals(46, alignment.chapterSegment().startChapter());
+        assertEquals(46, alignment.nextSegment().startChapter());
+        assertEquals(1, alignment.overdueChapters());
+        assertTrue(alignment.basis().contains("2002"), alignment.basis());
+    }
+
+    @Test
+    void align_fantasyStageTagDesyncDetectsBehindWithoutHardcodedGenreDict() {
+        OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse("""
+                1-45章（炼气期/外门）：杂役立身、暗中蓄力。
+                46-95章（筑基期/内门）：拜入内门、角逐秘境。
+                """);
+        ChapterSummaryEntity ch45 = ChapterSummaryEntity.builder()
+                .chapterNo(45)
+                .cultivationRealm("炼气六层")
+                .placePoint("外门药田")
+                .build();
+
+        StoryPacing.OutlineAlignment behind = StoryPacing.align(outline, 46, List.of(ch45));
+        assertEquals(StoryPacing.AlignmentStatus.BEHIND, behind.status());
+        assertTrue(behind.isBehind());
+        assertEquals(1, behind.activeSegment().startChapter());
+        assertEquals(45, behind.activeSegment().endChapter());
+        assertEquals(46, behind.nextSegment().startChapter());
+        assertEquals(1, behind.overdueChapters());
+
+        ChapterSummaryEntity ch45Advanced = ChapterSummaryEntity.builder()
+                .chapterNo(45)
+                .cultivationRealm("筑基一层")
+                .placePoint("内门主峰")
+                .build();
+        StoryPacing.OutlineAlignment aligned = StoryPacing.align(outline, 46, List.of(ch45Advanced));
+        assertEquals(StoryPacing.AlignmentStatus.ALIGNED, aligned.status());
+        assertFalse(aligned.isBehind());
+        assertEquals(46, aligned.activeSegment().startChapter());
+    }
+
+    @Test
+    void align_customEraDesyncDetectsBehindFromTimePointAndStoryClock() {
+        OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse("""
+                1-45章（天启元年—三年）：潜伏京师暗查旧案。
+                46-95章（天启五年—十年）：入朝主政推动新法。
+                """);
+        ChapterSummaryEntity byTimePoint = summary(45, "天启二年秋夜");
+        StoryPacing.OutlineAlignment behind1 = StoryPacing.align(outline, 46, List.of(byTimePoint));
+        assertEquals(StoryPacing.AlignmentStatus.BEHIND, behind1.status());
+        assertTrue(behind1.isBehind());
+        assertEquals(1, behind1.activeSegment().startChapter());
+        assertEquals(46, behind1.nextSegment().startChapter());
+
+        ChapterSummaryEntity byClock = ChapterSummaryEntity.builder()
+                .chapterNo(45)
+                .storyClock(StoryClock.builder().elapsedDays(400).displayTime("天启二年冬").build())
+                .build();
+        StoryPacing.OutlineAlignment behind2 = StoryPacing.align(outline, 46, List.of(byClock));
+        assertEquals(StoryPacing.AlignmentStatus.BEHIND, behind2.status());
+        assertEquals(1, behind2.activeSegment().startChapter());
+
+        ChapterSummaryEntity caughtUp = summary(45, "天启六年春");
+        StoryPacing.OutlineAlignment aligned = StoryPacing.align(outline, 46, List.of(caughtUp));
+        assertEquals(StoryPacing.AlignmentStatus.ALIGNED, aligned.status());
+        assertFalse(aligned.isBehind());
+    }
+
+    @Test
+    void align_alignedAndUnavailableBehaveFailSoft() {
+        OutlineSegmentParser.Outline outline = OutlineSegmentParser.parse("""
+                1-45章（2002年—2008年｜4岁至小学中期）：在老街立稳脚跟。
+                46-95章（2009-2013｜小学高年级）：进入省城参加竞赛。
+                """);
+        // 首章无历史摘要 → UNAVAILABLE
+        StoryPacing.OutlineAlignment firstChapter = StoryPacing.align(outline, 1, List.of());
+        assertEquals(StoryPacing.AlignmentStatus.UNAVAILABLE, firstChapter.status());
+        assertFalse(firstChapter.isBehind());
+
+        // 无大纲 → UNAVAILABLE
+        StoryPacing.OutlineAlignment noOutline = StoryPacing.align(OutlineSegmentParser.Outline.EMPTY, 46,
+                List.of(summary(45, "2002年")));
+        assertEquals(StoryPacing.AlignmentStatus.UNAVAILABLE, noOutline.status());
+
+        // 正常对齐 → ALIGNED
+        StoryPacing.OutlineAlignment aligned = StoryPacing.align(outline, 46,
+                List.of(summary(45, "2009年秋")));
+        assertEquals(StoryPacing.AlignmentStatus.ALIGNED, aligned.status());
+        assertFalse(aligned.isBehind());
+        assertEquals(46, aligned.activeSegment().startChapter());
     }
 }

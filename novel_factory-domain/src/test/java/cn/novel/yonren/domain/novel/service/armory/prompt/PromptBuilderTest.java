@@ -125,9 +125,14 @@ class PromptBuilderTest {
      * 而不是等到运行期生成时才以"缺约束静默跑完"的形式暴露
      */
     @Test
-    void plotStructureReferenceDoesNotRequireRepeatedTemplates() {
-        PromptBuilder builder = new PromptBuilder(List.of(new PlotStructureStrategy(new PromptRuleFileLoader())));
-        String rules = builder.buildUserTail(PromptScene.CHAPTER_PLAN, ctx());
+    void plotStructureReferenceDoesNotInjectByDefaultAndAssetRemainsLoadable() {
+        PlotStructureStrategy strategy = new PlotStructureStrategy(new PromptRuleFileLoader());
+        PromptBuilder builder = new PromptBuilder(List.of(strategy));
+        assertEquals("", builder.buildUserTail(PromptScene.CHAPTER_PLAN, ctx()),
+                "规划场景默认不再自动注入结构诊断教材");
+        List<PromptRule> loaded = strategy.load(PromptScene.CHAPTER_PLAN, ctx());
+        assertEquals(1, loaded.size());
+        String rules = loaded.get(0).getContent();
         assertTrue(rules.contains("不强制选一种模板贯穿全书"));
         assertTrue(rules.contains("不固定比例"));
         assertTrue(rules.contains("发现问题→主角轻松解决→旁人震惊→再来一个问题"));

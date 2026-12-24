@@ -47,6 +47,10 @@ public class PromptContext {
     @Builder.Default
     private boolean skipDynamicReferences = false;
 
+    /** 小幕模式：规划与写手使用轻量契约，不注入旧卷/阶段/账本类规则。 */
+    @Builder.Default
+    private boolean miniArcMode = false;
+
     public static boolean isDirectWriter(PromptScene scene, PromptContext ctx) {
         return scene == PromptScene.CHAPTER_CONTENT && ctx != null && ctx.isDirectWriterMode();
     }

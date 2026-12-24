@@ -69,6 +69,10 @@ public final class SceneCausalityPolicy {
             } else if (StringUtils.isNotBlank(step.response())) {
                 violations.add(at + ".responder 已提供 response，但回应人物未明");
             }
+            int count = emptyIfNull(causality.constraints()).size();
+            checkUses(step.actionUses(), count, at + ".actionUses", violations);
+            checkUses(step.responseUses(), StringUtils.isBlank(step.response()) ? 0 : count,
+                    at + ".responseUses", violations);
             checkFactIdEntries(step.requires(), at + ".requires", violations);
             // choice 只补充已声明选择的语境；任何单项均可不适用，不机械要求代价或关系变化。
         }
@@ -124,6 +128,12 @@ public final class SceneCausalityPolicy {
             }
         }
         // 此处只核对引用形状；不把作者档案当成正文事实，也不查档案内容或评定人物深度。
+    }
+
+    private static void checkUses(List<Integer> uses, int count, String path, List<String> violations) {
+        if (uses != null && uses.stream().anyMatch(i -> i == null || i < 1 || i > count)) {
+            violations.add(path + " 必须绑定存在的行动或回应及本场 constraints 序号（从 1 起）");
+        }
     }
 
     private static void checkFactIdEntries(List<String> entries, String at, List<String> violations) {
