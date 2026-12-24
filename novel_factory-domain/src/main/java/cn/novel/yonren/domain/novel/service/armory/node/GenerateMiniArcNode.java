@@ -1,0 +1,581 @@
+package cn.novel.yonren.domain.novel.service.armory.node;
+
+import cn.novel.yonren.domain.framework.StrategyHandler;
+import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
+import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
+import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
+import cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity;
+import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
+import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
+import cn.novel.yonren.domain.novel.model.entity.StyleStatEntity;
+import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock;
+import cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
+import cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext;
+import cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.service.armory.AbstractArmorySupport;
+import cn.novel.yonren.domain.novel.service.armory.candidate.CandidateSampleService;
+import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
+import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
+import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.HistoryManuscriptLookupService;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcClock;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcPlannerService;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService;
+import cn.novel.yonren.domain.novel.service.armory.quality.BatchHealthService;
+import cn.novel.yonren.domain.novel.service.armory.quality.ChapterTextMetrics;
+import cn.novel.yonren.domain.novel.service.armory.quality.ParagraphStructurePolicy;
+import cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker;
+import cn.novel.yonren.domain.novel.service.job.GenerationJob;
+import cn.novel.yonren.types.enums.CheckpointType;
+import cn.novel.yonren.types.enums.GenreType;
+import jakarta.annotation.Resource;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+/**
+ * 小幕整幕生成节点：一批内逐幕执行「排戏 → 按需选材 → 一次连写 → 读实稿分章整理 → 按幕原子提交」。
+ *
+ * <p>只投影已交付章节的兼容计划条目，完成后交 {@link PersistChapterPlanNode} 收尾。
+ * 取消、预算、显式交付、终审与检查点均按已提交章边界处理。
+ */
+@Service
+@Slf4j
+public class GenerateMiniArcNode extends AbstractArmorySupport {
+
+    @Resource
+    private MiniArcPlannerService miniArcPlannerService;
+
+    @Resource
+    private MiniArcSummaryService miniArcSummaryService;
+
+    @Resource
+    private ChapterWorker chapterWorker;
+
+    @Resource
+    private GenerateChapterContentNode generateChapterContentNode;
+
+    @Resource
+    private PersistChapterPlanNode persistChapterPlanNode;
+
+    @Resource
+    private IStoryRepository storyRepository;
+
+    @Resource
+    private ConsistencyIndexService consistencyIndexService;
+
+    @Resource
+    private BatchHealthService batchHealthService;
+
+    @Autowired(required = false)
+    private CandidateSampleService candidateSampleService;
+
+    @Autowired(required = false)
+    private StoryMemoryService storyMemoryService;
+
+    @Resource
+    private StoryProperties storyProperties;
+
+    @Override
+    public StrategyHandler<ArmoryCommandEntity, DefaultArmoryFactory.DynamicContext, StoryGenerateResultAggregate> get(
+            ArmoryCommandEntity requestParameter, DefaultArmoryFactory.DynamicContext dynamicContext) {
+        return persistChapterPlanNode;
+    }
+
+    @Override
+    public StoryGenerateResultAggregate doApply(ArmoryCommandEntity requestParameter,
+                                                DefaultArmoryFactory.DynamicContext dynamicContext) throws Exception {
+        log.info("装配 GenerateMiniArcNode - 小幕整幕连写与按章交付");
+        StoryContextEntity story = requestParameter.getStoryContextEntity();
+        GenerationJob job = dynamicContext.getJob();
+        int offset = dynamicContext.getChapterOffset();
+        int batchRequested = story.getChapterCount() == null ? 0 : story.getChapterCount();
+
+        List<ChapterSummaryEntity> summaries = new ArrayList<>();
+        if (dynamicContext.getChapterSummaries() != null) {
+            summaries.addAll(dynamicContext.getChapterSummaries());
+        }
+        summaries.sort(Comparator.comparing(ChapterSummaryEntity::getChapterNo));
+
+        List<ChapterContentEntity> batchContents = new ArrayList<>();
+        List<ChapterPlanItemEntity> deliveredPlans = new ArrayList<>();
+        ChapterPlanAggregate planAggregate = ChapterPlanAggregate.builder()
+                .chapters(deliveredPlans).build();
+        dynamicContext.setChapterPlanAggregate(planAggregate);
+        dynamicContext.setChapterContents(new ArrayList<>());
+        dynamicContext.setPlannedChapterCount(batchRequested);
+        dynamicContext.setPlanSegments(null);
+        dynamicContext.setPlanSegmentPrompts(null);
+
+        // 复用现有检查点准备（目录、bible/meta、run 目录与 job 目录绑定），不预写虚构章节计划
+        generateChapterContentNode.preparePlanCheckpoint(requestParameter, dynamicContext);
+        Path storyDir = dynamicContext.getStoryDir();
+        Path runDir = dynamicContext.getRunDir();
+        if (storyDir != null) {
+            // 正式入口开始前补完可能残留的上一批中断日志（含 ARC_COMMIT_V1），丢弃临时内存视图
+            storyRepository.recoverChapterCommit(storyDir);
+            summaries.clear();
+            summaries.addAll(storyRepository.readChapterSummaries(storyDir));
+            summaries.sort(Comparator.comparing(ChapterSummaryEntity::getChapterNo));
+            dynamicContext.setChapterSummaries(new ArrayList<>(summaries));
+        }
+
+        StyleStatEntity styleStat = dynamicContext.getStyleStat() != null
+                ? dynamicContext.getStyleStat() : new StyleStatEntity();
+        List<QualityDebtEntity> qualityDebts = dynamicContext.getQualityDebts() != null
+                ? new ArrayList<>(dynamicContext.getQualityDebts()) : new ArrayList<>();
+        List<String> styleFingerprints = dynamicContext.getStyleFingerprints() != null
+                ? new ArrayList<>(dynamicContext.getStyleFingerprints()) : new ArrayList<>();
+
+        HistoryManuscriptLookupService lookup = null;
+        boolean lookupReady = false;
+
+        String prevTail = dynamicContext.getPrevChapterTail();
+        String lastCompletion = null;
+        while (true) {
+            if (job != null && (job.isCancelRequested() || job.isBudgetExceeded())) {
+                log.info("作业 {} {}，在幕边界停止，已完整提交 {} 章（本批）", job.getJobId(),
+                        job.isCancelRequested() ? "取消已受理" : "预算熔断",
+                        lastChapterNo(summaries, offset) - offset);
+                break;
+            }
+            int startChapter = lastChapterNo(summaries, offset) + 1;
+            int batchDelivered = startChapter - 1 - offset;
+            if (batchDelivered >= batchRequested) {
+                break;
+            }
+            int maxDeliverable = maxDeliverable(story, dynamicContext.getMaxChapterCount(),
+                    offset + batchRequested, startChapter);
+
+            Runnable checkWriting = () -> {
+                if (job != null) {
+                    job.checkActive();
+                }
+            };
+            checkWriting.run();
+
+            long arcStartMs = System.currentTimeMillis();
+            String basisBeforeArc = storyDir != null ? storyRepository.chapterWorkBasis(storyDir) : null;
+            Map<String, String> usedPrompts = dynamicContext.getUsedPromptMap() != null
+                    ? new HashMap<>(dynamicContext.getUsedPromptMap()) : new HashMap<>();
+            dynamicContext.setUsedPromptMap(usedPrompts);
+
+            // 1. 作者底稿（可见片段缓存或首筛）与排戏
+            MiniArcPlannerService.AuthorBible bible = miniArcPlannerService.prepareAuthorBible(
+                    requestParameter, dynamicContext, summaries, startChapter, usedPrompts);
+            String planPrompt = miniArcPlannerService.buildPlanPrompt(
+                    requestParameter, dynamicContext, summaries, startChapter, maxDeliverable, prevTail);
+            String outlineHint = MiniArcPlannerService.currentOutlineSegmentText(story, summaries, startChapter);
+            String outlineRefFallback = StringUtils.defaultIfBlank(
+                    StringUtils.abbreviate(outlineHint, 80),
+                    MiniArcPlannerService.outlineSegmentRef(story, startChapter));
+            MiniArcPlannerService.ArcIdea idea = miniArcPlannerService.planArc(
+                    requestParameter, dynamicContext, planPrompt, startChapter, outlineRefFallback);
+
+            // 2. 构想后检索取证与选材（检索关闭时不查原稿；批内原稿缓存按已提交增量追加）
+            List<cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.BibleFact> activeFacts =
+                    DynamicBible.currentFacts(summaries, startChapter, story);
+            if (miniArcPlannerService.memoryEnabled() && storyDir != null) {
+                if (lookup == null) {
+                    lookup = HistoryManuscriptLookupService.load(storyRepository, storyDir, startChapter, null);
+                    lookupReady = true;
+                } else if (!lookupReady) {
+                    lookup.appendCommitted(storyRepository, storyDir, 1, startChapter - 1);
+                    lookupReady = true;
+                }
+            }
+            MiniArcPlannerService.MaterialSelection selection = miniArcPlannerService.selectMaterials(
+                    requestParameter, dynamicContext, summaries, lookup, idea, startChapter, activeFacts, bible);
+
+            // 3. 整幕连写
+            String writerPromptText = miniArcPlannerService.buildWriterPrompt(
+                    requestParameter, dynamicContext, summaries, startChapter, maxDeliverable,
+                    bible, selection, prevTail);
+            PromptContext writerCtx = PromptContext.builder()
+                    .theme(story.getTheme()).style(story.getStyle())
+                    .chapterNo(startChapter).totalChapters(story.getChapterCount())
+                    .directWriterMode(true).skipDynamicReferences(true).miniArcMode(true).build();
+            String writeLabel = "mini-arc-write-第" + startChapter + "章";
+            ChapterWorker.ArcProseDraft draft = chapterWorker.writeArcProse(requestParameter, story, writerCtx,
+                    new ChapterWritingPrompt(writerPromptText, ""), writeLabel, usedPrompts, checkWriting);
+            String rawArcText = draft.text();
+            saveDraftArtifact(runDir, startChapter, rawArcText);
+            dynamicContext.setPrompt(writerPromptText);
+            dynamicContext.setRawResult(rawArcText);
+
+            // 4. 幕末整理（失败在整理内部重用同一草稿重试，不追加日常续写调用）
+            String prevTimeLabel = MiniArcClock.latestTimeDisplay(summaries);
+            MiniArcSummaryService.ArcReviewResult review = miniArcSummaryService.summarizeArc(
+                    requestParameter.getStoryVO(), rawArcText, startChapter, prevTimeLabel, selection.finalWhen(),
+                    outlineHint, activeFacts, usedPrompts, List.of());
+            checkWriting.run();
+            List<MiniArcSplitter.ChapterSlice> slices = MiniArcSplitter.split(
+                    rawArcText, review.output().getChapters(), maxDeliverable, startChapter);
+
+            List<ChapterContentEntity> chapters = toChapters(slices);
+            List<ChapterPlanItemEntity> compatItems = toCompatItems(chapters, slices);
+            StoryVO storyVO = requestParameter.getStoryVO();
+            List<ChapterSummaryEntity> historyBeforeArc = List.copyOf(summaries);
+
+            // 5. 已启用交付与显式审校（默认关闭则不追加）
+            ChapterWorker.ArcDeliveryResult delivery = chapterWorker.auditArcChapters(
+                    requestParameter, dynamicContext, chapters, compatItems, historyBeforeArc,
+                    styleStat, qualityDebts, styleFingerprints, draft);
+            if (delivery.blocked()) {
+                log.warn("小幕整幕交付被阻止，整幕保留在工作区未发布：{}", delivery.reason());
+                break;
+            }
+
+            // 校审若确实换稿：固定已审章界，以最终稿重算一次交接，不再反复改稿
+            if (delivery.changed()) {
+                log.info("第 {} 章起整幕经显式审校换稿，固定章界按最终稿重算交接", startChapter);
+                String fixedRaw = chapters.stream().map(ChapterContentEntity::getContent)
+                        .collect(Collectors.joining("\n\n"));
+                rawArcText = fixedRaw;
+                saveDraftArtifact(runDir, startChapter, rawArcText);
+                review = miniArcSummaryService.summarizeArc(storyVO, rawArcText, startChapter,
+                        prevTimeLabel, selection.finalWhen(), outlineHint, activeFacts, usedPrompts,
+                        MiniArcSplitter.chapterEnds(chapters));
+                slices = MiniArcSplitter.split(rawArcText, review.output().getChapters(), chapters.size(), startChapter);
+                compatItems = toCompatItems(chapters, slices);
+            }
+
+            // 6. 构造本幕连号摘要：末章承载 arcReview / factChanges / 主线时钟，中间章只存本章实写概述
+            StoryClock prevClock = MiniArcClock.latestWrittenClock(historyBeforeArc);
+            StoryDate prevDate = MiniArcClock.latestExactDate(historyBeforeArc);
+            MiniArcSummaryService.ArcDomainArtifacts artifacts = miniArcSummaryService.mapArtifacts(
+                    review, rawArcText, slices, prevClock, prevDate, outlineRefFallback);
+
+            List<ChapterSummaryEntity> arcSummaries = new ArrayList<>();
+            String genreCode = GenreType.match(story.getTheme(), story.getStyle()).getCode();
+            ChapterTextMetrics metrics = new ChapterTextMetrics();
+            for (int i = 0; i < slices.size(); i++) {
+                MiniArcSplitter.ChapterSlice slice = slices.get(i);
+                ChapterContentEntity chapter = chapters.get(i);
+                ChapterSummaryEntity summary = ChapterSummaryEntity.builder()
+                        .chapterNo(chapter.getChapterNo())
+                        .title(chapter.getTitle())
+                        .summary(slice.summary())
+                        .manuscriptHash(ChapterManuscript.of(chapter).hash())
+                        .contentLength(chapter.getContent().length())
+                        .validChars(metrics.effectiveChars(chapter.getContent()))
+                        .dialogueRatio(metrics.dialogueRatio(ParagraphStructurePolicy.reparagraph(chapter.getContent())))
+                        .dialogueUtterances(metrics.utteranceCount(chapter.getContent()))
+                        .storyGenre(genreCode)
+                        .generationMode(cn.novel.yonren.domain.novel.model.valobj.contract.GenerationMode.FREE.getLabel())
+                        .build();
+                if (i == slices.size() - 1) {
+                    summary.setArcReview(ChapterSummaryEntity.ArcReview.builder()
+                            .startChapter(startChapter)
+                            .brief(review.output().getBrief().trim())
+                            .progress(artifacts.progress())
+                            .bibleUnitIds(bible.visibleIds())
+                            .bibleSourceHash(bible.sourceHash())
+                            .build());
+                    summary.setFactChanges(artifacts.factChanges());
+                    MiniArcClock.bindArcEndClock(summary, artifacts.arcTime());
+                }
+                arcSummaries.add(summary);
+            }
+
+            List<ChapterSummaryEntity> candidateSummaries = new ArrayList<>(summaries);
+            candidateSummaries.addAll(arcSummaries);
+            candidateSummaries.sort(Comparator.comparing(ChapterSummaryEntity::getChapterNo));
+            ConsistencyIndexEntity consistencyIndex = consistencyIndexService != null
+                    ? consistencyIndexService.rebuild(candidateSummaries, storyVO) : dynamicContext.getConsistencyIndex();
+
+            if (storyDir != null) {
+                List<ChapterCommitState.PlanArchive> archives = new ArrayList<>();
+                for (int i = 0; i < chapters.size(); i++) {
+                    Map<String, String> reviewsMeta = new HashMap<>();
+                    reviewsMeta.put("strategy", "MINI_ARC_WHOLE");
+                    reviewsMeta.put("arcRange", startChapter + "-" + (startChapter + slices.size() - 1));
+                    if (job != null && job.getJobId() != null) {
+                        reviewsMeta.put("jobId", job.getJobId());
+                    }
+                    archives.add(new ChapterCommitState.PlanArchive(compatItems.get(i),
+                            ChapterManuscript.of(chapters.get(i)).hash(), reviewsMeta));
+                }
+                ChapterCommitState commitState = new ChapterCommitState(candidateSummaries, consistencyIndex,
+                        qualityDebts, styleStat, styleFingerprints, null, null, null, null, null);
+                storyRepository.commitArc(storyDir, chapters, commitState, archives, basisBeforeArc, checkWriting);
+                dynamicContext.setChapterStateCommitted(true);
+            }
+
+            // 7. 提交成功后才发布到上下文与任务进度
+            summaries = candidateSummaries;
+            dynamicContext.setChapterSummaries(new ArrayList<>(summaries));
+            dynamicContext.setConsistencyIndex(consistencyIndex);
+            dynamicContext.setQualityDebts(qualityDebts);
+            dynamicContext.setStyleStat(styleStat);
+            dynamicContext.setStyleFingerprints(styleFingerprints);
+            batchContents.addAll(chapters);
+            deliveredPlans.addAll(compatItems);
+            dynamicContext.setChapterContents(new ArrayList<>(batchContents));
+            saveArcRunRecord(runDir, startChapter, endChapterOf(chapters), idea, selection, usedPrompts, arcStartMs);
+
+            ChapterContentEntity lastChapter = chapters.get(chapters.size() - 1);
+            prevTail = chapterTail(lastChapter.getContent());
+            dynamicContext.setPrevChapterTail(prevTail);
+
+            int endChapter = lastChapter.getChapterNo();
+            if (lookup != null && storyDir != null) {
+                // 新章节已提交，仅增量追加这几章到原稿批内缓存
+                lookup.appendCommitted(storyRepository, storyDir, startChapter, endChapter);
+            }
+            if (storyDir != null && storyMemoryService != null && storyVO != null) {
+                for (ChapterContentEntity ch : chapters) {
+                    try {
+                        storyMemoryService.indexChapter(storyVO.getModule(), storyDir, summaries,
+                                ch.getChapterNo(), story.getWorldId());
+                    } catch (Exception indexFailure) {
+                        log.warn("第 {} 章向量索引更新失败（不影响已提交正文）：{}", ch.getChapterNo(), indexFailure.getMessage());
+                    }
+                }
+            }
+
+            long duration = System.currentTimeMillis() - arcStartMs;
+            long perChapterMs = Math.max(1, duration / Math.max(1, chapters.size()));
+            if (job != null) {
+                for (ChapterContentEntity ch : chapters) {
+                    job.recordChapterDuration(ch.getChapterNo(), perChapterMs);
+                }
+                job.updateProgress("CHAPTER_GENERATION", endChapter - offset, batchRequested,
+                        storyDir == null ? null : storyDir.getFileName().toString());
+                persistJobStatus(storyDir, job);
+            }
+
+            // 检查点只在完整幕边界产生
+            if (storyDir != null) {
+                try {
+                    storyRepository.snapshotCheckpoint(storyDir, CheckpointType.AUTO, null);
+                } catch (Exception cpFailure) {
+                    log.warn("小幕末检查点创建失败（本幕已完整提交）：{}", cpFailure.getMessage());
+                }
+            }
+
+            // 达到全书上限且显式开启终审时执行终审；自然幕末不触发完结宣告
+            boolean atLimit = dynamicContext.getMaxChapterCount() != null
+                    && endChapter >= dynamicContext.getMaxChapterCount();
+            boolean finaleAuditEnabled = chapterWorker != null && dynamicContext.getMaxChapterCount() != null
+                    && isAuditEnabled();
+            if (atLimit && finaleAuditEnabled) {
+                FinaleAuditEntity audit = null;
+                if (job == null || (!job.isCancelRequested() && !job.isBudgetExceeded())) {
+                    try {
+                        audit = chapterWorker.reviewMiniArcFinale(
+                                storyVO != null ? storyVO.getModule() : null, story, dynamicContext,
+                                summaries, batchContents);
+                    } catch (GenerationJob.BudgetExceededException exhausted) {
+                        log.info("第 {} 章已提交，小幕终审预算不足", endChapter);
+                    }
+                }
+                ChapterSummaryEntity endSummary = summaries.get(summaries.size() - 1);
+                if (audit != null) {
+                    audit.setForcedClose(!audit.isOverallPass());
+                    endSummary.setFinaleAudit(audit);
+                    endSummary.setCompletionState(audit.isOverallPass() ? "STORY_COMPLETED" : "STORY_FORCE_CLOSED");
+                    if (storyDir != null) {
+                        storyRepository.writeChapterSummaries(storyDir, summaries);
+                    }
+                } else {
+                    endSummary.setCompletionState("PENDING_FINALE_AUDIT");
+                    if (storyDir != null) {
+                        storyRepository.writeChapterSummaries(storyDir, summaries);
+                    }
+                }
+                lastCompletion = endSummary.getCompletionState();
+                dynamicContext.setChapterSummaries(new ArrayList<>(summaries));
+            }
+            log.info("小幕整幕提交完成：第 {}-{} 章，共 {} 章，幕回顾 {}", startChapter, endChapter, chapters.size(),
+                    StringUtils.left(review.output().getBrief(), 80));
+            if (lastCompletion != null) {
+                if (job != null) {
+                    job.setCompletionState(lastCompletion);
+                    ChapterSummaryEntity endSummary = summaries.get(summaries.size() - 1);
+                    FinaleAuditEntity audit = endSummary.getFinaleAudit();
+                    job.setFinaleNote(audit == null ? "已达全书上限，终审待核"
+                            : StringUtils.defaultString(audit.getNote()) + " "
+                            + StringUtils.defaultString(StringUtils.join(audit.getReworkTasks(), "、")));
+                }
+                break;
+            }
+        }
+
+        // 批末机械体检（零 LLM 成本）：按已提交章节数
+        if (batchHealthService != null) {
+            try {
+                BatchHealthReport health = batchHealthService.assessMiniArc(summaries, qualityDebts,
+                        candidateSampleService != null ? candidateSampleService.readStats(storyDir) : null,
+                        story.getChapterGoal(), List.of());
+                if (job != null && health != null) {
+                    job.setLastHealthReport(health);
+                    persistJobStatus(storyDir, job);
+                }
+            } catch (Exception healthFailure) {
+                log.warn("小幕批末体检失败（不影响已提交章节）：{}", healthFailure.getMessage());
+            }
+        }
+        dynamicContext.setChapterContents(batchContents);
+        dynamicContext.setChapterSummaries(summaries);
+        return router(requestParameter, dynamicContext);
+    }
+
+    private boolean isAuditEnabled() {
+        try {
+            return storyProperties != null && storyProperties.getAudit() != null
+                    && storyProperties.getAudit().isEnabled();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void persistJobStatus(Path storyDir, GenerationJob job) {
+        if (storyDir == null || storyRepository == null || job == null) return;
+        try {
+            storyRepository.writeJobStatus(storyDir, job);
+        } catch (Exception e) {
+            log.debug("作业状态落盘失败（忽略）：{}", e.getMessage());
+        }
+    }
+
+    /** 每轮可交付上限：本批剩余、全书剩余、下一个作者条目生效章之前的章数（仅在确有新边界时生效）。 */
+    public static int maxDeliverable(StoryContextEntity story, Integer maxChapterCount,
+                              int batchTargetEnd, int startChapter) {
+        int limit = Math.max(1, batchTargetEnd - startChapter + 1);
+        if (maxChapterCount != null) {
+            limit = Math.min(limit, Math.max(1, maxChapterCount - startChapter + 1));
+        }
+        var active = story == null ? null : story.getStoryAuthoring();
+        if (active != null && active.entries() != null) {
+            int nextBoundary = Integer.MAX_VALUE;
+            for (var entry : active.entries()) {
+                if (entry == null) continue;
+                int from = Math.max(active.effectiveFromChapter(), entry.effectiveFromChapter());
+                if (from > startChapter && from < nextBoundary) {
+                    nextBoundary = from;
+                }
+            }
+            if (nextBoundary != Integer.MAX_VALUE && nextBoundary - startChapter >= 1) {
+                limit = Math.min(limit, nextBoundary - startChapter);
+            }
+        }
+        return Math.max(1, limit);
+    }
+
+    private static int lastChapterNo(List<ChapterSummaryEntity> summaries, int offset) {
+        return summaries.stream().filter(s -> s != null && s.getChapterNo() != null)
+                .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(offset);
+    }
+
+    private static List<ChapterContentEntity> toChapters(List<MiniArcSplitter.ChapterSlice> slices) {
+        List<ChapterContentEntity> chapters = new ArrayList<>();
+        for (MiniArcSplitter.ChapterSlice slice : slices) {
+            chapters.add(ChapterContentEntity.builder()
+                    .chapterNo(slice.chapterNo())
+                    .title(slice.title())
+                    .content(slice.content())
+                    .build());
+        }
+        return chapters;
+    }
+
+    private static List<ChapterPlanItemEntity> toCompatItems(List<ChapterContentEntity> chapters,
+                                                             List<MiniArcSplitter.ChapterSlice> slices) {
+        List<ChapterPlanItemEntity> items = new ArrayList<>();
+        for (int i = 0; i < chapters.size(); i++) {
+            String summary = slices.get(i).summary();
+            items.add(ChapterPlanItemEntity.builder()
+                    .chapterNo(chapters.get(i).getChapterNo())
+                    .title(chapters.get(i).getTitle())
+                    .goal(summary)
+                    .keyEvents(StringUtils.isNotBlank(summary) ? List.of(summary) : new ArrayList<>())
+                    .scenes(null)
+                    .continuity(null)
+                    .build());
+        }
+        return items;
+    }
+
+    private static String chapterTail(String content) {
+        String text = StringUtils.defaultString(content).strip();
+        return text.length() <= 800 ? text : text.substring(text.length() - 800);
+    }
+
+    private static int endChapterOf(List<ChapterContentEntity> chapters) {
+        return chapters.get(chapters.size() - 1).getChapterNo();
+    }
+
+    /** 每幕一份复盘记录：构想、最终构想、选材来源与各职责实际提示词，仅供复盘，不回灌正文也不作事实。 */
+    private static void saveArcRunRecord(Path runDir, int startChapter, int endChapter,
+                                         MiniArcPlannerService.ArcIdea idea,
+                                         MiniArcPlannerService.MaterialSelection selection,
+                                         Map<String, String> usedPrompts, long arcStartMs) {
+        if (runDir == null) return;
+        try {
+            Map<String, Object> record = new HashMap<>();
+            record.put("startChapter", startChapter);
+            record.put("endChapter", endChapter);
+            record.put("idea", idea);
+            record.put("finalConception", selection.finalConception());
+            record.put("finalWhen", selection.finalWhen());
+            record.put("selectedSources", selection.selectedPassages().stream()
+                    .map(c -> c.sourceLabel()).collect(Collectors.toList()));
+            Map<String, String> prompts = new java.util.TreeMap<>();
+            String marker = "第" + startChapter + "章";
+            for (var entry : usedPrompts.entrySet()) {
+                if (entry.getKey().startsWith("mini-arc-") && entry.getKey().contains(marker)
+                        && !entry.getKey().contains("blocks-chars")) {
+                    prompts.put(entry.getKey(), entry.getValue());
+                }
+            }
+            Map<String, String> blockChars = new java.util.TreeMap<>();
+            for (var entry : usedPrompts.entrySet()) {
+                if (entry.getKey().contains(marker) && entry.getKey().endsWith("blocks-chars")) {
+                    blockChars.put(entry.getKey(), entry.getValue());
+                }
+            }
+            record.put("blockChars", blockChars);
+            record.put("prompts", prompts);
+            record.put("elapsedMs", System.currentTimeMillis() - arcStartMs);
+            Files.writeString(runDir.resolve("mini-arc-" + startChapter + "-record.json"),
+                    com.alibaba.fastjson2.JSON.toJSONString(record), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            log.warn("小幕运行复盘记录写入失败（不影响已提交正文）：{}", e.getMessage());
+        }
+    }
+
+    private static void saveDraftArtifact(Path runDir, int startChapter, String rawArcText) {
+        if (runDir == null) return;
+        try {
+            Files.createDirectories(runDir);
+            Files.writeString(runDir.resolve("mini-arc-" + startChapter + "-draft.txt"),
+                    StringUtils.defaultString(rawArcText), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            log.warn("整幕草稿留档失败（不影响内存分章）：{}", e.getMessage());
+        }
+    }
+}
