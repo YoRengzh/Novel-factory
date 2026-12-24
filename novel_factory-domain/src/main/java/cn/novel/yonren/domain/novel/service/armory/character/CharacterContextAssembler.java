@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.character;
 
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.character.*;
 import org.springframework.stereotype.Service;
@@ -7,6 +8,7 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -26,6 +28,11 @@ public class CharacterContextAssembler {
     public record Assembly(String text, List<String> visibleFieldIds, List<String> diagnostics) { }
 
     public Assembly assemble(StoryContextEntity story, Collection<String> characters, int chapterNo) {
+        return assemble(story, characters, chapterNo, null);
+    }
+
+    public Assembly assemble(StoryContextEntity story, Collection<String> characters,
+                             int chapterNo, List<ChapterSummaryEntity> summaries) {
         if (!CharacterDepthSettings.applies(story)) return new Assembly("", List.of(), List.of());
         var profiles = story.getCharacterDecisionProfiles();
         if (profiles == null || profiles.profiles().isEmpty()) return new Assembly("", List.of(), List.of("NO_PROFILES"));
@@ -33,7 +40,7 @@ public class CharacterContextAssembler {
         if (profiles.effectiveFromChapter() > chapterNo) return new Assembly("", List.of(), List.of("NOT_YET_EFFECTIVE"));
         String guidance = "\n使用卡字段时，scenes.causality.actors.profileRef 引用 characterId/revision/contentHash/fields；步骤的 action/because 写选择和理由，steps.choice 可补 valueConflict/foregoneOption/cost/expectedRelationshipImpact。不伪造历史 factId。\n";
         int limit = CharacterDepthSettings.contextLimit(story) - guidance.length();
-        return assemble(story, characters, guidance, limit, false, false);
+        return assemble(story, characters, chapterNo, summaries, guidance, limit, false, false);
     }
 
     /**
@@ -41,15 +48,26 @@ public class CharacterContextAssembler {
      * 决策卡帮助人物选择，不是人物已经知道或已经发生的事实。
      */
     public Assembly assembleForWriter(StoryContextEntity story, Collection<String> characters, int chapterNo) {
-        return assembleWriter(story, characters, chapterNo, false);
+        return assembleForWriter(story, characters, chapterNo, null);
+    }
+
+    public Assembly assembleForWriter(StoryContextEntity story, Collection<String> characters,
+                                      int chapterNo, List<ChapterSummaryEntity> summaries) {
+        return assembleWriter(story, characters, chapterNo, summaries, false);
     }
 
     /** 轻装正文视图：只保留诉求、忌惮、底线与牵挂，跳过容易把人物写成冷静分析员的学术化决策字段。 */
     public Assembly assembleCompactForWriter(StoryContextEntity story, Collection<String> characters, int chapterNo) {
-        return assembleWriter(story, characters, chapterNo, true);
+        return assembleCompactForWriter(story, characters, chapterNo, null);
     }
 
-    private Assembly assembleWriter(StoryContextEntity story, Collection<String> characters, int chapterNo, boolean compact) {
+    public Assembly assembleCompactForWriter(StoryContextEntity story, Collection<String> characters,
+                                             int chapterNo, List<ChapterSummaryEntity> summaries) {
+        return assembleWriter(story, characters, chapterNo, summaries, true);
+    }
+
+    private Assembly assembleWriter(StoryContextEntity story, Collection<String> characters,
+                                    int chapterNo, List<ChapterSummaryEntity> summaries, boolean compact) {
         if (!CharacterDepthSettings.applies(story)) return new Assembly("", List.of(), List.of());
         var profiles = story.getCharacterDecisionProfiles();
         if (profiles == null || profiles.profiles().isEmpty()) return new Assembly("", List.of(), List.of("NO_PROFILES"));
@@ -57,12 +75,32 @@ public class CharacterContextAssembler {
         if (profiles.effectiveFromChapter() > chapterNo) return new Assembly("", List.of(), List.of("NOT_YET_EFFECTIVE"));
         int rawLimit = CharacterDepthSettings.contextLimit(story);
         int limit = compact ? Math.min(rawLimit, CharacterDepthSettings.DIRECT_WRITER_CONTEXT_CHARS) : rawLimit;
-        return assemble(story, characters, "", limit, true, compact);
+        return assemble(story, characters, chapterNo, summaries, "", limit, true, compact);
     }
 
     private Assembly assemble(StoryContextEntity story, Collection<String> characters,
+                              int chapterNo, List<ChapterSummaryEntity> summaries,
                               String guidance, int limit, boolean writerView, boolean compact) {
         var profiles = story.getCharacterDecisionProfiles();
+        boolean hasSummaries = summaries != null && !summaries.isEmpty();
+        List<List<CharacterDecisionProfile>> profileGroups = writerView
+                ? groupProfilesForWriter(profiles.profiles(), characters)
+                : selectProfilesForPlanning(profiles.profiles(), characters);
+
+        int minCardEffective = Integer.MAX_VALUE;
+        int maxCardEffective = Integer.MIN_VALUE;
+        for (var group : profileGroups) {
+            for (var source : group) {
+                int cardEffective = CharacterDecisionProfileService.effectiveChapterOf(source, profiles);
+                if (cardEffective < minCardEffective) minCardEffective = cardEffective;
+                if (cardEffective > maxCardEffective) maxCardEffective = cardEffective;
+            }
+        }
+        if (minCardEffective == Integer.MAX_VALUE) {
+            minCardEffective = profiles.effectiveFromChapter();
+            maxCardEffective = profiles.effectiveFromChapter();
+        }
+
         StringBuilder content = new StringBuilder(compact
                 ? "\n\n【出场人物底色】仅拿捏当前阶段脾气、外在表达与行动边界及当下牵挂，不覆盖即时反应。"
                 : "\n\n【人物决策卡·设计依据而非已发生事实】");
@@ -72,15 +110,20 @@ public class CharacterContextAssembler {
         if (!compact) {
             content.append("\n人物的欲望、价值、底线和决策习惯参与选择，不覆盖已有认知和能力；不要求全员成长、互动或付出代价。");
         }
+        if (hasSummaries && minCardEffective < chapterNo) {
+            if (minCardEffective == maxCardEffective) {
+                content.append("\n底色建档于第 ").append(minCardEffective)
+                        .append(" 章；若人物年龄、境界或身份已随实写推进，外在表达与行动边界以当前时序与故事状态为准。");
+            } else {
+                content.append("\n相关人物底色最早建档于第 ").append(minCardEffective)
+                        .append(" 章；若人物年龄、境界或身份已随实写推进，外在表达与行动边界以当前时序与故事状态为准。");
+            }
+        }
         content.append('\n');
         List<String> visible = new ArrayList<>(), diagnostics = new ArrayList<>();
-        List<List<CharacterDecisionProfile>> profileGroups = writerView
-                ? groupProfilesForWriter(profiles.profiles(), characters)
-                : profiles.profiles().stream().map(List::of).toList();
+        Map<Integer, Boolean> staleSafetyValveCache = new HashMap<>();
         for (var group : profileGroups) {
             var profile = group.get(0);
-            if (!writerView && characters != null && !characters.isEmpty() && characters.stream().noneMatch(name ->
-                    Objects.equals(name, profile.displayName()) || Objects.equals(name, profile.characterId()))) continue;
             String displayName = writerView
                     ? CharacterProfilePlanningService.stripProtagonistPrefix(profile.displayName())
                     : profile.displayName();
@@ -90,10 +133,22 @@ public class CharacterContextAssembler {
             content.append(heading);
             var chosenFields = new HashSet<String>();
             for (var source : group) {
+                int cardEffective = CharacterDecisionProfileService.effectiveChapterOf(source, profiles);
+                boolean suppressStaleExpression = hasSummaries
+                        && cardEffective < chapterNo
+                        && CharacterDecisionProfileService.isAutoRefreshable(source)
+                        && staleSafetyValveCache.computeIfAbsent(cardEffective,
+                                ch -> CharacterStageProfileService.detectDrift(summaries, ch).triggersStaleSafetyValve());
                 for (var field : CharacterDecisionProfileService.fieldEntries(source)) {
-                    if ((compact && !COMPACT_WRITER_LABELS.containsKey(field.key())) || !chosenFields.add(field.key())) {
+                    if ((compact && !COMPACT_WRITER_LABELS.containsKey(field.key())) || chosenFields.contains(field.key())) {
                         continue;
                     }
+                    if (suppressStaleExpression && "expressionBoundary".equals(field.key())) {
+                        chosenFields.add(field.key());
+                        diagnostics.add("STALE_EXPRESSION_BOUNDARY_SUPPRESSED:" + source.characterId());
+                        continue;
+                    }
+                    chosenFields.add(field.key());
                     String fieldId = source.characterId() + ":" + field.key();
                     String label = compact ? COMPACT_WRITER_LABELS.get(field.key()) : field.label();
                     String rendered = writerView ? label + "：" + field.value() + "\n"
@@ -110,6 +165,19 @@ public class CharacterContextAssembler {
         if (visible.isEmpty()) return new Assembly("", List.of(), diagnostics.isEmpty() ? List.of("NO_VISIBLE_FIELDS") : List.copyOf(diagnostics));
         content.append(guidance);
         return new Assembly(content.toString(), List.copyOf(visible), List.copyOf(diagnostics));
+    }
+
+    private static List<List<CharacterDecisionProfile>> selectProfilesForPlanning(List<CharacterDecisionProfile> profiles,
+                                                                                  Collection<String> characters) {
+        List<List<CharacterDecisionProfile>> selected = new ArrayList<>();
+        for (var profile : profiles) {
+            if (characters != null && !characters.isEmpty() && characters.stream().noneMatch(name ->
+                    Objects.equals(name, profile.displayName()) || Objects.equals(name, profile.characterId()))) {
+                continue;
+            }
+            selected.add(List.of(profile));
+        }
+        return selected;
     }
 
     private static List<List<CharacterDecisionProfile>> groupProfilesForWriter(List<CharacterDecisionProfile> profiles,

@@ -15,7 +15,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
  * 确定性正文材料组装：保留当前场景的叙事事实，不经过中间模型改写。
@@ -28,13 +27,6 @@ public final class WriterContextAssembler {
 
     private static final int SECTION_STATE_CHARS = 450;
     public static final int DEFAULT_SECTION_CHARS = 6000;
-    private static final Pattern TERSE_VOICE_DIRECTIVE = Pattern.compile(
-            "说话短|短句|少说话|少话|惜字如金|动作短促|短促命令|短促下令|极简短句|少言寡语|咬牙不出声|尽量少说");
-    private static final Pattern NEGATED_DIRECTIVE_PREFIX = Pattern.compile(
-            "(?:从不|绝不|并不算|并不是|不算|并非|不爱|不是|别写成|不要|别|没|不)(?:用|说|爱|算|是|会|再|太)?$");
-    private static final Pattern REPORT_VOICE_DIRECTIVE = Pattern.compile(
-            "(?:尽量|务必|必须|应当|只需)?\\h*(?:只说关键处|只说重点|只挑重点|简短交代|只答要点|能省则省)"
-                    + "(?:即可|就好|就行)?[！!]?");
 
     private WriterContextAssembler() {
     }
@@ -71,7 +63,8 @@ public final class WriterContextAssembler {
             precedingScenes += group.size();
         }
         boolean knowledgeSupplied = sections.stream().anyMatch(section ->
-                section.render().contains("【本章开始前的人物状态·场内新证据可以更新它】"));
+                section.render().contains("【当前故事状态")
+                        || section.render().contains("【本章开始前的人物状态·场内新证据可以更新它】"));
         return new ChapterWritingPlan(List.copyOf(sections), knowledgeSupplied);
     }
 
@@ -147,39 +140,57 @@ public final class WriterContextAssembler {
             text.append("【本段是第 ").append(index).append(" / ").append(total).append(" 段】\n");
         }
         text.append("涉及已发生的事以实写前情为准，计划中的推测、转述和未履行决定不能当作既成结果。\n");
-        appendLine(text, "本章要完成的事", item.getGoal());
+        if (index == 1) {
+            // 1. 写作任务：标题、本章方向、作者明确要求、必要交付、世界与时间基准
+            appendTitleGuidance(text, item, summaries);
+        }
+        String guidance = ScenePlanPolicy.deliveryGuidance(item);
+        appendLine(text, "本章拟议方向", item.getGoal());
+        if (index == 1) {
+            appendBlock(text, context.authorGuidance());
+            appendBlock(text, guidance);
+        }
         if (EffectiveRoutePolicy.hasRoute(item)) appendLine(text, "选择带来的行动", item.getMainLineAdvance());
         // 全书层面的入场材料只给第一段；后续段以实际写出来的前文为准，避免旧状态覆盖场内变化。
         if (index == 1) {
             appendBlock(text, context.initialStoryFacts());
-            appendBlock(text, context.edgeState());
             appendBlock(text, renderContinuityContract(item));
-            appendBlock(text, context.continuityGuidance());
+            // 2. 最近发生了什么（近三章简短经过，从早到晚）
+            appendBlock(text, context.recentSynopsis());
+            // 3. 现在是什么情况（人物底色、当前状态快照、与本章相关的未收线索与提醒）
             appendBlock(text, context.characterGuidance());
+            appendBlock(text, context.edgeState());
+            appendBlock(text, context.continuityGuidance());
             appendBlock(text, context.characterFeedback());
-            appendBlock(text, context.authorGuidance());
-            appendBlock(text, context.recalledMemories());
-            if (StringUtils.isNotBlank(context.previousChapterTail())) {
-                text.append("【上一章实际结尾·只用于承接，不要复述】\n")
-                        .append(context.previousChapterTail().strip()).append('\n');
+            // 仅无场景级原文映射时兼容回退章级旧事
+            if (context.sceneRecalls().isEmpty()) {
+                appendBlock(text, context.recalledMemories());
             }
         }
-        String state = CharacterStateProjector.renderForWriterTolerant(summaries, item.getChapterNo(), cast,
-                SECTION_STATE_CHARS, requiredReferences(group));
+        boolean hasSnapshotState = context.hasStateSnapshot();
+        String state = hasSnapshotState ? ""
+                : CharacterStateProjector.renderForWriterTolerant(summaries, item.getChapterNo(), cast,
+                        SECTION_STATE_CHARS, requiredReferences(group));
         if (StringUtils.isNotBlank(state)) {
             text.append(state.replace("【人物当前状态·只写他确实知道的】",
                     "【本章开始前的人物状态·场内新证据可以更新它】")).append('\n');
         }
+        // 4. 从哪里接笔：上一章实际结尾紧邻首场，中间不插旧事清单
+        if (index == 1 && StringUtils.isNotBlank(context.previousChapterTail())) {
+            text.append("【上一章实际结尾·只用于承接，不要复述】\n")
+                    .append(context.previousChapterTail().strip()).append('\n');
+        }
+        String openingCastContext = (index == 1 ? StringUtils.defaultString(context.edgeState()) : "")
+                + "\n" + StringUtils.defaultString(state);
         int sceneNumber = precedingScenes;
         for (ScenePlan scene : group) {
             sceneNumber++;
-            renderScene(text, scene, context);
+            String sceneRecall = context.sceneRecalls().get(WriterContextSupport.sceneKey(scene, sceneNumber - 1));
+            renderScene(text, scene, context, openingCastContext, sceneRecall);
             if (payoff != null && payoff.sceneNumber() == sceneNumber) {
                 appendBlock(text, payoff.guidance());
             }
         }
-        // 禁泄是每一段都必须遵守的边界，不因第一段已经知道而省略。
-        appendBlock(text, context.secrecyGuidance());
         if (includeEnding) {
             appendIfAddsDetail(text, "本章结尾备选落点（仅交付作者视角允许呈现的部分）",
                     item.getEndingHook(), sceneOutcome(group.get(group.size() - 1)));
@@ -187,42 +198,44 @@ public final class WriterContextAssembler {
         return text.toString();
     }
 
+    /** 向写手传递章纲建议标题与近期实际标题，避免不知道计划标题而与前章撞名。 */
+    private static void appendTitleGuidance(StringBuilder text, ChapterPlanItemEntity item,
+                                            List<ChapterSummaryEntity> summaries) {
+        if (item != null && StringUtils.isNotBlank(item.getTitle())) {
+            String suggested = item.getTitle().trim().replaceFirst("^第[0-9零一二三四五六七八九十百千万两]+章[\\s\\u3000:：\\-—·、]+", "");
+            if (StringUtils.isNotBlank(suggested)) {
+                text.append("- 本章建议标题：").append(suggested).append("（可沿用或另拟更贴合正文的标题）\n");
+            }
+        }
+        if (summaries != null && !summaries.isEmpty()) {
+            int currentNo = item != null && item.getChapterNo() != null ? item.getChapterNo() : Integer.MAX_VALUE;
+            List<String> recentTitles = summaries.stream()
+                    .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < currentNo
+                            && StringUtils.isNotBlank(s.getTitle()))
+                    .sorted(java.util.Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
+                    .map(s -> "《" + s.getTitle().trim() + "》")
+                    .toList();
+            if (!recentTitles.isEmpty()) {
+                int from = Math.max(0, recentTitles.size() - 6);
+                text.append("- 近期已用标题：").append(String.join("、", recentTitles.subList(from, recentTitles.size())))
+                        .append("（本章标题请勿重名）\n");
+            }
+        }
+    }
+
+    /** 仅保留客观参考时间与气候信息，不再对写手下达相互冲突的同日/首尾手法/首句咬合硬命令。 */
     private static String renderContinuityContract(ChapterPlanItemEntity item) {
         if (item == null || item.getContinuity() == null) {
             return "";
         }
         var c = item.getContinuity();
-        StringBuilder sb = new StringBuilder("【本章衔接与节奏契约】");
-        if (c.getMode() != null) {
-            sb.append("\n- 承接方式：").append(c.getMode().name());
-            if (c.getMode() == cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.IMMEDIATE) {
-                sb.append("（正文第一句必须直接紧接上章最后一刻，严禁另起晨光/次日/换场空镜）");
-            } else if (c.getMode() == cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.ContinuityMode.SAME_DAY) {
-                sb.append("（同日顺延，严禁写成次日重启）");
-            } else if (c.getDeltaDays() != null && c.getDeltaDays() > 0) {
-                sb.append("（跨 ").append(c.getDeltaDays()).append(" 天）");
-            }
+        if (StringUtils.isBlank(c.getClimateOrSeason()) && StringUtils.isBlank(c.getDisplayTime())) {
+            return "";
         }
-        if (c.getStartPhase() != null && c.getStartPhase().isSpecified()) {
-            sb.append("\n- 时段推进：").append(c.getStartPhase().label());
-            if (c.getEndPhase() != null && c.getEndPhase().isSpecified()) {
-                sb.append(" → ").append(c.getEndPhase().label());
-            }
-        }
-        if (StringUtils.isNotBlank(c.getClimateOrSeason()) || StringUtils.isNotBlank(c.getDisplayTime())) {
-            sb.append("\n- 气候与时间基准：")
-                    .append(StringUtils.defaultIfBlank(c.getClimateOrSeason(), "沿用上章"))
-                    .append(StringUtils.isBlank(c.getDisplayTime()) ? "" : "｜" + c.getDisplayTime().trim());
-        }
-        if (StringUtils.isNotBlank(c.getCarryoverAnchor())) {
-            sb.append("\n- 开篇必咬合锚：").append(c.getCarryoverAnchor().trim());
-        }
-        if (c.getOpeningMove() != null) {
-            sb.append("\n- 开篇手法：").append(c.getOpeningMove().name());
-        }
-        if (c.getClosingMove() != null) {
-            sb.append("｜收尾手法：").append(c.getClosingMove().name());
-        }
+        StringBuilder sb = new StringBuilder("【本章参考时间与气候】");
+        sb.append("\n- ")
+                .append(StringUtils.defaultIfBlank(c.getClimateOrSeason(), "沿用上章气候"))
+                .append(StringUtils.isBlank(c.getDisplayTime()) ? "" : "｜" + c.getDisplayTime().trim());
         return sb.toString();
     }
 
@@ -249,7 +262,8 @@ public final class WriterContextAssembler {
         return references;
     }
 
-    private static void renderScene(StringBuilder text, ScenePlan scene, WriterChapterContext context) {
+    private static void renderScene(StringBuilder text, ScenePlan scene, WriterChapterContext context,
+                                    String openingCastContext, String sceneRecall) {
         text.append("【场景】");
         String where = StringUtils.trimToNull(scene.location());
         String when = StringUtils.trimToNull(scene.time());
@@ -259,14 +273,62 @@ public final class WriterContextAssembler {
         text.append("在场：").append(String.join("、", scene.characters())).append('\n');
         appendLine(text, "局面与意图", scene.intention());
         appendLine(text, "核心阻碍", scene.resistance());
-        appendFacts(text, "已核实入场事实", scene.entryStates(), context.verifiedReferences());
+        if (StringUtils.isNotBlank(sceneRecall)) {
+            text.append(sceneRecall.strip()).append('\n');
+        }
+        List<FactReference> requiredConstraints = scene.causality() == null || scene.causality().constraints() == null
+                ? List.of() : scene.causality().constraints();
+        List<FactReference> dedupedEntryStates = deduplicateOpeningCharacterBackings(
+                scene.entryStates(), requiredConstraints, openingCastContext);
+        appendFacts(text, "已核实入场事实", dedupedEntryStates, context.verifiedReferences());
         appendCausality(text, scene, context.verifiedReferences());
         appendBlock(text, ScenePlanPolicy.projectWriterSubtext(scene, context.povCharacter(), context.unrevealedKeywords()));
-        appendLine(text, "本场落点", sceneOutcome(scene));
+        if (StringUtils.isBlank(ScenePlanPolicy.writerOutcome(scene))) {
+            appendLine(text, "本场作用（结果开放）", scene.function());
+        } else {
+            appendLine(text, "预期落点（可按人物实际反应调整）", sceneOutcome(scene));
+        }
+    }
+
+    /**
+     * DIRECT 去重：仅当本段开章材料已包含同人物同名同状态背书且该条目非显式必要约束时，
+     * 去除重复的场景入场人物行；保留所有物品/势力、显式约束、知识边界与防重演限制。
+     */
+    private static List<FactReference> deduplicateOpeningCharacterBackings(List<FactReference> entryStates,
+                                                                           List<FactReference> constraints,
+                                                                           String openingCastContext) {
+        if (entryStates == null || entryStates.isEmpty() || StringUtils.isBlank(openingCastContext)) {
+            return entryStates;
+        }
+        List<FactReference> filtered = new ArrayList<>(entryStates.size());
+        for (FactReference ref : entryStates) {
+            if (ref == null) continue;
+            boolean isCharacterEntry = "CHARACTER".equalsIgnoreCase(StringUtils.trimToEmpty(ref.ledger()));
+            boolean isRequired = constraints != null && constraints.contains(ref);
+            if (isCharacterEntry && !isRequired && alreadyCoveredByOpeningCast(openingCastContext, ref)) {
+                continue;
+            }
+            filtered.add(ref);
+        }
+        return filtered;
+    }
+
+    private static boolean alreadyCoveredByOpeningCast(String openingCastContext, FactReference ref) {
+        String subject = StringUtils.trimToEmpty(ref.subject());
+        String status = StringUtils.trimToEmpty(ref.status());
+        if (subject.isEmpty() || status.isEmpty()) {
+            return false;
+        }
+        for (String line : openingCastContext.split("\\R")) {
+            if (line.contains(subject) && line.contains(status)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String sceneOutcome(ScenePlan scene) {
-        return StringUtils.defaultIfBlank(ScenePlanPolicy.writerOutcome(scene), scene.function());
+        return ScenePlanPolicy.writerOutcome(scene);
     }
 
     /** 只投影已回查正式正文的事实；未核验引用和 hash/evidence 不进写手材料。 */
@@ -336,7 +398,11 @@ public final class WriterContextAssembler {
             StringBuilder line = new StringBuilder(StringUtils.defaultString(scene.intention()));
             if (StringUtils.isNotBlank(scene.resistance())) line.append("；阻碍：").append(scene.resistance());
             String outcome = ScenePlanPolicy.writerOutcome(scene);
-            if (StringUtils.isNotBlank(outcome)) line.append("；落点：").append(outcome);
+            if (StringUtils.isNotBlank(outcome)) {
+                line.append("；落点：").append(outcome);
+            } else if (StringUtils.isNotBlank(scene.function())) {
+                line.append("；问题：").append(scene.function());
+            }
             return line.toString();
         }).reduce((a, b) -> a + "\n" + b).orElse("");
     }
@@ -345,63 +411,42 @@ public final class WriterContextAssembler {
                                                       WriterChapterContext context) {
         List<String> events = item.getKeyEvents() == null ? List.of() : item.getKeyEvents().stream()
                 .filter(StringUtils::isNotBlank).toList();
-        if (events.isEmpty()) {
+        if (events.isEmpty() && StringUtils.isBlank(item.getGoal()) && StringUtils.isBlank(item.getTitle())) {
             return new ChapterWritingPlan(List.of());
         }
         StringBuilder text = new StringBuilder();
-        appendLine(text, "本章要完成的事", item.getGoal());
+        appendTitleGuidance(text, item, summaries);
+        appendLine(text, "本章拟议方向", item.getGoal());
         if (EffectiveRoutePolicy.hasRoute(item)) appendLine(text, "选择带来的行动", item.getMainLineAdvance());
         appendBlock(text, context.initialStoryFacts());
+        appendBlock(text, renderContinuityContract(item));
+        appendBlock(text, context.recentSynopsis());
+        appendBlock(text, context.characterGuidance());
         appendBlock(text, context.edgeState());
         appendBlock(text, context.continuityGuidance());
-        appendBlock(text, context.characterGuidance());
         appendBlock(text, context.characterFeedback());
         appendBlock(text, context.authorGuidance());
         appendBlock(text, context.recalledMemories());
-        String state = CharacterStateProjector.renderForWriter(summaries, item.getChapterNo(),
-                item.getCharacters(), SECTION_STATE_CHARS);
+        boolean hasSnapshotState = context.hasStateSnapshot();
+        String state = hasSnapshotState ? ""
+                : CharacterStateProjector.renderForWriter(summaries, item.getChapterNo(),
+                        item.getCharacters(), SECTION_STATE_CHARS);
         appendBlock(text, state);
-        text.append("【本章要发生的事】按顺序写出人物行动、回应和结果：\n");
-        int index = 1;
-        for (String event : events) {
-            text.append("- ").append(index++).append("、").append(event.trim()).append('\n');
+        if (!events.isEmpty()) {
+            text.append("【本章参考要点】可按人物处境自然展开或调整：\n");
+            int index = 1;
+            for (String event : events) {
+                text.append("- ").append(index++).append("、").append(event.trim()).append('\n');
+            }
         }
-        appendBlock(text, context.secrecyGuidance());
         appendLine(text, "本章结尾备选落点（仅交付作者视角允许呈现的部分）", item.getEndingHook());
         if (StringUtils.isNotBlank(context.previousChapterTail())) {
             text.append("【上一章实际结尾·只用于承接，不要复述】\n")
                     .append(context.previousChapterTail().strip()).append('\n');
         }
+        String sectionBrief = events.isEmpty() ? StringUtils.defaultString(item.getGoal()) : String.join("\n", events);
         return new ChapterWritingPlan(List.of(new ChapterWritingPlan.Section(text.toString(),
-                String.join("\n", events))), StringUtils.isNotBlank(state));
-    }
-
-    /** 过滤掉会诱发“电报体”或压低对白的短句指令，保留真实反映说话口吻或态度基调的条目。 */
-    static String sanitizeVoiceAndTics(String raw) {
-        if (StringUtils.isBlank(raw)) {
-            return "";
-        }
-        List<String> kept = new ArrayList<>();
-        for (String part : raw.split("[，,、；;。]")) {
-            String trimmed = part.trim();
-            if (trimmed.isEmpty() || isTerseVoiceDirective(trimmed)
-                    || REPORT_VOICE_DIRECTIVE.matcher(trimmed).matches()) {
-                continue;
-            }
-            kept.add(trimmed);
-        }
-        return String.join("，", kept);
-    }
-
-    private static boolean isTerseVoiceDirective(String trimmed) {
-        java.util.regex.Matcher matcher = TERSE_VOICE_DIRECTIVE.matcher(trimmed);
-        while (matcher.find()) {
-            String prefix = trimmed.substring(0, matcher.start());
-            if (!NEGATED_DIRECTIVE_PREFIX.matcher(prefix).find()) {
-                return true;
-            }
-        }
-        return false;
+                sectionBrief)), hasSnapshotState || StringUtils.isNotBlank(state));
     }
 
     private static void appendLine(StringBuilder text, String label, String value) {

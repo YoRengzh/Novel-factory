@@ -1,5 +1,10 @@
 package cn.novel.yonren.domain.novel.service.armory.writer;
 
+import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
+import cn.novel.yonren.domain.novel.model.valobj.plan.SceneRecall;
+import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedState;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
@@ -11,6 +16,8 @@ import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.nio.file.Path;
+import java.util.Map;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -26,7 +33,7 @@ class WriterContextSupportTest {
         var memory = new ChapterMemoryService(new ForeshadowPriorityService());
         var summary = ChapterSummaryEntity.builder().chapterNo(2)
                 .timePoint("昨夜，药铺外间").cultivationRealm("炼气三层")
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("青铜钥匙", "沈砚持有", null)))
+                .itemStates(List.of(observedState("青铜钥匙", "沈砚持有", null)))
                 .build();
         var summaries = List.of(summary);
 
@@ -83,7 +90,7 @@ class WriterContextSupportTest {
 
     @Test
     void initialFactsClipsLongSettingsAtSentenceBoundaryAndSkipsAfterChapterOne() {
-        String longWorld = "修真界灵气渐枯，各大宗门争夺残存灵脉。".repeat(20);
+        String longWorld = "修真界灵气渐枯，各大宗门争夺残存灵脉。".repeat(45);
         var story = cn.novel.yonren.domain.novel.model.entity.StoryContextEntity.builder()
                 .worldSetting(longWorld)
                 .protagonist("苏尘是个外门杂役。")
@@ -99,7 +106,7 @@ class WriterContextSupportTest {
                 cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(1).summary("已写").build()));
         assertTrue(ch2.contains("【世界与时间基准】"));
         assertTrue(ch2.contains("主人公：苏尘是个外门杂役。"));
-        assertTrue(ch2.length() < 500, "第2章起常驻设定卡必须精简控制体积");
+        assertTrue(ch2.length() < 900, "第2章起常驻设定卡必须控制在合理预算内");
 
         var childStory = cn.novel.yonren.domain.novel.model.entity.StoryContextEntity.builder()
                 .worldSetting("主角在2002年以4岁幼童的身份苏醒。")
@@ -129,11 +136,9 @@ class WriterContextSupportTest {
         assertTrue(next.contains("次日清晨"));
         for (String text : List.of(first, next)) {
             assertTrue(text.contains("主角核心优势：观隙印（间隔≤5章"));
-            assertTrue(text.contains("年龄约束外在生理、体能和公开身份"));
-            assertTrue(text.contains("词汇、句式条理、表达方式与社交话语权"));
-            assertTrue(text.contains("旁人面对超出该角色当前年龄/身份壳子的言行须给出合乎人设与已知信息的真实反应"));
+            assertTrue(text.contains("年龄与身份边界"));
+            assertTrue(text.contains("旁人面对超龄或越界言行应有合乎常理的真实反应"));
             assertTrue(text.contains("不得为展示优势而让角色说出越界超格的台词"));
-            assertTrue(text.contains("不因年龄或伪装削弱已授权认知"));
             assertTrue(text.contains("仅提及名称、口头宣读或无效复述原理不算"));
             assertFalse(text.contains("不进入短锚的操作说明"));
         }
@@ -160,7 +165,7 @@ class WriterContextSupportTest {
     }
 
     @Test
-    void initialFactsUsesDefaultIntervalWithoutMakingUpAnUndeclaredName() {
+    void initialFactsOmitsIntervalWhenUndeclaredAndKeepsExplicitInterval() {
         var story = StoryContextEntity.builder().build();
         var features = new StoryVO.StoryFeatures();
         features.setHasCheatMechanism(true);
@@ -169,9 +174,13 @@ class WriterContextSupportTest {
         String text = WriterContextSupport.initialFacts(story, List.of(), features);
 
         assertTrue(text.contains("主角核心优势：已声明的核心机制（未命名）"));
-        assertTrue(text.contains("间隔≤3章"));
+        assertFalse(text.contains("间隔≤3章"), "未声明使用频率时不得强推默认 3 章");
         assertNull(features.getCheatMechanismName());
         assertNull(features.getCheatUsageInterval());
+
+        features.setCheatUsageInterval(3);
+        String explicitText = WriterContextSupport.initialFacts(story, List.of(), features);
+        assertTrue(explicitText.contains("间隔≤3章"), "显式配置使用频率时仍保留原间隔说明");
     }
 
     @Test
@@ -260,7 +269,7 @@ class WriterContextSupportTest {
                 cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder().chapterNo(3).summary("最新：" + longUnit).build()
         );
         String capped = WriterContextSupport.recentSynopsis(longSummaries, 4);
-        assertTrue(capped.length() <= 700, "近章前情总长度必须控制在 700 字以内，实际=" + capped.length());
+        assertTrue(capped.length() <= 1100, "近章前情总长度必须控制在放宽后的预算内，实际=" + capped.length());
         assertTrue(capped.contains("最新："), "超限时应保留最新章节前情");
         var longEnding = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
                 .chapterNo(2).summary("苏尘从后山坠入石室。" + longUnit
@@ -325,6 +334,7 @@ class WriterContextSupportTest {
     void recentCompactSynopsisUsesDualEndsToPreserveMidToLateHandover() {
         String longPrev = "清晨赵明先去东市巡查铺面，途中核对了上旬进货单据并盘点库房存货，确认账实相符没有短少。"
                 + "午后他在巷口茶棚坐了半个时辰，顺便打听北街铺面租赁行情与往来货车动向，其间遇上老张寒暄了几句陈年往事，随后又到街尾米铺买了两斤绿豆。"
+                + "他又绕道城西货栈核对了两批木料成色，顺道与账房对清了上月车马费与库房守夜津贴，路上还帮邻铺掌柜捎了一封寄往南镇的书信，随后又去码头看了两艘刚靠岸的漕船装卸情况，记下船老大报出的冬日运价，接着在南市铁匠铺定制了三把备用门锁并结清定金，还在拐角药铺抓了两贴驱寒姜茶带回铺中，前后耽搁了将近三个时辰才回到正街。"
                 + "临近傍晚时分，钱掌柜突然登门与赵明完成密约交割：正式签下北仓半数货权契书，并当场交付铜钥匙、承诺三日后亥时在南码头接应。";
         var summaries = List.of(
                 cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
@@ -338,5 +348,87 @@ class WriterContextSupportTest {
         assertTrue(compact.contains("交付铜钥匙") || compact.contains("南码头接应"),
                 "中后段重要交割与承诺不能被单向截断丢弃：" + compact);
         assertTrue(compact.contains("……"), "双端摘录应保留衔接省略号：" + compact);
+    }
+
+    @Test
+    void followsOnlySelectedEvidenceAndPreservesOrder() {
+        String text = "“篮球赛比分是八十比六十。”\n\n比赛散场了。\n\n钟表店里，师傅把座钟翻过来。\n"
+                + "“齿轮坏了。”\n“换一个要多久？”\n“下周来取。”\n灯灭了。球馆广播说：“比分是七十比六十。”";
+        String excerpt = WriterContextSupport.sourceExcerpt(text, "座钟翻过来...齿轮坏了", 500, "");
+        assertTrue(text.contains(excerpt));
+        assertTrue(excerpt.contains("下周来取"));
+        assertFalse(excerpt.contains("比分"));
+        assertNull(WriterContextSupport.sourceExcerpt(text, "齿轮坏了……座钟翻过来", 500, ""));
+        assertNull(WriterContextSupport.sourceExcerpt(text, "座钟翻过来…已经修好", 500, ""));
+        assertNull(WriterContextSupport.sourceExcerpt(text + "齿轮坏了", "齿轮坏了", 500, ""));
+        assertNull(WriterContextSupport.sourceExcerpt(text, "齿轮坏了", 500, "齿轮坏了"));
+    }
+
+    private static ScenePlan scene(String id, int no, String quote) {
+        return new ScenePlan(id, List.of("林舟"), "核对约定", null, List.of(), null,
+                null, List.of(), null, null).withRecall(new SceneRecall(no, quote));
+    }
+
+    @Test
+    void verifiedWindowPrecedesOptionalRecallAndIsNotRepeated() throws Exception {
+        var ref = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
+                "ITEM", 2, null, "座钟", "已归还", "座钟已经还了。");
+        var first = scene("first", 1, "取钟");
+        var second = new ScenePlan("second", List.of("林舟"), "查账", "", List.of(ref),
+                null, null, List.of(), null, null);
+        var item = ChapterPlanItemEntity.builder().scenes(List.of(first, second)).build();
+        var repo = Mockito.mock(IStoryRepository.class);
+        var dir = Path.of("book");
+        Mockito.when(repo.readChapter(dir, 1)).thenReturn(ChapterContentEntity.builder().chapterNo(1)
+                .content("取钟" + "甲".repeat(486)).build());
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).build());
+        var windows = Map.of(ref, "座钟已经还了。");
+        var hits = WriterContextSupport.assembleSceneRecalls(item, history, 3, windows, repo, dir, "");
+        assertEquals(Map.of("second", "[第2章原文]\n座钟已经还了。"), hits);
+        var shown = WriterContextSupport.assembleSceneRecalls(item, history, 3, windows, repo, dir, "座钟已经还了。");
+        assertEquals(List.of("first"), List.copyOf(shown.keySet()));
+    }
+
+    @Test
+    void originalOnlyOnceWithSharedBudgetAndNoStaleFallback() throws Exception {
+        var repo = Mockito.mock(IStoryRepository.class);
+        var dir = Path.of("book");
+        String a = "甲".repeat(241), b = "乙".repeat(241);
+        var body = ChapterContentEntity.builder().chapterNo(1).content(a + "\n" + b).build();
+        Mockito.when(repo.readChapter(dir, 1)).thenReturn(body);
+        var old = ChapterSummaryEntity.builder().chapterNo(1)
+                .manuscriptHash(cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(body).hash()).build();
+        var item = ChapterPlanItemEntity.builder().scenes(List.of(scene("s1", 1, a), scene("s2", 1, a),
+                scene("s3", 1, b), scene("s4", 5, "未来"))).build();
+        var hits = WriterContextSupport.assembleSceneRecalls(item, List.of(old), 5, Map.of(), repo, dir, "");
+        assertEquals(List.of("s1", "s3"), List.copyOf(hits.keySet()));
+        assertEquals(500, hits.values().stream().mapToInt(v -> v.length() + 1).sum());
+        Mockito.verify(repo).readChapter(dir, 1);
+        body.setContent(a + "\n" + b + "改");
+        assertTrue(WriterContextSupport.assembleSceneRecalls(item, List.of(old), 5, Map.of(), repo, dir, "").isEmpty());
+        old.setManuscriptHash(null);
+        assertEquals(1, WriterContextSupport.assembleSceneRecalls(item, List.of(old), 5, Map.of(), repo, dir, "").size());
+    }
+
+    @Test
+    void relevantContinuityReturnsEmptyWhenAutoExtractForeshadowDisabled() {
+        var memory = new ChapterMemoryService(new ForeshadowPriorityService());
+        var seed = new ChapterSummaryEntity.SeedEntry("谢云舟在湖西乱石滩藏下旧契", "谢云舟在湖西乱石滩藏下旧契。", 4);
+        seed.setForeshadowId("F1-1");
+        var summary = ChapterSummaryEntity.builder()
+                .chapterNo(1)
+                .foreshadowingNew(List.of("谢云舟在湖西乱石滩藏下旧契"))
+                .foreshadowSeeds(List.of(seed))
+                .build();
+        var item = ChapterPlanItemEntity.builder()
+                .chapterNo(2)
+                .goal("谢云舟核对湖西乱石滩方位。")
+                .build();
+
+        assertEquals("", WriterContextSupport.relevantContinuity(memory, List.of(summary), item, null, false),
+                "关闭自动伏笔时即使命中人名或4字短串也不得召回旧自动伏笔线索");
+        String enabled = WriterContextSupport.relevantContinuity(memory, List.of(summary), item, null, true);
+        assertTrue(enabled.contains("【与本章有关的未收线索】"), enabled);
+        assertTrue(enabled.contains("谢云舟在湖西乱石滩藏下旧契"), enabled);
     }
 }

@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.writer;
 
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedState;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
@@ -59,7 +60,7 @@ class WriterContextAssemblerTest {
                 scene("b", "乙地", "新选择", "结果已确认"));
         chapter.setEndingHook(" 结果已确认 ");
         String once = WriterContextAssembler.assemble(chapter, List.of()).sections().get(0).render();
-        assertTrue(once.contains("本场落点：结果已确认"));
+        assertTrue(once.contains("预期落点（可按人物实际反应调整）：结果已确认"));
         assertFalse(once.contains("本章结尾备选落点"));
         chapter.setEndingHook("结果已确认，先决条件改变的原因仍待查明");
         String distinct = WriterContextAssembler.assemble(chapter, List.of()).sections().get(0).render();
@@ -119,7 +120,7 @@ class WriterContextAssemblerTest {
         assertEquals(3, sections.size());
         assertFalse(sections.get(0).render().contains(label));
         String resultSection = sections.get(1).render();
-        assertTrue(resultSection.contains("本场落点：账房退回押金，交割结束\n" + label));
+        assertTrue(resultSection.contains("预期落点（可按人物实际反应调整）：账房退回押金，交割结束\n" + label));
         assertTrue(resultSection.contains("已经呈现就不再解释或复述"));
         assertTrue(resultSection.contains("不是已发生事实或新增交付项"));
         assertFalse(sections.get(2).render().contains(label));
@@ -225,7 +226,7 @@ class WriterContextAssemblerTest {
         assertTrue(section.render().contains("账本被转移"));
         assertTrue(section.render().contains("夜里，药铺"));
         assertTrue(section.render().contains("管事在他身后合上了门。"));
-        assertTrue(section.render().contains("不得提前确认内鬼身份"));
+        assertFalse(section.render().contains("不得提前确认内鬼身份"), "自动禁泄文案不再拼入写手材料");
         assertTrue(section.brief().contains("追问账本"), "DIRECT 必须给动态资料选择器非空 Brief");
         assertFalse(section.brief().contains("不得提前确认内鬼身份"));
     }
@@ -263,7 +264,7 @@ class WriterContextAssemblerTest {
         assertTrue(text.contains("局面与意图：交差"));
         assertTrue(text.contains("核心阻碍：刘全发难"));
         assertTrue(text.contains("关键推进：苏尘：将病苗登记废苗簿 → 刘全：脸色铁青收手"));
-        assertTrue(text.contains("本场落点：刘全收手"));
+        assertTrue(text.contains("预期落点（可按人物实际反应调整）：刘全收手"));
         assertTrue(text.contains("求证对象：苏尘"));
         assertFalse(text.contains("苏尘想达到"));
         assertFalse(text.contains("苏尘承受的压力"));
@@ -281,13 +282,14 @@ class WriterContextAssemblerTest {
     }
 
     @Test
-    void usesFunctionAsFallbackLandingWhenOutcomeIsBlank() {
+    void keepsFunctionOpenWhenOutcomeIsBlank() {
         var scene = new ScenePlan("s-1", List.of("苏尘"), "探路", "石梯湿滑",
                 List.of(), null, "发现石殿入口", List.of(), "后山", null);
 
         String text = WriterContextAssembler.assemble(item(scene), List.of()).sections().get(0).render();
 
-        assertTrue(text.contains("本场落点：发现石殿入口"));
+        assertFalse(text.contains("预期落点（可按人物实际反应调整）：发现石殿入口"));
+        assertTrue(text.contains("本场作用（结果开放）：发现石殿入口"));
         assertFalse(text.contains("节奏与余味"));
     }
 
@@ -377,20 +379,6 @@ class WriterContextAssemblerTest {
     }
 
     @Test
-    void keepsSpecificVoiceCuesThatMentionReportingPhrases() {
-        assertEquals("不只说重点还爱讲来龙去脉，简短交代撤防口令后反问",
-                WriterContextAssembler.sanitizeVoiceAndTics(
-                        "不只说重点还爱讲来龙去脉，务必只答要点，简短交代撤防口令后反问，能省则省就好"));
-    }
-
-    @Test
-    void keepsNegatedTerseVoiceDescriptionsWhileFilteringPositiveDirectives() {
-        assertEquals("从不惜字如金，爱讲道理，不爱用短句，并不算少言寡语，别写成说话短，不是少说话的人",
-                WriterContextAssembler.sanitizeVoiceAndTics(
-                        "从不惜字如金，爱讲道理，说话短，不爱用短句，惜字如金，并不算少言寡语，只说关键处，别写成说话短，不是少说话的人"));
-    }
-
-    @Test
     void hydratedCastAndShortFactsRenderIntoWriterPromptWhenPlanLacksHashes() throws Exception {
         var repo = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
         var storyDir = java.nio.file.Path.of("hydrated-story");
@@ -399,8 +387,8 @@ class WriterContextAssemblerTest {
         var hash1 = ChapterManuscript.of(chapter1).hash();
         org.mockito.Mockito.when(repo.readChapter(storyDir, 1)).thenReturn(chapter1);
         var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("沈砚", "右腕带伤", "沈砚右腕带伤")))
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("铁箱", "在沈砚手中", "拎着铁箱")))
+                .characterStates(List.of(observedState("沈砚", "右腕带伤", "沈砚右腕带伤", chapter1.getContent())))
+                .itemStates(List.of(observedState("铁箱", "在沈砚手中", "拎着铁箱", chapter1.getContent())))
                 .build();
         var shortConstraint = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
                 "ITEM", null, null, "铁箱", "在沈砚手中", null);
@@ -431,7 +419,7 @@ class WriterContextAssemblerTest {
         var hash1 = ChapterManuscript.of(chapter1).hash();
         org.mockito.Mockito.when(repo.readChapter(storyDir, 1)).thenReturn(chapter1);
         var summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(hash1)
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("旧密函", "已交付给掌柜", "沈砚当场把旧密函交给了掌柜")))
+                .itemStates(List.of(observedState("旧密函", "已交付给掌柜", "沈砚当场把旧密函交给了掌柜", chapter1.getContent())))
                 .build();
         var entryFact = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
                 "ITEM", null, null, "旧密函", "已交付给掌柜", null);
@@ -460,5 +448,84 @@ class WriterContextAssemblerTest {
         assertTrue(text.contains("核对旧密函的回执印章"), text);
         assertTrue(text.contains("不可重演限制：不得假定密函仍在沈砚怀中；「旧密函」已处于「已交付给掌柜」，不得重演该动作"), text);
         assertFalse(text.contains("内部审计备注"), text);
+    }
+
+    @Test
+    void directModeDeduplicatesOpeningCharacterStateWhileKeepingItemsAndRequiredConstraints() {
+        var charRef = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
+                "CHARACTER", 1, "h1", "沈砚", "右腕带伤", "沈砚右腕带伤");
+        var itemRef = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
+                "ITEM", 1, "h1", "铁箱", "在沈砚手中", "沈砚提着铁箱");
+        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
+                null, null, null, List.of(itemRef));
+        var scene = new ScenePlan("s-1", List.of("沈砚"), "核对铁箱", "门外有动静",
+                List.of(charRef, itemRef), "锁好箱扣", "推进", List.of(), "厢房", null, causality);
+
+        // 当开章材料（edgeState）已包含“沈砚：右腕带伤”时，场景不再重复输出同名同状态人物入场行，但保留物品与必要约束
+        var contextWithOpening = new WriterChapterContext(
+                java.util.Set.of(charRef, itemRef), "", "",
+                "【本章出场人物当前状态】\n- 沈砚：右腕带伤", "", "", "", "", "", "", "沈砚", List.of());
+        String rendered = WriterContextAssembler.assemble(item(scene), List.of(), contextWithOpening, 0)
+                .sections().get(0).render();
+
+        assertTrue(rendered.contains("- 沈砚：右腕带伤"), "开章人物状态应保留");
+        assertFalse(rendered.contains("已核实入场事实：沈砚：右腕带伤"), "开章已覆盖的同名同状态人物不应重复背书");
+        assertTrue(rendered.contains("已核实入场事实：铁箱：在沈砚手中"), "物品入场事实必须保留");
+    }
+
+    @Test
+    void arrangesWriterContextInReadingOrderAndPlacesSceneRecallInsideTargetSceneOnly() {
+        var s1 = new ScenePlan("s1", List.of("林舟"), "搬木箱", "楼道窄", List.of(), null, "起势", List.of(), "楼道", "清晨");
+        var s2 = new ScenePlan("s2", List.of("林舟", "周婶"), "到周家修挂钟", "担心收费高", List.of(), null, "重新判断手艺", List.of(), "周家客厅", "上午");
+        var s3 = new ScenePlan("s3", List.of("林舟"), "整理工具箱", "零件多", List.of(), null, "余韵", List.of(), "家中", "午后");
+        var chapter = ChapterPlanItemEntity.builder().chapterNo(51).schemaVersion(2).title("修钟").goal("完成修钟")
+                .scenes(List.of(s1, s2, s3)).build();
+        String excerpt = "[第40章原文]\n“修这口钟得多少钱？”\n“发条两钱，手工费五钱，说好的。”";
+        var ctx = new WriterChapterContext(
+                java.util.Set.of(),
+                "【出场人物底色】\n林舟：沉稳",
+                "",
+                "【当前故事状态（截至第 50 章）】\n- 当前时地：周六清晨｜家中",
+                "【与本章有关的未收线索】\n- 旧挂钟约定",
+                "",
+                "【作者要求】\n保持平实克制。",
+                "【相关旧事】不应重复出现在章首",
+                "夜风吹过窗台，工具箱已经扣上。",
+                "【世界与时间基准】\n当前时间：周六清晨",
+                "林舟",
+                List.of(),
+                true,
+                "【近章前情】\n- 第49章：清点零件。\n- 第50章：收拾工具箱。",
+                java.util.Map.of("s2", excerpt));
+
+        // 整章一段：核对 6 步阅读顺序与原句唯一就近位置
+        String full = WriterContextAssembler.assemble(chapter, List.of(), ctx, 0).sections().get(0).render();
+        int idxAuthor = full.indexOf("【作者要求】");
+        int idxSynopsis = full.indexOf("【近章前情】");
+        int idxPersona = full.indexOf("【出场人物底色】");
+        int idxState = full.indexOf("【当前故事状态");
+        int idxTail = full.indexOf("【上一章实际结尾");
+        int idxScene1 = full.indexOf("【场景】清晨 · 楼道");
+        int idxS2Resistance = full.indexOf("核心阻碍：担心收费高");
+        int idxExcerpt = full.indexOf(excerpt);
+        int idxS2Function = full.indexOf("本场作用（结果开放）：重新判断手艺");
+
+        assertTrue(idxAuthor >= 0 && idxAuthor < idxSynopsis, "作者要求应在近章前情之前");
+        assertTrue(idxSynopsis < idxPersona && idxPersona < idxState, "近章前情应在人物底色和当前状态之前");
+        assertTrue(idxState < idxTail && idxTail < idxScene1, "上一章结尾应紧邻首场");
+        assertTrue(idxS2Resistance < idxExcerpt && idxExcerpt < idxS2Function, "原文应位于第二场核心阻碍之后、本场作用之前");
+        assertEquals(idxExcerpt, full.lastIndexOf(excerpt), "原句全章只应出现一次");
+        assertFalse(full.contains("不应重复出现在章首"), "有场景级原文时不得再拼章首旧事块");
+        assertFalse(full.contains("本章结尾备选落点"), "新普通计划无 endingHook 时不得输出第二份结尾");
+
+        // 分段场景：证据随第二场走，后段不重贴开章快照与近章前情
+        var sections = WriterContextAssembler.assemble(chapter, List.of(), ctx, 120).sections();
+        assertTrue(sections.size() >= 2);
+        assertFalse(sections.get(0).render().contains(excerpt), "第一段不应携带第二场原文");
+        boolean foundInLater = sections.stream().skip(1).anyMatch(sec ->
+                sec.render().contains(excerpt)
+                        && !sec.render().contains("【当前故事状态")
+                        && !sec.render().contains("【近章前情】"));
+        assertTrue(foundInLater, "分段后原文应随目标场景走，且后段不重贴开章快照与近章前情");
     }
 }

@@ -311,4 +311,179 @@ class CharacterDecisionRuntimeTest {
         assertSame(profiles, story.getCharacterDecisionProfiles());
         verifyNoInteractions(repository, designer);
     }
+
+    @Test
+    void coreNamesPrioritizesOpeningMentionedAndCloseFamilyCharactersOverLateCast() {
+        String protagonist = "陆瑾瑜，重回2002年四岁身体。";
+        String facts = "陆瑾瑜（男）；沈清欢（女，青梅）；苏星河（女，省城天才少女）；钟离（女，华尔街风投女王）；"
+                + "陆远山（男，父亲）；周秀兰（女，母亲）";
+        String outline = "第一卷开篇：2002年江南弄堂，陆瑾瑜4岁醒来，首要任务是劝住父母避开下岗潮投资骗局，并与青梅沈清欢成为玩伴。";
+
+        List<String> selected = CharacterProfilePlanningService.coreNames(protagonist, facts, outline, 4);
+        assertEquals(List.of("陆瑾瑜", "沈清欢", "陆远山", "周秀兰"), selected);
+    }
+
+    @Test
+    void refreshAutoUpdatesOnlyUnlockedModelStageFieldsAndPreservesAuthorAndCoreFields() {
+        var authorCard = new CharacterDecisionProfile("陆远山", false, "保住厂里岗位", "养家糊口",
+                "怕家里断炊", "家人＞面子", "不借高利贷", "改制风声", "稳健行事", "老实厚道少言");
+        var lockedModelLike = new CharacterDecisionProfile("周秀兰", true, "操持家务", "子女平安",
+                "怕亲戚占便宜", "家庭和睦", "不欠外债", "学费开销", "精打细算", "刀子嘴豆腐心");
+        var authorSet = CharacterDecisionProfileService.adoptAuthor(null, List.of(authorCard, lockedModelLike), 1);
+        var modelProtagonist = new CharacterDecisionProfile("陆瑾瑜", false, "劝父母避坑", "护住前世亏欠的家人",
+                "怕暴露重生秘密", "亲情＞财富", "不让幼童身份穿帮", "家里存单到期", "借孩子话语点拨",
+                "4岁幼童外壳：只能零碎短句");
+        var current = CharacterDecisionProfileService.adoptAuto(authorSet, List.of(modelProtagonist), 1);
+
+        var refreshed = CharacterDecisionProfileService.refreshAuto(current, List.of(
+                new CharacterDecisionProfile("陆瑾瑜", false, "在中学竞赛崭露头角", "试图改写长期内在需要",
+                        "怕锋芒太露惹猜忌", "试图改写长期价值排序", null, "家里店铺扩张资金", "提前布局筹码",
+                        "14岁初中生口吻，吐字清晰、可自如表达逻辑"),
+                new CharacterDecisionProfile("陆远山", false, "试图覆盖作者卡", null, null, null, null, null, null, "试图覆盖作者边界"),
+                new CharacterDecisionProfile("周秀兰", false, "试图覆盖锁定卡", null, null, null, null, null, null, "试图覆盖锁定边界"),
+                new CharacterDecisionProfile("未建档路人", false, "不应由refreshAuto插入", null, null, null, null, null, null, null)
+        ), 46);
+
+        assertEquals(1, refreshed.effectiveFromChapter(), "整组基线保持原值，单卡独立推进");
+        assertNotEquals(current.revision(), refreshed.revision());
+        assertNotEquals(current.hash(), refreshed.hash());
+        assertDoesNotThrow(() -> CharacterDecisionProfileService.validatePersisted(refreshed));
+        assertEquals(3, refreshed.profiles().size(), "refreshAuto 不应越权新增未在 current 中的条目");
+
+        var lu = refreshed.profiles().stream().filter(p -> "陆瑾瑜".equals(p.displayName())).findFirst().orElseThrow();
+        assertEquals(46, lu.effectiveFromChapter(), "实际刷新的单卡应更新生效章为 46");
+        assertEquals("在中学竞赛崭露头角", lu.want());
+        assertEquals("护住前世亏欠的家人", lu.need(), "长期内核 need 应保留");
+        assertEquals("亲情＞财富", lu.valuePriorities(), "长期内核 valuePriorities 应保留");
+        assertEquals("不让幼童身份穿帮", lu.boundaries(), "未提供的阶段字段应保留原值");
+        assertEquals("14岁初中生口吻，吐字清晰、可自如表达逻辑", lu.expressionBoundary());
+
+        var father = refreshed.profiles().stream().filter(p -> "陆远山".equals(p.displayName())).findFirst().orElseThrow();
+        var mother = refreshed.profiles().stream().filter(p -> "周秀兰".equals(p.displayName())).findFirst().orElseThrow();
+        assertEquals(1, CharacterDecisionProfileService.effectiveChapterOf(father, refreshed));
+        assertEquals(1, CharacterDecisionProfileService.effectiveChapterOf(mother, refreshed));
+        assertEquals("保住厂里岗位", father.want(), "Source.AUTHOR 条目绝不覆盖");
+        assertEquals("老实厚道少言", father.expressionBoundary());
+        assertEquals("操持家务", mother.want(), "locked=true 条目绝不覆盖");
+        assertEquals("刀子嘴豆腐心", mother.expressionBoundary());
+
+        // 仅尝试刷新受保护条目或空列表时返回原对象不变
+        var untouched = CharacterDecisionProfileService.refreshAuto(refreshed, List.of(
+                new CharacterDecisionProfile("陆远山", false, "再次尝试覆盖", null, null, null, null, null, null, null)), 50);
+        assertSame(refreshed, untouched);
+        assertSame(refreshed, CharacterDecisionProfileService.refreshAuto(refreshed, List.of(), 50));
+        assertSame(refreshed, CharacterDecisionProfileService.refreshAuto(refreshed, null, 50));
+    }
+
+    @Test
+    void adoptAutoSetsNewCardBaselineWithoutResettingExistingCards() {
+        var initial = CharacterDecisionProfileService.adoptAuto(null, List.of(
+                new CharacterDecisionProfile("陆瑾瑜", false, "劝父母避坑", null, null, null, null, null, null, "4岁幼童外壳")), 1);
+        var supplemented = CharacterDecisionProfileService.adoptAuto(initial, List.of(
+                new CharacterDecisionProfile("周成", false, "追回欠款", null, null, null, null, null, null, "商行掌柜口吻")), 20);
+
+        assertEquals(1, supplemented.effectiveFromChapter(), "补新人不得推高整组生效章");
+        var oldCard = supplemented.profiles().stream().filter(p -> "陆瑾瑜".equals(p.displayName())).findFirst().orElseThrow();
+        var newCard = supplemented.profiles().stream().filter(p -> "周成".equals(p.displayName())).findFirst().orElseThrow();
+        assertEquals(1, oldCard.effectiveFromChapter(), "旧卡必须保留原基线 1");
+        assertEquals(20, newCard.effectiveFromChapter(), "新补卡应记录生效章 20");
+        assertDoesNotThrow(() -> CharacterDecisionProfileService.validatePersisted(supplemented));
+    }
+
+    @Test
+    void legacyJsonWithoutPerCardEffectiveFromChapterPassesJacksonRoundTripAndHashValidation() throws Exception {
+        // 模拟历史已落盘旧档：单卡 effectiveFromChapter 为 null，仅整组有 effectiveFromChapter=3
+        var legacyCard = new CharacterDecisionProfile(
+                CharacterDecisionProfileService.characterId("陆瑾瑜"), "陆瑾瑜", false,
+                "护住家里安稳", "弥补遗憾", "怕露馅", "亲情第一", "不伤至亲", "存单到期", "借势观察",
+                "4岁幼童外壳", CharacterDecisionProfile.Source.MODEL_DESIGN, CharacterDecisionProfile.Adoption.AUTO_APPLIED);
+        assertNull(legacyCard.effectiveFromChapter());
+        var unsigned = new CharacterDecisionProfileSet(CharacterDecisionProfileSet.SCHEMA_VERSION,
+                "11111111-1111-1111-1111-111111111111", null, 3, List.of(legacyCard));
+        String legacyHash = CharacterDecisionProfileService.contentHash(unsigned);
+        var legacySet = new CharacterDecisionProfileSet(CharacterDecisionProfileSet.SCHEMA_VERSION,
+                unsigned.revision(), legacyHash, 3, List.of(legacyCard));
+
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        String json = mapper.writeValueAsString(legacySet);
+        // 确认旧单卡 JSON 中不含单卡 effectiveFromChapter（仅顶层出现一次）
+        int firstIdx = json.indexOf("effectiveFromChapter");
+        assertTrue(firstIdx >= 0);
+        assertEquals(-1, json.indexOf("effectiveFromChapter", firstIdx + 1),
+                "旧卡 effectiveFromChapter 为 null 时不应序列化到单卡 JSON");
+
+        var reloaded = mapper.readValue(json, CharacterDecisionProfileSet.class);
+        assertDoesNotThrow(() -> CharacterDecisionProfileService.validatePersisted(reloaded));
+        assertEquals(legacyHash, CharacterDecisionProfileService.contentHash(reloaded));
+        assertNull(reloaded.profiles().get(0).effectiveFromChapter());
+        assertEquals(3, CharacterDecisionProfileService.effectiveChapterOf(reloaded.profiles().get(0), reloaded),
+                "旧卡缺省单卡生效章时应回退整组 effectiveFromChapter");
+
+        // 随后在旧档上补入新人：旧卡应固化为原基线 3，新卡记录 12
+        var afterSupplement = CharacterDecisionProfileService.adoptAuto(reloaded, List.of(
+                new CharacterDecisionProfile("沈清欢", false, "找伴玩耍", null, null, null, null, null, null)), 12);
+        assertEquals(3, afterSupplement.effectiveFromChapter());
+        assertEquals(3, afterSupplement.profiles().stream().filter(p -> "陆瑾瑜".equals(p.displayName())).findFirst().orElseThrow().effectiveFromChapter());
+        assertEquals(12, afterSupplement.profiles().stream().filter(p -> "沈清欢".equals(p.displayName())).findFirst().orElseThrow().effectiveFromChapter());
+
+        // 非法单卡 effectiveFromChapter <= 0 必须被 validatePersisted 拦截
+        var badCard = new CharacterDecisionProfile(
+                CharacterDecisionProfileService.characterId("陆瑾瑜"), "陆瑾瑜", false,
+                "护住家里安稳", null, null, null, null, null, null, null,
+                CharacterDecisionProfile.Source.MODEL_DESIGN, CharacterDecisionProfile.Adoption.AUTO_APPLIED, 0);
+        var badUnsigned = new CharacterDecisionProfileSet(CharacterDecisionProfileSet.SCHEMA_VERSION,
+                "11111111-1111-1111-1111-111111111111", null, 3, List.of(badCard));
+        var badSet = new CharacterDecisionProfileSet(CharacterDecisionProfileSet.SCHEMA_VERSION,
+                badUnsigned.revision(), CharacterDecisionProfileService.contentHash(badUnsigned), 3, List.of(badCard));
+        assertThrows(IllegalArgumentException.class, () -> CharacterDecisionProfileService.validatePersisted(badSet));
+    }
+
+    @Test
+    void designServiceRefreshBuildsRichContextPromptAndFailSoftsOnRuntimeError() {
+        var gateway = mock(LlmGateway.class);
+        var callCaptor = org.mockito.ArgumentCaptor.forClass(cn.novel.yonren.domain.novel.model.valobj.LlmCall.class);
+        when(gateway.complete(any(), callCaptor.capture()))
+                .thenReturn("{\"profiles\":[{\"displayName\":\"苏尘\",\"want\":\"争夺内门名额\",\"expressionBoundary\":\"筑基初期修士言行沉稳\"}]}");
+        var designer = new CharacterDecisionDesignService();
+        ReflectionTestUtils.setField(designer, "gateway", gateway);
+
+        var story = StoryContextEntity.builder().theme("玄幻修真").style("冷峻克制").protagonist("苏尘").build();
+        var stage = StageBlueprintEntity.builder().stageNo(2).startChapter(21).endChapter(50)
+                .stageGoal("筑基后闯入内门秘境").build();
+        var summaries = List.of(
+                ChapterSummaryEntity.builder().chapterNo(19).title("引气")
+                        .timePoint("太初历371年秋").cultivationRealm("炼气圆满")
+                        .summary("苏尘集齐筑基丹药材。").build(),
+                ChapterSummaryEntity.builder().chapterNo(20).title("破境")
+                        .timePoint("太初历371年冬").cultivationRealm("筑基初期")
+                        .summary("苏尘于洞府成功筑基，气海化液。")
+                        .stateSnapshot(ChapterSummaryEntity.StoryStateSnapshot.builder()
+                                .currentTime("太初历371年冬").currentPlace("青云宗后山洞府")
+                                .characterSnapshots(List.of(ChapterSummaryEntity.StoryStateSnapshot.CharacterSnapshot.builder()
+                                        .name("苏尘").state("初入筑基初期，灵压稳固").build()))
+                                .build())
+                        .build());
+        var oldTarget = CharacterDecisionProfileService.adoptAuto(null, List.of(
+                new CharacterDecisionProfile("苏尘", false, "攒灵石买筑基丹", "求长生", "怕外门打压", "安全第一",
+                        "不与筑基冲突", "资质差", "隐忍", "炼气三层低阶外门弟子，对高阶修士低眉顺眼")), 1).profiles();
+
+        var result = designer.refresh(new StoryVO.Module(), story, summaries, stage, oldTarget, 21);
+        assertEquals("REFRESHED", result.diagnostic());
+        assertEquals(1, result.profiles().size());
+        assertEquals("筑基初期修士言行沉稳", result.profiles().get(0).expressionBoundary());
+        String sentPrompt = callCaptor.getValue().getUserPrompt();
+        assertTrue(sentPrompt.contains("太初历371年冬"), "刷新提示词应包含最新时序锚");
+        assertTrue(sentPrompt.contains("筑基初期"), "刷新提示词应包含最新境界");
+        assertTrue(sentPrompt.contains("青云宗后山洞府"), "刷新提示词应包含最新状态快照");
+        assertTrue(sentPrompt.contains("筑基后闯入内门秘境"), "刷新提示词应包含当前阶段目标");
+        assertTrue(sentPrompt.contains("炼气三层低阶外门弟子"), "刷新提示词应包含旧阶段卡内容");
+
+        // 普通运行时异常 fail-soft 返回空列表，不阻断主流程
+        var failingGateway = mock(LlmGateway.class);
+        when(failingGateway.complete(any(), any())).thenThrow(new IllegalStateException("timeout"));
+        ReflectionTestUtils.setField(designer, "gateway", failingGateway);
+        var failed = designer.refresh(new StoryVO.Module(), story, summaries, stage, oldTarget, 21);
+        assertTrue(failed.profiles().isEmpty());
+        assertTrue(failed.diagnostic().startsWith("REFRESH_CALL_FAILED:"));
+    }
 }

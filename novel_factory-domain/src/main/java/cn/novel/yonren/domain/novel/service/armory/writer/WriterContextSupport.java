@@ -1,20 +1,30 @@
 package cn.novel.yonren.domain.novel.service.armory.writer;
 
+import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
+import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
+import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
+import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import org.apache.commons.lang3.StringUtils;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -23,14 +33,13 @@ import java.util.regex.Pattern;
 /** DIRECT 路径的按需装配：不建立全量规划前缀，只准备正文会实际消费的语义材料。 */
 public final class WriterContextSupport {
 
-    private static final int INITIAL_SETTING_CLIP_CHARS = 180;
-    private static final int DIRECT_MEMORY_RECALL_CHARS = 350;
-    private static final int DIRECT_RECENT_SYNOPSIS_CHARS = 700;
-    private static final int DIRECT_RECENT_SYNOPSIS_ITEM_CHARS = 220;
-    private static final int DIRECT_RECENT_SYNOPSIS_CHAPTERS = 3;
-    private static final int DIRECT_COMPACT_LAST_CHAPTER_CHARS = 140;
-    private static final int DIRECT_COMPACT_EARLIER_CHARS = 100;
-    private static final int DIRECT_COMPACT_TOTAL_CHARS = 400;
+    private static final int INITIAL_SETTING_CLIP_CHARS = 700;
+    public static final int DIRECT_MEMORY_RECALL_CHARS = 500;
+    private static final int DIRECT_RECENT_SYNOPSIS_CHARS = 1000;
+    private static final int DIRECT_RECENT_SYNOPSIS_ITEM_CHARS = 320;
+    private static final int DIRECT_COMPACT_LAST_CHAPTER_CHARS = 320;
+    private static final int DIRECT_COMPACT_EARLIER_CHARS = 280;
+    private static final int DIRECT_COMPACT_TOTAL_CHARS = 950;
     private static final int CONTINUITY_LIMIT = 3;
     private static final Pattern MATCH_DELIMITERS = Pattern.compile("[\\s，。；：、“”‘’（）()《》]");
     private static final Pattern WORD_BOUNDARY = Pattern.compile("[^\\p{IsHan}A-Za-z0-9]+");
@@ -86,18 +95,44 @@ public final class WriterContextSupport {
         return "【本章开场状态】仅作入场基准。物品归属以关键物现状为准，人物记录用于理解处境与决定。场内变化随后生效。\n" + String.join("\n", lines);
     }
 
-    /** 伏笔只保留与本章计划有文本关联的条目；无关联时不用全量账本占据正文注意力。 */
+    /** 伏笔只保留与本章计划有文本关联、且未被当前状态快照已覆盖的条目；无关联时不用全量账本占据正文注意力。 */
     public static String relevantContinuity(ChapterMemoryService memory,
                                             List<ChapterSummaryEntity> summaries,
                                             ChapterPlanItemEntity item) {
+        return relevantContinuity(memory, summaries, item, null);
+    }
+
+    /** 自动伏笔开关关闭时直接返回空串，避免借人名或四字短串从旧自动伏笔账误召回旧线索。 */
+    public static String relevantContinuity(ChapterMemoryService memory,
+                                            List<ChapterSummaryEntity> summaries,
+                                            ChapterPlanItemEntity item,
+                                            String existingSnapshot,
+                                            boolean autoExtractForeshadow) {
+        if (!autoExtractForeshadow) {
+            return "";
+        }
+        return relevantContinuity(memory, summaries, item, existingSnapshot);
+    }
+
+    public static String relevantContinuity(ChapterMemoryService memory,
+                                            List<ChapterSummaryEntity> summaries,
+                                            ChapterPlanItemEntity item,
+                                            String existingSnapshot) {
         String plan = planText(item);
         String normalizedPlan = MATCH_DELIMITERS.matcher(plan).replaceAll("");
         if (normalizedPlan.length() < 4) {
             return "";
         }
+        String normalizedSnapshot = StringUtils.isBlank(existingSnapshot)
+                ? "" : MATCH_DELIMITERS.matcher(existingSnapshot).replaceAll("");
+        boolean compactNoQuote = StringUtils.isNotBlank(existingSnapshot)
+                || (item != null && item.getScenes() != null && !item.getScenes().isEmpty());
         List<ChapterMemoryService.PendingForeshadow> exact = new ArrayList<>();
         List<ChapterMemoryService.PendingForeshadow> partial = new ArrayList<>();
         for (var pending : memory.buildPendingForeshadowDetailed(summaries)) {
+            if (!normalizedSnapshot.isEmpty() && alreadyCoveredBySnapshot(normalizedSnapshot, pending.content())) {
+                continue;
+            }
             if (exactMatch(plan, normalizedPlan, pending.content()) || exactMatch(plan, normalizedPlan, pending.excerpt())) {
                 exact.add(pending);
                 if (exact.size() == CONTINUITY_LIMIT) {
@@ -109,12 +144,20 @@ public final class WriterContextSupport {
             }
         }
         List<String> related = Stream.concat(exact.stream(), partial.stream())
-                .limit(CONTINUITY_LIMIT).map(WriterContextSupport::renderContinuityItem).toList();
+                .limit(CONTINUITY_LIMIT)
+                .map(p -> compactNoQuote ? "- " + p.content().strip() : renderContinuityItem(p))
+                .toList();
         if (related.isEmpty()) {
             return "";
         }
         return "【与本章有关的未收线索】只在场景实际触及时处理，不为回收而增加事件；本章未兑现的线索仍保持未决。\n"
                 + String.join("\n", related);
+    }
+
+    private static boolean alreadyCoveredBySnapshot(String normalizedSnapshot, String content) {
+        if (StringUtils.isBlank(content)) return false;
+        String norm = MATCH_DELIMITERS.matcher(content).replaceAll("");
+        return norm.length() >= 6 && normalizedSnapshot.contains(norm);
     }
 
     private static String renderContinuityItem(ChapterMemoryService.PendingForeshadow item) {
@@ -176,7 +219,7 @@ public final class WriterContextSupport {
         if (recent.isEmpty()) {
             return "";
         }
-        int start = Math.max(0, recent.size() - DIRECT_RECENT_SYNOPSIS_CHAPTERS);
+        int start = Math.max(0, recent.size() - ChapterMemoryService.WRITER_RECENT_SUMMARY_COUNT);
         List<String> lines = new ArrayList<>();
         for (int i = start; i < recent.size(); i++) {
             ChapterSummaryEntity item = recent.get(i);
@@ -205,7 +248,7 @@ public final class WriterContextSupport {
         if (recent.isEmpty()) {
             return "";
         }
-        int start = Math.max(0, recent.size() - DIRECT_RECENT_SYNOPSIS_CHAPTERS);
+        int start = Math.max(0, recent.size() - ChapterMemoryService.WRITER_RECENT_SUMMARY_COUNT);
         List<String> lines = new ArrayList<>();
         for (int i = start; i < recent.size(); i++) {
             ChapterSummaryEntity item = recent.get(i);
@@ -292,10 +335,12 @@ public final class WriterContextSupport {
         StringBuilder text = new StringBuilder(continuation
                 ? "【世界与时间基准】不可违背，严禁正文复读。\n"
                 : "【世界与时间基准】仅使用与本章场景有关的部分，不在开头集中科普。\n");
+        String[] splitCast = StoryCommandAssembler.splitProtagonistAndCharacters(
+                story.getProtagonist(), story.getCharacterProfiles());
         appendClipped(text, continuation ? "世界规则" : "世界与处境", story.getWorldSetting(),
-                continuation ? 150 : INITIAL_SETTING_CLIP_CHARS);
-        appendClipped(text, "主人公", story.getProtagonist(), continuation ? 140 : INITIAL_SETTING_CLIP_CHARS);
-        appendClipped(text, "主要人物", story.getCharacterProfiles(), continuation ? 130 : 150);
+                continuation ? 650 : INITIAL_SETTING_CLIP_CHARS);
+        appendClipped(text, "主人公", splitCast[0], continuation ? 500 : INITIAL_SETTING_CLIP_CHARS);
+        appendClipped(text, "主要人物", splitCast[1], continuation ? 800 : 800);
         String timeAnchor = continuation ? ConsistencyIndexService.renderWriterTimeAnchor(summaries)
                 : ConsistencyIndexService.renderWriterSettingsAgeAnchor(story.getWorldSetting(), story.getProtagonist(),
                         story.getOutline());
@@ -304,16 +349,18 @@ public final class WriterContextSupport {
         }
         boolean hasCheat = features != null && Boolean.TRUE.equals(features.getHasCheatMechanism());
         if (hasCheat || StringUtils.isNotBlank(timeAnchor)) {
-            text.append("年龄与身份边界：年龄约束外在生理、体能和公开身份，同样约束对外说出口的词汇、句式条理、表达方式与社交话语权；伪装只限制对外显露。")
-                    .append("内在记忆与认知只按作者设定的明确授权使用，不因年龄或伪装削弱已授权认知，")
-                    .append("也不得借内在优势在公开言行中突破外在限制；旁人面对超出该角色当前年龄/身份壳子的言行须给出合乎人设与已知信息的真实反应（疑惑、追问或当胡闹打断等），严禁无波澜配合；未授权不推断。\n");
+            text.append("年龄与身份边界：人物对外言行、体能与话语权贴合当前年龄和公开身份，")
+                    .append("旁人面对超龄或越界言行应有合乎常理的真实反应；内在认知按设定正常发挥。\n");
         }
         if (hasCheat) {
             String name = StringUtils.defaultIfBlank(StoryCommandAssembler.mechanismIdentifier(features.getCheatMechanismName()),
                     "已声明的核心机制（未命名）");
-            int interval = StoryCommandAssembler.effectiveCheatUsageInterval(features.getCheatUsageInterval());
-            text.append("主角核心优势：").append(clipAtBoundary(name, 40)).append("（间隔≤").append(interval)
-                    .append("章有一次有意义的体现）；通过内心判断、认知或信息差与合乎当前外在边界的行动自然改变局面，")
+            Integer explicitInterval = StoryCommandAssembler.explicitCheatUsageInterval(features.getCheatUsageInterval());
+            text.append("主角核心优势：").append(clipAtBoundary(name, 40));
+            if (explicitInterval != null) {
+                text.append("（间隔≤").append(explicitInterval).append("章有一次有意义的体现）");
+            }
+            text.append("；通过内心判断、认知或信息差与合乎当前外在边界的行动自然改变局面，")
                     .append("不得为展示优势而让角色说出越界超格的台词，仅提及名称、口头宣读或无效复述原理不算。\n");
         }
         return text.length() > (continuation ? 26 : 30) ? text.toString().trim() : "";
@@ -323,30 +370,185 @@ public final class WriterContextSupport {
         return memories(hits, null);
     }
 
-    /** 旧事只注入跨章叙事。当前账本状态通过正式账本和场景引用提供。 */
+    /** 旧事只注入跨章叙事与已核对正文原文。标题、标签与换行一并计入 500 字符上限。 */
     public static String memories(List<StoryMemoryService.RecallHit> hits, Integer currentChapterNo) {
         if (hits == null || hits.isEmpty()) {
             return "";
         }
-        StringBuilder text = new StringBuilder("【相关旧事·只用于回顾，以当前章末状态为准】\n");
-        int chars = 0;
+        String header = "【相关旧事·只用于回顾，以当前章末状态为准】\n";
+        StringBuilder text = new StringBuilder(header);
+        int totalChars = header.length();
+        boolean added = false;
         for (var hit : hits) {
             if (hit == null || StringUtils.isBlank(hit.text())) continue;
-            if (StoryMemoryService.KIND_VOLUME.equals(hit.kind())
-                    || StoryMemoryService.KIND_BIBLE.equals(hit.kind())
-                    || StoryMemoryService.KIND_LEDGER.equals(hit.kind())) {
-                continue;
-            }
-            if (currentChapterNo != null && hit.chapterNo() != null
-                    && hit.chapterNo() >= currentChapterNo - 1) {
+            if (!isAdmissibleDirectRecallHit(hit, currentChapterNo)) {
                 continue;
             }
             String line = "- " + hit.text().strip().replace('\n', '；') + "\n";
-            if (chars + line.length() > DIRECT_MEMORY_RECALL_CHARS) continue;
+            if (totalChars + line.length() > DIRECT_MEMORY_RECALL_CHARS) continue;
             text.append(line);
-            chars += line.length();
+            totalChars += line.length();
+            added = true;
         }
-        return chars == 0 ? "" : text.toString();
+        return added ? text.toString() : "";
+    }
+
+    private static boolean isAdmissibleDirectRecallHit(StoryMemoryService.RecallHit hit, Integer currentChapterNo) {
+        if (hit == null || StringUtils.isBlank(hit.text())) {
+            return false;
+        }
+        if (StoryMemoryService.KIND_VOLUME.equals(hit.kind())
+                || StoryMemoryService.KIND_BIBLE.equals(hit.kind())) {
+            return false;
+        }
+        if (StoryMemoryService.KIND_LEDGER.equals(hit.kind())
+                && !hit.text().strip().contains("章正文：")) {
+            return false;
+        }
+        return currentChapterNo == null || hit.chapterNo() == null || hit.chapterNo() < currentChapterNo - 1;
+    }
+
+    public static String sceneKey(ScenePlan scene, int index) {
+        if (scene != null && StringUtils.isNotBlank(scene.id())) {
+            return scene.id().trim();
+        }
+        return "scene-" + (index + 1);
+    }
+
+    /** 先保留场景明确引用且已核实的事实窗口，再使用规划选中的原文。 */
+    public static Map<String, String> assembleSceneRecalls(
+            ChapterPlanItemEntity item, List<ChapterSummaryEntity> history, int currentChapterNo,
+            Map<FactReference, String> verifiedWindows, IStoryRepository repository, Path storyDir,
+            String alreadyShown) {
+        Map<String, String> result = new LinkedHashMap<>();
+        Map<Integer, ChapterManuscript> cache = new HashMap<>();
+        var scenes = item.getScenes();
+        int remaining = DIRECT_MEMORY_RECALL_CHARS;
+        String shown = EvidenceMatch.normalize(alreadyShown);
+        for (int i = 0; i < scenes.size() && !verifiedWindows.isEmpty(); i++) {
+            var scene = scenes.get(i);
+            if (scene == null) continue;
+            var refs = new ArrayList<>(scene.entryStates());
+            if (scene.causality() != null && scene.causality().constraints() != null) {
+                refs.addAll(scene.causality().constraints());
+            }
+            for (var ref : refs) {
+                if (ref == null || ref.chapterNo() == null || ref.chapterNo() >= currentChapterNo) continue;
+                String window = verifiedWindows.get(ref);
+                if (StringUtils.isBlank(window) || shown.contains(EvidenceMatch.normalize(ref.evidence()))) continue;
+                String passage = sourceLabel(ref.chapterNo()) + window.strip();
+                if (passage.length() + 1 > remaining) continue;
+                result.put(sceneKey(scene, i), passage);
+                remaining -= passage.length() + 1;
+                shown += EvidenceMatch.normalize(window);
+                break;
+            }
+        }
+        for (int i = 0; i < scenes.size() && remaining > 0; i++) {
+            var scene = scenes.get(i);
+            if (scene == null || scene.recall() == null) continue;
+            var source = scene.recall();
+            Integer no = source.chapterNo();
+            if (no == null || no >= currentChapterNo || StringUtils.isBlank(source.evidence())) continue;
+            var summary = findSummary(history, no);
+            var manuscript = loadVerifiedManuscript(summary, cache, repository, storyDir);
+            if (manuscript == null) continue;
+            String label = sourceLabel(no);
+            String excerpt = sourceExcerpt(manuscript.content(), source.evidence(), remaining - label.length() - 1, shown);
+            if (excerpt == null) continue;
+            result.merge(sceneKey(scene, i), label + excerpt, (a, b) -> a + "\n" + b);
+            remaining -= label.length() + excerpt.length() + 1;
+            shown += EvidenceMatch.normalize(excerpt);
+        }
+        return result;
+    }
+
+    private static String sourceLabel(int chapterNo) {
+        return "[第" + chapterNo + "章原文]\n";
+    }
+
+    static String sourceExcerpt(String text, String evidence, int limit, String shown) {
+        var span = EvidenceMatch.uniqueSpan(evidence, text);
+        if (span == null) {
+            int start = -1, end = 0;
+            for (String part : evidence.split("…+|\\.{3,}")) {
+                if (part.isBlank()) continue;
+                var fragment = EvidenceMatch.uniqueSpan(part.strip(), text);
+                if (fragment == null || fragment.start() < end) return null;
+                if (start < 0) start = fragment.start();
+                end = fragment.end();
+            }
+            if (start < 0) return null;
+            span = new EvidenceMatch.Span(start, end);
+        }
+        if (shown.contains(EvidenceMatch.normalize(text.substring(span.start(), span.end())))) return null;
+        int start = text.lastIndexOf('\n', span.start() - 1) + 1;
+        int end = text.indexOf('\n', span.end());
+        if (end < 0) end = text.length();
+        if (end - start > limit) return null;
+
+        // 只顺着相邻对话延伸，遇到叙述段即停。保留引文之间的原文，不拼接省略号两端。
+        int left = start, right = end;
+        boolean before = true, after = true;
+        while (before || after) {
+            if (before && (!after || start - left < right - end)) {
+                int prev = left;
+                while (prev > 0 && Character.isWhitespace(text.charAt(prev - 1))) prev--;
+                int from = text.lastIndexOf('\n', prev - 1) + 1;
+                before = right - from <= limit && endsInSpeech(text, prev);
+                if (before) left = from;
+            } else {
+                int next = right;
+                while (next < text.length() && Character.isWhitespace(text.charAt(next))) next++;
+                int to = text.indexOf('\n', next);
+                if (to < 0) to = text.length();
+                // 一轮对话已经结束、下段又以叙述开头时，不带入下一件事。
+                after = to - left <= limit && StringUtils.containsAny(text.substring(next, to), '“', '「', '『', '"')
+                        && (!endsInSpeech(text, right) || "“「『\"".indexOf(text.charAt(next)) >= 0);
+                if (after) right = to;
+            }
+        }
+        return text.substring(left, right).strip();
+    }
+
+    private static boolean endsInSpeech(String text, int end) {
+        return end > 0 && "”」』\"".indexOf(text.charAt(end - 1)) >= 0;
+    }
+
+    private static ChapterSummaryEntity findSummary(List<ChapterSummaryEntity> prior, int chapterNo) {
+        for (ChapterSummaryEntity s : prior) {
+            if (s != null && Integer.valueOf(chapterNo).equals(s.getChapterNo())) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private static ChapterManuscript loadVerifiedManuscript(ChapterSummaryEntity summary,
+                                                            Map<Integer, ChapterManuscript> cache,
+                                                            IStoryRepository storyRepository,
+                                                            Path storyDir) {
+        if (summary == null || summary.getChapterNo() == null || storyRepository == null || storyDir == null) {
+            return null;
+        }
+        int no = summary.getChapterNo();
+        if (!cache.containsKey(no)) {
+            ChapterManuscript loaded = null;
+            try {
+                ChapterContentEntity content = storyRepository.readChapter(storyDir, no);
+                if (content != null && StringUtils.isNotBlank(content.getContent())) {
+                    ChapterManuscript ms = ChapterManuscript.of(content);
+                    if (StringUtils.isBlank(summary.getManuscriptHash())
+                            || summary.getManuscriptHash().equals(ms.hash())) {
+                        loaded = ms;
+                    }
+                }
+            } catch (Exception ignored) {
+                loaded = null;
+            }
+            cache.put(no, loaded);
+        }
+        return cache.get(no);
     }
 
     /** 近章摘要已显示的章节无需再注入一份向量摘要。 */

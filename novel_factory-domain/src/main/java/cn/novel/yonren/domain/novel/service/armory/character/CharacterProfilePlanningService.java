@@ -8,8 +8,12 @@ import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -121,12 +125,72 @@ public class CharacterProfilePlanningService {
         return coreNames(protagonist, facts, null, limit);
     }
 
+    private static final int OPENING_OUTLINE_WINDOW_CHARS = 800;
+    /** 开篇大纲常以亲属/近身称谓代替全名（如「父母」「父亲」「师父」），据此提升对应角色的首轮建卡优先级。 */
+    private static final List<String[]> ROLE_ALIAS_GROUPS = List.of(
+            new String[]{"父亲", "父亲", "父母", "爹", "老爸", "爸爸"},
+            new String[]{"母亲", "母亲", "父母", "娘", "老妈", "妈妈"},
+            new String[]{"爷爷", "爷爷", "祖父", "爷奶"},
+            new String[]{"奶奶", "奶奶", "祖母", "爷奶"},
+            new String[]{"哥哥", "哥哥", "兄长"},
+            new String[]{"姐姐", "姐姐", "阿姐"},
+            new String[]{"弟弟", "弟弟"},
+            new String[]{"妹妹", "妹妹"},
+            new String[]{"师父", "师父", "师尊", "师傅"},
+            new String[]{"青梅", "青梅", "竹马", "玩伴"}
+    );
+
     static List<String> coreNames(String protagonist, String facts, String outline, int limit) {
         Set<String> names = new LinkedHashSet<>();
         String main = protagonistName(protagonist, outline);
         if (main != null) names.add(main);
-        addDeclaredNames(names, facts, false);
-        return names.stream().limit(Math.max(0, limit)).toList();
+        Map<String, String> declaredDescriptions = new LinkedHashMap<>();
+        addDeclaredNames(names, facts, false, declaredDescriptions);
+        if (limit <= 0) return List.of();
+        if (names.size() <= limit || outline == null || outline.isBlank()) {
+            return names.stream().limit(limit).toList();
+        }
+        String opening = outline.length() > OPENING_OUTLINE_WINDOW_CHARS
+                ? outline.substring(0, OPENING_OUTLINE_WINDOW_CHARS) : outline;
+        List<String> others = new ArrayList<>();
+        for (String name : names) {
+            if (!name.equals(main)) others.add(name);
+        }
+        Map<String, Integer> originalOrder = new LinkedHashMap<>();
+        for (int i = 0; i < others.size(); i++) {
+            originalOrder.put(others.get(i), i);
+        }
+        others.sort(Comparator
+                .comparingInt((String n) -> openingRelevanceBucket(n, declaredDescriptions.get(n), opening))
+                .thenComparingInt(n -> openingFirstPos(n, opening))
+                .thenComparingInt(originalOrder::get));
+        List<String> ordered = new ArrayList<>(Math.min(limit, names.size()));
+        if (main != null) ordered.add(main);
+        for (String name : others) {
+            if (ordered.size() >= limit) break;
+            ordered.add(name);
+        }
+        return List.copyOf(ordered);
+    }
+
+    /** 0=开篇大纲直接点名；1=开篇大纲提及对应近亲/近身称谓（如父母/父亲/师父）；2=其余按原序。 */
+    private static int openingRelevanceBucket(String name, String description, String opening) {
+        if (opening.contains(name)) return 0;
+        if (description != null && !description.isBlank()) {
+            for (String[] group : ROLE_ALIAS_GROUPS) {
+                if (description.contains(group[0])) {
+                    for (int i = 1; i < group.length; i++) {
+                        if (opening.contains(group[i])) return 1;
+                    }
+                }
+            }
+        }
+        return 2;
+    }
+
+    private static int openingFirstPos(String name, String opening) {
+        int idx = opening.indexOf(name);
+        return idx >= 0 ? idx : Integer.MAX_VALUE;
     }
 
     private static String protagonistName(String protagonist, String outline) {
@@ -185,6 +249,11 @@ public class CharacterProfilePlanningService {
     }
 
     private static void addDeclaredNames(Set<String> names, String text, boolean protagonist) {
+        addDeclaredNames(names, text, protagonist, null);
+    }
+
+    private static void addDeclaredNames(Set<String> names, String text, boolean protagonist,
+                                         Map<String, String> descriptions) {
         if (text == null || text.isBlank()) return;
         boolean first = true;
         for (String part : text.split("[\\r\\n；;]+")) {
@@ -217,7 +286,12 @@ public class CharacterProfilePlanningService {
                     String quoted = quotedName(candidate);
                     if (quoted != null) candidate = quoted;
                 }
-                if (isName(candidate, boundary)) names.add(candidate);
+                if (isName(candidate, boundary)) {
+                    names.add(candidate);
+                    if (descriptions != null) {
+                        descriptions.putIfAbsent(candidate, declaration);
+                    }
+                }
             }
         }
     }
