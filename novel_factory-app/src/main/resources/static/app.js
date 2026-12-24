@@ -157,7 +157,7 @@
         } else {
             meta = '等待生成...';
         }
-        var statusNames = { COMPLETED: '已完成', FAILED: '失败', CANCELLED: '已取消' };
+        var statusNames = { COMPLETED: '批次已完成', BUDGET_EXCEEDED: '预算已耗尽', PLAN_ADJUSTMENT_REQUIRED: '需调整计划', PENDING_FINALE_AUDIT: '终审待核', FAILED: '失败', CANCELLED: '已取消' };
         if (statusNames[job.status]) {
             meta = statusNames[job.status] + ' · ' + meta;
         }
@@ -328,7 +328,7 @@
     }
 
     function isTerminal(status) {
-        return ['COMPLETED', 'FAILED', 'CANCELLED'].indexOf(status) >= 0;
+        return ['COMPLETED', 'FAILED', 'CANCELLED', 'BUDGET_EXCEEDED', 'PLAN_ADJUSTMENT_REQUIRED', 'PENDING_FINALE_AUDIT'].indexOf(status) >= 0;
     }
 
     function saveJobId(id) {
@@ -412,8 +412,18 @@
         const lines = [];
         lines.push(row('状态', statusBadge(job.status)));
         if (job.storyDirName) lines.push(row('故事目录', job.storyDirName));
+        const completion = { STORY_COMPLETED: '已通过终审', STORY_FORCE_CLOSED: '到限或返工耗尽（未通过终审）',
+            PENDING_FINALE_AUDIT: '终审待核，已停止续写' }[job.completionState || job.currentStage];
+        if (completion) lines.push(row('全书状态', esc(completion)));
+        if (job.finaleNote) lines.push(row('终审说明', esc(job.finaleNote)));
+        if (job.tokensUsed != null) lines.push(row('用量', esc(String(job.tokensUsed)) + ' tokens'));
+        if (job.budgetExceeded) lines.push(row('预算', '达到上限，已停止生成'));
         if (job.currentStage) lines.push(row('阶段', esc(job.currentStage)));
-        if (job.errorMessage) lines.push(row('错误', '<span class="error-text">' + esc(job.errorMessage) + '</span>'));
+        if (job.errorMessage) {
+            const paused = job.status === 'PLAN_ADJUSTMENT_REQUIRED';
+            lines.push(row(paused ? '待续原因' : '错误', paused ? esc(job.errorMessage)
+                : '<span class="error-text">' + esc(job.errorMessage) + '</span>'));
+        }
         if (job.chapterDurations && Object.keys(job.chapterDurations).length > 0) {
             const durs = Object.entries(job.chapterDurations).map(function (e) {
                 return '第' + e[0] + '章: ' + (e[1] / 1000).toFixed(1) + 's';
@@ -436,7 +446,8 @@
             'FAILED': '#f87171',
             'CANCELLED': '#fbbf24'
         };
-        const names = { 'CANCELLING': '停止中' };
+        const names = { CANCELLING: '停止中', COMPLETED: '批次已完成', BUDGET_EXCEEDED: '预算已耗尽',
+            PLAN_ADJUSTMENT_REQUIRED: '计划待调整', PENDING_FINALE_AUDIT: '终审待核' };
         const color = colors[status] || '#8b93a7';
         const label = names[status] ? names[status] + ' (' + status + ')' : status;
         return '<span style="color:' + color + ';font-weight:600">' + esc(label) + '</span>';
@@ -501,12 +512,21 @@
      * 不用跑去故事库里翻，也不用记住目录名。
      */
     function renderResumeAction(job) {
-        const interrupted = job.status === 'FAILED' || job.status === 'CANCELLED';
+        const paused = job.status === 'PLAN_ADJUSTMENT_REQUIRED';
+        const interrupted = !job.completionState && isTerminal(job.status)
+                && (paused || job.status === 'FAILED' || job.status === 'CANCELLED' || job.status === 'BUDGET_EXCEEDED' || job.budgetExceeded);
         if (!interrupted || !job.storyDirName) {
             hideResumeAction();
             return;
         }
         interruptedStoryDir = job.storyDirName;
+        if (paused) {
+            const saved = Math.max(0, ...Object.keys(job.chapterDurations || {}).map(Number));
+            const progress = saved > 0 ? '已保存至第 ' + saved + ' 章。' : '本批未新增正式章节。';
+            resumeActionHint.textContent = progress + '请先查看待续原因。继续生成会从最后提交处重新规划，未提交的草稿不会自动发布。';
+            resumeAction.classList.remove('hidden');
+            return;
+        }
         // 已落盘章数以 chapterDurations 为准：规划期取消时 currentChapter 已是 1 但正文一章没写，
         // 按 currentChapter 提示"已推进到第 1 章"会把"零章落盘"说成"写了一章"
         const doneChapters = job.chapterDurations ? Object.keys(job.chapterDurations).length : 0;
@@ -1903,6 +1923,10 @@
     function renderStoryPlan(data) {
         var el = document.getElementById('story-plan');
         if (!el) return;
+        if (data.planningMode === 'MINI_ARC') {
+            renderMiniArcPlan(el, data);
+            return;
+        }
         var current = data.latestChapterNo || data.chapterCount || 0;
         var total = data.estimatedTotalChapters;
         var min = data.estimatedRemainingChaptersMin;
@@ -1926,6 +1950,59 @@
             html += '<div class="finale-beats">';
             done.forEach(function (beat) { html += '<span class="beat done">已完成 · ' + esc(beat) + '</span>'; });
             todo.forEach(function (beat) { html += '<span class="beat">待完成 · ' + esc(beat) + '</span>'; });
+            html += '</div>';
+        }
+        el.innerHTML = html;
+    }
+
+    function renderMiniArcPlan(el, data) {
+        var arc = data.miniArc;
+        var current = data.latestChapterNo || data.chapterCount || 0;
+        var html = '<div class="story-plan-head"><b>当前小幕</b><span class="story-phase">小幕推进</span></div>';
+        if (!arc) {
+            html += '<div class="story-plan-line">尚无当前小幕 · 当前第 ' + esc(String(current)) + ' 章</div>';
+            el.innerHTML = html;
+            return;
+        }
+        if (arc.reviewBased) {
+            html += '<div class="story-plan-line">最近实写：第 ' + esc(String(arc.startChapter || '?')) + '–'
+                + esc(String(arc.endChapter || arc.startChapter || '?')) + ' 章</div>';
+            if (arc.brief) html += '<div class="story-plan-line"><b>本幕回顾：</b>' + esc(arc.brief) + '</div>';
+            if (arc.timePoint) html += '<div class="story-plan-line"><b>落点时间：</b>' + esc(arc.timePoint) + '</div>';
+            (arc.progress || []).forEach(function (p) {
+                if (p) html += '<div class="story-plan-line">· ' + esc(p.outcome || '')
+                    + (p.chapterNo ? '（第' + esc(String(p.chapterNo)) + '章）' : '') + '</div>';
+            });
+            var reviewFacts = arc.facts || [];
+            if (reviewFacts.length) {
+                html += '<div class="finale-label">当前有效设定</div><div class="finale-beats">';
+                reviewFacts.forEach(function (fact) {
+                    html += '<span class="beat">' + esc(fact.key) + '：' + esc(fact.value || '') + '</span>';
+                });
+                html += '</div>';
+            }
+            el.innerHTML = html;
+            return;
+        }
+        html += '<div class="story-plan-line">第 ' + esc(String(arc.startChapter || '?')) + ' 章起'
+            + (arc.estimatedSpan ? ' · 参考跨度 ' + esc(String(arc.estimatedSpan)) + ' 章' : '')
+            + (arc.outcome ? ' · 已写出结果（第 ' + esc(String(arc.outcomeChapter || '?')) + ' 章）' : '')
+            + '</div>';
+        if (arc.goal) {
+            html += '<div class="story-plan-line"><b>目标：</b>' + esc(arc.goal) + '</div>';
+        }
+        if (arc.resultCriteria) {
+            html += '<div class="story-plan-line"><b>结束信号：</b>' + esc(arc.resultCriteria) + '</div>';
+        }
+        if (arc.outcome) {
+            html += '<div class="story-plan-line"><b>实际结果：</b>' + esc(arc.outcome) + '</div>';
+        }
+        var facts = arc.facts || [];
+        if (facts.length) {
+            html += '<div class="finale-label">动态设定</div><div class="finale-beats">';
+            facts.forEach(function (fact) {
+                html += '<span class="beat">' + esc(fact.key) + '：' + esc(fact.value || '') + '</span>';
+            });
             html += '</div>';
         }
         el.innerHTML = html;
@@ -3169,7 +3246,6 @@
     // 会因思考失控占满输出预算而无法产出正文。
     const THINKING_SENSITIVE_SCENES = {
         'chapter-plan': '⚑ 建议非思考模型（思考失控会烧穿 32k 预算）',
-        'chapter-beats': '⚑ 高频小输出，建议非思考模型',
         'chapter-content': '⚑ 长篇输出，建议非思考模型',
         'chapter-rewrite': '⚑ 整章重写，思考模型单次可达 20 分钟',
         'summary': '⚑ 压缩任务，建议非思考模型',
@@ -3239,23 +3315,16 @@
         btnResetToggles.addEventListener('click', function () { saveToggles({}); });
     }
 
-    // ===== 叙事动态控制（运行时覆盖 story.narrative.*，跨重启保留）=====
-    const selectNarrativeMode = document.getElementById('narrative_mode');
-    const selectNarrativeScope = document.getElementById('narrative_max_auto_scope');
-    const selectNarrativeTransition = document.getElementById('narrative_stage_transition');
-    const checkNarrativeStrict = document.getElementById('narrative_strict_character_support');
+    // ===== 写作与规划节奏（单章滚动规划运行时覆盖）=====
+    const checkRollingSingleChapter = document.getElementById('narrative_rolling_single_chapter');
     const narrativeOverrideBadge = document.getElementById('narrative-override-badge');
     const narrativeConfigStatus = document.getElementById('narrative-config-status');
     const btnSaveNarrative = document.getElementById('btn-save-narrative');
-    const btnPresetNarrativeL2 = document.getElementById('btn-preset-narrative-l2');
     const btnResetNarrative = document.getElementById('btn-reset-narrative');
 
     function renderNarrativeConfig(narrative) {
-        if (!selectNarrativeMode || !narrative) return;
-        selectNarrativeMode.value = narrative.effectiveMode || 'OFF';
-        if (selectNarrativeScope) selectNarrativeScope.value = narrative.effectiveMaxAutoScope || 'NONE';
-        if (selectNarrativeTransition) selectNarrativeTransition.value = narrative.effectiveStageTransition || 'OBSERVE';
-        if (checkNarrativeStrict) checkNarrativeStrict.checked = !!narrative.effectiveStrictCharacterSupport;
+        if (!checkRollingSingleChapter || !narrative) return;
+        checkRollingSingleChapter.checked = !!narrative.effectiveRollingSingleChapter;
         if (narrativeOverrideBadge) {
             narrativeOverrideBadge.classList.toggle('hidden', !narrative.overridden);
             narrativeOverrideBadge.className = narrative.overridden ? 'scene-badge scene-badge-on' : 'scene-badge hidden';
@@ -3264,7 +3333,6 @@
 
     function saveNarrativeConfig(payload, successText) {
         if (btnSaveNarrative) btnSaveNarrative.disabled = true;
-        if (btnPresetNarrativeL2) btnPresetNarrativeL2.disabled = true;
         if (btnResetNarrative) btnResetNarrative.disabled = true;
         fetchJson('/api/config/llm', {
             method: 'PUT',
@@ -3288,7 +3356,6 @@
         })
         .finally(function () {
             if (btnSaveNarrative) btnSaveNarrative.disabled = false;
-            if (btnPresetNarrativeL2) btnPresetNarrativeL2.disabled = false;
             if (btnResetNarrative) btnResetNarrative.disabled = false;
         });
     }
@@ -3297,29 +3364,14 @@
         btnSaveNarrative.addEventListener('click', function () {
             saveNarrativeConfig({
                 narrative: {
-                    mode: selectNarrativeMode ? selectNarrativeMode.value : 'OFF',
-                    maxAutoScope: selectNarrativeScope ? selectNarrativeScope.value : 'NONE',
-                    stageTransition: selectNarrativeTransition ? selectNarrativeTransition.value : 'OBSERVE',
-                    strictCharacterSupport: checkNarrativeStrict ? !!checkNarrativeStrict.checked : false
+                    rollingSingleChapter: checkRollingSingleChapter ? checkRollingSingleChapter.checked : true
                 }
-            }, '叙事配置已保存并立即生效（下一章起按新配置执行）');
-        });
-    }
-    if (btnPresetNarrativeL2) {
-        btnPresetNarrativeL2.addEventListener('click', function () {
-            saveNarrativeConfig({
-                narrative: {
-                    mode: 'APPLY',
-                    maxAutoScope: 'L2',
-                    stageTransition: 'OBSERVE',
-                    strictCharacterSupport: false
-                }
-            }, '已切换为日常推荐档（APPLY / L2 / OBSERVE），下一章起生效');
+            }, '规划节奏配置已保存');
         });
     }
     if (btnResetNarrative) {
         btnResetNarrative.addEventListener('click', function () {
-            saveNarrativeConfig({ resetNarrative: true }, '已清除叙事运行时覆盖，恢复内置默认（OFF / NONE / OBSERVE）');
+            saveNarrativeConfig({ resetNarrative: true }, '已恢复默认规划节奏配置');
         });
     }
 

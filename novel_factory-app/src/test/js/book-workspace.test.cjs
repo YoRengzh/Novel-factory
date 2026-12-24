@@ -28,6 +28,25 @@ test('工作区导出稳定契约，缺少任一导出都会让 app.js 接线静
     assert.deepEqual(api.TABS, ['overview', 'chapters', 'authoring', 'runs']);
 });
 
+test('小幕工作台新式记录显示实写区间与回顾，不显示预计跨度、结束信号或尚未收束', () => {
+    const lines = api.miniArcPanelLines({
+        reviewBased: true, startChapter: 3, endChapter: 5,
+        brief: '沈青与客商重立宽限约定', timePoint: '2002年5月20日 周一',
+        progress: [{ outlineRef: '货款周转', outcome: '拿到十日宽限', chapterNo: 4 }],
+        facts: [{ key: '宽限约定', value: '十日', chapterNo: 4, source: 'MODEL' }]
+    }, 'MINI_ARC');
+    const text = lines.join('\n');
+    assert.match(text, /最近实写区间：第 3–5 章/);
+    assert.match(text, /沈青与客商重立宽限约定/);
+    assert.match(text, /2002年5月20日/);
+    assert.match(text, /拿到十日宽限/);
+    assert.doesNotMatch(text, /尚未收束|参考跨度|结束信号|estimatedSpan/);
+
+    const legacy = api.miniArcPanelLines({ startChapter: 2, estimatedSpan: 4, goal: '旧目标' }, 'MINI_ARC').join('\n');
+    assert.match(legacy, /参考跨度 4 章/);
+    assert.deepEqual(api.miniArcPanelLines({ startChapter: 1 }, 'LEGACY'), []);
+});
+
 test('设定读取拒绝非文本字段，不把数字或对象静默转成字符串', () => {
     const settings = api.readSettings({ novel_title: '书', theme: '都市' });
     assert.equal(settings.novel_title, '书');
@@ -192,4 +211,13 @@ test('静态资源加载顺序：工作区脚本必须先于 app.js 接线', () 
     }
     const app = fs.readFileSync(path.join(staticRoot, 'app.js'), 'utf8');
     assert.ok(!app.includes('insertBefore(workbenchOverview'), '概要卡片必须留在概要标签页');
+});
+
+test('动态设定按来源原句纠错，设定键无需逐字出现在正文', () => {
+    const source = {kind: 'FACT', entityName: '钥匙-归还日', sourceChapter: 1,
+        sourceHash: 'a'.repeat(64), currentState: '周日归还', evidence: '约好周六归还'};
+    const draft = {operation: 'EXTRACTION_CORRECTION', after: '周六归还', reason: '日期有误'};
+    assert.equal(api.makeEntry('FACT', draft, source, 2).after, '周六归还');
+    assert.throws(() => api.makeEntry('FACT', {...draft, after: '周五归还'}, source, 2));
+    assert.throws(() => api.makeEntry('FACT', {...draft, evidence: '另约周六归还'}, source, 2));
 });

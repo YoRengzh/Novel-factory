@@ -359,17 +359,17 @@ test('章节导航紧跟正文末尾，窄屏可换行并保留紧凑的章号�
     assert.equal(styleRule('#chapter-navigation .chapter-jump-btn')['padding-inline'], '7px');
 });
 
-test('书签7个完整标签在links wrapper内，单列同grid-area外侧sticky，浅V背景与窄gutter自身滚动', () => {
+test('书签8个完整标签在links wrapper内，单列同grid-area外侧sticky，浅V背景与窄gutter自身滚动', () => {
     const dom = memoryDom(), layout = dom.doc.querySelector('.book-authoring-layout'), nav = layout.querySelector('.book-subnav');
     const links = nav.querySelector('.book-subnav-links'), content = layout.querySelector('.book-authoring-content');
     assert.ok(links, '七按钮必须有自身滚动 wrapper');
     assert.deepEqual(layout.children, [nav, content], '书签仍是内容的同级元素，不能变成占宽的新列');
     assert.equal(links.parentElement, nav);
     const buttons = links.querySelectorAll('[data-authoring-tab]');
-    assert.equal(dom.doc.querySelectorAll('[data-authoring-tab]').length, 7);
+    assert.equal(dom.doc.querySelectorAll('[data-authoring-tab]').length, 8);
     assert.deepEqual(buttons.map(item => [item.dataset.authoringTab, item.textContent.trim()]), [
         ['settings', '故事设定'], ['characters', '人物档案'], ['items', '物品'], ['factions', '势力'],
-        ['foreshadow', '伏笔'], ['issues', '待处理问题'], ['depth', '深度建议']
+        ['foreshadow', '伏笔'], ['issues', '待处理问题'], ['depth', '深度建议'], ['narrative', '叙事状态']
     ]);
     buttons.forEach(item => { assert.equal(item.getAttribute('role'), 'tab'); assert.equal(item.getAttribute('aria-controls'), 'book-authoring-' + item.dataset.authoringTab); });
     for (const width of [1920, 1280, 900, 760, 560, 390, 320]) {
@@ -453,7 +453,7 @@ test('原canLeave确认取消或busy时不closeBook，原书与选区保持；�
 test('真实BookWorkspace.sync在维护、品质、章节保存busy时同时禁用两个body按钮及所有书内tabs', async () => {
     const h = harness(); await h.open();
     const controls = [...h.doc.querySelectorAll('[data-book-tab], [data-authoring-tab], [data-character-tab]'), h.elements['btn-back-stories'], h.elements['btn-back-chapters']];
-    assert.equal(controls.length, 17, '4一级+7书签+4人物+2返回，不能漏掉新wrapper内按钮');
+    assert.equal(controls.length, 18, '4一级+8书签+4人物+2返回，不能漏掉新wrapper内按钮');
     for (const lock of ['busy', 'qualityBusy', 'chapterSaving']) {
         if (lock === 'chapterSaving') h.api.saving(true);
         else { h.api.workspace.state[lock] = true; h.api.workspace.sync(); }
@@ -510,14 +510,14 @@ test('只有创作draft时目录无需章节确认，小说库退出仍走原can
     assert.equal(h.confirmations.length, 1); assert.equal(h.api.state().story, 'book-a'); assert.equal(h.api.workspace.state.entryDrafts.ITEM, draft);
 });
 
-test('7个真实书签click保持互斥与ARIA，跨一级/全局页不重置人物、预览、独立draft及章节state', async () => {
+test('8个真实书签click保持互斥与ARIA，跨一级/全局页不重置人物、预览、独立draft及章节state', async () => {
     const h = harness(); await h.open(); h.api.workspace.selectTab('authoring'); h.api.workspace.selectCharacterTab('state');
     const state = h.api.workspace.state, settings = state.settings, draft = { dirty: true, controls: [], values: { name: '独立草稿' } };
     const preview = { scope: 'entry:ITEM', version: state.version };
     state.entryDrafts.ITEM = draft; state.preview = preview; state.selectedCharacter = '离线人物'; state.issuesRead = true;
     const epoch = state.epoch, version = state.version, storyToken = h.api.state().token;
     const generateInput = h.doc.querySelector('#tab-generate input'); assert.ok(generateInput); generateInput.value = '生成表单独立输入';
-    const buttons = h.doc.querySelectorAll('.book-subnav-links [data-authoring-tab]'); assert.equal(buttons.length, 7);
+    const buttons = h.doc.querySelectorAll('.book-subnav-links [data-authoring-tab]'); assert.equal(buttons.length, 8);
     const names = buttons.map(item => item.dataset.authoringTab);
     for (const selected of buttons) {
         await selected.emit('click');
@@ -540,9 +540,9 @@ test('7个真实书签click保持互斥与ARIA，跨一级/全局页不重置人
         h.doc.querySelectorAll('[data-book-tab]').forEach(item => assert.equal(item.getAttribute('aria-selected'), String(item.dataset.bookTab === tab)));
     }
     await h.clickTab('settings'); await h.clickTab('library');
-    assert.equal(state.tab, 'authoring'); assert.equal(state.authoringTab, 'depth'); assert.equal(state.entryDrafts.ITEM, draft);
+    assert.equal(state.tab, 'authoring'); assert.equal(state.authoringTab, 'narrative'); assert.equal(state.entryDrafts.ITEM, draft);
     assert.equal(state.settings, settings); assert.equal(state.preview, preview); assert.equal(generateInput.value, '生成表单独立输入');
-    assert.equal(h.doc.querySelectorAll('[data-authoring-tab]').length, 7); assert.equal(h.doc.querySelectorAll('[data-book-tab]').length, 4);
+    assert.equal(h.doc.querySelectorAll('[data-authoring-tab]').length, 8); assert.equal(h.doc.querySelectorAll('[data-book-tab]').length, 4);
     assert.equal(h.doc.querySelectorAll('[data-character-tab]').length, 4); assert.equal(h.tabs.length, 6);
 });
 
@@ -1059,4 +1059,29 @@ test('保存正文后定位卡片进入请重新定位状态，禁用上下处�
 
     await h.elements['btn-locate-retry'].emit('click');
     assert.match(h.elements['chapter-issue-state'].textContent, /未能在本章定位/);
+});
+
+test('待续状态显示已提交章节和手动续写入口，未提交章不冒充进度', () => {
+    const context = vm.createContext({
+        statusDetail: {}, resumeActionHint: {}, interruptedStoryDir: null,
+        resumeAction: { classList: new Set(['hidden']) },
+        renderProgressBar() {}, renderHealthReport() {}, esc: String
+    });
+    context.resumeAction.classList.remove = context.resumeAction.classList.delete;
+    vm.runInContext(['isTerminal', 'statusBadge', 'row', 'hideResumeAction', 'renderResumeAction', 'renderJobStatus']
+        .map(functionSource).join('\n'), context);
+    const job = {status: 'PLAN_ADJUSTMENT_REQUIRED', errorMessage: '关键结果待核', currentChapter: 4,
+        chapterDurations: {'3': 1000}, storyDirName: 'existing-book'};
+    context.renderJobStatus(job);
+    assert.match(context.statusDetail.innerHTML, /待续原因.*关键结果待核/);
+    assert.doesNotMatch(context.statusDetail.innerHTML, /error-text/);
+    assert.equal(context.interruptedStoryDir, 'existing-book');
+    assert.ok(!context.resumeAction.classList.has('hidden'));
+    assert.match(context.resumeActionHint.textContent, /已保存至第 3 章/);
+    context.renderJobStatus({...job, currentChapter: 1, chapterDurations: {}});
+    assert.match(context.resumeActionHint.textContent, /未新增正式章节/);
+    context.renderJobStatus({...job, status: 'FAILED'});
+    assert.match(context.statusDetail.innerHTML, /error-text/);
+    context.renderJobStatus({...job, status: 'COMPLETED', errorMessage: null});
+    assert.ok(context.resumeAction.classList.has('hidden'));
 });

@@ -223,9 +223,9 @@
                         <button id="btn-refresh-metrics" class="btn-secondary" type="button">刷 新 数 据</button>
                     </div>
                     <p class="settings-hint">
-                        汇总每次模型调用的落盘用量（data/log/llm-usage.jsonl）：调用数与失败率看链路稳定性，
-                        token 三项看成本，平均耗时看供应商响应质量；「按模型分布」用来核对场景路由是否真的把活
-                        派给了预期的模型。单批正文质量体检见同页上方「作业状态」卡（每批 5 章结束随轮询更新）。
+                        汇总每次模型调用的落盘用量（data/log/llm-usage.jsonl）：调用数按模型请求计（小幕一幕含排戏、按需选材、正文、整理多次调用，不等于章数），
+                        失败率看链路稳定性，token 三项看成本，平均耗时看供应商响应质量；「按模型分布」用来核对场景路由是否真的把活
+                        派给了预期的模型。生成进度与工作台章数均按已提交正文章数计。
                     </p>
                     <div id="metrics-summary" class="metric-grid">
                         <p class="empty-hint">加载中...</p>
@@ -393,12 +393,19 @@
                                 <section id="book-authoring-issues" class="content-card book-authoring-panel hidden" role="tabpanel"><div class="list-header"><h3>待处理问题</h3><button id="btn-refresh-quality-issues" class="btn-secondary" type="button">刷新问题</button></div><p class="settings-hint">备注、暂缓、误报只记录作者处置，不代表系统解决。修改正文后须明确复检；仅复检会调用模型。</p><div id="book-quality-issues"></div><details><summary>未入账事实 · 待核对证据</summary><div id="book-pending-facts"></div></details></section>
                                 <section id="book-authoring-depth" class="content-card book-authoring-panel hidden" role="tabpanel"><h3>深度建议</h3><p class="settings-hint">只读观察和条件建议，不是已发生事实，不自动改写人物或解决质量问题。</p><div id="workbench-character-observation"></div></section>
                                 <section id="book-authoring-narrative" class="content-card book-authoring-panel hidden" role="tabpanel">
-                                    <div class="list-header"><h3>叙事状态</h3><span id="workbench-narrative-mode-badge" class="narrative-badge">OFF</span></div>
-                                    <p class="settings-hint">只读重放已提交章节的叙事帧：展示活跃事件、待承接后果、阶段多态裁决与分级诊断（零模型调用）。调整运行模式请到「05 项目模型设置 → 叙事动态控制」。</p>
-                                    <div id="workbench-narrative-summary" class="metric-grid narrative-metrics"></div>
-                                    <div id="workbench-narrative-stage" class="narrative-section"></div>
-                                    <div id="workbench-narrative-events" class="narrative-section"></div>
-                                    <div id="workbench-narrative-diagnostics" class="narrative-section"></div>
+                                    <div id="workbench-legacy-narrative">
+                                        <div class="list-header"><h3>叙事状态</h3><span id="workbench-narrative-mode-badge" class="narrative-badge">OFF</span></div>
+                                        <p class="settings-hint">只读重放已提交章节的叙事帧：展示活跃事件、待承接后果、阶段多态裁决与分级诊断（零模型调用）。调整运行模式请到「05 项目模型设置 → 叙事动态控制」。</p>
+                                        <div id="workbench-narrative-summary" class="metric-grid narrative-metrics"></div>
+                                        <div id="workbench-narrative-stage" class="narrative-section"></div>
+                                        <div id="workbench-narrative-events" class="narrative-section"></div>
+                                        <div id="workbench-narrative-diagnostics" class="narrative-section"></div>
+                                    </div>
+                                    <div id="workbench-mini-arc" class="narrative-section"></div>
+                                    <div id="book-fact-editor" class="hidden">
+                                        <div id="book-fact-entry"></div>
+                                        <div id="book-fact-records"></div>
+                                    </div>
                                 </section>
                                 <section id="book-authoring-preview" class="book-preview content-card hidden" role="region" aria-label="保存预览" aria-live="polite"><h3>确认保存差异</h3><div id="book-authoring-preview-content"></div><div class="form-actions"><button id="btn-confirm-book-authoring" class="btn-primary" type="button">确认保存</button><button id="btn-cancel-book-preview" class="btn-secondary" type="button">返回修改</button></div></section>
                             </div>
@@ -471,52 +478,27 @@
                 </div>
 
                 <div class="content-card" id="narrative-config-card">
-                    <div class="section-label">NARRATIVE ENGINE</div>
+                    <div class="section-label">PLANNING CADENCE</div>
                     <div class="list-header">
-                        <h2 class="section-title">叙事动态控制</h2>
+                        <h2 class="section-title">写作与规划节奏</h2>
                         <span id="narrative-override-badge" class="scene-badge hidden">已覆盖</span>
                     </div>
                     <p class="settings-hint">
-                        控制长篇事件追踪、写前局部计划修补与阶段多态裁决。<b>推荐日常档：APPLY + L2 + OBSERVE</b>（自动建帧追踪事件，仅在写前出现明确前提冲突时做受控单章修补，阶段路线只观察不自动改蓝图）。
-                        开启 <b>L3 + APPLY</b> 时，仅对作者设定中明确声明「允许路线：…」的同卷阶段生效。保存即生效、跨重启保留；点「恢复默认」回退内置 OFF / NONE / OBSERVE。
+                        统一采用「蓝图与章纲软引导 + 整章直写 + 覆盖式状态快照摘要」单轨流程，审校与润色改为按需手动操作。
+                        开启单章滚动后，每写完一章都会基于真实正文和最新状态快照规划下一章；关闭则按阶段/批次规划。
                     </p>
                     <div class="form-grid narrative-config-grid">
                         <div class="form-group">
-                            <label for="narrative_mode">叙事模式（mode）</label>
-                            <select id="narrative_mode">
-                                <option value="OFF">OFF · 关闭（默认）</option>
-                                <option value="OBSERVE">OBSERVE · 旁路观察</option>
-                                <option value="APPLY">APPLY · 启用事件落帧</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label for="narrative_max_auto_scope">写前自动调整范围（maxAutoScope）</label>
-                            <select id="narrative_max_auto_scope">
-                                <option value="NONE">NONE · 只记录不自动改计划</option>
-                                <option value="L1">L1 · 局部单步禁演与修补</option>
-                                <option value="L2">L2 · 受控单章重排（推荐）</option>
-                                <option value="L3">L3 · 同卷授权路线切换</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label for="narrative_stage_transition">阶段路线切换（stageTransition）</label>
-                            <select id="narrative_stage_transition">
-                                <option value="OBSERVE">OBSERVE · 仅影子观察（推荐）</option>
-                                <option value="APPLY">APPLY · 配合 L3 与授权自动切换</option>
-                            </select>
-                        </div>
-                        <div class="form-group narrative-strict-group">
-                            <label class="switch-label" for="narrative_strict_character_support">
-                                <input type="checkbox" id="narrative_strict_character_support">
-                                <span>严格人物归因校验（strictCharacterSupport）</span>
+                            <label class="switch-label" for="narrative_rolling_single_chapter">
+                                <input type="checkbox" id="narrative_rolling_single_chapter">
+                                <span>单章滚动规划（推荐）</span>
                             </label>
-                            <span class="settings-hint">开启后要求每条人物变化都附带 v1 完整证据上下文；一般保持关闭即可。</span>
+                            <span class="settings-hint">每章完成后依据实际正文和最新状态快照规划下一章。</span>
                         </div>
                     </div>
                     <div id="narrative-config-status" class="config-status hidden"></div>
                     <div class="form-actions">
-                        <button type="button" id="btn-save-narrative" class="btn-primary">保存叙事设置</button>
-                        <button type="button" id="btn-preset-narrative-l2" class="btn-secondary">日常推荐档（APPLY / L2 / OBSERVE）</button>
+                        <button type="button" id="btn-save-narrative" class="btn-primary">保存规划节奏</button>
                         <button type="button" id="btn-reset-narrative" class="btn-secondary">恢复默认</button>
                     </div>
                 </div>

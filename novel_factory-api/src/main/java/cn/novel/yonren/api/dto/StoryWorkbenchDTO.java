@@ -65,6 +65,36 @@ public class StoryWorkbenchDTO {
     /** 未回收伏笔清单（供回收决策与优先级排序） */
     private List<ForeshadowDTO> foreshadowing = new ArrayList<>();
 
+    /** 本书生成模式：LEGACY / MINI_ARC。 */
+    private String planningMode;
+
+    /** 小幕模式：当前小幕信息与动态设定（旧书为空）。 */
+    private MiniArcWorkbenchDTO miniArc;
+
+    @Data
+    public static class MiniArcWorkbenchDTO {
+        /** true 表示展示新式幕末记录；false/null 表示旧格式记录展示。 */
+        private boolean reviewBased;
+        private Integer startChapter;
+        private Integer endChapter;
+        private String brief;
+        private String timePoint;
+        private String timePointScope;
+        private List<MiniArcProgressDTO> progress = new ArrayList<>();
+        private String goal;
+        private String resultCriteria;
+        private Integer estimatedSpan;
+        private String outcome;
+        private Integer outcomeChapter;
+        private String completionState;
+        private String finaleNote;
+        private List<MiniArcFactDTO> facts = new ArrayList<>();
+    }
+
+    public record MiniArcFactDTO(String key, String category, String value, Integer chapterNo, String source) { }
+
+    public record MiniArcProgressDTO(String outlineRef, String outcome, Integer chapterNo) { }
+
     /** 待人工确认事实（疑似编造/漂移，未入账本，供人工裁决） */
     private List<PendingFactDTO> pendingFacts = new ArrayList<>();
 

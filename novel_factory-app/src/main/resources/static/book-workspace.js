@@ -12,8 +12,8 @@
         ['protagonist', '主人公'], ['outline', '故事大纲'], ['chapterGoal', '章节目标']
     ];
     const SETTING_KEYS = SETTINGS.map(pair => pair[0]).concat('characterProfiles');
-    const KINDS = {CHARACTER: '人物', ITEM: '物品', FACTION: '势力', FORESHADOW: '伏笔'};
-    const KIND_IDS = {CHARACTER: 'character', ITEM: 'item', FACTION: 'faction', FORESHADOW: 'foreshadow'};
+    const KINDS = {CHARACTER: '人物', ITEM: '物品', FACTION: '势力', FORESHADOW: '伏笔', FACT: '动态设定'};
+    const KIND_IDS = {CHARACTER: 'character', ITEM: 'item', FACTION: 'faction', FORESHADOW: 'foreshadow', FACT: 'fact'};
     const TABS = ['overview', 'chapters', 'authoring', 'runs'];
     const AUTHORING_TABS = ['settings', 'characters', 'items', 'factions', 'foreshadow', 'issues', 'depth', 'narrative'];
     const text = value => typeof value === 'string' ? value : '';
@@ -171,7 +171,11 @@
                 throw new Error('缺少可核对的正文来源章或版本，不能保存提取纠错。请先刷新来源。');
             }
             const evidence = text(draft.evidence).trim() || text(source.evidence);
-            if (!evidence.trim() || !evidence.includes(source.entityName) || !after.includes(source.entityName) || !evidence.includes(after)) {
+            if (kind === 'FACT') {
+                if (!evidence || evidence !== source.evidence || !evidence.includes(after)) {
+                    throw new Error('请从这条设定的来源原句连续摘录纠正内容。');
+                }
+            } else if (!evidence.trim() || !evidence.includes(source.entityName) || !after.includes(source.entityName) || !evidence.includes(after)) {
                 throw new Error('纠正内容必须是证据原句内含对象名的连续片段。请对照正文填写，不据引文推断新事实。');
             }
             return {kind, entityName: source.entityName, operation: draft.operation, before: text(source.currentState),
@@ -302,7 +306,7 @@
             state.authoringTab = tab;
             AUTHORING_TABS.forEach(name => el('book-authoring-' + name).classList.toggle('hidden', name !== tab));
             if (state.preview && state.preview.scope !== 'mode') {
-                    const groups = {settings: 'settings', facts: 'characters', profiles: 'characters', 'entry:CHARACTER': 'characters', 'entry:ITEM': 'items', 'entry:FACTION': 'factions', 'entry:FORESHADOW': 'foreshadow'};
+                    const groups = {settings: 'settings', facts: 'characters', profiles: 'characters', 'entry:CHARACTER': 'characters', 'entry:ITEM': 'items', 'entry:FACTION': 'factions', 'entry:FORESHADOW': 'foreshadow', 'entry:FACT': 'narrative'};
                 el('book-authoring-preview').classList.toggle('hidden', groups[state.preview.scope] !== tab);
             }
             doc.querySelectorAll('[data-authoring-tab]').forEach(item => {
@@ -499,6 +503,10 @@
                 metadata.textContent = source ? '原状态：' + text(source.currentState) + '\n来源版本（只读）：' + text(source.sourceHash)
                     + '\n' + (text(source.sourceHash) ? '来源正文版本可核对；纠正内容须为下方证据原文内含对象名的连续片段。' : '缺少来源正文版本，禁止保存提取纠错') : '没有有效来源时不能提取纠错；不会生成或猜测来源哈希。';
                 if (source && fillEvidence) inputs.evidence.value = text(source.evidence);
+                if (kind === 'FACT') {
+                    inputs.evidence.readOnly = true;
+                    metadata.textContent = source ? '原状态：' + text(source.currentState) + '。请从下方来源原句连续摘录。' : '';
+                }
             }
             function operationInfo() {
                 const future = inputs.operation.value === 'FUTURE_INTENT';
@@ -606,6 +614,7 @@
             el('book-authoring-meta').textContent = view ? '维护版本 ' + (view.revision || '未建立') + ' · 生效起点：第 ' + view.effectiveFromChapter
                 + ' 章 · 当前激活版本 ' + (view.activeSnapshot ? view.activeSnapshot.revision : '未建立') + ' · 依据 ' + view.basis : '尚未读取有效创作依据，不可保存';
             renderSettings(); renderCharacterCards(); renderCharacterList(); renderSelectedCharacter();
+            renderRecords('FACT', el('book-fact-records'));
             ['ITEM', 'FACTION', 'FORESHADOW'].forEach(kind => { renderEntities(kind); renderRecords(kind, el('book-' + KIND_IDS[kind] + '-records')); });
         }
         async function loadAuthoring(manual) {
@@ -655,7 +664,7 @@
                 const panel = el('book-authoring-preview');
                 const previewSlots = {settings: 'book-authoring-settings', facts: 'book-character-basic', profiles: 'book-character-motivation', mode: 'book-run-preview-slot',
                     'entry:CHARACTER': 'book-authoring-characters', 'entry:ITEM': 'book-authoring-items',
-                    'entry:FACTION': 'book-authoring-factions', 'entry:FORESHADOW': 'book-authoring-foreshadow'};
+                    'entry:FACTION': 'book-authoring-factions', 'entry:FORESHADOW': 'book-authoring-foreshadow', 'entry:FACT': 'book-authoring-narrative'};
                 el(previewSlots[scope]).appendChild(panel);
                 panel.classList.remove('hidden'); panel.scrollIntoView({block: 'nearest'});
                 status('预览已生成，尚未保存。核对差异后点「确认保存」。', true); return true;
@@ -796,7 +805,34 @@
                 pending.appendChild(row);
             });
             if (!pending.children.length) pending.appendChild(node('p', '暂无未入账事实。', 'empty-hint'));
-            renderNarrativePanel(data.narrative);
+            const mini = data.planningMode === 'MINI_ARC';
+            el('workbench-legacy-narrative').classList.toggle('hidden', mini);
+            el('book-fact-editor').classList.toggle('hidden', !mini);
+            if (!mini) renderNarrativePanel(data.narrative);
+            renderMiniArcPanel(data.miniArc, data.planningMode);
+        }
+        function renderMiniArcPanel(miniArc, planningMode) {
+            const box = el('workbench-mini-arc');
+            if (!box) return;
+            box.replaceChildren();
+            if (planningMode !== 'MINI_ARC') return;
+            box.appendChild(node('h4', '小幕与动态设定', 'narrative-subtitle'));
+            if (!miniArc) {
+                box.appendChild(node('p', '尚无已提交的小幕记录；下一次生成将从实际落点排写。', 'empty-hint'));
+                return;
+            }
+            miniArcPanelLines(miniArc, planningMode).forEach(line => {
+                box.appendChild(node('p', line, line.startsWith('- ') ? 'book-long-text' : 'settings-hint'));
+            });
+            (miniArc.facts || []).forEach(fact => {
+                const row = node('article', null, 'book-record');
+                row.appendChild(node('h4', text(fact.key)));
+                row.appendChild(node('p', text(fact.value), 'book-long-text'));
+                row.appendChild(node('p', (fact.category ? '[' + fact.category + '] ' : '')
+                    + (fact.chapterNo ? '来源第' + fact.chapterNo + '章 · ' : '')
+                    + (fact.source === 'AUTHOR' ? '作者确认/纠错' : '正文提取'), 'settings-hint'));
+                box.appendChild(row);
+            });
         }
         function renderNarrativePanel(narrative) {
             const summaryBox = el('workbench-narrative-summary');
@@ -1016,7 +1052,44 @@
         };
     }
 
+    function miniArcPanelLines(miniArc, planningMode) {
+        if (planningMode !== 'MINI_ARC' || !object(miniArc)) return [];
+        const lines = [];
+        if (miniArc.reviewBased === true) {
+            const startNo = miniArc.startChapter || '?';
+            const endNo = miniArc.endChapter || miniArc.startChapter || '?';
+            lines.push(Number(startNo) === Number(endNo)
+                ? '最近实写区间：第 ' + startNo + ' 章'
+                : '最近实写区间：第 ' + startNo + '–' + endNo + ' 章');
+            if (text(miniArc.brief)) lines.push('本幕回顾：' + miniArc.brief);
+            if (text(miniArc.timePoint)) lines.push('故事落点时间：' + miniArc.timePoint);
+            const progress = Array.isArray(miniArc.progress) ? miniArc.progress : [];
+            if (progress.length) lines.push('相关实写进展：');
+            progress.forEach(item => {
+                if (!object(item)) return;
+                const ref = text(item.outlineRef) ? '「' + item.outlineRef + '」' : '';
+                const src = item.chapterNo ? '（第' + item.chapterNo + '章）' : '';
+                lines.push('- ' + ref + text(item.outcome) + src);
+            });
+        } else {
+            lines.push('第 ' + (miniArc.startChapter || '?') + ' 章起'
+                + (miniArc.estimatedSpan ? ' · 参考跨度 ' + miniArc.estimatedSpan + ' 章' : '')
+                + (miniArc.outcome ? ' · 已写出结果' : ''));
+            if (text(miniArc.goal)) lines.push('目标：' + miniArc.goal);
+            if (text(miniArc.resultCriteria)) lines.push('结束信号：' + miniArc.resultCriteria);
+            if (text(miniArc.outcome)) lines.push('实际结果：' + miniArc.outcome);
+        }
+        if (text(miniArc.completionState)) {
+            const labels = { STORY_COMPLETED: '终审通过', STORY_FORCE_CLOSED: '到达上限，终审未通过', PENDING_FINALE_AUDIT: '终审待核' };
+            lines.push(labels[miniArc.completionState] || miniArc.completionState);
+            if (text(miniArc.finaleNote)) lines.push(miniArc.finaleNote);
+        }
+        if (Array.isArray(miniArc.facts) && miniArc.facts.length) lines.push('当前有效设定（含来源见下方卡片）：');
+        return lines;
+    }
+
     return {SETTINGS, SETTING_KEYS, KINDS, TABS, AUTHORING_TABS, readSettings, readAuthoring, readSnapshot, entriesOf, sourcesOf,
         modeOf, characterNames, mergeEntry, makeEntry, previewChanges, readIssue, qualityActionBody, readQualitySaved,
-        CHARACTER_FIELDS, editableCharacterProfiles, characterExecutionOf, characterProfilesOf, readCharacterExecution, create};
+        CHARACTER_FIELDS, editableCharacterProfiles, characterExecutionOf, characterProfilesOf, readCharacterExecution,
+        miniArcPanelLines, create};
 }));

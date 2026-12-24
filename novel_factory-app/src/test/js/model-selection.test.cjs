@@ -72,6 +72,10 @@ function memoryDom() {
             };
         }
         get children() { return this.childNodes.filter(child => child.nodeType === 1); }
+        get previousElementSibling() {
+            const siblings = this.parentElement?.children || [];
+            return siblings[siblings.indexOf(this) - 1] || null;
+        }
         get firstChild() { return this.childNodes[0] || null; }
         get parentNode() { return this.parentElement; }
         get id() { return this.attributes.id || ''; }
@@ -86,6 +90,8 @@ function memoryDom() {
             if (this.tagName === 'OPTION') return this.attributes.value ?? this.textContent;
             return this._value;
         }
+        get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); }
+        get validity() { return { badInput: this.value !== '' && Number.isNaN(this.valueAsNumber) }; }
         set value(value) {
             value = String(value);
             if (this.tagName === 'SELECT') this.options.forEach(option => { option.selected = option.value === value; });
@@ -135,7 +141,7 @@ function memoryDom() {
             child.remove();
             child.parentElement = this;
             this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, child);
-            if (this.tagName === 'SELECT' && !this.options.some(option => option.selected)) this.options[0].selected = true;
+            if (this.tagName === 'SELECT' && this.options.length && !this.options.some(option => option.selected)) this.options[0].selected = true;
             changed(this);
             return child;
         }
@@ -237,6 +243,14 @@ function harness(data = config()) {
         checkbox.setAttribute('type', 'checkbox');
         document.body.appendChild(checkbox);
     }
+    const html = fs.readFileSync(path.resolve(__dirname, '../../main/resources/static/index.html'), 'utf8');
+    const narrativeCard = document.createElement('div');
+    const narrativeStart = html.indexOf('<div class="form-grid narrative-config-grid">');
+    const narrativeEnd = html.indexOf('<div class="content-card"', narrativeStart);
+    assert.ok(narrativeStart >= 0 && narrativeEnd > narrativeStart);
+    // 使用实际设置页的选项与按钮，避免测试自行构造出页面没有的选项。
+    narrativeCard.innerHTML = html.slice(narrativeStart, narrativeEnd).trim().replace(/<\/div>\s*$/, '');
+    document.body.appendChild(narrativeCard);
     const el = id => { const node = document.getElementById(id); assert.ok(node, '缺少元素 ' + id); return node; };
     el('llm_authMode').innerHTML = '<option value="api-key">API Key</option><option value="chatgpt">ChatGPT</option>';
     for (const id of ['llm_protocol', 'provider_protocol']) el(id).innerHTML = '<option value="openai">OpenAI</option><option value="anthropic">Anthropic</option>';
@@ -612,4 +626,28 @@ test('真实点击选模后 saveSceneOverrides 仍逐行提交正确 model/provi
     await flush();
     assert.equal(h.el('btn-save-scene-config').disabled, false);
     assert.match(h.el('scene-config-status').textContent, /已保存/);
+});
+
+test('规划节奏只保存滚动单章选项，旧试验档不会随表单写回', async () => {
+    const data = config();
+    data.narrative = {effectiveRollingSingleChapter: true, effectivePlanStrategy: 'ADAPTIVE', effectiveMode: 'APPLY'};
+    const h = harness(data);
+    await flush();
+    assert.equal(h.el('narrative_rolling_single_chapter').checked, true);
+    h.el('narrative_rolling_single_chapter').checked = false;
+    h.el('btn-save-narrative').click();
+    assert.deepEqual(h.puts()[0].body, {narrative: {rollingSingleChapter: false}});
+    assert.equal(h.el('btn-save-narrative').disabled, true);
+    assert.equal(h.el('btn-reset-narrative').disabled, true);
+    const saved = copy(data);
+    saved.narrative = {effectiveRollingSingleChapter: false, overridden: true};
+    h.puts()[0].resolve(saved);
+    await flush();
+    assert.equal(h.el('narrative_rolling_single_chapter').checked, false);
+    assert.equal(h.el('btn-save-narrative').disabled, false);
+    h.el('btn-reset-narrative').click();
+    assert.deepEqual(h.puts()[1].body, {resetNarrative: true});
+    h.puts()[1].resolve(data);
+    await flush();
+    assert.equal(h.el('narrative_rolling_single_chapter').checked, true);
 });
