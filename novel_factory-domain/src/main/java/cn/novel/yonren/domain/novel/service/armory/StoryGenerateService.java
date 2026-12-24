@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory;
 
+import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
 import cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeEvidenceRange;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
@@ -8,6 +9,7 @@ import cn.novel.yonren.domain.novel.model.entity.ForeshadowSettlementEntity;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringContext;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.edit.ChapterEditService;
@@ -50,6 +52,9 @@ public class StoryGenerateService {
     private ChapterMemoryService chapterMemoryService;
 
     @Resource
+    private ConsistencyIndexService consistencyIndexService;
+
+    @Resource
     private ChapterEditService chapterEditService;
 
     @Resource
@@ -57,9 +62,6 @@ public class StoryGenerateService {
 
     @Resource
     private StoryProperties storyProperties;
-
-    @Resource
-    private cn.novel.yonren.domain.novel.service.armory.node.GenerateChapterContentNode generateChapterContentNode;
 
     public StoryGenerateResultAggregate generate(ArmoryCommandEntity command) throws Exception {
         return generate(command, null);
@@ -95,10 +97,24 @@ public class StoryGenerateService {
      */
     public StoryGenerateResultAggregate generate(ArmoryCommandEntity command, GenerationJob job,
                                                  DefaultArmoryFactory.DynamicContext dynamicContext) throws Exception {
+        if (storyProperties != null && storyProperties.getCausality() != null) {
+            var cfg = storyProperties.getCausality();
+            log.info("创作配置 strategy={}, rolling={}, narrative={}, planMode={}, actionDependencyMode={}, effectiveActionDependencyMode={}, auditMode={}",
+                    storyProperties.getPlan().getStrategy(), storyProperties.getPlan().isRollingSingleChapter(),
+                    storyProperties.getNarrative().getMode(), cfg.getPlanMode(), cfg.getActionDependencyMode(),
+                    cfg.effectiveActionDependencyMode(), cfg.getAuditMode());
+            storyProperties.validatePlanning();
+        }
         // storyVO 的默认配置装配已上移至 trigger 层
         // 续写：解析原目录（缺失硬失败）并预载记忆，规划与正文由此无缝承接；首发：跳过
         if (StringUtils.isNotBlank(command.getResumeStoryDir())) {
             preloadResumeContext(command, command.getResumeStoryDir(), dynamicContext);
+        }
+        if (StringUtils.isBlank(dynamicContext.getPlanningMode())) {
+            String requested = command.getPlanningMode();
+            PlanningMode mode = StringUtils.isNotBlank(requested) ? PlanningMode.normalize(requested)
+                    : storyProperties.newBookPlanningMode();
+            dynamicContext.setPlanningMode(mode.name());
         }
         // 全书总章数上限（完结保护）：超出/已达上限则截断或拒绝
         enforceChapterLimit(command, dynamicContext);
@@ -115,6 +131,12 @@ public class StoryGenerateService {
     }
 
     private void enforceChapterLimit(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext) throws Exception {
+        String completion = PlanningMode.isMiniArc(dynamicContext.getPlanningMode())
+                ? ChapterSummaryEntity.completionOf(dynamicContext.getChapterSummaries())
+                : cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity.completionOf(dynamicContext.getStageBlueprints());
+        if (completion != null) {
+            throw new AppException(ResponseCode.UN_ERROR.getCode(), "全书状态 " + completion + "，不能直接继续生成章节");
+        }
         Integer effective = resolveEffectiveMax(command, dynamicContext);
         dynamicContext.setMaxChapterCount(effective);
         if (effective == null) {
@@ -125,7 +147,7 @@ public class StoryGenerateService {
         int chapterCount = ctx == null || ctx.getChapterCount() == null ? 0 : ctx.getChapterCount();
         if (offset >= effective) {
             throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                    "故事已达总章数上限 " + effective + " 章（当前已 " + offset + " 章），已完结，不再生成。");
+                    "故事已达总章数上限 " + effective + " 章（当前已 " + offset + " 章），不可继续生成，是否完结以终审为准。");
         }
         int allowed = Math.min(chapterCount, effective - offset);
         if (allowed < chapterCount) {
@@ -157,7 +179,12 @@ public class StoryGenerateService {
             if (cap <= 0) {
                 log.warn("story-meta 的完结上限为 {}（非法/未设置），本次按请求值或 yml 兜底，不按已完结处理",
                         cap);
-                return requestedMax != null ? requestedMax : configuredMax;
+                Integer established = requestedMax != null ? requestedMax : configuredMax;
+                if (established != null) {
+                    storyRepository.writeStoryMeta(dynamicContext.getStoryDir(),
+                            new IStoryRepository.StoryMeta(established, persisted.planningMode()));
+                }
+                return established;
             }
             if (requestedMax != null && requestedMax < cap) {
                 log.info("请求完结上限 {} 低于本书已固化上限 {}，本批按 {} 执行（固化值不可下调其语义不退让）", requestedMax, cap, requestedMax);
@@ -172,7 +199,8 @@ public class StoryGenerateService {
         // 老故事首次接入完结保护：以请求值优先、否则 yml 兜底确立并固化
         Integer established = requestedMax != null ? requestedMax : configuredMax;
         if (established != null) {
-            storyRepository.writeStoryMeta(dynamicContext.getStoryDir(), new IStoryRepository.StoryMeta(established));
+            storyRepository.writeStoryMeta(dynamicContext.getStoryDir(),
+                    new IStoryRepository.StoryMeta(established, dynamicContext.getPlanningMode()));
         }
         return established;
     }
@@ -191,6 +219,10 @@ public class StoryGenerateService {
         // 目录不存在直接硬失败：绝不在错误目录上重起炉灶
         Path storyDir = storyRepository.resolveStoryDirectory(resumeStoryDir);
         dynamicContext.setStoryDir(storyDir);
+        var persistedMeta = storyRepository.readStoryMeta(storyDir);
+        PlanningMode persistedMode = PlanningMode.normalize(persistedMeta == null ? null : persistedMeta.planningMode());
+        dynamicContext.setPlanningMode(persistedMode.name());
+        boolean miniArc = persistedMode == PlanningMode.MINI_ARC;
         String bible = storyRepository.readStoryBible(storyDir);
         // 生成入口也必须拒绝歧义，不能把重复字段当作老数据缺失后继续生成。
         StoryBibleParser.ParseResult parsed = StoryBibleParser.parseDiagnostic(bible);
@@ -214,7 +246,8 @@ public class StoryGenerateService {
             chapterEditService.reflowPending(storyDir, pending, history, command.getStoryVO(), worldId);
             history = storyRepository.readChapterSummaries(storyDir);
         }
-        dynamicContext.setConsistencyIndex(storyRepository.readConsistencyIndex(storyDir));
+        // 旧索引可能把人物说法降维成硬数值。续写按已提交摘要的当前权限重新投影。
+        dynamicContext.setConsistencyIndex(consistencyIndexService.rebuild(history, command.getStoryVO()));
         var loadedStyleStat = storyRepository.readStyleStat(storyDir);
         if (loadedStyleStat == null) {
             loadedStyleStat = new cn.novel.yonren.domain.novel.model.entity.StyleStatEntity();
@@ -229,26 +262,34 @@ public class StoryGenerateService {
         }
         dynamicContext.setStyleStat(loadedStyleStat);
         dynamicContext.setQualityDebts(new ArrayList<>(storyRepository.readQualityDebts(storyDir)));
-        dynamicContext.setStageBlueprints(new ArrayList<>(storyRepository.readStageBlueprints(storyDir)));
-        dynamicContext.setVolumes(new ArrayList<>(storyRepository.readVolumes(storyDir)));
+        if (miniArc) {
+            // 小幕书不生成也不读回旧卷/阶段蓝图、旧排期与结算。
+            dynamicContext.setStageBlueprints(new ArrayList<>());
+            dynamicContext.setVolumes(new ArrayList<>());
+            dynamicContext.setForeshadowSettlements(new ArrayList<>());
+            dynamicContext.setForeshadowSchedules(new ArrayList<>());
+        } else {
+            dynamicContext.setStageBlueprints(new ArrayList<>(storyRepository.readStageBlueprints(storyDir)));
+            dynamicContext.setVolumes(new ArrayList<>(storyRepository.readVolumes(storyDir)));
 
-        var schedules = new ArrayList<>(storyRepository.readForeshadowSchedule(storyDir));
-        // 读取恢复后的正式排期；历史 PAID 由重放视图解释，不回填旧摘要的正文裁决。
-        List<ForeshadowSettlementEntity> settlements = new ArrayList<>(storyRepository.readForeshadowSettlements(storyDir));
-        // 阶段文件可能在上次中断前先于排期落盘，按出口顺序补齐，仅更新本批内存。
-        var stagesByEnd = new TreeMap<Integer, ForeshadowSettlementEntity>();
-        for (var settlement : settlements) {
-            if (settlement.getStageEndChapter() != null && settlement.getStageEndChapter() > 0
-                    && settlement.getStageEndChapter() <= history.size()) {
-                stagesByEnd.put(settlement.getStageEndChapter(), settlement);
+            var schedules = new ArrayList<>(storyRepository.readForeshadowSchedule(storyDir));
+            // 读取恢复后的正式排期；历史 PAID 由重放视图解释，不回填旧摘要的正文裁决。
+            List<ForeshadowSettlementEntity> settlements = new ArrayList<>(storyRepository.readForeshadowSettlements(storyDir));
+            // 阶段文件可能在上次中断前先于排期落盘，按出口顺序补齐，仅更新本批内存。
+            var stagesByEnd = new TreeMap<Integer, ForeshadowSettlementEntity>();
+            for (var settlement : settlements) {
+                if (settlement.getStageEndChapter() != null && settlement.getStageEndChapter() > 0
+                        && settlement.getStageEndChapter() <= history.size()) {
+                    stagesByEnd.put(settlement.getStageEndChapter(), settlement);
+                }
             }
+            stagesByEnd.forEach((no, settlement) -> foreshadowScheduleService.applySettlementOutcomes(
+                    schedules, settlement.getDecisions(), no));
+            ForeshadowReplay.restoreClosures(history, schedules, settlements);
+            dynamicContext.setForeshadowSettlements(settlements);
+            dynamicContext.setForeshadowSchedules(schedules);
+            NarrativeEvidenceRange.invalidateStale(dynamicContext.getStageBlueprints(), dynamicContext.getVolumes(), history);
         }
-        stagesByEnd.forEach((no, settlement) -> foreshadowScheduleService.applySettlementOutcomes(
-                schedules, settlement.getDecisions(), no));
-        ForeshadowReplay.restoreClosures(history, schedules, settlements);
-        dynamicContext.setForeshadowSettlements(settlements);
-        dynamicContext.setForeshadowSchedules(schedules);
-        NarrativeEvidenceRange.invalidateStale(dynamicContext.getStageBlueprints(), dynamicContext.getVolumes(), history);
         dynamicContext.setChapterSummaries(new ArrayList<>(history));
         int chapterOffset = history.stream()
                 .mapToInt(s -> s.getChapterNo() == null ? 0 : s.getChapterNo())

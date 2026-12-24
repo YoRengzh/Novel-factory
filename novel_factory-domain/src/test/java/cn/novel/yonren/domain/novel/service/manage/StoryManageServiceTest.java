@@ -919,4 +919,57 @@ class StoryManageServiceTest {
         assertEquals("CONTINUE", wb.getNarrative().getStage().getLatestDecision().verdict());
         assertEquals("STAGE_TRANSITION_OBSERVE", wb.getNarrative().getStage().getLatestDecision().executionBlockedReason());
     }
+
+    @Test
+    void miniArcWorkbenchShowsLatestCommittedArcReviewFactsAndSourcesWithoutSpanOrOutcome() throws Exception {
+        when(storyRepository.resolveStoryDirectory(DIR)).thenReturn(STORY_DIR);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1, 2, 3));
+        when(storyRepository.readStoryMeta(STORY_DIR)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        when(storyRepository.readQualityDebts(STORY_DIR)).thenReturn(List.of());
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn("故事概述：测试小幕");
+
+        var s1 = ChapterSummaryEntity.builder().chapterNo(1).title("一").summary("一章概述").build();
+        var s2 = ChapterSummaryEntity.builder().chapterNo(2).title("二").summary("二章概述")
+                .arcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1).brief("第一幕实写回顾")
+                        .progress(List.of(ChapterSummaryEntity.ArcProgress.builder().outlineRef("租铺")
+                                .outcome("谈成只租不卖").chapterNo(2).build()))
+                        .build()).build();
+        s2.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange("租铺约定", "AGREEMENT", "只租不卖", "SET",
+                "只租不卖", 2, "2-1", null, 1, 1)));
+        s2.setStoryClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                .elapsedDays(3).displayTime("2002年6月10日 周一").build());
+        s2.setTimePoint("2002年6月10日 周一");
+        s2.setTimePointScope("CURRENT");
+        var s3 = ChapterSummaryEntity.builder().chapterNo(3).title("三").summary("第三幕未完前已提交章").build();
+        // 让 s3 属于第二幕的幕末，或直接验证最近一幕是 s2（先测试只有一幕已完成）
+        s3.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(3).brief("第二幕刚交付回顾").build());
+        when(storyRepository.readChapterSummaries(STORY_DIR)).thenReturn(List.of(s1, s2, s3));
+
+        var wb = service.workbench(DIR);
+        verify(storyRepository).recoverChapterCommit(STORY_DIR);
+        assertEquals("MINI_ARC", wb.getPlanningMode());
+        var arc = wb.getMiniArc();
+        assertTrue(arc != null);
+        assertTrue(arc.isReviewBased());
+        assertEquals(3, arc.getStartChapter());
+        assertEquals(3, arc.getEndChapter());
+        assertEquals("第二幕刚交付回顾", arc.getBrief());
+        assertNull(arc.getEstimatedSpan());
+        assertNull(arc.getResultCriteria());
+        assertNull(arc.getOutcome());
+        assertTrue(arc.getFacts().stream().anyMatch(f -> "只租不卖".equals(f.value())
+                && Integer.valueOf(2).equals(f.chapterNo())), "有效设定带来源章继续展示");
+
+        // 纯旧格式小幕记录保留旧展示
+        var legacyArcStart = ChapterSummaryEntity.ArcStart.builder().goal("旧目标").estimatedSpan(6)
+                .resultCriteria("旧信号").build();
+        var l1 = ChapterSummaryEntity.builder().chapterNo(1).summary("旧一").arcStart(legacyArcStart).build();
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1));
+        when(storyRepository.readChapterSummaries(STORY_DIR)).thenReturn(List.of(l1));
+        var wbLegacy = service.workbench(DIR);
+        assertTrue(wbLegacy.getMiniArc() != null);
+        assertFalse(wbLegacy.getMiniArc().isReviewBased());
+        assertEquals(Integer.valueOf(6), wbLegacy.getMiniArc().getEstimatedSpan());
+        assertEquals("旧目标", wbLegacy.getMiniArc().getGoal());
+    }
 }

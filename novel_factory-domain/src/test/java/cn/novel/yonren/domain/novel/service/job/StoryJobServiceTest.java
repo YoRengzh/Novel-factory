@@ -188,7 +188,7 @@ class StoryJobServiceTest {
         awaitTerminal(job);
         executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
 
-        assertEquals(cn.novel.yonren.types.enums.JobStatus.FAILED, job.getStatus());
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.PLAN_ADJUSTMENT_REQUIRED, job.getStatus());
         assertEquals(GenerationJob.PLAN_ADJUSTMENT_REQUIRED, job.getCurrentStage());
         assertEquals("第 1 章计划需调整：冻结事实中没有药签", job.getErrorMessage());
         verify(storyRepository, org.mockito.Mockito.atLeastOnce()).writeJobStatus(eq(Path.of(storyDir)), eq(job));
@@ -326,7 +326,7 @@ class StoryJobServiceTest {
     }
 
     @Test
-    void budgetExceededDuringPlanning_marksCompletedRatherThanFailed() throws Exception {
+    void budgetExceededDuringPlanning_stopsWithoutDeclaringCompletion() throws Exception {
         when(storyGenerateService.generate(any(), any(), any())).thenAnswer(inv -> {
             GenerationJob running = inv.getArgument(1);
             running.requestBudgetExceeded();
@@ -337,8 +337,7 @@ class StoryJobServiceTest {
         GenerationJob job = storyJobService.submit(ArmoryCommandEntity.builder().build());
         awaitTerminal(job);
 
-        assertEquals(cn.novel.yonren.types.enums.JobStatus.COMPLETED, job.getStatus(),
-                "规划期或写前触达预算熔断应标为 COMPLETED 而非 FAILED");
+        assertEquals(cn.novel.yonren.types.enums.JobStatus.BUDGET_EXCEEDED, job.getStatus());
     }
 
     @Test
@@ -397,7 +396,7 @@ class StoryJobServiceTest {
         long deadline = System.currentTimeMillis() + 10_000;
         while (System.currentTimeMillis() < deadline) {
             cn.novel.yonren.types.enums.JobStatus status = job.getStatus();
-            if (status == cn.novel.yonren.types.enums.JobStatus.COMPLETED || status == cn.novel.yonren.types.enums.JobStatus.FAILED || status == cn.novel.yonren.types.enums.JobStatus.CANCELLED) {
+            if (status != null && status.terminal()) {
                 return;
             }
             Thread.sleep(50);

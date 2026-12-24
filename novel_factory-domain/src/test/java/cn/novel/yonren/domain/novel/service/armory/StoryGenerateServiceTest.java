@@ -78,12 +78,16 @@ class StoryGenerateServiceTest {
     @Mock
     private cn.novel.yonren.domain.novel.service.armory.edit.ChapterEditService chapterEditService;
 
+    @org.mockito.Spy
+    private cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService consistencyIndexService;
+
     @InjectMocks
     private StoryGenerateService storyGenerateService;
 
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+        when(storyProperties.newBookPlanningMode()).thenReturn(new StoryProperties().newBookPlanningMode());
     }
 
     @Test
@@ -111,6 +115,7 @@ class StoryGenerateServiceTest {
         verify(armoryFactory.armoryStrategyHandler()).apply(eq(command), captor.capture());
 
         DefaultArmoryFactory.DynamicContext ctx = captor.getValue();
+        assertEquals("LEGACY", ctx.getPlanningMode());
         assertEquals(storyDir, ctx.getStoryDir());
         assertEquals(history, ctx.getChapterSummaries());
         assertEquals(styleStat, ctx.getStyleStat());
@@ -260,6 +265,7 @@ class StoryGenerateServiceTest {
         verify(armoryFactory.armoryStrategyHandler()).apply(eq(command), captor.capture());
 
         DefaultArmoryFactory.DynamicContext ctx = captor.getValue();
+        assertEquals("MINI_ARC", ctx.getPlanningMode());
         assertNull(ctx.getStoryDir());
         assertNull(ctx.getChapterSummaries());
         assertEquals(0, ctx.getChapterOffset());
@@ -291,7 +297,8 @@ class StoryGenerateServiceTest {
         AppException e = assertThrows(AppException.class, () -> storyGenerateService.generate(command));
 
         assertTrue(e.getInfo().contains("上限"));
-        assertTrue(e.getInfo().contains("已完结"));
+        assertTrue(e.getInfo().contains("以终审为准"));
+        assertFalse(e.getInfo().contains("已完结"));
         verify(storyRepository, never()).writeStoryMeta(any(), any());
         verify(armoryFactory, never()).armoryStrategyHandler();
     }
@@ -397,7 +404,7 @@ class StoryGenerateServiceTest {
     @Test
     void generate_firstRunAppliesRequestedCapInMemory() throws Exception {
         // 首发无目录：完结上限仅内存生效（由 PersistChapterPlanNode 落盘），本批不截断
-        ArmoryCommandEntity command = ArmoryCommandEntity.builder().maxChapterCount(10).build();
+        ArmoryCommandEntity command = ArmoryCommandEntity.builder().maxChapterCount(10).planningMode("legacy").build();
         stubStrategyReturn();
 
         storyGenerateService.generate(command);
@@ -405,6 +412,7 @@ class StoryGenerateServiceTest {
         ArgumentCaptor<DefaultArmoryFactory.DynamicContext> captor =
                 ArgumentCaptor.forClass(DefaultArmoryFactory.DynamicContext.class);
         verify(armoryFactory.armoryStrategyHandler()).apply(eq(command), captor.capture());
+        assertEquals("LEGACY", captor.getValue().getPlanningMode());
         assertEquals(10, captor.getValue().getMaxChapterCount());
         verify(storyRepository, never()).readStoryMeta(any());
         verify(storyRepository, never()).writeStoryMeta(any(), any());
@@ -590,5 +598,24 @@ class StoryGenerateServiceTest {
         assertEquals(cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(ch2).hash(),
                 preloaded.getBoundaryWindow().get(1).getManuscriptHash());
         verify(storyRepository).writeStyleStat(storyDir, preloaded);
+    }
+
+    @Test
+    void storedFinaleBlocksManualResumeEvenWhenThereIsChapterHeadroom() throws Exception {
+        var dir = Paths.get("docs/workspace/stories/20260831-story-0001");
+        when(storyRepository.resolveStoryDirectory("20260831-story-0001")).thenReturn(dir);
+        when(storyRepository.readChapterSummaries(dir)).thenReturn(List.of(
+                ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash("final").build()));
+        when(storyRepository.readChapterNumbers(dir)).thenReturn(List.of(1));
+        for (var state : List.of("PENDING_FINALE_AUDIT", "STORY_COMPLETED", "STORY_FORCE_CLOSED")) {
+            var stage = cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity.builder()
+                    .stageNo(1).startChapter(1).endChapter(1).completionState(state).build();
+            when(storyRepository.readStageBlueprints(dir)).thenReturn(List.of(stage));
+            var command = ArmoryCommandEntity.builder().resumeStoryDir("20260831-story-0001")
+                    .maxChapterCount(100).build();
+            AppException e = assertThrows(AppException.class, () -> storyGenerateService.generate(command));
+            assertTrue(e.getInfo().contains(state), e.getInfo());
+        }
+        verify(armoryFactory, never()).armoryStrategyHandler();
     }
 }

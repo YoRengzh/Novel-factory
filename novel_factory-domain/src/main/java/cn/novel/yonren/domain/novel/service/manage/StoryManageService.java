@@ -434,13 +434,24 @@ public class StoryManageService {
      */
     public StoryWorkbenchDTO workbench(String storyDirName) {
         Path storyDir = resolveStoryDir(storyDirName);
+        var meta = repo(() -> storyRepository.readStoryMeta(storyDir));
+        boolean miniArc = meta != null
+                && cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode.isMiniArc(meta.planningMode());
+        // 工作台与续写共用同一恢复入口和书锁，先补完中断的提交日志再读正式摘要，避免读到半幕中间态
+        repo(() -> {
+            storyRepository.recoverChapterCommit(storyDir);
+            return Boolean.TRUE;
+        });
         List<Integer> chapterNumbers = repo(() -> storyRepository.readChapterNumbers(storyDir));
         List<ChapterSummaryEntity> summaries = repo(() -> storyRepository.readChapterSummaries(storyDir));
-        cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
-                repo(() -> storyRepository.readForeshadowSchedule(storyDir)),
-                repo(() -> storyRepository.readForeshadowSettlements(storyDir)));
         List<QualityDebtEntity> debts = repo(() -> storyRepository.readQualityDebts(storyDir));
-        List<StageBlueprintEntity> blueprints = repo(() -> storyRepository.readStageBlueprints(storyDir));
+        if (!miniArc) {
+            cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
+                    repo(() -> storyRepository.readForeshadowSchedule(storyDir)),
+                    repo(() -> storyRepository.readForeshadowSettlements(storyDir)));
+        }
+        List<StageBlueprintEntity> blueprints = miniArc ? List.of()
+                : repo(() -> storyRepository.readStageBlueprints(storyDir));
 
         String storyBible = repo(() -> storyRepository.readStoryBible(storyDir));
         StoryWorkbenchDTO dto = new StoryWorkbenchDTO();
@@ -448,6 +459,79 @@ public class StoryManageService {
         dto.setNovelTitle(resolveNovelTitle(storyDirName));
         dto.setStoryOverview(extractBibleField(storyBible, "故事概述"));
         dto.setChapterCount(chapterNumbers.size());
+        dto.setPlanningMode(miniArc ? "MINI_ARC" : "LEGACY");
+        if (miniArc) {
+            var context = StoryContextEntity.builder()
+                    .storyAuthoring(repo(() -> storyRepository.readActiveStoryAuthoring(storyDir))).build();
+            ChapterSummaryEntity latestReviewHolder = null;
+            if (summaries != null) {
+                for (int i = summaries.size() - 1; i >= 0; i--) {
+                    if (summaries.get(i).getArcReview() != null) {
+                        latestReviewHolder = summaries.get(i);
+                        break;
+                    }
+                }
+            }
+            var activeFacts = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.currentFacts(
+                    summaries, chapterNumbers.size() + 1, context);
+            if (latestReviewHolder != null) {
+                var review = latestReviewHolder.getArcReview();
+                var arcDto = new StoryWorkbenchDTO.MiniArcWorkbenchDTO();
+                arcDto.setReviewBased(true);
+                arcDto.setStartChapter(review.getStartChapter());
+                arcDto.setEndChapter(latestReviewHolder.getChapterNo());
+                arcDto.setBrief(review.getBrief());
+                String timeText = latestReviewHolder.getTimePoint() != null ? latestReviewHolder.getTimePoint()
+                        : (latestReviewHolder.getStoryClock() != null ? latestReviewHolder.getStoryClock().getDisplayTime() : null);
+                arcDto.setTimePoint(timeText);
+                arcDto.setTimePointScope(latestReviewHolder.getTimePointScope());
+                for (var p : review.progressOrEmpty()) {
+                    if (p != null) {
+                        arcDto.getProgress().add(new StoryWorkbenchDTO.MiniArcProgressDTO(
+                                p.getOutlineRef(), p.getOutcome(), p.getChapterNo()));
+                    }
+                }
+                var last = summaries.get(summaries.size() - 1);
+                arcDto.setCompletionState(last.getCompletionState());
+                if (last.getFinaleAudit() != null) arcDto.setFinaleNote(last.getFinaleAudit().getNote());
+                for (var fact : activeFacts) {
+                    if (fact != null && fact.getKey() != null) {
+                        arcDto.getFacts().add(new StoryWorkbenchDTO.MiniArcFactDTO(fact.getKey(), fact.getCategory(),
+                                fact.getValue(), fact.getChapterNo(), fact.getSource()));
+                    }
+                }
+                dto.setMiniArc(arcDto);
+            } else {
+                var current = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.view(
+                        summaries, chapterNumbers.size() + 1);
+                var legacyFacts = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.withAuthoring(
+                        current.facts(), context, chapterNumbers.size() + 1);
+                var arcDto = new StoryWorkbenchDTO.MiniArcWorkbenchDTO();
+                arcDto.setReviewBased(false);
+                if (current.hasArc()) {
+                    arcDto.setStartChapter(current.startChapter());
+                    arcDto.setGoal(current.goal());
+                    arcDto.setResultCriteria(current.resultCriteria());
+                    arcDto.setEstimatedSpan(current.arc().getEstimatedSpan());
+                    arcDto.setOutcome(current.outcome());
+                    arcDto.setOutcomeChapter(current.outcomeChapter());
+                }
+                if (!summaries.isEmpty()) {
+                    var last = summaries.get(summaries.size() - 1);
+                    arcDto.setCompletionState(last.getCompletionState());
+                    if (last.getFinaleAudit() != null) arcDto.setFinaleNote(last.getFinaleAudit().getNote());
+                }
+                for (var fact : legacyFacts) {
+                    if (fact != null && fact.getKey() != null) {
+                        arcDto.getFacts().add(new StoryWorkbenchDTO.MiniArcFactDTO(fact.getKey(), fact.getCategory(),
+                                fact.getValue(), fact.getChapterNo(), fact.getSource()));
+                    }
+                }
+                if (arcDto.getStartChapter() != null || !arcDto.getFacts().isEmpty()) {
+                    dto.setMiniArc(arcDto);
+                }
+            }
+        }
         StageBlueprintEntity latestBlueprint = blueprints == null || blueprints.isEmpty()
                 ? null : blueprints.get(blueprints.size() - 1);
         if (latestBlueprint != null) {
@@ -478,9 +562,11 @@ public class StoryManageService {
             dto.setEstimatedRemainingChaptersMax((int) Math.ceil(remaining * 1.15));
         }
         dto.setActiveJob(jobRegistry.isActiveForStory(storyDirName));
-        dto.setCharacters(toLedgerDTO(chapterMemoryService.buildCharacterLedger(summaries)));
-        dto.setItems(toLedgerDTO(chapterMemoryService.buildLedger(summaries, ChapterSummaryEntity::getItemStates)));
-        dto.setFactions(toLedgerDTO(chapterMemoryService.buildLedger(summaries, ChapterSummaryEntity::getFactionStates)));
+        if (!miniArc) {
+            dto.setCharacters(toLedgerDTO(chapterMemoryService.buildCharacterLedger(summaries)));
+            dto.setItems(toLedgerDTO(chapterMemoryService.buildLedger(summaries, ChapterSummaryEntity::getItemStates)));
+            dto.setFactions(toLedgerDTO(chapterMemoryService.buildLedger(summaries, ChapterSummaryEntity::getFactionStates)));
+        }
         dto.setQualityDebts(toQualityDebtDTO(debts));
         var execution = repo(() -> storyRepository.readActiveCharacterExecution(storyDir));
         for (var summary : summaries) {
@@ -528,17 +614,19 @@ public class StoryManageService {
         metrics.setPendingFactCount(dto.getPendingFacts().size());
         metrics.setUnresolvedQualityDebtCount((int) debts.stream().filter(debt -> debt != null && !debt.isResolved()).count());
 
-        for (ChapterMemoryService.PendingForeshadow pending : chapterMemoryService.buildPendingForeshadowDetailed(summaries)) {
-            StoryWorkbenchDTO.ForeshadowDTO item = new StoryWorkbenchDTO.ForeshadowDTO();
-            item.setChapterNo(pending.chapterNo());
-            item.setContent(pending.content());
-            item.setStatus("待回收");
-            item.setImportance(pending.importance());
-            dto.getForeshadowing().add(item);
+        if (!miniArc) {
+            for (ChapterMemoryService.PendingForeshadow pending : chapterMemoryService.buildPendingForeshadowDetailed(summaries)) {
+                StoryWorkbenchDTO.ForeshadowDTO item = new StoryWorkbenchDTO.ForeshadowDTO();
+                item.setChapterNo(pending.chapterNo());
+                item.setContent(pending.content());
+                item.setStatus("待回收");
+                item.setImportance(pending.importance());
+                dto.getForeshadowing().add(item);
+            }
         }
         metrics.setUnresolvedForeshadowCount(dto.getForeshadowing().size());
         dto.setMetrics(metrics);
-        dto.setNarrative(buildNarrativeWorkbench(summaries, blueprints, dto.getLatestChapterNo()));
+        if (!miniArc) dto.setNarrative(buildNarrativeWorkbench(summaries, blueprints, dto.getLatestChapterNo()));
         return dto;
     }
 
@@ -697,6 +785,13 @@ public class StoryManageService {
     public BatchHealthDTO health(String storyDirName) {
         Path storyDir = resolveStoryDir(storyDirName);
         var summaries = repo(() -> storyRepository.readChapterSummaries(storyDir));
+        var meta = repo(() -> storyRepository.readStoryMeta(storyDir));
+        if (meta != null && cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode.isMiniArc(meta.planningMode())) {
+            String goal = repo(() -> StoryAuthoringContext.chapterGoal(storyRepository, storyDir));
+            return toBatchHealthDTO(batchHealthService.assessMiniArc(summaries,
+                    repo(() -> storyRepository.readQualityDebts(storyDir)), candidateSampleService.readStats(storyDir),
+                    goal, List.of()));
+        }
         var settlements = repo(() -> storyRepository.readForeshadowSettlements(storyDir));
         cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
                 repo(() -> storyRepository.readForeshadowSchedule(storyDir)), settlements);

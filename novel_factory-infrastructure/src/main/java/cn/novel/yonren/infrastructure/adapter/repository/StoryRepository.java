@@ -29,6 +29,7 @@ import cn.novel.yonren.types.utils.StoryBibleParser;
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONObject;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Repository;
 
 import java.io.IOException;
@@ -438,6 +439,43 @@ public class StoryRepository implements IStoryRepository {
     }
 
     @Override
+    public void recordPlanCausalityAttempt(Path storyDir, String jobId, String attemptId, String phase,
+                                           String content) throws IOException {
+        if (storyDir == null || jobId != null && !jobId.matches("[A-Za-z0-9][A-Za-z0-9_-]*")
+                || attemptId == null || !attemptId.matches("[A-Za-z0-9_-]+")
+                || !Set.of("request", "response", "diagnostics").contains(phase) || content == null) {
+            throw new IllegalArgumentException("因果审核记录缺少有效的作业、尝试或阶段身份");
+        }
+        withStoryLock(storyDir, () -> {
+            Path story = storyDir.toAbsolutePath().normalize();
+            Path records = story.resolve(StorageKeys.RECORD);
+            Path early = records.resolve("plan-causality-reviews");
+            Path run = jobId == null ? null : records.resolve(StorageKeys.JOB_RUN_PREFIX + jobId);
+            Path directory;
+            if (run != null && Files.exists(run, LinkOption.NOFOLLOW_LINKS)
+                    && Files.notExists(early.resolve(attemptId + "-request.json"), LinkOption.NOFOLLOW_LINKS)) {
+                directory = requireGenerationRun(storyDir, run).resolve("plan-causality-reviews");
+            } else {
+                // 规划期可能尚未分配 run，且匿名同步规划没有 jobId。提前分配 run 会令后续检查点冲突。
+                // 独立目录仍位于 generation-records 下，按原有 run 保留策略回收，不进入故事记忆。
+                if (!STORY_DIR_PATTERN.matcher(story.getFileName().toString()).matches()) {
+                    throw new IOException("因果审核记录必须位于已存在的故事目录");
+                }
+                assertCheckpointPath(story, true, true);
+                assertCheckpointPath(records, true, true);
+                directory = early;
+            }
+            if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectory(directory);
+            }
+            assertCheckpointPath(directory, true, true);
+            Path file = directory.resolve(attemptId + "-" + phase + ".json");
+            assertCheckpointAtomicFile(file);
+            writeStringAtomic(file, content);
+        });
+    }
+
+    @Override
     public void writeChapterPlan(Path runDir, ChapterPlanAggregate chapterPlan) throws IOException {
         StringBuilder sb = new StringBuilder();
         sb.append("storyId: ").append(quote(chapterPlan.getStoryId())).append(System.lineSeparator());
@@ -463,6 +501,12 @@ public class StoryRepository implements IStoryRepository {
                 }
                 if (c.getDeltaDays() != null) {
                     sb.append("      deltaDays: ").append(c.getDeltaDays()).append(System.lineSeparator());
+                }
+                if (c.getStartOffsetDays() != null) {
+                    sb.append("      startOffsetDays: ").append(c.getStartOffsetDays()).append(System.lineSeparator());
+                }
+                if (c.getSpanDays() != null) {
+                    sb.append("      spanDays: ").append(c.getSpanDays()).append(System.lineSeparator());
                 }
                 if (c.getStartPhase() != null) {
                     sb.append("      startPhase: ").append(c.getStartPhase().name()).append(System.lineSeparator());
@@ -569,6 +613,42 @@ public class StoryRepository implements IStoryRepository {
     }
 
     @Override
+    public void commitArc(Path storyDir, List<ChapterContentEntity> chapters,
+                          ChapterCommitState state,
+                          List<ChapterCommitState.PlanArchive> archives,
+                          String expectedBasis, Runnable beforeJournal) throws IOException {
+        ChapterCommitState arcState = state != null && state.archive() != null
+                ? new ChapterCommitState(state.summaries(), state.consistency(), state.debts(), state.style(),
+                        state.fingerprints(), state.schedules(), state.settlements(), state.stages(), state.volumes(), null)
+                : state;
+        ArcCommit commit = new ArcCommit(chapters == null ? List.of() : List.copyOf(chapters),
+                arcState, archives == null ? List.of() : List.copyOf(archives), null);
+        withStoryLock(storyDir, () -> {
+            recoverChapterCommitLocked(storyDir);
+            validateArcCommitPayload(commit);
+            List<Integer> existingNumbers = readChapterNumbers(storyDir);
+            int maxExisting = existingNumbers.stream().mapToInt(Integer::intValue).max().orElse(0);
+            int firstNo = commit.chapters().get(0).getChapterNo();
+            if (firstNo != maxExisting + 1) {
+                throw new IllegalArgumentException("整幕提交必须从正式下一章连续追加：期望第 "
+                        + (maxExisting + 1) + " 章起，实际第 " + firstNo + " 章");
+            }
+            if (expectedBasis != null && !expectedBasis.equals(
+                    chapterWorkBasisLocked(storyDir, existingNumbers))) {
+                throw new IllegalStateException("整幕生成依据已变化（存在作者改稿或设定调整），拒绝发布本幕");
+            }
+            Path journal = storyDir.resolve(StorageKeys.CHAPTER_COMMIT_FILE);
+            ArcCommit guarded = guardArcCommit(storyDir, commit);
+            JSONObject json = (JSONObject) JSON.toJSON(guarded);
+            json.put("schema", "ARC_COMMIT_V1");
+            String payload = json.toJSONString();
+            beforeJournal.run();
+            writeStringAtomic(journal, payload);
+            applyArcCommit(storyDir, journal, guarded, false);
+        });
+    }
+
+    @Override
     public void recoverChapterCommit(Path storyDir) throws IOException {
         withStoryLock(storyDir, () -> recoverChapterCommitLocked(storyDir));
     }
@@ -588,6 +668,7 @@ public class StoryRepository implements IStoryRepository {
         JSONObject json;
         ChapterCommit commit;
         ChapterReflowCommit reflow = null;
+        ArcCommit arcCommit = null;
         try {
             json = JSON.parseObject(Files.readString(journal, StandardCharsets.UTF_8));
             if (json == null) {
@@ -600,6 +681,9 @@ public class StoryRepository implements IStoryRepository {
                     throw new IllegalArgumentException("章节回流日志缺少恢复状态");
                 }
                 commit = null;
+            } else if ("ARC_COMMIT_V1".equals(schema)) {
+                arcCommit = JSON.parseObject(json.toJSONString(), ArcCommit.class);
+                commit = null;
             } else {
                 if (schema != null && !"CHAPTER_COMMIT_V1".equals(schema)) {
                     throw new IllegalArgumentException("未知章节日志类型：" + schema);
@@ -608,6 +692,16 @@ public class StoryRepository implements IStoryRepository {
             }
         } catch (RuntimeException e) {
             throw new IOException("章节提交日志无法读取：" + journal, e);
+        }
+        if (arcCommit != null) {
+            validateArcCommitPayload(arcCommit);
+            if (arcCommit.guard() == null) {
+                throw new IllegalArgumentException("整幕提交日志缺少恢复守卫");
+            }
+            applyArcCommit(storyDir, journal, arcCommit, true);
+            log.info("已恢复未完成的整幕提交：{} 共 {} 章（末章第 {} 章）", storyDir.getFileName(),
+                    arcCommit.chapters().size(), arcCommit.chapters().get(arcCommit.chapters().size() - 1).getChapterNo());
+            return;
         }
         if (reflow != null) {
             validateReflowCommit(storyDir, reflow);
@@ -709,6 +803,14 @@ public class StoryRepository implements IStoryRepository {
         Map<String, String> sources = new java.util.LinkedHashMap<>();
         var guardedSources = new ArrayList<>(basisSources(storyDir));
         if (commit.state() != null) {
+            var archive = commit.state().archive();
+            if (archive != null) {
+                if (archive.plan() == null || !Objects.equals(archive.plan().getChapterNo(), commit.chapter().getChapterNo())
+                        || !ChapterManuscript.of(commit.chapter()).hash().equals(archive.manuscriptHash())) {
+                    throw new IllegalStateException("计划归档与提交稿件不匹配");
+                }
+                guardedSources.add(workFile(storyDir, archiveName(archive.plan().getChapterNo())));
+            }
             guardedSources.addAll(List.of(
                     workFile(storyDir, StorageKeys.CONSISTENCY_INDEX_FILE),
                     workFile(storyDir, StorageKeys.QUALITY_DEBT_FILE),
@@ -760,6 +862,9 @@ public class StoryRepository implements IStoryRepository {
         putCommitTarget(targets, StorageKeys.ROLLING_OUTLINE_FILE,
                 state == null ? commit.updatedBlueprints() : state.stages(), true);
         if (state != null) {
+            if (state.archive() != null) {
+                putCommitTarget(targets, archiveName(commit.chapter().getChapterNo()), state.archive());
+            }
             putCommitTarget(targets, StorageKeys.CONSISTENCY_INDEX_FILE, state.consistency());
             putClearableCommitTarget(targets, storyDir, StorageKeys.QUALITY_DEBT_FILE, state.debts());
             putCommitTarget(targets, StorageKeys.STYLE_STAT_FILE, state.style());
@@ -828,6 +933,200 @@ public class StoryRepository implements IStoryRepository {
         writeForeshadowSettlements(storyDir, state.settlements());
         writeStageBlueprints(storyDir, state.stages());
         writeVolumes(storyDir, state.volumes());
+        if (state.archive() != null) {
+            writeStringAtomic(workFile(storyDir, archiveName(state.archive().plan().getChapterNo())),
+                    JSON.toJSONString(state.archive()));
+        }
+    }
+
+    private static String archiveName(int chapterNo) {
+        return "committed-plan-" + chapterNo + ".json";
+    }
+
+    // ==================== 整幕提交与恢复（ARC_COMMIT_V1） ====================
+
+    private record ArcCommit(List<ChapterContentEntity> chapters, ChapterCommitState state,
+                             List<ChapterCommitState.PlanArchive> archives, ArcGuard guard) {
+    }
+
+    private record ArcGuard(List<Integer> physicalNumbers, Map<String, String> oldSourceHashes,
+                            Map<String, String> targetHashes, Map<Integer, String> newBodyHashes) {
+    }
+
+    private static void validateArcCommitPayload(ArcCommit commit) {
+        if (commit == null || commit.chapters() == null || commit.chapters().isEmpty() || commit.state() == null) {
+            throw new IllegalArgumentException("整幕提交缺少正文或末态");
+        }
+        List<ChapterContentEntity> chapters = commit.chapters();
+        Integer firstNo = chapters.get(0).getChapterNo();
+        if (firstNo == null || firstNo < 1) {
+            throw new IllegalArgumentException("整幕提交首章号无效");
+        }
+        int lastNo = firstNo + chapters.size() - 1;
+        for (int i = 0; i < chapters.size(); i++) {
+            ChapterContentEntity chapter = chapters.get(i);
+            if (chapter == null || !Integer.valueOf(firstNo + i).equals(chapter.getChapterNo())
+                    || StringUtils.isBlank(chapter.getContent())) {
+                throw new IllegalArgumentException("整幕章节必须连续且正文非空：偏移 " + i);
+            }
+        }
+        List<ChapterSummaryEntity> summaries = commit.state().summaries();
+        if (summaries == null || summaries.size() != lastNo) {
+            throw new IllegalArgumentException("整幕提交摘要必须覆盖 1.." + lastNo + " 章");
+        }
+        for (int i = 0; i < summaries.size(); i++) {
+            ChapterSummaryEntity summary = summaries.get(i);
+            if (summary == null || !Integer.valueOf(i + 1).equals(summary.getChapterNo())) {
+                throw new IllegalArgumentException("整幕提交正式摘要编号不连续");
+            }
+            if (i + 1 >= firstNo && (summary.isPartial() || StringUtils.isBlank(summary.getSummary()))) {
+                throw new IllegalArgumentException("整幕提交拒绝残缺摘要：第 " + (i + 1) + " 章");
+            }
+        }
+        if (commit.archives() != null && !commit.archives().isEmpty()) {
+            if (commit.archives().size() != chapters.size()) {
+                throw new IllegalArgumentException("整幕归档数量必须与章节数一致");
+            }
+            for (int i = 0; i < chapters.size(); i++) {
+                ChapterCommitState.PlanArchive archive = commit.archives().get(i);
+                if (archive == null || archive.plan() == null
+                        || !Objects.equals(archive.plan().getChapterNo(), chapters.get(i).getChapterNo())
+                        || !Objects.equals(ChapterManuscript.of(chapters.get(i)).hash(), archive.manuscriptHash())) {
+                    throw new IllegalArgumentException("整幕归档与提交稿件不匹配：第 " + chapters.get(i).getChapterNo() + " 章");
+                }
+            }
+        }
+    }
+
+    private ArcCommit guardArcCommit(Path storyDir, ArcCommit commit) throws IOException {
+        ChapterCommitState state = commit.state();
+        List<Integer> physicalNumbers = readChapterNumbers(storyDir);
+        Map<String, String> oldHashes = new LinkedHashMap<>();
+        Map<String, String> targetHashes = new HashMap<>();
+        Map<Integer, String> newBodyHashes = new LinkedHashMap<>();
+
+        List<Path> guardedFiles = new ArrayList<>(basisSources(storyDir));
+        guardedFiles.addAll(List.of(
+                workFile(storyDir, StorageKeys.CONSISTENCY_INDEX_FILE),
+                workFile(storyDir, StorageKeys.QUALITY_DEBT_FILE),
+                workFile(storyDir, StorageKeys.STYLE_STAT_FILE),
+                workFile(storyDir, StorageKeys.STYLE_FINGERPRINT_FILE)));
+        for (ChapterCommitState.PlanArchive archive : commit.archives()) {
+            guardedFiles.add(workFile(storyDir, archiveName(archive.plan().getChapterNo())));
+        }
+        for (Integer no : physicalNumbers) {
+            Path chapterFile = storyDir.resolve(StorageKeys.CHAPTER_DIR)
+                    .resolve(String.format("%s%04d%s", StorageKeys.CHAPTER_FILE_PREFIX, no, StorageKeys.CHAPTER_FILE_SUFFIX));
+            guardedFiles.add(chapterFile);
+        }
+        for (Path file : guardedFiles) {
+            oldHashes.put(relativeKey(storyDir, file), reflowFileHash(file));
+        }
+
+        Map<String, String> targetContents = new LinkedHashMap<>();
+        putStateContent(targetContents, storyDir, StorageKeys.SUMMARIES_FILE,
+                state.summaries() != null && !state.summaries().isEmpty() ? JSON.toJSONString(state.summaries()) : null);
+        putStateContent(targetContents, storyDir, StorageKeys.CONSISTENCY_INDEX_FILE,
+                state.consistency() != null ? JSON.toJSONString(state.consistency()) : null);
+        if (state.debts() != null && (!state.debts().isEmpty()
+                || Files.exists(workFile(storyDir, StorageKeys.QUALITY_DEBT_FILE)))) {
+            putStateContent(targetContents, storyDir, StorageKeys.QUALITY_DEBT_FILE, JSON.toJSONString(state.debts()));
+        }
+        putStateContent(targetContents, storyDir, StorageKeys.STYLE_STAT_FILE,
+                state.style() != null ? JSON.toJSONString(state.style()) : null);
+        putStateContent(targetContents, storyDir, StorageKeys.STYLE_FINGERPRINT_FILE,
+                state.fingerprints() != null && !state.fingerprints().isEmpty()
+                        ? JSON.toJSONString(state.fingerprints()) : null);
+        if (state.schedules() != null && (!state.schedules().isEmpty()
+                || Files.exists(workFile(storyDir, StorageKeys.FORESHADOW_SCHEDULE_FILE)))) {
+            putStateContent(targetContents, storyDir, StorageKeys.FORESHADOW_SCHEDULE_FILE, JSON.toJSONString(state.schedules()));
+        }
+        if (state.settlements() != null && (!state.settlements().isEmpty()
+                || Files.exists(workFile(storyDir, StorageKeys.FORESHADOW_SETTLEMENT_FILE)))) {
+            putStateContent(targetContents, storyDir, StorageKeys.FORESHADOW_SETTLEMENT_FILE, JSON.toJSONString(state.settlements()));
+        }
+        if (state.stages() != null && !state.stages().isEmpty()) {
+            putStateContent(targetContents, storyDir, StorageKeys.ROLLING_OUTLINE_FILE, JSON.toJSONString(state.stages()));
+        }
+        if (state.volumes() != null && !state.volumes().isEmpty()) {
+            putStateContent(targetContents, storyDir, StorageKeys.VOLUME_FILE, JSON.toJSONString(state.volumes()));
+        }
+        for (ChapterCommitState.PlanArchive archive : commit.archives()) {
+            String key = relativeKey(storyDir, workFile(storyDir, archiveName(archive.plan().getChapterNo())));
+            targetContents.put(key, JSON.toJSONString(archive));
+            targetHashes.put(key, ChapterManuscript.digest(targetContents.get(key)));
+        }
+        for (var entry : targetContents.entrySet()) {
+            targetHashes.put(entry.getKey(), ChapterManuscript.digest(entry.getValue()));
+        }
+        for (ChapterContentEntity chapter : commit.chapters()) {
+            newBodyHashes.put(chapter.getChapterNo(), ChapterManuscript.of(chapter).hash());
+        }
+        return new ArcCommit(commit.chapters(), commit.state(), commit.archives(),
+                new ArcGuard(physicalNumbers, oldHashes, targetHashes, newBodyHashes));
+    }
+
+    private static void putStateContent(Map<String, String> targetContents, Path storyDir,
+                                        String fileName, String json) {
+        if (json != null) {
+            targetContents.put(StorageKeys.MEMORY_DIR + "/" + fileName, json);
+        }
+    }
+
+    private void validateArcGuard(Path storyDir, ArcCommit commit) throws IOException {
+        ArcGuard guard = commit.guard();
+        if (guard == null) {
+            return;
+        }
+        int lastNo = commit.chapters().get(commit.chapters().size() - 1).getChapterNo();
+        List<Integer> currentNumbers = readChapterNumbers(storyDir);
+        for (Integer beforeNo : guard.physicalNumbers()) {
+            if (!currentNumbers.contains(beforeNo)) {
+                throw new IllegalStateException("整幕提交前序章节缺失，拒绝重放：第 " + beforeNo + " 章");
+            }
+        }
+        for (Integer currentNo : currentNumbers) {
+            if (currentNo < 1 || currentNo > lastNo) {
+                throw new IllegalStateException("整幕提交历史章号出现外部新增，拒绝重放：第 " + currentNo + " 章");
+            }
+        }
+        for (ChapterContentEntity chapter : commit.chapters()) {
+            ChapterContentEntity disk = readChapter(storyDir, chapter.getChapterNo());
+            String actual = disk == null ? null : ChapterManuscript.of(disk).hash();
+            String expectedNew = guard.newBodyHashes().get(chapter.getChapterNo());
+            if (actual != null && !Objects.equals(actual, expectedNew)) {
+                throw new IllegalStateException("正式提交正文被外部修改，拒绝覆盖：第 " + chapter.getChapterNo() + " 章");
+            }
+        }
+        for (var entry : guard.oldSourceHashes().entrySet()) {
+            String key = entry.getKey();
+            Path source = storyDir.resolve(key);
+            String actual = reflowFileHash(source);
+            String target = guard.targetHashes().get(key);
+            if (!actual.equals(entry.getValue()) && (target == null || !actual.equals(target))) {
+                throw new IllegalStateException("正式提交依据文件被外部修改，拒绝重放：" + key);
+            }
+        }
+    }
+
+    private void applyArcCommit(Path storyDir, Path journal, ArcCommit commit, boolean verifyGuard) throws IOException {
+        if (verifyGuard) {
+            validateArcGuard(storyDir, commit);
+        }
+        validateArcCommitPayload(commit);
+        // 先写目标正文与兼容归档，再一次性发布连号摘要和末态派生数据，最后清日志。
+        for (ChapterContentEntity chapter : commit.chapters()) {
+            ChapterContentEntity disk = readChapter(storyDir, chapter.getChapterNo());
+            if (disk == null || !ChapterManuscript.of(chapter).equals(ChapterManuscript.of(disk))) {
+                writeChapters(storyDir, List.of(chapter));
+            }
+        }
+        for (ChapterCommitState.PlanArchive archive : commit.archives()) {
+            writeStringAtomic(workFile(storyDir, archiveName(archive.plan().getChapterNo())),
+                    JSON.toJSONString(archive));
+        }
+        applyChapterState(storyDir, commit.state());
+        Files.delete(journal);
     }
 
     private static String relativeKey(Path storyDir, Path source) {
@@ -1041,6 +1340,7 @@ public class StoryRepository implements IStoryRepository {
         }
         Map<String, String> targets = new HashMap<>();
         putCommitTarget(targets, StorageKeys.SUMMARIES_FILE, state.summaries());
+        putCommitTarget(targets, StorageKeys.ROLLING_OUTLINE_FILE, state.stages(), true);
         putCommitTarget(targets, StorageKeys.CONSISTENCY_INDEX_FILE, state.consistency());
         putClearableCommitTarget(targets, storyDir, StorageKeys.FORESHADOW_SCHEDULE_FILE, state.schedules());
         putClearableCommitTarget(targets, storyDir, StorageKeys.FORESHADOW_SETTLEMENT_FILE, state.settlements());
@@ -1072,6 +1372,7 @@ public class StoryRepository implements IStoryRepository {
         writeForeshadowSchedule(storyDir, state.schedules());
         writeForeshadowSettlements(storyDir, state.settlements());
         writeConsistencyIndex(storyDir, state.consistency());
+        writeStageBlueprints(storyDir, state.stages());
         writePendingChapterEditLocked(storyDir, state.pending());
         Files.delete(journal);
     }
@@ -1379,8 +1680,24 @@ public class StoryRepository implements IStoryRepository {
         }
         Path file = storyDir.resolve(StorageKeys.STORY_META_FILE);
         withStoryLock(storyDir, () -> {
-            // sticky cap：首次确立后永不覆盖（续写不可抬高完结上限）
+            // sticky cap：首次确立后永不覆盖（续写不可抬高完结上限）；
+            // 但若文件已存在且缺少 planningMode（旧格式/首次确立上限时未带模式），补写一次模式，不改动上限。
+            // 若既有上限为 0/负数（未固化）且本次给出了正数上限，允许确立上限，同时保留已有模式。
             if (Files.exists(file)) {
+                IStoryRepository.StoryMeta existing = readStoryMeta(storyDir);
+                if (existing == null) {
+                    return;
+                }
+                String mode = StringUtils.isNotBlank(existing.planningMode())
+                        ? existing.planningMode() : meta.planningMode();
+                int cap = existing.maxChapterCount();
+                if (cap <= 0 && meta.maxChapterCount() > 0) {
+                    cap = meta.maxChapterCount();
+                }
+                if (!Objects.equals(cap, existing.maxChapterCount())
+                        || !Objects.equals(mode, existing.planningMode())) {
+                    writeStringAtomic(file, JSON.toJSONString(new IStoryRepository.StoryMeta(cap, mode)));
+                }
                 return;
             }
             writeStringAtomic(file, JSON.toJSONString(meta));
@@ -2061,6 +2378,14 @@ public class StoryRepository implements IStoryRepository {
 
     @Override
     public ChapterPlanItemEntity readChapterPlanItem(Path storyDir, int chapterNo) throws IOException {
+        Path archive = workFile(storyDir, archiveName(chapterNo));
+        if (Files.exists(archive)) {
+            var saved = JSON.parseObject(Files.readString(archive), ChapterCommitState.PlanArchive.class);
+            if (saved == null || saved.plan() == null || !Objects.equals(saved.plan().getChapterNo(), chapterNo)) {
+                throw new IOException("已提交计划归档损坏，第 " + chapterNo + " 章");
+            }
+            return saved.plan();
+        }
         Path recordRoot = storyDir.resolve(StorageKeys.RECORD);
         if (!Files.isDirectory(recordRoot)) {
             return null;
@@ -2380,8 +2705,10 @@ public class StoryRepository implements IStoryRepository {
             Path relative = Path.of(entry);
             Path dst = story.resolve(relative);
             boolean chapter = chapterDir.equals(relative.getParent()) && checkpointChapterNumber(relative) > 0;
+            boolean archive = Path.of(StorageKeys.MEMORY_DIR).equals(relative.getParent())
+                    && ARCHIVE_FILE.matcher(relative.getFileName().toString()).matches();
             if (relative.isAbsolute() || !relative.equals(relative.normalize())
-                    || (!chapter && !managed.contains(dst)) || !manifest.add(relative)) {
+                    || (!chapter && !archive && !managed.contains(dst)) || !manifest.add(relative)) {
                 throw new IOException("检查点清单包含不支持或重复的文件：" + entry);
             }
             if (chapter) {
@@ -2491,9 +2818,11 @@ public class StoryRepository implements IStoryRepository {
     }
 
     /** 快照与回滚共用文件清单。快照中缺席的受管理文件在回滚时移除。 */
-    private List<Path> checkpointMemoryFiles(Path storyDir) {
+    private static final Pattern ARCHIVE_FILE = Pattern.compile("committed-plan-[1-9][0-9]*[.]json");
+
+    private List<Path> checkpointMemoryFiles(Path storyDir) throws IOException {
         Path memory = storyDir.resolve(StorageKeys.MEMORY_DIR);
-        return List.of(memory.resolve(StorageKeys.SUMMARIES_FILE),
+        var files = new ArrayList<>(List.of(memory.resolve(StorageKeys.SUMMARIES_FILE),
                 memory.resolve(StorageKeys.AUTHORING_CONTEXT_FILE),
                 memory.resolve(StorageKeys.CHARACTER_EXECUTION_FILE),
                 pendingChapterEditFile(storyDir),
@@ -2508,7 +2837,14 @@ public class StoryRepository implements IStoryRepository {
                 memory.resolve(StorageKeys.FORESHADOW_SCHEDULE_FILE),
                 memory.resolve(StorageKeys.STYLE_STAT_FILE),
                 memory.resolve(StorageKeys.STYLE_FINGERPRINT_FILE),
-                storyDir.resolve(StorageKeys.STORY_BIBLE_FILE));
+                storyDir.resolve(StorageKeys.STORY_BIBLE_FILE)));
+        if (Files.isDirectory(memory, LinkOption.NOFOLLOW_LINKS)) {
+            try (var entries = Files.list(memory)) {
+                entries.filter(p -> ARCHIVE_FILE.matcher(p.getFileName().toString()).matches())
+                        .sorted().forEach(files::add);
+            }
+        }
+        return files;
     }
 
     private List<Path> checkpointChapters(Path storyDir) throws IOException {

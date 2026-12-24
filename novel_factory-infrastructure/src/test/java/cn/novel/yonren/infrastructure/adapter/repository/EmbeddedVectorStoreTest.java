@@ -794,6 +794,8 @@ class EmbeddedVectorStoreTest {
         api.setDimensions(4);
         var ch1 = cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.builder()
                 .chapterNo(1).title("一").summary("旧章重要线索：东门铁匣").build();
+        var manuscript1 = new cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript(1, "一", "旧章重要线索：东门铁匣");
+        ch1.setManuscriptHash(manuscript1.hash());
         embeddedLog.clear();
         memoryService.indexAfterChapter(module, storyV, List.of(ch1), null);
         assertTrue(embeddedLog.isEmpty(), "已知维度不符时不得发起嵌入");
@@ -810,6 +812,7 @@ class EmbeddedVectorStoreTest {
         // 写前召回与写入采用同样的维度限制。
         var repo = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository.class);
         org.mockito.Mockito.when(repo.readChapterSummaries(storyV)).thenReturn(List.of(ch1, ch2));
+        org.mockito.Mockito.when(repo.readChapter(storyV, 1)).thenReturn(manuscript1.toChapter());
         org.springframework.test.util.ReflectionTestUtils.setField(memoryService, "storyRepository", repo);
         api.setDimensions(2);
         assertTrue(memoryService.retrieveWithOutcome(module, storyV, "东门铁匣", 3, null).degraded());

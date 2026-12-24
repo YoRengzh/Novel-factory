@@ -21,6 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Setter
 @NoArgsConstructor
 public class GenerationJob {
+    private volatile String completionState;
+    private volatile String finaleNote;
 
     public static final class BudgetExceededException extends java.util.concurrent.CancellationException {
         public BudgetExceededException() {
@@ -192,7 +194,7 @@ public class GenerationJob {
     }
 
     private boolean isTerminal() {
-        return status == JobStatus.FAILED || status == JobStatus.COMPLETED || status == JobStatus.CANCELLED;
+        return status != null && status.terminal();
     }
 
     /** 置位取消信号；终态返回 false（取消不再受理） */
@@ -253,7 +255,15 @@ public class GenerationJob {
             this.storyDirName = storyDirName;
         }
         finishedAtMs = System.currentTimeMillis();
-        status = JobStatus.COMPLETED;
+        if (PLAN_ADJUSTMENT_REQUIRED.equals(currentStage)) {
+            status = JobStatus.PLAN_ADJUSTMENT_REQUIRED;
+        } else if ("PENDING_FINALE_AUDIT".equals(completionState)) {
+            status = JobStatus.PENDING_FINALE_AUDIT;
+        } else if (budgetExceeded || "BUDGET_EXCEEDED".equals(currentStage)) {
+            status = JobStatus.BUDGET_EXCEEDED;
+        } else {
+            status = JobStatus.COMPLETED;
+        }
     }
 
     /** 记录章节循环暂停原因，作业终态由编排层在落盘后设置。 */

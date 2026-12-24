@@ -165,14 +165,14 @@ public class StoryJobService {
      */
     private boolean finishJob(ArmoryCommandEntity command, GenerationJob job, StoryGenerateResultAggregate result) {
         if (GenerationJob.PLAN_ADJUSTMENT_REQUIRED.equals(job.getCurrentStage())) {
-            job.markFailed(job.getErrorMessage());
+            job.markCompleted(result == null ? null : result.getStoryDirName());
             log.warn("作业 {} 等待调整计划：{}", job.getJobId(), job.getErrorMessage());
             return false;
         } else if (job.isCancelRequested()) {
             job.markCancelled();
             return false;
         } else if (job.isBudgetExceeded()) {
-            // 预算熔断：正常停止而非失败——已完成章节均已落盘，终态按完结处理（缺口可 resume 补齐）
+            // 预算停止保留已落盘章，允许另开作业继续。
             job.setCurrentStage("BUDGET_EXCEEDED");
             job.markCompleted(result == null ? null : result.getStoryDirName());
             log.warn("作业 {} 因预算熔断停止：累计 token {}，已完成章节均已落盘，可携带 resumeStoryDir 续写补齐",
@@ -181,7 +181,9 @@ public class StoryJobService {
         } else {
             job.markCompleted(result == null ? null : result.getStoryDirName());
             persistJobStatusIfPossible(command, job);
-            scheduleNextBatchIfNeeded(command, job, result);
+            if (job.getCompletionState() == null && job.getStatus() == cn.novel.yonren.types.enums.JobStatus.COMPLETED) {
+                scheduleNextBatchIfNeeded(command, job, result);
+            }
             return true;
         }
     }
@@ -220,8 +222,16 @@ public class StoryJobService {
                     || command.getStoryContextEntity().getChapterCount() == null
                     ? 0 : command.getStoryContextEntity().getChapterCount();
             int batchStart = Math.max(1, batchEnd - Math.max(0, batchSize) + 1);
-            BatchHealthReport health = assessHealth(storyDirName, batchStart, batchEnd);
-            RunPlanService.Decision decision = runPlanService.decide(chaptersDone, job.getBatchRound(), health);
+            Path dir = storyRepository.resolveStoryDirectory(storyDirName);
+            var meta = storyRepository.readStoryMeta(dir);
+            boolean miniArc = meta != null && cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode.isMiniArc(meta.planningMode());
+            var history = storyRepository.readChapterSummaries(dir);
+            BatchHealthReport health = assessHealth(dir, history, miniArc, batchStart, batchEnd);
+            String completion = miniArc ? ChapterSummaryEntity.completionOf(history)
+                    : cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity.completionOf(storyRepository.readStageBlueprints(dir));
+            RunPlanService.Decision decision = completion == null
+                    ? runPlanService.decide(chaptersDone, job.getBatchRound(), health)
+                    : runPlanService.decide(chaptersDone, job.getBatchRound(), health, completion);
             if (!decision.continueNext()) {
                 log.info("作业 {} 停止自动续批：{}", job.getJobId(), decision.reason());
                 return;
@@ -247,14 +257,10 @@ public class StoryJobService {
         return numbers == null ? 0 : numbers.size();
     }
 
-    private BatchHealthReport assessHealth(String storyDirName, int batchStart, int batchEnd) {
+    private BatchHealthReport assessHealth(Path storyDir, List<ChapterSummaryEntity> summaries, boolean miniArc,
+                                           int batchStart, int batchEnd) {
         try {
-            Path storyDir = storyRepository.resolveStoryDirectory(storyDirName);
-            List<ChapterSummaryEntity> summaries = storyRepository.readChapterSummaries(storyDir);
             List<QualityDebtEntity> debts = storyRepository.readQualityDebts(storyDir);
-            var settlements = storyRepository.readForeshadowSettlements(storyDir);
-            cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
-                    storyRepository.readForeshadowSchedule(storyDir), settlements);
             List<ChapterSummaryEntity> foreshadowHistory = summaries;
             if (batchStart > 0 && batchEnd >= batchStart) {
                 foreshadowHistory = filterByChapterWindow(summaries, ChapterSummaryEntity::getChapterNo, 1, batchEnd);
@@ -264,10 +270,18 @@ public class StoryJobService {
                 log.info("批末体检窗口：第 {}-{} 章（摘要 {} 条 / 质量债 {} 条）",
                         batchStart, batchEnd, summaries.size(), debts.size());
             }
+            if (miniArc) {
+                String goal = cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringContext
+                        .chapterGoal(storyRepository, storyDir);
+                return batchHealthService.assessMiniArc(summaries, debts, null, goal, List.of());
+            }
+            var settlements = storyRepository.readForeshadowSettlements(storyDir);
+            cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(foreshadowHistory,
+                    storyRepository.readForeshadowSchedule(storyDir), settlements);
             return batchHealthService.assessWindow(summaries, debts, storyRepository.readStageBlueprints(storyDir),
                     null, settlements, foreshadowHistory);
         } catch (Exception e) {
-            log.warn("作业批末体检读取失败，跳过健康判停：{}", storyDirName, e);
+            log.warn("作业批末体检读取失败，跳过健康判停：{}", storyDir, e);
             return null;
         }
     }
@@ -369,6 +383,8 @@ public class StoryJobService {
             dto.setHealthReport(job.getLastHealthReport());
             dto.setBudgetExceeded(job.isBudgetExceeded());
             dto.setTokensUsed(job.getTokensUsed());
+            dto.setCompletionState(job.getCompletionState());
+            dto.setFinaleNote(job.getFinaleNote());
         }
         return dto;
     }

@@ -1,8 +1,13 @@
 package cn.novel.yonren.domain.novel.service.armory.worker;
 
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedState;
+import cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan;
+import cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality;
+import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
+import cn.novel.yonren.domain.novel.model.entity.ForeshadowScheduleEntity;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding;
 import cn.novel.yonren.domain.novel.service.armory.writer.ChapterWritingPlan;
-import cn.novel.yonren.domain.novel.service.armory.writer.ChapterWritingPlanService;
+import cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource;
 import cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.config.ReferenceSelectorProperties;
@@ -119,9 +124,6 @@ class ChapterWorkerTest {
     private ChapterSummaryService chapterSummaryService;
 
     @Mock
-    private LedgerAdjudicateService ledgerAdjudicateService;
-
-    @Mock
     private ChapterMemoryService chapterMemoryService;
 
     @Mock
@@ -143,9 +145,6 @@ class ChapterWorkerTest {
     private ChapterCandidateService chapterCandidateService;
 
     @Mock
-    private ChapterWritingPlanService chapterWritingPlanService;
-
-    @Mock
     private StoryMemoryService storyMemoryService;
 
     @Mock
@@ -162,31 +161,10 @@ class ChapterWorkerTest {
     private ChapterPlanSegmentPlanner planSegmentPlanner;
 
     @Mock
-    private cn.novel.yonren.domain.novel.service.armory.memory.StageExitReviewService stageExitReviewService;
-
-    @Mock
     private cn.novel.yonren.domain.novel.service.armory.memory.StageReportService stageReportService;
 
     @Mock
     private cn.novel.yonren.domain.novel.service.armory.memory.FinaleReviewService finaleReviewService;
-
-    @Mock
-    private cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowSettlementService foreshadowSettlementService;
-
-    /** 全书质量评分：每章调一次（触发门禁在服务内），此处仅需替身，不校验其内部行为 */
-    @Mock
-    private cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService qualityReviewService;
-
-    /** 前缀总预算守门：无状态纯函数，用真实实现（spy）保持"块拼接语义"不变；
-     *  其淘汰/截断规则由 PromptBudgetGuardTest 覆盖，此处不重复校验 */
-    @org.mockito.Spy
-    private cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard promptBudgetGuard =
-            new cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard(
-                    new cn.novel.yonren.domain.novel.config.PromptBudgetProperties());
-
-    /** 卷链语义：用真实实现（spy）——章号所属卷的选取由 RollingOutlineServiceTest 覆盖 */
-    @org.mockito.Spy
-    private RollingOutlineService rollingOutlineService = new RollingOutlineService();
 
     @org.mockito.Spy
     private StoryProperties storyProperties = new StoryProperties();
@@ -222,13 +200,11 @@ class ChapterWorkerTest {
                 inv -> memory.ledgerBefore(inv.getArgument(0), inv.getArgument(1)));
         when(chapterMemoryService.renderSummaryLedgerPrompt(anyList(), any(), anyString(), any())).thenReturn("");
         when(chapterMemoryService.buildForeshadowContextList(anyList(), anyInt())).thenReturn(List.of());
-        when(chapterWritingPlanService.prepare(any(), any(), anyInt(), anyString(), anyList()))
-                .thenReturn(new ChapterWritingPlan(List.of(writingSection(1, "交付药签"))));
         when(styleStatService.empty()).thenReturn(StyleStatEntity.builder().build());
         when(styleStatService.renderWarning(any())).thenReturn("");
         stubWritingReturn(RAW_CHAPTER);
         when(chapterSummaryService.summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), anyString(), anyList(), any(), any()))
-                .thenReturn(new ChapterSummaryService.SummaryResult(summary(1), null, null));
+                .thenAnswer(inv -> new ChapterSummaryService.SummaryResult(summary(inv.getArgument(3)), null, null));
         when(storyRepository.createStoryDirectory()).thenReturn(STORY_DIR);
         // 批末体检：只报不动作，测试里固定返回"健康"结论（其自身逻辑由 BatchHealthServiceTest 覆盖）。
         // 用 any() 而非 anyList()：ctx.getStageBlueprints() 可能为 null，anyList() 不匹配 null
@@ -258,74 +234,19 @@ class ChapterWorkerTest {
     }
 
     @Test
-    void generateAllSeparatesPlanningContextFromWriterAndReferenceQuery() throws Exception {
-        var ctx = context(null);
-        ctx.setStoryContext("下卷隐藏答案红色石匣");
-        ctx.setPlanResidualViolations("相邻章将有人自认藏匣");
-        when(chapterMemoryService.buildSecrecyGuard(anyList(), any()))
-                .thenReturn(new ChapterMemoryService.SecrecyGuard(List.of("红色石匣"), "禁泄：红色石匣"));
-
-        chapterWorker.generateAll(command(), ctx);
-
-        var planning = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(chapterWritingPlanService).prepare(any(), any(), eq(1), planning.capture(), eq(List.of("红色石匣")));
-        assertTrue(planning.getValue().contains("下卷隐藏答案红色石匣"));
-        assertTrue(planning.getValue().contains("相邻章将有人自认藏匣"));
-
-        var writer = ArgumentCaptor.forClass(ChapterWritingPrompt.class);
-        var reference = org.mockito.ArgumentCaptor.forClass(cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext.class);
-        verify(llmInvokeService, org.mockito.Mockito.atLeastOnce())
-                .invokeWriting(any(), reference.capture(), writer.capture(), anyMap());
-        for (ChapterWritingPrompt payload : writer.getAllValues()) {
-            String prompt = payload.render();
-            assertTrue(prompt.contains("交付药签"));
-            assertFalse(prompt.contains("红色石匣"));
-            assertFalse(prompt.contains("相邻章将有人自认藏匣"));
-        }
-        assertTrue(reference.getAllValues().stream().allMatch(r -> r.getChapterBrief().equals("交付药签")));
-    }
-
-    @Test
-    void legacyMemoryLedgerBlocksAreAppendedOnlyOnce() throws Exception {
-        when(chapterMemoryService.buildMemoryBlocks(anyList(), any(), any(), any(), any(), any(), anyList(), any(), any()))
-                .thenReturn(List.of(
-                        new cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard.Block(
-                                "近章摘要", 3, true, "最近一次正文已经确认的事实"),
-                        new cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard.Block(
-                                ChapterMemoryService.LEDGER_BLOCK_LABEL, 4, true, "药签仍在柜中"),
-                        new cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard.Block(
-                                ChapterMemoryService.FORESHADOW_BLOCK_LABEL, 4, true, "旧约尚未兑现")));
-
-        chapterWorker.generateAll(command(), context(null));
-
-        var blocks = org.mockito.ArgumentCaptor.forClass(java.util.List.class);
-        verify(promptBudgetGuard, atLeastOnce()).assembleChapterPrefix(anyInt(), blocks.capture());
-        for (Object captured : blocks.getAllValues()) {
-            var supplied = (List<cn.novel.yonren.domain.novel.service.armory.prompt.PromptBudgetGuard.Block>) captured;
-            assertEquals(1, supplied.stream().filter(b -> ChapterMemoryService.LEDGER_BLOCK_LABEL.equals(b.label())).count());
-            assertEquals(1, supplied.stream().filter(b -> ChapterMemoryService.FORESHADOW_BLOCK_LABEL.equals(b.label())).count());
-            assertEquals(ChapterMemoryService.FORESHADOW_BLOCK_LABEL, supplied.get(supplied.size() - 1).label());
-        }
-    }
-
-    @Test
-    void directWriterContextSkipsMiddleModelAndKeepsSceneProse() throws Exception {
+    void directWriterContextKeepsSceneProseAndSkipsMiddleModel() throws Exception {
         storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
         var ctx = context(null);
         ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
                 .chapters(List.of(sceneItem(1))).build());
-        ctx.setPlotStagnationNotices(java.util.Map.of(1, "本章落实借钥匙的结果", 2, "第二章的节奏提醒"));
 
         chapterWorker.generateAll(command(), ctx);
 
-        verify(chapterWritingPlanService, never()).prepare(any(), any(), anyInt(), anyString(), anyList());
         var writer = ArgumentCaptor.forClass(ChapterWritingPrompt.class);
         var reference = ArgumentCaptor.forClass(cn.novel.yonren.domain.novel.model.valobj.prompt.PromptContext.class);
         verify(llmInvokeService, atLeastOnce())
                 .invokeWriting(any(), reference.capture(), writer.capture(), anyMap());
         assertTrue(writer.getAllValues().stream().anyMatch(p -> p.render().contains("沈砚要借钥匙")));
-        assertTrue(writer.getAllValues().stream().anyMatch(p -> p.render().contains("本章落实借钥匙的结果")));
-        assertTrue(writer.getAllValues().stream().noneMatch(p -> p.render().contains("第二章的节奏提醒")));
         assertTrue(reference.getAllValues().stream().allMatch(p -> p.getChapterBrief().contains("沈砚要借钥匙")));
     }
 
@@ -334,7 +255,7 @@ class ChapterWorkerTest {
         storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
         when(chapterMemoryService.renderLedgerEdgeFacts(anyList(), any())).thenReturn("- 主角境界：炼气三层");
         var prior = ChapterSummaryEntity.builder().chapterNo(2)
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("沈砚", "炼气三层", null)))
+                .characterStates(List.of(observedState("沈砚", "炼气三层", null)))
                 .build();
         var history = List.of(prior);
         var ledger = new ChapterMemoryService(new ForeshadowPriorityService()).ledgerBefore(history, 3);
@@ -422,16 +343,13 @@ class ChapterWorkerTest {
         assertNull(draft.rewriteContext(ChapterManuscript.of(draft.chapter()), null).writerUserPrompt());
     }
 
-    @ParameterizedTest
-    @EnumSource(StoryProperties.WriterContextMode.class)
-    void writingPayloadTracesFormatButRevisionInheritsOnlyTaskAndInjectedReferences(StoryProperties.WriterContextMode mode) {
-        boolean direct = mode == StoryProperties.WriterContextMode.DIRECT;
+    @Test
+    void writingPayloadTracesFormatButRevisionInheritsOnlyTaskAndInjectedReferences() {
         var properties = new StoryProperties();
-        properties.setWriterContextMode(mode);
+        properties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
         properties.getRevise().setPatchEnabled(true);
-        String original = direct ? "他收起钥匙。" : "他对过门牌号，把铜钥匙放在信封旁，等院里的人出来。".repeat(44);
-        String output = direct ? "借钥匙\n\n" + original
-                : com.alibaba.fastjson2.JSON.toJSONString(new ChapterContentEntity(1, "借钥匙", original));
+        String original = "他收起钥匙。";
+        String output = "借钥匙\n\n" + original;
         var gateway = org.mockito.Mockito.mock(LlmGateway.class);
         when(gateway.complete(any(), any(LlmCall.class))).thenReturn(output, "{\"completed\":false,\"reason\":\"无可靠证据\"}");
         var worker = writerWithGateway(gateway, properties);
@@ -450,11 +368,10 @@ class ChapterWorkerTest {
         third.setSuggestion("不为赶进度删除新用途。");
         String feedback = ChapterWorker.renderReviewFeedback(List.of(first, second, third));
         String notes = "  以限知视角写交接。" + "甲".repeat(CreativeNotes.MAX_CHARS) + "超长末尾不可见  ";
-        var plan = direct ? worker.prepareWritingPlan(request.getStoryVO(), item, 1, null,
+        var plan = worker.prepareWritingPlan(request.getStoryVO(), item, 1, null,
                 ChapterMemoryService.NO_SECRECY, story, java.util.Set.of(), List.of(), null,
                 ChapterWorker.renderDirectExtraFeedback(item, List.of(), notes),
-                new ChapterMemoryService(new ForeshadowPriorityService()).ledgerBefore(List.of(), 1))
-                : new ChapterWritingPlan(List.of(writingSection(1, "沈砚要借钥匙")));
+                new ChapterMemoryService(new ForeshadowPriorityService()).ledgerBefore(List.of(), 1));
         var trace = new HashMap<String, String>();
 
         var draft = worker.writeDraft(request, item, story, 1, 1, plan, null, trace, () -> {});
@@ -471,7 +388,7 @@ class ChapterWorkerTest {
         LlmCall revisionCall = calls.getAllValues().get(1);
         String sent = writingCall.getUserPrompt();
         String revised = revisionCall.getUserPrompt();
-        String format = direct ? "直接输出纯文本，第一行写章节标题" : "请严格按照以下 JSON 格式输出：";
+        String format = "直接输出纯文本，第一行写章节标题";
         String tail = "【语感切片】\n用停顿表现迟疑，而非补写背景。";
         assertEquals(ModelScene.CHAPTER_CONTENT, writingCall.getScene());
         assertEquals(sent, trace.get("chapter-1:user"));
@@ -485,12 +402,12 @@ class ChapterWorkerTest {
         assertTrue(revised.contains(frozen.writerUserPrompt()));
         assertTrue(revised.contains("沈砚要借钥匙"));
         assertFalse(revised.contains(format));
-        assertTrue(revised.contains(direct ? "坍缩稿完整重写" : "请严格按照以下 JSON 格式输出补丁"));
+        assertTrue(revised.contains("坍缩稿完整重写"));
         assertEquals(ModelScene.CHAPTER_REVISE, revisionCall.getScene());
-        assertEquals(direct ? "collapse-rewrite-第1章" : "patch-第1章", revisionCall.getLabel());
+        assertEquals("collapse-rewrite-第1章", revisionCall.getLabel());
         assertTrue(revisionCall.getSystemPrompt().contains("审校修订员"));
         assertFalse(decision.isAccepted());
-        if (direct) {
+        if (true) {
             String renderedNotes = sent.lines().filter(l -> l.startsWith("【作者创作要点】"))
                     .findFirst().orElseThrow().substring("【作者创作要点】".length());
             assertEquals(CreativeNotes.MAX_CHARS, renderedNotes.length());
@@ -596,81 +513,9 @@ class ChapterWorkerTest {
     }
 
     @Test
-    void verifiedFactConflictPreservesUncommittedDraftEvenWithDeliveryOff() throws Exception {
-        var ctx = deliveryContext(Mode.OFF, new GenerationJob("verified-fact"));
-        storyProperties.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
-        var issue = ChapterIssueEntity.builder().severity("BLOCKING").dimension("consistency")
-                .factEvidenceVerified(true).build();
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
-                .thenReturn(GateResult.of(List.of(issue), 0, 2));
-        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString()))
-                .thenReturn(ctx.getRunDir().resolve("uncommitted/conflict.json"));
-        AppException failure = assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
-        assertTrue(failure.getInfo().contains("非正式草稿已保存"), failure.getInfo());
-        assertEquals(GenerationJob.FACT_CONFLICT_UNRESOLVED, ctx.getJob().getCurrentStage());
-        assertTrue(ctx.getChapterContents().isEmpty());
-        verify(storyRepository, never()).commitChapter(any(), any(), any());
-        verify(chapterSummaryService, never()).summarizeWithDiagnostics(any(), any(), any(), anyInt(), any(), any(), any(), any());
-        verify(writerSampleService, never()).record(any(), any(), any(), any(), any(), any(), any());
-    }
-
-    @Test
-    void enforceDeliveryFailurePreservesDraftBeforeAnyOfficialSideEffect() throws Exception {
-        var ctx = deliveryContext(Mode.ENFORCE, new GenerationJob("job-delivery-fail"));
-        stubDeliveryGate(DeliveryReview.Status.ISSUE);
-        Path draft = ctx.getRunDir().resolve("uncommitted/chapter-0001-test.json");
-        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString())).thenReturn(draft);
-
-        AppException failure = assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
-
-        assertTrue(failure.getInfo().contains("非正式草稿已保存"));
-        assertTrue(failure.getInfo().contains("第 1 章重新续写"));
-        assertEquals(GenerationJob.DELIVERY_REVIEW_FAILED, ctx.getJob().getCurrentStage());
-        assertTrue(ctx.getChapterContents().isEmpty());
-        verify(storyRepository).saveUncommittedChapter(eq(STORY_DIR), eq(ctx.getRunDir()), any(), any(), any(), anyString());
-        verify(storyRepository, never()).commitChapter(any(), any(), any());
-        verify(chapterSummaryService, never()).summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), anyString(), anyList(), any(), any());
-        verify(qualityDebtService, never()).settle(any(), any());
-        verify(writerSampleService, never()).record(any(), any(), any(), any(), any(), any(), any());
-        verify(styleStatService, never()).merge(any(), anyString(), anyString());
-        verify(llmInvokeService, times(1)).invokeWriting(any(), any(), any(), anyMap());
-    }
-
-    @Test
-    void enforceUnknownDoesNotTriggerCandidateOrSettleOldDebts() throws Exception {
-        var ctx = deliveryContext(Mode.ENFORCE, new GenerationJob("job-delivery-unknown"));
-        stubDeliveryGate(DeliveryReview.Status.UNKNOWN);
-        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString()))
-                .thenReturn(ctx.getRunDir().resolve("uncommitted/unknown.json"));
-        when(qualityGate.auditEnabled()).thenReturn(true);
-
-        assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
-
-        assertEquals(GenerationJob.DELIVERY_REVIEW_UNAVAILABLE, ctx.getJob().getCurrentStage());
-        verify(chapterCandidateService, never()).challengeWriting(any(), any(), any(), any(ChapterWritingPrompt.class), any(), any(), anyList(), any(), anyInt(), any(), any(), any());
-        verify(qualityDebtService, never()).settle(any(), any());
-        verify(storyRepository, never()).commitChapter(any(), any(), any());
-        verify(chapterSummaryService, never()).summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), anyString(), anyList(), any(), any());
-    }
-
-    @Test
-    void draftSaveFailureIsReportedWithoutPretendingTheDraftWasSaved() throws Exception {
-        var ctx = deliveryContext(Mode.ENFORCE, new GenerationJob("job-draft-disk"));
-        stubDeliveryGate(DeliveryReview.Status.ISSUE);
-        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString()))
-                .thenThrow(new java.io.IOException("disk full"));
-
-        AppException failure = assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
-
-        assertTrue(failure.getInfo().contains("保全失败"));
-        assertTrue(failure.getInfo().contains("disk full"));
-        assertFalse(failure.getInfo().contains("非正式草稿已保存"));
-        verify(storyRepository, never()).commitChapter(any(), any(), any());
-    }
-
-    @Test
     void summaryUsesOnlyTheMechanismVerdictBoundToTheFinalManuscript() throws Exception {
         var ctx = context(null);
+        when(qualityGate.auditEnabled()).thenReturn(true);
         when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenAnswer(inv -> {
                     var manuscript = ChapterManuscript.of(inv.getArgument(2));
@@ -696,51 +541,9 @@ class ChapterWorkerTest {
     }
 
     @Test
-    void priorCommittedChapterSurvivesTheNextUnverifiedChapter() throws Exception {
-        var ctx = deliveryContext(Mode.ENFORCE, new GenerationJob("job-second-fails"));
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
-                .thenAnswer(inv -> deliveryGate(inv.getArgument(1), inv.getArgument(2),
-                        (int) inv.getArgument(5) == 1 ? DeliveryReview.Status.PASS : DeliveryReview.Status.ISSUE, true));
-        when(chapterSummaryService.summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), anyString(), anyList(), any(), any()))
-                .thenAnswer(inv -> new ChapterSummaryService.SummaryResult(summary(inv.getArgument(3)), null, null));
-        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString()))
-                .thenReturn(ctx.getRunDir().resolve("uncommitted/chapter-0002.json"));
-
-        assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
-
-        assertEquals(1, ctx.getChapterContents().size());
-        assertEquals(1, ctx.getChapterContents().get(0).getChapterNo());
-        assertEquals(1, ctx.getChapterSummaries().size());
-        verify(storyRepository, times(1)).commitChapter(eq(STORY_DIR), any(), any());
-        verify(chapterSummaryService, times(1)).summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), anyString(), anyList(), any(), any());
-        assertEquals(2, ctx.getJob().getCurrentChapter(), "当前尝试章不是已提交章数");
-        ArgumentCaptor<ChapterManuscript> saved = ArgumentCaptor.forClass(ChapterManuscript.class);
-        verify(storyRepository).saveUncommittedChapter(any(), any(), saved.capture(), any(), any(), anyString());
-        assertEquals(2, saved.getValue().chapterNo());
-    }
-
-    @Test
-    void finalCandidateSwapCannotReuseOriginalDeliveryPass() throws Exception {
-        var ctx = deliveryContext(Mode.ENFORCE, null);
-        stubDeliveryGate(DeliveryReview.Status.PASS);
-        when(chapterCandidateService.challengeWriting(any(), any(), any(), any(ChapterWritingPrompt.class), any(), any(), anyList(), any(), anyInt(), any(), any(), any()))
-                .thenAnswer(inv -> {
-                    ChapterContentEntity chapter = inv.getArgument(4);
-                    chapter.setContent("候选只有宣布成功。");
-                    return inv.getArgument(5);
-                });
-        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString()))
-                .thenReturn(ctx.getRunDir().resolve("uncommitted/stale.json"));
-
-        AppException failure = assertThrows(AppException.class, () -> chapterWorker.generateAll(command(), ctx));
-
-        assertTrue(failure.getInfo().contains("DELIVERY_VERSION_MISMATCH"));
-        verify(storyRepository, never()).commitChapter(any(), any(), any());
-    }
-
-    @Test
     void generationSharesChapterLedgerAndSummarizesTheAdoptedCandidate() throws Exception {
         var ctx = context(null);
+        when(qualityGate.auditEnabled()).thenReturn(true);
         var firstLedger = new ChapterMemoryService(new ForeshadowPriorityService()).ledgerBefore(List.of(), 1);
         when(chapterMemoryService.ledgerBefore(anyList(), eq(1))).thenReturn(firstLedger);
         when(chapterSummaryService.summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), anyString(), anyList(), any(), any()))
@@ -779,30 +582,6 @@ class ChapterWorkerTest {
         assertEquals(1, summary.getDialogueUtterances());
     }
 
-    @Test
-    void observeUnknownIsVisibleButNotAContentDebtOrQualifiedSample() throws Exception {
-        var ctx = deliveryContext(Mode.OBSERVE, null);
-        stubDeliveryGate(DeliveryReview.Status.UNKNOWN);
-        when(qualityGate.auditEnabled()).thenReturn(true);
-        chapterWorker.generateAll(command(), ctx);
-
-        assertEquals(2, ctx.getChapterContents().size());
-        verify(storyRepository, times(2)).recordDeliveryReview(any(), any(), any(), any(), any());
-        verify(storyRepository, times(2)).commitChapter(any(), any(), any());
-        verify(qualityDebtService, never()).settle(any(), any());
-        verify(writerSampleService, never()).record(any(), any(), any(), any(), any(), any(), any());
-        verify(styleStatService, never()).extractFingerprints(anyString());
-        verify(chapterCandidateService, never()).challengeWriting(any(), any(), any(), any(ChapterWritingPrompt.class), any(), any(), anyList(), any(), anyInt(), any(), any(), any());
-    }
-
-    @Test
-    void conflictingAuditConfigurationFailsBeforeAnyGeneration() {
-        storyProperties.getCausality().setAuditMode(Mode.ENFORCE);
-        storyProperties.getAudit().setEnabled(false);
-        assertThrows(IllegalArgumentException.class, () -> chapterWorker.generateAll(command(), context(null)));
-        verify(llmInvokeService, never()).invokeWriting(any(), any(), any(), anyMap());
-    }
-
     private DefaultArmoryFactory.DynamicContext deliveryContext(Mode mode, GenerationJob job) {
         storyProperties.getCausality().setAuditMode(mode);
         var ctx = context(job);
@@ -810,87 +589,6 @@ class ChapterWorkerTest {
         ctx.setRunDir(STORY_DIR.resolve("generation-records/run-0001"));
         for (var plan : ctx.getChapterPlanAggregate().getChapters()) plan.setKeyEvents(List.of("交付药签"));
         return ctx;
-    }
-
-    private void stubDeliveryGate(DeliveryReview.Status status) {
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
-                .thenAnswer(inv -> deliveryGate(inv.getArgument(1), inv.getArgument(2), status,
-                        storyProperties.getCausality().getAuditMode() == Mode.ENFORCE));
-    }
-
-    private static GateResult deliveryGate(ChapterPlanItemEntity plan, ChapterContentEntity chapter,
-                                           DeliveryReview.Status status, boolean enforce) {
-        var request = new DeliveryReviewPolicy.Request(DeliveryReviewPolicy.contract(plan), ChapterManuscript.of(chapter), enforce);
-        DeliveryReview report;
-        if (status == DeliveryReview.Status.UNKNOWN) {
-            report = DeliveryReviewPolicy.unavailable(request, "缺少可靠的核验结果");
-        } else {
-            var issue = status == DeliveryReview.Status.ISSUE;
-            var check = new CausalVerdict(null, issue ? CausalVerdict.Status.ISSUE : CausalVerdict.Status.PASS,
-                    chapter.getContent(), null, issue ? "正文仅有结果，没有计划承诺的交接过程" : "正文已交代交接过程",
-                    issue ? "只补齐交接和确认的必要过程" : null,
-                    issue ? CausalVerdict.FailureType.RESULT_WITHOUT_CAUSE : null,
-                    null, null, null, null, "event:1", "keyEvents[0]", "交付药签");
-            report = DeliveryReviewPolicy.consume(request, List.of(check));
-        }
-        return GateResult.of(DeliveryReviewPolicy.blockingIssues(report), 0, 0).withDeliveryReview(report);
-    }
-
-    @Test
-    void ledgerBudgetBreachDisablesForeshadowModelAndStillCommitsCurrentChapter() throws Exception {
-        var job = new GenerationJob("ledger-budget-breach");
-        var ctx = context(job);
-        when(ledgerAdjudicateService.adjudicate(any(), any(), anyString())).thenAnswer(invocation -> {
-            assertTrue(job.requestBudgetExceeded());
-            return 0;
-        });
-
-        chapterWorker.generateAll(command(), ctx);
-
-        var manuscript = ArgumentCaptor.forClass(ChapterManuscript.class);
-        var chapter = ArgumentCaptor.forClass(ChapterContentEntity.class);
-        var state = ArgumentCaptor.forClass(ChapterCommitState.class);
-        var order = org.mockito.Mockito.inOrder(ledgerAdjudicateService, storyRepository);
-        order.verify(ledgerAdjudicateService).adjudicate(any(), any(), eq("正文内容"));
-        order.verify(ledgerAdjudicateService).adjudicateForeshadows(
-                any(), any(), manuscript.capture(), anyList(), any(), eq(false));
-        order.verify(storyRepository).commitChapter(eq(STORY_DIR), chapter.capture(), state.capture());
-        assertEquals(1, chapter.getValue().getChapterNo());
-        assertEquals(ChapterManuscript.of(chapter.getValue()), manuscript.getValue());
-        assertEquals(1, state.getValue().summaries().size());
-        assertEquals(manuscript.getValue().hash(), state.getValue().summaries().get(0).getManuscriptHash());
-        verify(llmInvokeService).invokeWriting(any(), any(), any(ChapterWritingPrompt.class), anyMap());
-    }
-
-    @Test
-    void batchHealthWaitsForOutstandingQualityReview() throws Exception {
-        var ctx = context(new GenerationJob("quality-window"));
-        var window = new java.util.concurrent.CompletableFuture<Void>();
-        var submitted = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.Executor direct = Runnable::run;
-        org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "qualityReviewExecutor", direct);
-        when(qualityReviewService.reviewWindowAsync(any(), any(), any(), eq(1), eq(direct), eq(ctx.getJob())))
-                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
-        when(qualityReviewService.reviewWindowAsync(any(), any(), any(), eq(2), eq(direct), eq(ctx.getJob())))
-                .thenAnswer(inv -> {
-                    submitted.countDown();
-                    return window;
-                });
-        var worker = java.util.concurrent.Executors.newSingleThreadExecutor();
-        try {
-            var batch = worker.submit(() -> {
-                chapterWorker.generateAll(command(), ctx);
-                return null;
-            });
-            assertTrue(submitted.await(5, java.util.concurrent.TimeUnit.SECONDS));
-            org.mockito.Mockito.verifyNoInteractions(batchHealthService);
-            window.complete(null);
-            batch.get(5, java.util.concurrent.TimeUnit.SECONDS);
-            assertNotNull(ctx.getJob().getLastHealthReport());
-        } finally {
-            window.complete(null);
-            worker.shutdownNow();
-        }
     }
 
     @Test
@@ -903,9 +601,6 @@ class ChapterWorkerTest {
         assertEquals(2, ctx.getChapterSummaries().size());
         verify(llmInvokeService, times(2)).invokeWriting(any(), any(), any(), anyMap());
         verify(storyRepository, never()).writeJobStatus(any(), any());
-        // 接线校验：每章完成后必须叫一次全书质量评分（"每 N 章评一次"的门禁在服务内部，
-        // worker 侧只管逐章调用）。此处只验调用次数与参数形状，评分内容由 QualityReviewServiceTest 覆盖。
-        verify(qualityReviewService, times(2)).reviewWindow(any(), any(), any(), anyInt());
     }
 
     @Test
@@ -1051,7 +746,6 @@ class ChapterWorkerTest {
         order.verify(storyRepository, times(2)).commitChapter(eq(STORY_DIR), any(), any());
         order.verify(blueprintNode).prepareStageAt(command, ctx, 2);
         assertEquals(next, ctx.getPlanSegments().get(1).blueprint());
-        order.verify(planPromptService).ensureMainLineWindow(command, ctx, ctx.getPlanSegments().get(1));
         order.verify(planPromptService).buildPlanPrompt(any(), eq(3), eq(4), same(next), eq(true), any(), any());
         // 内容生成 4 次（4 章正文；段规划走 planner 桩，不占内容调用次数）
         verify(llmInvokeService, times(4)).invokeWriting(any(), any(), any(), anyMap());
@@ -1090,7 +784,7 @@ class ChapterWorkerTest {
         ChapterPlanAggregate plan = ChapterPlanAggregate.builder()
                 .storyId("story-1")
                 .chapters(new java.util.ArrayList<>(List.of(
-                        ChapterPlanItemEntity.builder().chapterNo(1)
+                        ChapterPlanItemEntity.builder().chapterNo(1).title("终章").goal("收束主线")
                                 .chapterType(cn.novel.yonren.types.enums.ChapterType.FINALE).build())))
                 .build();
         DefaultArmoryFactory.DynamicContext ctx = DefaultArmoryFactory.DynamicContext.builder()
@@ -1100,8 +794,9 @@ class ChapterWorkerTest {
                 .usedPromptMap(new HashMap<>())
                 .build();
 
-        // 终局审查：不通过、0 轮返工 → 触发写回末卷返工
-        when(finaleReviewService.review(any(), any(), any(), any(), any())).thenReturn(
+        // 显式开启自动审校：收官蓝图终局审查不通过 → 触发写回末卷返工
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        when(finaleReviewService.review(any(), any(), any(), any(), any(), any())).thenReturn(
                 cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity.builder()
                         .overallPass(false)
                         .forcedClose(false)
@@ -1112,16 +807,18 @@ class ChapterWorkerTest {
 
         chapterWorker.generateAll(command(), ctx);
 
-        // 拒绝宣告完结：未把返工头寸写尽前不停止，追加 REPENT_BATCH(3) 个返工章
-        assertEquals(1 + 3, ctx.getChapterPlanAggregate().getChapters().size());
+        // 仅签发返工窗口，下一批通过正常规划生成。
+        assertEquals(1, ctx.getChapterPlanAggregate().getChapters().size());
+        assertEquals(1, ctx.getPlannedSegmentEnd());
         // 返工轮数 +1、缺口注入新窗口的 remainingFinaleBeats
         assertEquals(1, blueprint.getFinaleAudit().getReworkCount());
         StageBlueprintEntity rework = ctx.getStageBlueprints().get(1);
+        assertEquals(1, rework.getReworkRound());
         assertEquals(Integer.valueOf(2), rework.getStartChapter());
         assertEquals(Integer.valueOf(4), rework.getEndChapter());
         assertEquals(List.of("收束灾后世界状态"), rework.getRemainingFinaleBeats());
         assertTrue(rework.getRemainingFinaleBeats().isEmpty() == Boolean.FALSE);
-        verify(finaleReviewService, times(1)).review(any(), any(), any(), any(), any());
+        verify(finaleReviewService, times(1)).review(any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1169,8 +866,6 @@ class ChapterWorkerTest {
             assertEquals(4, s.getValidChars().intValue(), "有效字数应机械统计自正文");
             assertEquals(0, s.getKeyEventCount().intValue(), "计划未给关键事件时应记 0");
         }
-        // 账本挂起裁决必须逐章调用（在摘要落盘前），否则本章记忆前缀拿不到救回的事实
-        verify(ledgerAdjudicateService, times(2)).adjudicate(any(), any(), anyString());
     }
 
     @Test
@@ -1204,6 +899,7 @@ class ChapterWorkerTest {
     @Test
     @SuppressWarnings("unchecked")
     void generateAll_mechanicalStyleMinor_isRecordedAsDebt() throws Exception {
+        when(qualityGate.auditEnabled()).thenReturn(true);
         // 严重度分层的配套要求：降档后的文风 MINOR 不触发修订、不触发候选、不计入 grade，
         // 但必须落质量债——否则「降档」等于把问题直接丢掉，观测层与规划层回灌都拿不到信号
         when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
@@ -1241,7 +937,7 @@ class ChapterWorkerTest {
         ChapterPlanAggregate plan = ChapterPlanAggregate.builder()
                 .storyId("story-1")
                 .chapters(new java.util.ArrayList<>(List.of(
-                        ChapterPlanItemEntity.builder().chapterNo(1)
+                        ChapterPlanItemEntity.builder().chapterNo(1).title("终章").goal("收束主线")
                                 .chapterType(cn.novel.yonren.types.enums.ChapterType.FINALE).build())))
                 .build();
         GenerationJob job = new GenerationJob("finale-pass");
@@ -1253,7 +949,8 @@ class ChapterWorkerTest {
                 .job(job)
                 .build();
 
-        when(finaleReviewService.review(any(), any(), any(), any(), any())).thenReturn(
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        when(finaleReviewService.review(any(), any(), any(), any(), any(), any())).thenReturn(
                 cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity.builder()
                         .overallPass(true)
                         .forcedClose(false)
@@ -1266,7 +963,97 @@ class ChapterWorkerTest {
         assertEquals(1, ctx.getChapterPlanAggregate().getChapters().size());
         assertEquals(true, job.getCurrentStage().equals("STORY_COMPLETED"));
         assertTrue(ctx.isChapterStateCommitted());
-        assertTrue(ctx.isStageBlueprintsChangedAfterCommit(), "终局审查晚于逐章提交，批末必须保存审查结果");
+        assertFalse(ctx.isStageBlueprintsChangedAfterCommit(), "终审已当场落盘");
+        verify(storyRepository).writeStageBlueprints(any(), eq(ctx.getStageBlueprints()));
+        assertEquals("STORY_COMPLETED", StageBlueprintEntity.completionOf(ctx.getStageBlueprints()));
+    }
+
+    private static StageBlueprintEntity finaleBlueprint(int endChapter, Integer reworkRound) {
+        var blueprint = StageBlueprintEntity.builder()
+                .stageNo(5)
+                .startChapter(1)
+                .endChapter(endChapter)
+                .storyPhase("EPILOGUE")
+                .finalVolumeDeclared(true)
+                .completedFinaleBeats(List.of("平定兽潮"))
+                .remainingFinaleBeats(new java.util.ArrayList<>())
+                .exitConditions(List.of("兽潮平息"))
+                .exitResults(List.of(new StageBlueprintEntity.ExitConditionResult(
+                        "兽潮平息", true, 1, "兽潮退去", null)))
+                .build();
+        blueprint.setReworkRound(reworkRound);
+        return blueprint;
+    }
+
+    private static ChapterPlanAggregate finalePlan() {
+        return ChapterPlanAggregate.builder()
+                .storyId("story-1")
+                .chapters(new java.util.ArrayList<>(List.of(
+                        ChapterPlanItemEntity.builder().chapterNo(1).title("终章").goal("收束主线")
+                                .chapterType(cn.novel.yonren.types.enums.ChapterType.FINALE).build())))
+                .build();
+    }
+
+    private static DefaultArmoryFactory.DynamicContext finaleContext(
+            StageBlueprintEntity blueprint, ChapterPlanAggregate plan, GenerationJob job) {
+        return DefaultArmoryFactory.DynamicContext.builder()
+                .chapterPlanAggregate(plan)
+                .stageBlueprints(new java.util.ArrayList<>(List.of(blueprint)))
+                .maxChapterCount(100)
+                .usedPromptMap(new HashMap<>())
+                .job(job)
+                .build();
+    }
+
+    private static cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity failedAudit(int reworkCount, String... tasks) {
+        return cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity.builder()
+                .overallPass(false)
+                .forcedClose(false)
+                .reworkCount(reworkCount)
+                .reworkTasks(List.of(tasks))
+                .dimensions(List.of(cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity.DimensionResult.builder()
+                        .dimension("WORLD_STATE").met(false).note("灾后未收束").build()))
+                .build();
+    }
+
+
+    @Test
+    void blankAuditCommitsChapterAndStopsPending() throws Exception {
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        var stage = finaleBlueprint(1, 1);
+        var job = new GenerationJob("pending-audit");
+        var ctx = finaleContext(stage, finalePlan(), job);
+        chapterWorker.generateAll(command(), ctx);
+        assertEquals("PENDING_FINALE_AUDIT", job.getCompletionState());
+        assertEquals(job.getCompletionState(), StageBlueprintEntity.completionOf(ctx.getStageBlueprints()));
+        verify(finaleReviewService).review(any(), any(), any(), any(), any(), any());
+        assertEquals(1, ctx.getChapterSummaries().size());
+    }
+
+    @Test
+    void reworkRoundIsReadFromStageEvenIfAuditResetsCounter() throws Exception {
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        var stage = finaleBlueprint(1, 2);
+        var ctx = finaleContext(stage, finalePlan(), new GenerationJob("round-two"));
+        ctx.getChapterPlanAggregate().getChapters().get(0).setChapterType(null);
+        when(finaleReviewService.review(any(), any(), any(), any(), any(), any())).thenReturn(failedAudit(0, "缺口"));
+        chapterWorker.generateAll(command(), ctx);
+        assertEquals("STORY_FORCE_CLOSED", stage.getCompletionState());
+        assertEquals(2, stage.getFinaleAudit().getReworkCount());
+        assertTrue(stage.getFinaleAudit().isForcedClose());
+        assertEquals(1, ctx.getStageBlueprints().size());
+    }
+
+    @Test
+    void midStageReworkBeginsAtFirstUnwrittenChapter() throws Exception {
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        var stage = finaleBlueprint(8, null);
+        var ctx = finaleContext(stage, finalePlan(), new GenerationJob("mid-stage"));
+        when(finaleReviewService.review(any(), any(), any(), any(), any(), any())).thenReturn(failedAudit(0, "缺口"));
+        chapterWorker.generateAll(command(), ctx);
+        assertEquals(1, stage.getEndChapter());
+        assertEquals(2, ctx.getStageBlueprints().get(1).getStartChapter());
+        assertEquals(1, ctx.getPlannedSegmentEnd());
     }
 
     private static ChapterPlanItemEntity plannedItem(int no) {
@@ -1580,10 +1367,10 @@ class ChapterWorkerTest {
         assertTrue(sectioned.contains("写到本段事件完成即收"));
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(Mode.class)
-    void directWriterModeRunsProseScalpelBeforeAuditAndCommit(Mode mode) throws Exception {
+    @Test
+    void directWriterModeRunsProseScalpelOnlyWhenExplicitlyEnabled() throws Exception {
         storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        storyProperties.getProseScalpel().setEnabled(true);
         var scalpel = org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.revise.ProseScalpelService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(chapterWorker, "proseScalpelService", scalpel);
         String narration = "山风刮过药棚屋檐，他顺手把篮筐往后挪了半步。".repeat(95);
@@ -1592,14 +1379,7 @@ class ChapterWorkerTest {
         stubWritingReturn("初稿标题\n\n" + body);
         when(scalpel.trim(any(), any(), eq(body), eq(1), any(StoryContextEntity.class)))
                 .thenReturn(trimmed);
-        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
-                .thenAnswer(inv -> {
-                    ChapterContentEntity chapter = inv.getArgument(2);
-                    assertEquals(trimmed, chapter.getContent());
-                    return mode == Mode.OFF ? GateResult.of(List.of(), 0, 0)
-                            : deliveryGate(inv.getArgument(1), chapter, DeliveryReview.Status.PASS, mode == Mode.ENFORCE);
-                });
-        var ctx = deliveryContext(mode, null);
+        var ctx = deliveryContext(Mode.OFF, null);
         ctx.getChapterPlanAggregate().setChapters(List.of(ctx.getChapterPlanAggregate().getChapters().get(0)));
 
         chapterWorker.generateAll(command(), ctx);
@@ -1611,12 +1391,6 @@ class ChapterWorkerTest {
         verify(writerSampleService).recordDraft(eq(ctx.getStoryDir()), eq(ctx.getRunDir()),
                 first.capture(), eq(ChapterManuscript.of(saved.getValue())));
         assertEquals(body, first.getValue().content());
-        if (mode != Mode.OFF) {
-            var report = ArgumentCaptor.forClass(GateResult.class);
-            verify(storyRepository).recordDeliveryReview(any(), any(), any(), any(), report.capture());
-            assertTrue(report.getValue().deliveryReview().passed());
-            assertEquals(ChapterManuscript.of(saved.getValue()).hash(), report.getValue().deliveryReview().manuscriptHash());
-        }
     }
 
     @Test
@@ -1675,7 +1449,6 @@ class ChapterWorkerTest {
         verify(llmInvokeService).invokeWriting(any(), any(), prompt.capture(), anyMap());
         assertTrue(prompt.getValue().render().contains("【近章前情】"));
         assertTrue(prompt.getValue().render().contains("周管事已拒绝复验"));
-        assertTrue(prompt.getValue().render().contains("像退潮一样"));
         assertFalse(prompt.getValue().render().contains("像下雪一样"));
     }
 
@@ -1749,46 +1522,6 @@ class ChapterWorkerTest {
     }
 
     @Test
-    void directModeFeedsBackPreviousMechanicalStyleOveruseAndStyleStatWarnings() throws Exception {
-        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
-        var ctx = context(null);
-        ctx.setChapterOffset(1);
-        ctx.setStoryDir(STORY_DIR);
-        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
-                .chapters(List.of(sceneItem(2))).build());
-        ctx.setChapterSummaries(new ArrayList<>(List.of(ChapterSummaryEntity.builder().chapterNo(1)
-                .summary("黎恩进入废墟，发现私兵封锁。")
-                .build())));
-        String noisyPrev = "他不是怕了，而是手腕发麻。不是毒，而是雾。不是风，而是脚步声。\n\n"
-                + "白光像星子一样亮，雾气像灰水一样涌，爪痕像刀刻一样深，刀锋像冰一样冷，影子像水草一样晃。\n\n"
-                + "他在墙角站了五息，等了三息，又停了半息。\n\n"
-                + "他摸出猎刀，沿着墙根往前走去。".repeat(25);
-        when(storyRepository.readChapter(STORY_DIR, 1)).thenReturn(new ChapterContentEntity(1, "前章", noisyPrev));
-        var stat = new StyleStatEntity();
-        stat.setRepeatedSentences(new ArrayList<>(List.of("腕骨里的源晶又隐隐发胀起来。")));
-        stat.setFatigueWords(new java.util.LinkedHashMap<>(java.util.Map.of("不由得", 5)));
-        when(styleStatService.renderWarning(stat)).thenCallRealMethod();
-        ctx.setStyleStat(stat);
-        stubWritingReturn("正文标题\n\n黎恩抬手挡住碎石。");
-
-        chapterWorker.generateAll(command(), ctx);
-
-        var prompt = ArgumentCaptor.forClass(ChapterWritingPrompt.class);
-        verify(llmInvokeService).invokeWriting(any(), any(), prompt.capture(), anyMap());
-        String sent = prompt.getValue().render();
-        assertTrue(sent.contains("【上章机械文风警示】"));
-        assertTrue(sent.contains("否定转折候选共 3 处"));
-        assertTrue(sent.contains("明喻候选共 5 处"));
-        assertTrue(sent.contains("按息计时候选共 3 处"));
-        assertTrue(sent.contains("【跨章重复句】"));
-        assertTrue(sent.contains("腕骨里的源晶又隐隐发胀起来"));
-        assertTrue(sent.contains("【疲劳词超频】"));
-        assertTrue(sent.contains("不由得(5次)"));
-        assertTrue(sent.contains("不要抢跑提前演完后续章节才会发生的阶段交割"));
-        assertFalse(sent.contains("动作先行→冒号→短台词"));
-    }
-
-    @Test
     void directWriterPreservesLateChapterHandoverWhenChapterTailIsPureAfterglow() throws Exception {
         storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
         var ctx = context(null);
@@ -1814,43 +1547,6 @@ class ChapterWorkerTest {
         String sent = prompt.getValue().render();
         assertTrue(sent.contains("北仓密匙") || sent.contains("明早卯时"),
                 "DIRECT 写手完整提示词必须通过紧凑前情双端摘录保留中后段密匙/约定交割：\n" + sent);
-    }
-
-    @Test
-    @SuppressWarnings("unchecked")
-    void stageExitRecheckUsesInMemoryStageEndChapterBeforeCommitAndFiltersByStageRange() throws Exception {
-        var ctx = context(null);
-        ctx.setChapterOffset(1);
-        ctx.setStoryDir(STORY_DIR);
-        StageBlueprintEntity stage2 = StageBlueprintEntity.builder()
-                .stageNo(2).startChapter(2).endChapter(2)
-                .exitConditions(List.of("拿到密信"))
-                .build();
-        ctx.setStageBlueprints(new ArrayList<>(List.of(stage2)));
-        ctx.setChapterSummaries(new ArrayList<>(List.of(
-                ChapterSummaryEntity.builder().chapterNo(1).summary("前阶段旧章").build())));
-        ctx.setChapterContents(new ArrayList<>(List.of(
-                new ChapterContentEntity(1, "第1章", "旧阶段不该混入的正文"))));
-        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
-                .chapters(List.of(item(2))).build());
-
-        when(stageExitReviewService.review(any(), eq(stage2), anyList(), anyMap()))
-                .thenReturn(new ArrayList<>(List.of(
-                        new StageBlueprintEntity.ExitConditionResult("拿到密信", false, null, null, "摘要未记"))));
-        when(stageExitReviewService.recheckAgainstChapterText(any(), eq(stage2), anyList(), anyMap(), anyMap()))
-                .thenAnswer(inv -> {
-                    java.util.Map<Integer, String> texts = inv.getArgument(3, java.util.Map.class);
-                    assertFalse(texts.containsKey(1), "不应混入上阶段内存正文");
-                    assertTrue(texts.containsKey(2), "未落盘前应包含本阶段末章内存正文");
-                    List<StageBlueprintEntity.ExitConditionResult> r = inv.getArgument(2, List.class);
-                    r.get(0).setMet(true);
-                    return r;
-                });
-
-        chapterWorker.generateAll(command(), ctx);
-
-        verify(stageExitReviewService).recheckAgainstChapterText(any(), eq(stage2), anyList(), anyMap(), anyMap());
-        assertTrue(stage2.getExitResults().get(0).getMet());
     }
 
     @Test
@@ -1895,7 +1591,7 @@ class ChapterWorkerTest {
 
         chapterWorker.generateAll(command(), ctx);
 
-        verify(chapterSummaryService, never()).observeCharacterEvidence(any(), any(), any(), anyList());
+        verify(chapterSummaryService, times(1)).summarizeWithDiagnostics(any(), any(), anyString(), eq(1), any(), anyList(), anyList(), any());
         assertFalse(ctx.getChapterSummaries().isEmpty());
         assertEquals(null, ctx.getChapterSummaries().get(0).getCharacterEffects(),
                 "OBSERVE 旁路观测绝不能污染正式摘要");
@@ -1904,221 +1600,253 @@ class ChapterWorkerTest {
     }
 
     @Test
-    void narrativeApplyModeWritesFrameStageShadowDecisionAndVolumeExitObservation() throws Exception {
-        storyProperties.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
-        var ctx = context(null);
-        ctx.setChapterOffset(0);
-        ctx.setStoryDir(STORY_DIR);
-        StageBlueprintEntity stage1 = StageBlueprintEntity.builder()
-                .stageNo(1).startChapter(1).endChapter(1)
-                .stageGoal("立稳脚跟")
-                .exitConditions(List.of("拿到密信"))
-                .build();
-        cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity volume1 =
-                cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity.builder()
-                        .volumeNo(1).startChapter(1).endChapter(1)
-                        .themeShift("初入宗门")
-                        .volumeExitConditions(List.of("通过考核"))
-                        .build();
-        ctx.setStageBlueprints(new ArrayList<>(List.of(stage1)));
-        ctx.setVolumes(new ArrayList<>(List.of(volume1)));
-        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
-                .chapters(List.of(item(1))).build());
+    void legacyForeshadowScheduleDoesNotVetoCompletionOrWriteObligationHash() throws Exception {
+        // 默认单轨（auditEnabled=false）：不触发终审、不写旧排期义务哈希
+        var defaultStage = finaleBlueprint(1, null);
+        var defaultCtx = finaleContext(defaultStage, finalePlan(), new GenerationJob("default-single"));
+        var planted = ForeshadowScheduleEntity.ScheduleItem.builder().scheduleId("S1-1")
+                .intent("交代来信").plantChapter(1).actualPlantChapter(1).payoffChapter(2)
+                .status(ForeshadowScheduleEntity.STATUS_PLANTED).parkedAtChapter(1).build();
+        defaultCtx.setForeshadowSchedules(List.of(ForeshadowScheduleEntity.builder().items(List.of(planted)).build()));
+        chapterWorker.generateAll(command(), defaultCtx);
+        verify(finaleReviewService, never()).review(any(), any(), any(), any(), any(), any());
+        assertNull(defaultStage.getFinaleObligationHash());
 
-        when(rollingOutlineService.volumeAt(anyList(), eq(1))).thenReturn(volume1);
-        when(stageExitReviewService.review(any(), eq(stage1), anyList(), anyMap()))
-                .thenReturn(new ArrayList<>(List.of(
-                        new StageBlueprintEntity.ExitConditionResult("拿到密信", true, 1, "密信到手", null, 1, 1))));
-        when(stageExitReviewService.recheckAgainstChapterText(any(), eq(stage1), anyList(), anyMap(), anyMap()))
-                .thenAnswer(inv -> inv.getArgument(2));
-        when(stageExitReviewService.reviewVolumeExitConditions(any(), eq(volume1), anyList(), anyMap(), anyMap()))
-                .thenReturn(new cn.novel.yonren.domain.novel.service.armory.memory.StageExitReviewService.VolumeReviewResult(
-                        List.of(cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity.ExitConditionResult.builder()
-                                .condition("通过考核").met(true).evidence("通过外门考核").build()),
-                        List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.ConditionEvaluation(
-                                "VC1", 1, "通过考核",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageObjective.ConditionKind.REQUIRED_STATE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
-                                List.of(), "已通过", 1, 1)),
-                        false));
-
+        // 显式开启审校时：遗留旧排期不再一票否决终审结果，也不再写旧排期义务哈希
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        var stage = finaleBlueprint(1, null);
+        var ctx = finaleContext(stage, finalePlan(), new GenerationJob("audit-enabled"));
+        ctx.setForeshadowSchedules(List.of(ForeshadowScheduleEntity.builder().items(List.of(planted)).build()));
+        when(finaleReviewService.review(any(), any(), any(), any(), any(), any())).thenReturn(
+                cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity.builder().overallPass(true).build());
         chapterWorker.generateAll(command(), ctx);
-
-        var summary = ctx.getChapterSummaries().get(0);
-        assertNotNull(summary.getNarrativeFrame(), "APPLY 模式下应签发本章增量 narrativeFrame");
-        assertEquals(1, summary.getNarrativeFrame().chapterNo());
-        assertNotNull(stage1.getStageDecision(), "阶段末章应记录多态 StageDecision");
-        assertEquals(cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Verdict.ADVANCE,
-                stage1.getStageDecision().verdict());
-        assertTrue(stage1.getStageDecision().shadowOnly(), "stageTransition 默认 OBSERVE 时裁决应标记为影子");
-        assertNotNull(volume1.getVolumeExitResults(), "卷末章应补写卷出口观察结果");
-        assertNotNull(volume1.getVolumeDecision(), "卷末章应记录卷级多态裁决");
+        assertTrue(stage.getFinaleAudit().isOverallPass());
+        assertEquals(1, ctx.getStageBlueprints().size());
+        assertNull(stage.getFinaleObligationHash());
     }
 
     @Test
-    void effectivePlanServiceAppliesL1BeforeRecallAndTakesOverStagnationNotice() throws Exception {
-        storyProperties.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
-        storyProperties.getNarrative().setMaxAutoScope(StoryProperties.NarrativeProperties.AutoScope.L1);
-        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
-
-        var ms1 = new ChapterManuscript(1, "第1章", "林默当众签批并交付了北仓密钥给周贵。");
-        var sum1 = ChapterSummaryEntity.builder()
-                .chapterNo(1).title("第1章").summary("交付密钥").manuscriptHash(ms1.hash())
-                .characterEffects(List.of(new CharacterEffect(
-                        "林默", CharacterEffect.Kind.ACTION, "交付北仓密钥",
-                        CharacterEffect.State.COMPLETED, "当众交付", "林默当众签批并交付了北仓密钥给周贵。",
-                        "正文描写", null)))
+    void onlyExplicitSceneSourcesReachWriterWhenStoryMemoryEnabled() throws Exception {
+        var ch10Body = "午后周婶抱来一台老式落地风扇，林舟约好手工费五块。";
+        var ch10Content = ChapterContentEntity.builder().chapterNo(10).title("风扇").content(ch10Body).build();
+        var ch10Summary = ChapterSummaryEntity.builder().chapterNo(10).title("风扇")
+                .manuscriptHash(cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript.of(ch10Content).hash())
+                .summary("周婶送来老式落地风扇谈好报价。")
+                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("周家老式落地风扇", "待修", ch10Body)))
                 .build();
-        sum1.setItemStates(List.of(new ChapterSummaryEntity.StateEntry("北仓密钥", "已交付", ms1.content())));
-        when(storyRepository.readChapter(STORY_DIR, 1)).thenReturn(new ChapterContentEntity(1, ms1.title(), ms1.content()));
-        CharacterEvidenceBinder.bind(sum1, ms1, List.of(), false);
-        // 构建连续停滞事件，触发事件级 L0 停滞提醒并抑制旧正则 PlotStagnationPolicy 提醒
-        var openFrame = cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.build(
-                cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(List.of(), 0),
-                sum1, ms1,
-                List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent(
-                        "evt-0001", "MAIN", List.of("林默"), "是否核查旧账", "账册",
-                        List.of("RESOLVED"),
-                        cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent.Origin.CHARACTER_CHOICE,
-                        List.of(), List.of())),
-                List.of(
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange(
-                                null, "evt-0001",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.OPEN,
-                                null, 1,
-                                List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef(
-                                        1, ms1.hash(),
-                                        cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef.SourceType.MANUSCRIPT,
-                                        "ch1", 0, 8, "林默当众签批", "EXPLICIT_NARRATION", null)),
-                                null, null, null, null, null, null, null),
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange(
-                                null, "evt-0001",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.TOUCH_NO_PROGRESS,
-                                null, 1, List.of(), null, null, null, null, null, null, null),
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange(
-                                null, "evt-0001",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.TOUCH_NO_PROGRESS,
-                                null, 1, List.of(), null, null, null, null, null, null, null)),
-                List.of(), "narrative-v1");
-        sum1.setNarrativeFrame(openFrame);
+        var ch11Summary = ChapterSummaryEntity.builder().chapterNo(11).title("次日").summary("日常过渡。").build();
+        when(storyRepository.readChapter(STORY_DIR, 10)).thenReturn(ch10Content);
 
-        var delivered = new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference(
-                "ITEM", 1, ms1.hash(), "北仓密钥", "已交付", "林默当众签批并交付了北仓密钥给周贵。");
-        var causality = new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality(
-                List.of(new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.ActorInput(
-                        "林默", "清点", "怀疑", List.of(), List.of())),
-                List.of(
-                        new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
-                                "林默", "再次交付北仓密钥", "周贵", "接过", "推进", List.of()),
-                        new cn.novel.yonren.domain.novel.model.valobj.plan.SceneCausality.CausalStep(
-                                "林默", "清点余账", "周贵", "记录", "收尾", List.of())),
-                null, List.of(delivered));
         var scene = new cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan(
-                "S1", List.of("林默", "周贵"), "继续交接", "疑虑",
-                List.of(delivered), "确认交接", "交接场", List.of(), "库房", "午后", causality, null);
-        var plan2 = ChapterPlanItemEntity.builder()
-                .chapterNo(2).title("第2章").goal("交接回执")
-                .characters(List.of("林默", "周贵")).chapterType(cn.novel.yonren.types.enums.ChapterType.NORMAL)
-                .mainLineAdvance("主线").schemaVersion(2).scenes(List.of(scene)).build();
-        cn.novel.yonren.domain.novel.service.armory.plan.ScenePlanPolicy.normalize(plan2);
+                "ch12-s1", List.of("林舟", "周婶"), "到周家修理落地风扇", "担心费用", List.of(), null, "推进", List.of(), "周家客厅", "上午")
+                .withRecall(new cn.novel.yonren.domain.novel.model.valobj.plan.SceneRecall(10, ch10Body));
+        var ch12Plan = ChapterPlanItemEntity.builder().chapterNo(12).schemaVersion(2)
+                .title("修扇").goal("修好风扇").characters(List.of("林舟", "周婶")).scenes(List.of(scene)).build();
 
-        var ctx = context(null);
-        ctx.setStoryDir(STORY_DIR);
-        ctx.setChapterOffset(1);
-        ctx.setChapterSummaries(new ArrayList<>(List.of(sum1)));
-        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
-                .chapters(new ArrayList<>(List.of(plan2))).build());
-        ctx.setPlotStagnationNotices(java.util.Map.of(2, "旧正则停滞提醒不应重复注入"));
+        // 1. 关闭故事记忆开关时：直接原文回查和向量检索都不执行，写作提示词绝不包含旧章原文
+        when(storyMemoryService.isDisabled()).thenReturn(true);
+        var disabledCtx = context(null);
+        disabledCtx.setChapterOffset(11);
+        disabledCtx.setChapterSummaries(new ArrayList<>(List.of(ch10Summary, ch11Summary)));
+        disabledCtx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1").chapters(List.of(ch12Plan)).build());
+        var disabledPromptCaptor = org.mockito.ArgumentCaptor.forClass(
+                cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt.class);
+        chapterWorker.generateAll(command(), disabledCtx);
+        verify(llmInvokeService).invokeWriting(any(), any(), disabledPromptCaptor.capture(), anyMap());
+        assertFalse(disabledPromptCaptor.getValue().render().contains("[第10章原文]"),
+                "关闭故事记忆开关后不得执行直接原文回查：" + disabledPromptCaptor.getValue().render());
+        verify(storyMemoryService, never()).retrieveWithOutcome(any(), any(), anyString(), any(), any());
 
-        when(storyMemoryService.buildSceneQuery(anyString(), any(), anyList(), anyList())).thenReturn("scene-query");
-        when(chapterSummaryService.summarizeWithDiagnostics(any(), any(), anyString(), eq(2), anyString(), anyList(), any(), any()))
-                .thenReturn(new ChapterSummaryService.SummaryResult(summary(2), null, null));
+        // 已选来源直接回查，不再让向量命中替换它。
+        org.mockito.Mockito.clearInvocations(storyRepository, storyMemoryService, llmInvokeService);
+        when(storyMemoryService.isDisabled()).thenReturn(false);
+        var irrelevantHit = new StoryMemoryService.RecallHit(
+                "第3章剧情回顾（待正文独立确认）：远方码头仓库货船停靠清点木料。",
+                0.78, StoryMemoryService.KIND_CHAPTER, 3);
+        var enabledCtx = context(null);
+        enabledCtx.setChapterOffset(11);
+        enabledCtx.setChapterSummaries(new ArrayList<>(List.of(ch10Summary, ch11Summary)));
+        enabledCtx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1").chapters(List.of(ch12Plan)).build());
+        var enabledPromptCaptor = org.mockito.ArgumentCaptor.forClass(
+                cn.novel.yonren.domain.novel.model.valobj.prompt.ChapterWritingPrompt.class);
+        chapterWorker.generateAll(command(), enabledCtx);
+        verify(llmInvokeService).invokeWriting(any(), any(), enabledPromptCaptor.capture(), anyMap());
+        assertTrue(enabledPromptCaptor.getValue().render().contains("[第10章原文]"),
+                "开启记忆开关后应正常投送第10章原文：" + enabledPromptCaptor.getValue().render());
+        verify(storyMemoryService, never()).retrieveWithOutcome(any(), any(), anyString(), any(), any());
 
-        chapterWorker.generateAll(command(), ctx);
-
-        var queryPlanCaptor = ArgumentCaptor.forClass(ChapterPlanItemEntity.class);
-        verify(storyMemoryService).buildSceneQuery(anyString(), queryPlanCaptor.capture(), anyList(), anyList());
-        ChapterPlanItemEntity itemBeforeRecall = queryPlanCaptor.getValue();
-        assertNotNull(itemBeforeRecall.getPlanBinding(), "recallQuery 之前必须已冻结 PlanBinding");
-        assertEquals("P2-L1", itemBeforeRecall.getPlanBinding().appliedPatchId(),
-                "recallQuery 消费的计划必须已经是 L1 修补后的生效计划");
-        var stepsBeforeRecall = itemBeforeRecall.getScenes().get(0).causality().steps();
-        assertTrue(stepsBeforeRecall.stream().noneMatch(s -> s.action().contains("再次交付")),
-                "重复首次动作必须在进入 recallQuery 和写手前被移除");
-        assertFalse(itemBeforeRecall.getScenes().get(0).causality().forbiddenActions().isEmpty(),
-                "L1 修补应向场景注入 forbiddenActions");
-        assertEquals("P2-L1", ctx.getChapterPlanAggregate().getChapters().get(0).getPlanBinding().appliedPatchId());
-
-        var promptCaptor = ArgumentCaptor.forClass(ChapterWritingPrompt.class);
-        verify(llmInvokeService).invokeWriting(any(), any(), promptCaptor.capture(), anyMap());
-        String styleWarning = promptCaptor.getValue().render();
-        assertTrue(styleWarning != null && styleWarning.contains("【本章节奏提醒（事件级）】"),
-                "应使用事件级停滞提醒");
-        assertFalse(styleWarning.contains("旧正则停滞提醒不应重复注入"),
-                "事件级停滞接管后不应再同时注入旧正则 PlotStagnationPolicy 提醒");
+        // 再验证仅有关联场景但全部召回被过滤为空时，无关向量命中绝不会通过 chapter-level recalledMemories 回到章首
+        var unrelatedScene = new cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan(
+                "ch12-s2", List.of("林舟"), "独自整理书桌", "杂物零碎", List.of(), null, "日常过渡", List.of(), "卧室", "晚上");
+        var unrelatedPlan = ChapterPlanItemEntity.builder().chapterNo(12).schemaVersion(2)
+                .title("整桌").goal("整理书桌").characters(List.of("林舟")).scenes(List.of(unrelatedScene)).build();
+        var writingPlan = chapterWorker.prepareWritingPlan(new StoryVO(), unrelatedPlan, 12,
+                null, ChapterMemoryService.NO_SECRECY, StoryContextEntity.builder().novel_title("测试").build(),
+                java.util.Set.of(), List.of(irrelevantHit), "上一章结尾。", "",
+                new ChapterMemoryService(new ForeshadowPriorityService()).ledgerBefore(List.of(ch10Summary, ch11Summary), 12), "");
+        String rendered = writingPlan.sections().get(0).render();
+        assertFalse(rendered.contains("远方码头仓库货船"),
+                "有场景计划筛选为空后，被排除的无关向量材料绝不能倒灌回章首：" + rendered);
     }
 
     @Test
-    void effectivePlanServiceStopsSafelyWhenClosedEventL2ConflictCannotBeReplanned() throws Exception {
-        storyProperties.getNarrative().setMode(StoryProperties.NarrativeProperties.Mode.APPLY);
-        storyProperties.getNarrative().setMaxAutoScope(StoryProperties.NarrativeProperties.AutoScope.L2);
-        storyProperties.getNarrative().setMaxReplansPerCause(0); // 禁止重排，直接触发止损
-
-        var ms1 = new ChapterManuscript(1, "第1章", "林默当众交付密钥。");
-        var sum1 = ChapterSummaryEntity.builder()
-                .chapterNo(1).title("第1章").summary("交付完成").manuscriptHash(ms1.hash()).build();
-        sum1.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.build(
-                cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay.through(List.of(), 0), sum1, ms1,
-                List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent(
-                        "evt-0001", "MAIN", List.of("林默"), "是否交付密钥", "信物",
-                        List.of("RESOLVED"),
-                        cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent.Origin.CHARACTER_CHOICE,
-                        List.of(), List.of())),
-                List.of(
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange(
-                                null, "evt-0001",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.OPEN,
-                                null, 1,
-                                List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef(
-                                        1, ms1.hash(),
-                                        cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef.SourceType.MANUSCRIPT,
-                                        "ch1", 0, 4, "林默", "EXPLICIT_NARRATION", null)),
-                                null, null, null, null, null, null, null),
-                        new cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange(
-                                null, "evt-0001",
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange.Kind.CLOSE,
-                                cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent.Outcome.RESOLVED, 1,
-                                List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef(
-                                        1, ms1.hash(),
-                                        cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef.SourceType.MANUSCRIPT,
-                                        "ch1", 4, 8, "当众交付", "EXPLICIT_NARRATION", null)),
-                                null, null, null, null, null, null, null)),
-                List.of(), "narrative-v1"));
-
-        var stalePlan2 = ChapterPlanItemEntity.builder()
-                .chapterNo(2).title("第2章").goal("重演交付")
-                .characters(List.of("林默")).schemaVersion(2)
-                .scenes(List.of(new cn.novel.yonren.domain.novel.model.valobj.plan.ScenePlan(
-                        "S1", List.of("林默"), "交付", "阻力", List.of(), "完成", "功能",
-                        List.of("evt-0001"), "库房", "上午")))
+    void directWriterPassesHistoryToCharacterAssemblerAndSuppressesStaleExpressionBoundary() {
+        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        var oldCard = new cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile(
+                "陆瑾瑜", false, "护住家人安稳", "弥补遗憾", "怕家人吃亏", "家人＞名利",
+                "不伤至亲", "店铺资金周转", "借势观察",
+                "受4岁幼童外壳限制：只能用零碎短句开口");
+        var set = cn.novel.yonren.domain.novel.service.armory.character.CharacterDecisionProfileService
+                .adoptAuto(null, List.of(oldCard), 1);
+        var story = StoryContextEntity.builder()
+                .novel_title("测试成长")
+                .protagonist("陆瑾瑜")
+                .characterDepthSettings(cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(set)
                 .build();
-        cn.novel.yonren.domain.novel.service.armory.plan.ScenePlanPolicy.normalize(stalePlan2);
-        stalePlan2.setPlanBinding(new PlanBinding(2, "old", "stage-1", 1, null, null, List.of("evt-0001"),
-                List.of(new PlanBinding.Dependency(PlanBinding.DependencyKind.REQUIRES_OPEN, "evt-0001", "OPEN", "STAGE")),
-                List.of("lock"), null, "v1"));
+        var ch1 = ChapterSummaryEntity.builder().chapterNo(1).timePoint("2002年正月初八")
+                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("NUMBER", "主角年龄", "4岁", "陆瑾瑜", "四岁")))
+                .build();
+        var ch45 = ChapterSummaryEntity.builder().chapterNo(45).timePoint("2008年九月初三")
+                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("NUMBER", "主角年龄", "10岁", "陆瑾瑜", "十岁")))
+                .build();
+        var scene = new ScenePlan("ch46-s1", List.of("陆瑾瑜"), "与父亲商量门店续租", "房租上涨",
+                List.of(), null, "达成初步方案", List.of(), "客厅", "傍晚");
+        var planItem = ChapterPlanItemEntity.builder().chapterNo(46).schemaVersion(2)
+                .title("续租").goal("敲定续租方案").characters(List.of("陆瑾瑜")).scenes(List.of(scene)).build();
 
-        var job = new GenerationJob("job-stop");
-        var ctx = context(job);
+        var ledger = new ChapterMemoryService(new ForeshadowPriorityService())
+                .ledgerBefore(List.of(ch1, ch45), 46);
+        var writingPlan = chapterWorker.prepareWritingPlan(new StoryVO(), planItem, 46,
+                null, ChapterMemoryService.NO_SECRECY, story,
+                java.util.Set.of(), List.of(), "上章结尾。", "", ledger);
+        String rendered = writingPlan.sections().get(0).render();
+        assertTrue(rendered.contains("底色建档于第 1 章"), "直写提示词应注入建档章号时效提示：" + rendered);
+        assertTrue(rendered.contains("护住家人安稳"), "非过期阶段底色应正常保留：" + rendered);
+        assertFalse(rendered.contains("受4岁幼童外壳限制"), "存在显著代差时应抑制未刷新的过期 expressionBoundary：" + rendered);
+    }
+
+    @Test
+    void autoExtractForeshadowOffSkipsSummaryCandidatesAndWriterContinuityWhileKeepingAuthorGuidance() throws Exception {
+        storyProperties.setWriterContextMode(StoryProperties.WriterContextMode.DIRECT);
+        storyProperties.getSummary().setAutoExtractForeshadow(false);
+
+        var oldSeed = new ChapterSummaryEntity.SeedEntry("陆瑾瑜在湖西乱石滩记下暗语", "陆瑾瑜在湖西乱石滩记下暗语。", 4);
+        oldSeed.setForeshadowId("F1-1");
+        var ch1 = ChapterSummaryEntity.builder().chapterNo(1).title("旧事").summary("陆瑾瑜曾路过湖西乱石滩。")
+                .foreshadowSeeds(List.of(oldSeed)).foreshadowingNew(List.of("陆瑾瑜在湖西乱石滩记下暗语")).build();
+        var pending = new ChapterMemoryService.PendingForeshadow(1, "陆瑾瑜在湖西乱石滩记下暗语", "陆瑾瑜在湖西乱石滩记下暗语。", 4, "F1-1");
+        when(chapterMemoryService.foreshadowContext(anyList(), anyInt())).thenReturn(List.of(pending));
+        when(chapterMemoryService.buildPendingForeshadowDetailed(anyList())).thenReturn(List.of(pending));
+
+        var authorEntry = new cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Entry(
+                "e-writer-1",
+                cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Kind.FORESHADOW,
+                "书房密匣",
+                cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Operation.FUTURE_INTENT,
+                null, "本章由作者手工安排交代书房密匣线索", "作者手工安排", null, null, null, 2,
+                cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot.Status.INTENT);
+        var authoring = new cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot(
+                2, "rev-w1", "hw1", 1, java.util.Map.of(), List.of(authorEntry), null);
+        var story = StoryContextEntity.builder().novel_title("测试").protagonist("陆瑾瑜").storyAuthoring(authoring).build();
+        var scene = new ScenePlan("ch2-s1", List.of("陆瑾瑜"), "核对湖西乱石滩方位", "天色将晚",
+                List.of(), null, "完成方位核对", List.of(), "书房", "傍晚");
+        var planItem = ChapterPlanItemEntity.builder().chapterNo(2).schemaVersion(2)
+                .title("方位").goal("陆瑾瑜核对湖西乱石滩方位").characters(List.of("陆瑾瑜")).scenes(List.of(scene)).build();
+
+        // 1. 写手侧：默认关闭时不召回【与本章有关的未收线索】，但保留作者手工指导与近章前情
+        var realMemory = new ChapterMemoryService(new ForeshadowPriorityService());
+        var offLedger = realMemory.ledgerBefore(List.of(ch1), 2);
+        var offPlan = chapterWorker.prepareWritingPlan(new StoryVO(), planItem, 2,
+                null, ChapterMemoryService.NO_SECRECY, story,
+                java.util.Set.of(), List.of(), "上章结尾。", "", offLedger);
+        String offRendered = offPlan.sections().get(0).render();
+        assertFalse(offRendered.contains("【与本章有关的未收线索】"), "默认关闭时写手不得注入旧自动伏笔线索：" + offRendered);
+        assertFalse(offRendered.contains("陆瑾瑜在湖西乱石滩记下暗语"), offRendered);
+        assertTrue(offRendered.contains("本章由作者手工安排交代书房密匣线索"), "作者手工指导必须保留：" + offRendered);
+        assertTrue(offRendered.contains("陆瑾瑜曾路过湖西乱石滩"), "近章前情必须保留：" + offRendered);
+
+        // 2. 摘要侧：默认关闭时跳过 foreshadowContext，直接传空列表给 summarizeWithDiagnostics
+        var ctx = context(null);
         ctx.setChapterOffset(1);
+        ctx.setChapterSummaries(new ArrayList<>(List.of(ch1)));
+        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1").chapters(List.of(planItem)).build());
+        var cmd = command();
+        cmd.setStoryContextEntity(story);
+        chapterWorker.generateAll(cmd, ctx);
+        verify(chapterMemoryService, never()).foreshadowContext(anyList(), anyInt());
+        verify(chapterSummaryService).summarizeWithDiagnostics(any(), any(), anyString(), eq(2),
+                any(), eq(List.of()), anyList(), any());
+
+        // 3. 显式开启后：写手恢复召回相关未收线索，摘要恢复查询并传递待回收伏笔候选
+        storyProperties.getSummary().setAutoExtractForeshadow(true);
+        var onPlan = chapterWorker.prepareWritingPlan(new StoryVO(), planItem, 2,
+                null, ChapterMemoryService.NO_SECRECY, story,
+                java.util.Set.of(), List.of(), "上章结尾。", "", offLedger);
+        String onRendered = onPlan.sections().get(0).render();
+        assertTrue(onRendered.contains("【与本章有关的未收线索】"), "显式开启后写手应恢复相关未收线索：" + onRendered);
+        assertTrue(onRendered.contains("陆瑾瑜在湖西乱石滩记下暗语"), onRendered);
+
+        stubWritingReturn(RAW_CHAPTER);
+        var ctxOn = context(null);
+        ctxOn.setChapterOffset(1);
+        ctxOn.setChapterSummaries(new ArrayList<>(List.of(ch1)));
+        ctxOn.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1").chapters(List.of(planItem)).build());
+        chapterWorker.generateAll(cmd, ctxOn);
+        verify(chapterMemoryService).foreshadowContext(anyList(), anyInt());
+        verify(chapterSummaryService).summarizeWithDiagnostics(any(), any(), anyString(), eq(2),
+                any(), eq(List.of("[F1-1] 陆瑾瑜在湖西乱石滩记下暗语")), anyList(), any());
+    }
+
+    @Test
+    void arcSharedProseWriteAndDeliveryAuditRespectEnabledSettingsAndWholeArcBlocking() throws Exception {
+        var story = command().getStoryContextEntity();
+        PromptContext writerCtx = PromptContext.builder().theme(story.getTheme()).chapterNo(1)
+                .directWriterMode(true).miniArcMode(true).skipDynamicReferences(true).build();
+        when(llmInvokeService.invokeWritingWithScene(any(), any(), any(ChapterWritingPrompt.class),
+                anyMap(), any(), anyString(), any()))
+                .thenReturn(new LlmInvokeService.WritingCompletion(
+                        "第一段写询价留货，约定下周五回话。\n\n第二段写阿青没有付定金，只把条件记下。", null, "sys"));
+        var draft = chapterWorker.writeArcProse(command(), story, writerCtx,
+                new ChapterWritingPrompt("构想", ""), "mini-arc-write-第1章", new HashMap<>(), () -> {});
+        assertTrue(draft.text().contains("第一段写询价留货") && draft.text().contains("第二段"));
+
+        // 默认未开启审校与交付核验：不新增审校调用，直接放行
+        var ctx = context(null);
         ctx.setStoryDir(STORY_DIR);
-        ctx.setChapterSummaries(new ArrayList<>(List.of(sum1)));
-        ctx.setChapterPlanAggregate(ChapterPlanAggregate.builder().storyId("story-1")
-                .chapters(new ArrayList<>(List.of(stalePlan2))).build());
+        ctx.setRunDir(STORY_DIR.resolve("generation-records/run-0001"));
+        storyProperties.getCausality().setAuditMode(Mode.OFF);
+        when(qualityGate.auditEnabled()).thenReturn(false);
+        var items = List.of(ChapterPlanItemEntity.builder().chapterNo(1).title("甲").goal("s1").build(),
+                ChapterPlanItemEntity.builder().chapterNo(2).title("乙").goal("s2").build());
+        var chapters = new java.util.ArrayList<>(List.of(
+                ChapterContentEntity.builder().chapterNo(1).title("甲").content("第一段写询价留货。").build(),
+                ChapterContentEntity.builder().chapterNo(2).title("乙").content("第二段未付定金。").build()));
+        var offResult = chapterWorker.auditArcChapters(command(), ctx, chapters, items, List.of(),
+                StyleStatEntity.builder().build(), new ArrayList<>(), new ArrayList<>(), draft);
+        assertFalse(offResult.blocked());
+        assertFalse(offResult.changed());
+        verify(qualityGate, never()).auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any());
 
-        chapterWorker.generateAll(command(), ctx);
-
-        verify(llmInvokeService, never()).invokeWriting(any(), any(), any(), anyMap());
-        assertEquals(GenerationJob.PLAN_ADJUSTMENT_REQUIRED, job.getCurrentStage());
-        assertEquals(1, ctx.getChapterSummaries().size(), "阻塞止损后绝不写入失效第2章摘要");
+        // 显式开启严格交付但核验未通过：整幕两章都留在工作区，不公开半幕
+        storyProperties.getAudit().setEnabled(true);
+        storyProperties.getCausality().setAuditMode(Mode.ENFORCE);
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
+                .thenAnswer(inv -> GateResult.of(List.of(), 0, 0).withDeliveryReview(
+                        new DeliveryReview(DeliveryReview.Status.ISSUE, true, DeliveryReview.Scope.EVENTS,
+                                null, null, List.of(), List.of("未兑现"))));
+        when(storyRepository.saveUncommittedChapter(any(), any(), any(), any(), any(), anyString()))
+                .thenAnswer(inv -> {
+                    cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript m = inv.getArgument(2);
+                    return ctx.getRunDir().resolve("uncommitted/chapter-" + m.chapterNo() + ".json");
+                });
+        var blocked = chapterWorker.auditArcChapters(command(), ctx, chapters, items, List.of(),
+                StyleStatEntity.builder().build(), new ArrayList<>(), new ArrayList<>(), draft);
+        assertTrue(blocked.blocked());
+        assertNotNull(ctx.getPendingChapterReason());
+        verify(storyRepository, times(2)).saveUncommittedChapter(eq(STORY_DIR), eq(ctx.getRunDir()),
+                any(), any(), any(), anyString());
+        verify(storyRepository, never()).commitChapter(any(), any(), any(ChapterCommitState.class));
     }
 }

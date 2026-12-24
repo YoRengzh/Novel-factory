@@ -80,6 +80,11 @@ public class RunPlanService {
      * @param batchesDone  已完成批次数（含本批）
      * @param health       本批批末体检结论，可为 null（样本不足/读取失败时不做健康判停）
      */
+    public Decision decide(int chaptersDone, int batchesDone, BatchHealthReport health, String completion) {
+        return completion == null ? decide(chaptersDone, batchesDone, health)
+                : new Decision(false, "全书终审状态 " + completion);
+    }
+
     public Decision decide(int chaptersDone, int batchesDone, BatchHealthReport health) {
         if (!enabled()) {
             return new Decision(false, "未开启自动续批（story.run-plan.enabled=false）");

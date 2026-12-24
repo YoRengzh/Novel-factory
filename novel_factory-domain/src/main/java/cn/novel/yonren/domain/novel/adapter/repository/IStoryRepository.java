@@ -106,6 +106,10 @@ public interface IStoryRepository {
     Path writeRebaseRecord(Path storyDir, Path runDir, String chapterNo, String status, String content)
             throws Exception;
 
+    /** 同一审核尝试的请求、原答及诊断分别持久化在既有 run 中；任何一份均不进入故事记忆。 */
+    void recordPlanCausalityAttempt(Path storyDir, String jobId, String attemptId, String phase, String content)
+            throws Exception;
+
     /**
      * 写每章正文到 chapters/chapter-XXXX.txt
      */
@@ -131,6 +135,33 @@ public interface IStoryRepository {
      */
     void commitChapter(Path storyDir, ChapterContentEntity chapter, cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState state)
             throws Exception;
+
+    /**
+     * 原子提交一整幕的连续多章正文与末态记忆：共用同一恢复日志的 {@code ARC_COMMIT_V1} 分支。
+     *
+     * <p>先写恢复日志，再依次写缺失的目标章节与归档，最后一次性写摘要、索引和派生状态并清除日志。
+     * 中断后由 {@link #recoverChapterCommit} 按日志补完，不重复已一致章节，也不覆盖外部改稿。
+     * {@code state} 中为 null 的排期/结算/阶段/卷字段保持原文件不变（小幕不覆盖旧模式文件）。
+     *
+     * @param archives 每章对应的兼容归档（与 chapters 一一对应），空列表表示不写归档
+     * @param expectedBasis 整幕开始前捕获的 chapterWorkBasis；非空且已变化时拒绝发布（作者改稿冲突）
+     */
+    void commitArc(Path storyDir, List<ChapterContentEntity> chapters,
+                   cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState state,
+                   List<cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState.PlanArchive> archives,
+                   String expectedBasis, Runnable beforeJournal) throws Exception;
+
+    default void commitArc(Path storyDir, List<ChapterContentEntity> chapters,
+                           cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState state,
+                           List<cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState.PlanArchive> archives,
+                           String expectedBasis) throws Exception {
+        commitArc(storyDir, chapters, state, archives, expectedBasis, () -> {});
+    }
+
+    default void commitArc(Path storyDir, List<ChapterContentEntity> chapters,
+                           cn.novel.yonren.domain.novel.model.valobj.work.ChapterCommitState state) throws Exception {
+        commitArc(storyDir, chapters, state, List.of(), null);
+    }
 
     /**
      * 补完上一次未完成的章节提交；没有日志时什么都不做。
@@ -178,7 +209,13 @@ public interface IStoryRepository {
     /** 回流磁盘包，不包含正文或接受记录。null 排期/结算表示保持原文件。 */
     record ChapterReflowState(PendingChapterEdit pending, Map<Integer, String> manuscriptHashes,
                               List<ChapterSummaryEntity> summaries, ConsistencyIndexEntity consistency,
+                              List<ForeshadowScheduleEntity> schedules, List<ForeshadowSettlementEntity> settlements,
+                              List<StageBlueprintEntity> stages) {
+        public ChapterReflowState(PendingChapterEdit pending, Map<Integer, String> manuscriptHashes,
+                              List<ChapterSummaryEntity> summaries, ConsistencyIndexEntity consistency,
                               List<ForeshadowScheduleEntity> schedules, List<ForeshadowSettlementEntity> settlements) {
+            this(pending, manuscriptHashes, summaries, consistency, schedules, settlements, null);
+        }
     }
 
     /** 校验原依据和正文版本；先写章节恢复日志，再发布回流包与待向量对账的标记。 */
@@ -496,8 +533,11 @@ public interface IStoryRepository {
     record StorySummary(String storyDirName, String novelTitle, int chapterCount, long lastModifiedMs) {
     }
 
-    /** 完结上限元数据：maxChapterCount 为全书总章数硬上限（>0 时生效） */
-    record StoryMeta(int maxChapterCount) {
+    /** 完结上限元数据：maxChapterCount 为全书总章数硬上限（>0 时生效）；planningMode 缺省为旧逻辑 */
+    record StoryMeta(int maxChapterCount, String planningMode) {
+        public StoryMeta(int maxChapterCount) {
+            this(maxChapterCount, null);
+        }
     }
 
     /**

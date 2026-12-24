@@ -61,6 +61,7 @@ class ChapterEditServiceTest {
         config.setDefaults(new StoryVO.Defaults());
         config.setModule(new StoryVO.Module());
         config.setConstraints(new StoryVO.Constraints());
+        config.getForeshadowAdjudicate().setEnabled(true);
         service = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService, storyMemoryService,
                 config, new ConsistencyIndexService(), new ForeshadowScheduleService(), ledgerAdjudicateService);
         when(repository.chapterWorkBasis(storyDir)).thenReturn("basis");
@@ -99,6 +100,66 @@ class ChapterEditServiceTest {
         assertEquals(List.of(ID), state.summaries().get(1).getForeshadowingResolved());
         assertNull(state.schedules(), "同稿回流不重写已持久化的排期");
         verify(repository).completeChapterReflow(storyDir, "basis", new PendingChapterEdit(2, true));
+    }
+
+    @Test
+    void reflow_miniArcRewritesChangedChapterByLightSummaryAndClockKeepsUnchanged() throws Exception {
+        var first = manuscript(1, "林掌柜把信推到桌边：“下月初五前交货，逾期不收。”");
+        var second = manuscript(2, "2002年5月9日，阿青清点了货箱。");
+        var ch1 = summary(first);
+        ch1.setArcStart(ChapterSummaryEntity.ArcStart.builder()
+                .goal("完成交货").resultCriteria("货物交讫并结算").estimatedSpan(3)
+                .bible(java.util.List.of(new ChapterSummaryEntity.BibleFact("约定-交货", "AGREEMENT", "下月初五前交货", 1, null, "MODEL")))
+                .build());
+        ch1.setFactChanges(java.util.List.of(
+                new ChapterSummaryEntity.ArcFactChange("约定-交货", "AGREEMENT", "下月初五前交货", "SET", "下月初五前交货", 1)));
+        var ch2 = summary(second);
+        ch2.setValidChars(3000);
+        ch2.setTimePointEvidence("2002年5月9日");
+        ch2.setArcStart(ChapterSummaryEntity.ArcStart.builder().goal("结账")
+                .bible(ch1.getArcStart().bibleOrEmpty()).build());
+        ch2.setFactChanges(java.util.List.of(
+                new ChapterSummaryEntity.ArcFactChange("存款", "ASSET", "1500", "SET", "花掉两千", 2)));
+        stubStory(List.of(first, second), List.of(ch1, ch2), new PendingChapterEdit(1, false));
+        when(repository.readStoryMeta(storyDir)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        when(repository.readChapterPlanItem(storyDir, 1)).thenReturn(ChapterPlanItemEntity.builder()
+                .chapterNo(1).title("第1章").continuity(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.builder()
+                        .startOffsetDays(0).spanDays(1).displayTime("2002年5月1日").build()).build());
+        when(repository.readChapterPlanItem(storyDir, 2)).thenReturn(ChapterPlanItemEntity.builder()
+                .chapterNo(2).title("第2章").continuity(cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity.builder()
+                        .startOffsetDays(1).spanDays(1).build()).build());
+
+        var miniSummary = mock(cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.class);
+        when(miniSummary.summarize(any(), any(), anyString(), eq(1), any(), any()))
+                .thenAnswer(inv -> new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcSummaryResult(
+                        ChapterSummaryEntity.builder().chapterNo(1).summary("交货约定改为下月初十")
+                                .factChanges(java.util.List.of(new ChapterSummaryEntity.ArcFactChange(
+                                        "约定-交货", "AGREEMENT", "下月初十前交货", "SET", "改到下月初十", 1))).build(),
+                        null, null, null, null));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", miniSummary);
+
+        var updated = manuscript(1, "林掌柜把信推到桌边：“改到下月初十前交货，逾期不收。”");
+        when(repository.readChapter(storyDir, 1)).thenReturn(updated.toChapter());
+        when(repository.readChapter(storyDir, 2)).thenReturn(second.toChapter());
+        var reflow = service.reflow(storyDir, 1, updated.content());
+
+        assertTrue(reflow.summaryUpdated());
+        var state = committed();
+        assertEquals(2, state.summaries().size());
+        var newCh1 = state.summaries().get(0);
+        assertEquals("交货约定改为下月初十", newCh1.getSummary());
+        assertEquals("下月初十前交货", newCh1.getFactChanges().get(0).getValue());
+        assertNotNull(newCh1.getStoryClock());
+        assertTrue(newCh1.getTimePoint().startsWith("2002年5月1日"), newCh1.getTimePoint());
+        // 未改章节保留原事实变化，不被重新生成
+        var newCh2 = state.summaries().get(1);
+        assertEquals(ch2.getFactChanges(), newCh2.getFactChanges());
+        assertEquals(3000, newCh2.getValidChars());
+        assertTrue(newCh2.getTimePoint().startsWith("2002年5月9日"));
+        verify(repository, never()).readForeshadowSchedule(storyDir);
+        verify(repository, never()).readForeshadowSettlements(storyDir);
+        assertEquals("下月初十前交货", newCh2.getArcStart().bibleOrEmpty().get(0).getValue());
+        verify(chapterSummaryService, never()).summarizeWithDiagnostics(any(), any(), anyString(), anyInt(), any(), anyList(), any(), any());
     }
 
     @Test
@@ -595,5 +656,280 @@ class ChapterEditServiceTest {
                 "OFF 下编辑暂停章必须用新稿哈希重签 PAUSED 帧");
         assertFalse(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeReplay
                 .through(afterOff, 2).hasHistoryCorruption(), "重签后切回 APPLY 不得断链");
+    }
+
+    @Test
+    void reflow_skipsForeshadowContextWhenAutoExtractDisabledAndRestoresWhenEnabled() throws Exception {
+        var first = manuscript(1, SEED);
+        var edited = manuscript(2, "林默核对了仓库账簿。");
+        var old2 = summary(manuscript(2, "旧正文"));
+        stubStory(List.of(first, edited), List.of(planting(first), old2), new PendingChapterEdit(2, false));
+
+        // 默认关闭：跳过 foreshadowContext 查询并传空候选列表
+        var offConfig = new StoryProperties();
+        offConfig.setDefaults(new StoryVO.Defaults());
+        offConfig.setModule(new StoryVO.Module());
+        offConfig.setConstraints(new StoryVO.Constraints());
+        var offService = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService,
+                storyMemoryService, offConfig, new ConsistencyIndexService(),
+                new ForeshadowScheduleService(), ledgerAdjudicateService);
+        assertTrue(offService.reflow(storyDir, 2, edited.content()).summaryUpdated());
+        verify(chapterMemoryService, never()).foreshadowContext(anyList(), anyInt());
+        verify(chapterSummaryService).summarize(any(), any(), eq(edited.content()), eq(2),
+                nullable(String.class), eq(List.of()), anyList());
+
+        // 显式开启：正常查询 foreshadowContext 并透传待回收伏笔列表
+        var onConfig = new StoryProperties();
+        onConfig.setDefaults(new StoryVO.Defaults());
+        onConfig.setModule(new StoryVO.Module());
+        onConfig.setConstraints(new StoryVO.Constraints());
+        onConfig.getSummary().setAutoExtractForeshadow(true);
+        var pending = new ChapterMemoryService.PendingForeshadow(1, SEED, first.content(), 4, ID);
+        when(chapterMemoryService.foreshadowContext(anyList(), anyInt())).thenReturn(List.of(pending));
+        var onService = new ChapterEditService(repository, chapterSummaryService, chapterMemoryService,
+                storyMemoryService, onConfig, new ConsistencyIndexService(),
+                new ForeshadowScheduleService(), ledgerAdjudicateService);
+        assertTrue(onService.reflow(storyDir, 2, edited.content()).summaryUpdated());
+        verify(chapterMemoryService).foreshadowContext(anyList(), anyInt());
+        verify(chapterSummaryService).summarize(any(), any(), eq(edited.content()), eq(2),
+                nullable(String.class), eq(List.of("[" + ID + "] " + SEED)), anyList());
+    }
+
+    @Test
+    void miniArcEditedMiddleChapterKeepsItsVerifiedOutcome() throws Exception {
+        var first = manuscript(1, "借走钥匙。");
+        var old = manuscript(2, "他没有回来。");
+        var edited = manuscript(2, "他已交还钥匙。");
+        var start = summary(first);
+        start.setArcStart(ChapterSummaryEntity.ArcStart.builder().goal("归还钥匙").build());
+        stubStory(List.of(first, edited), List.of(start, summary(old)), new PendingChapterEdit(2, false));
+        when(repository.readStoryMeta(storyDir)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        var gateway = mock(cn.novel.yonren.domain.novel.adapter.llm.LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn(
+                "{\"brief\":\"还了钥匙\",\"arcOutcome\":\"归还完成\",\"arcOutcomeEvidence\":\"已交还钥匙\"}");
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService",
+                new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService(gateway));
+
+        assertTrue(service.reflow(storyDir, 2, edited.content()).summaryUpdated());
+        var updated = committed().summaries().get(1);
+        assertNull(updated.getArcStart());
+        assertEquals("归还完成", updated.getArcOutcome());
+        assertEquals("已交还钥匙", updated.getArcOutcomeEvidence());
+    }
+
+    @Test
+    void miniArcPartialEditDoesNotReplaceCommittedMemory() throws Exception {
+        var old = manuscript(1, "原稿。");
+        var edited = manuscript(1, "修改后。");
+        stubStory(List.of(edited), List.of(summary(old)), new PendingChapterEdit(1, false));
+        when(repository.readStoryMeta(storyDir)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        var mini = mock(cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.class);
+        when(mini.summarize(any(), any(), anyString(), eq(1), any(), any())).thenReturn(
+                new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcSummaryResult(
+                        ChapterSummaryEntity.builder().chapterNo(1).partial(true).build(), null, null, null, null));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", mini);
+
+        assertTrue(service.reflow(storyDir, 1, edited.content()).partial());
+        verify(repository, never()).commitChapterReflow(any(), any(), any(), any());
+        verify(repository, never()).completeChapterReflow(any(), any(), any());
+    }
+
+    private static ChapterSummaryEntity newArcChapter(ChapterManuscript m, Integer arcStart, String brief,
+                                                      List<ChapterSummaryEntity.ArcFactChange> changes,
+                                                      cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock clock) {
+        var s = summary(m);
+        s.setSummary("第" + m.chapterNo() + "章旧概述");
+        if (arcStart != null) {
+            s.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(arcStart).brief(brief)
+                    .progress(List.of(ChapterSummaryEntity.ArcProgress.builder().outlineRef("旧纲").outcome("旧进展")
+                            .chapterNo(arcStart).evidence("旧证据").build()))
+                    .bibleUnitIds(List.of("U1")).bibleSourceHash("bh").build());
+            s.setFactChanges(changes);
+            s.setStoryClock(clock);
+            s.setTimePoint(clock != null ? clock.getDisplayTime() : null);
+            s.setTimePointScope("CURRENT");
+        }
+        return s;
+    }
+
+    @Test
+    void reflow_editingMiddleOfNewArcRebuildsFromArcStartKeepsCutsAndRecomputesSuccessorArcs() throws Exception {
+        var m1 = manuscript(1, "第1章前段原文，不涉及本次修改。");
+        var m2 = manuscript(2, "旧第二段甲。\n旧第二段乙。");
+        var edited = new ChapterManuscript(3, "作者自定第三章标题", "改后段甲：定金改成只留货。\n改后段乙：最迟下周五回话。");
+        var m4 = manuscript(4, "旧第四段甲。\n旧第四段乙。");
+        var m5 = manuscript(5, "旧第五段甲：顺着新条件备货。\n旧第五段乙。");
+        var m6 = manuscript(6, "旧第六段甲。\n旧第六段乙。");
+        List<ChapterManuscript> bodies = List.of(m1, m2, edited, m4, m5, m6);
+
+        var c1 = summary(m1);
+        var clockA = cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                .elapsedDays(1).displayTime("2002年5月10日").build();
+        var clockB = cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                .elapsedDays(2).displayTime("2002年5月11日").build();
+        var sA = newArcChapter(m4, 2, "旧A幕回顾", List.of(new ChapterSummaryEntity.ArcFactChange(
+                "定金约定", "AGREEMENT", "已付定金", "SET", "已付定金", 3)), clockA);
+        var sB = newArcChapter(m6, 5, "旧B幕回顾", List.of(), clockB);
+        var oldCh3 = ChapterSummaryEntity.builder().chapterNo(3).title(m2.title()).summary("第3章旧概述")
+                .manuscriptHash(m1.hash()).build(); // 与 edited 不同 hash，触发本幕重建
+        List<ChapterSummaryEntity> summaries = List.of(c1, summary(m2), oldCh3, sA, summary(m5), sB);
+
+        stubStory(List.of(m1, m2, edited, m4, m5, m6), summaries, new PendingChapterEdit(3, false));
+        when(repository.readStoryMeta(storyDir)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        when(repository.readStoryBible(storyDir)).thenReturn("");
+
+        var summaryService = mock(cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.class);
+        // summarizeArc 只按幕组调用；mapArtifacts 走真实纯函数映射
+        var realMapper = new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService(mock(cn.novel.yonren.domain.novel.adapter.llm.LlmGateway.class));
+        when(summaryService.mapArtifacts(any(), anyString(), anyList(), any(), any(), anyString()))
+                .thenAnswer(inv -> realMapper.mapArtifacts(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                        inv.getArgument(3), inv.getArgument(4), inv.getArgument(5)));
+
+        org.mockito.stubbing.Answer<cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewResult> answer =
+                inv -> {
+                    int startChapter = inv.getArgument(2);
+                    String raw = inv.getArgument(1);
+                    var spans = cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter.paragraphs(raw);
+                    List<Integer> ends = inv.getArgument(8);
+                    assertEquals(startChapter == 2 ? List.of(2, 4, 6) : List.of(2, 4), ends);
+                    var cuts = ends.stream().map(end -> new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter.CutItem(
+                            end, "模型标题", "新概述" + end)).toList();
+                    if (startChapter == 2) {
+                        var out = new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewOutput();
+                        out.setBrief("改后A幕回顾");
+                        out.setChapters(cuts);
+                        // groupRaw 共 6 段：ch2(1-2)、ch3(3-4)、ch4(5-6)；取第 3 段即 ch3 第 1 段
+                        String ev = "定金改成只留货";
+                        var fact = new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.FactUpdateItem(
+                                null, "留货方式", "AGREEMENT", "只留货不付定金", "SET", 3, 3, ev);
+                        out.setFactUpdates(List.of(fact));
+                        out.setTimePoint("次日"); // 相对前锚，若前锚可解则算日期
+                        out.setTimePointEvidence(spans.get(spans.size() - 1).text());
+                        return new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewResult(
+                                out, List.of());
+                    }
+                    var out2 = new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewOutput();
+                    out2.setBrief("改后B幕回顾（含后继影响）");
+                    out2.setChapters(cuts);
+                    out2.setFactUpdates(List.of(new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.FactUpdateItem(
+                            null, "备货状态", "OTHER", "按只留货条件备货", "SET", 1, 1, "顺着新条件备货")));
+                    out2.setTimePoint(null);
+                    return new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewResult(out2, List.of());
+                };
+        when(summaryService.summarizeArc(any(), anyString(), anyInt(), any(), any(), any(), anyList(), anyMap(), anyList()))
+                .thenAnswer(answer);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", summaryService);
+
+        var result = service.reflow(storyDir, 3, edited.content());
+        assertTrue(result.summaryUpdated(), "回流应成功：" + result.warning());
+        var state = committed();
+        assertEquals(6, state.summaries().size());
+        assertSame(summaries.get(0), state.summaries().get(0), "幕首之前未受影响章节摘要原样复用");
+
+        // 验证只调了 2 次整幕整理（第2章幕首起 + 后继第5章幕组），且没有按章调用旧轻量摘要
+        verify(summaryService, times(2)).summarizeArc(any(), anyString(), anyInt(), any(), any(), any(), anyList(), anyMap(), anyList());
+        verify(summaryService, never()).summarize(any(), any(), anyString(), anyInt(), any(), any());
+        verify(repository, never()).readChapterPlanItem(any(), anyInt());
+
+        // 章号、标题、正文版本、分章保持不变（每章摘要仍为该章实写概述而非幕回顾）
+        for (int no = 2; no <= 6; no++) {
+            var s = state.summaries().get(no - 1);
+            ChapterSummaryEntity old = summaries.get(no - 1);
+            ChapterManuscript m = bodies.get(no - 1);
+            assertEquals(Integer.valueOf(no), s.getChapterNo());
+            assertEquals(m.title(), s.getTitle(), "作者标题不变");
+            assertEquals(m.hash(), s.getManuscriptHash(), "绑定正式落盘正文版本");
+            assertTrue(s.getSummary().startsWith("新概述"));
+            assertNull(s.getArcStart());
+        }
+        assertNull(state.summaries().get(1).getArcReview());
+        assertNull(state.summaries().get(2).getArcReview());
+        var endA = state.summaries().get(3);
+        assertEquals(2, endA.getArcReview().getStartChapter());
+        assertEquals("改后A幕回顾", endA.getArcReview().getBrief());
+        assertEquals(List.of("U1"), endA.getArcReview().getBibleUnitIds());
+        assertEquals(1, endA.getFactChanges().size());
+        var fc = endA.getFactChanges().get(0);
+        assertEquals(Integer.valueOf(3), fc.getChapterNo(), "事实来源章指向第3章");
+        assertEquals(Integer.valueOf(1), fc.getParagraphStart(), "段号转为第3章本章内的第1段");
+        assertTrue(edited.content().contains(fc.getEvidence()), "证据为新稿定稿逐字内容");
+        assertEquals("PENDING", endA.getTimePointScope(), "只有相对次日且前锚不精确时不编造具体日期");
+
+        var endB = state.summaries().get(5);
+        assertEquals(5, endB.getArcReview().getStartChapter());
+        assertEquals("改后B幕回顾（含后继影响）", endB.getArcReview().getBrief());
+        assertEquals("按只留货条件备货", endB.getFactChanges().get(0).getValue());
+        verify(repository).completeChapterReflow(eq(storyDir), anyString(), eq(new PendingChapterEdit(3, true)));
+    }
+
+    @Test
+    void reflow_mixedLegacySegmentBeforeNewArcUsesLegacyThenWholeArcAndFailureKeepsPending() throws Exception {
+        var m1 = manuscript(1, "旧首章约定周五交货。");
+        var edited1 = manuscript(1, "作者改为下周三前交货，附字据。");
+        var m3 = manuscript(3, "新幕段落一。\n新幕段落二。");
+        var m4 = manuscript(4, "新幕段落三。");
+        var oldArcStart = ChapterSummaryEntity.ArcStart.builder().goal("旧幕").bible(List.of()).build();
+        var s1 = summary(m1); s1.setArcStart(oldArcStart);
+        var s2 = summary(new ChapterManuscript(2, "第2个标题", "旧第二章正文未改")); s2.setArcStart(oldArcStart);
+        var s3 = summary(m3);
+        var s4 = summary(m4);
+        s4.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(3).brief("旧幕回顾").build());
+        List<ChapterSummaryEntity> summaries = List.of(s1, s2, s3, s4);
+        stubStory(List.of(edited1, new ChapterManuscript(2, "第2个标题", "旧第二章正文未改"), m3, m4), summaries,
+                new PendingChapterEdit(1, false));
+        when(repository.readStoryMeta(storyDir)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        when(repository.readStoryBible(storyDir)).thenReturn("");
+
+        var miniSummary = mock(cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.class);
+        when(miniSummary.summarize(any(), any(), anyString(), eq(1), any(), any())).thenReturn(
+                new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcSummaryResult(
+                        ChapterSummaryEntity.builder().chapterNo(1).summary("改为下周三交货").build(),
+                        null, null, null, null));
+        var out = new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewOutput();
+        out.setBrief("跨界新幕重算回顾");
+        out.setChapters(List.of(
+                new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter.CutItem(2, "甲", "新幕一二段"),
+                new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter.CutItem(3, "乙", "新幕三段")));
+        when(miniSummary.summarizeArc(any(), anyString(), eq(3), any(), any(), any(), anyList(), anyMap(), anyList()))
+                .thenReturn(new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewResult(out, List.of()));
+        when(miniSummary.mapArtifacts(any(), anyString(), anyList(), any(), any(), any()))
+                .thenReturn(new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcDomainArtifacts(
+                        null, null, new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcClock.ArcTime(
+                                cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder().elapsedDays(0).displayTime("2002年5月1日").build(),
+                                "2002年5月1日", null, "CURRENT")));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", miniSummary);
+
+        assertTrue(service.reflow(storyDir, 1, edited1.content()).summaryUpdated());
+        var state = committed();
+        assertEquals(4, state.summaries().size());
+        assertEquals("改为下周三交货", state.summaries().get(0).getSummary());
+        assertNotNull(state.summaries().get(1).getArcStart(), "旧段未改章保留旧格式信息");
+        assertEquals("跨界新幕重算回顾", state.summaries().get(3).getArcReview().getBrief());
+        assertEquals(3, state.summaries().get(3).getArcReview().getStartChapter());
+        verify(miniSummary, times(1)).summarizeArc(any(), anyString(), eq(3), any(), any(), any(), anyList(), anyMap(), anyList());
+    }
+
+    @Test
+    void reflow_newArcModelFailureKeepsCommittedSummariesAndPendingMark() throws Exception {
+        var m1 = manuscript(1, "新幕第一段。\n新幕第二段。");
+        var edited = manuscript(1, "人工改过的新幕第一段。\n新幕第二段。");
+        var s1 = newArcChapter(m1, 1, "旧完整回顾", null,
+                cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder().elapsedDays(0).displayTime("2002年5月1日").build());
+        s1.setSummary("旧第一段完整摘要");
+        stubStory(List.of(edited), List.of(s1), new PendingChapterEdit(1, false));
+        when(repository.readStoryMeta(storyDir)).thenReturn(new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        when(repository.readStoryBible(storyDir)).thenReturn("");
+
+        var miniSummary = mock(cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.class);
+        when(miniSummary.summarizeArc(any(), anyString(), eq(1), any(), any(), any(), anyList(), anyMap(), anyList()))
+                .thenThrow(new RuntimeException("模拟整理服务连续失败"));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", miniSummary);
+
+        var result = service.reflow(storyDir, 1, edited.content());
+        assertFalse(result.summaryUpdated());
+        assertFalse(result.partial());
+        verify(repository, never()).commitChapterReflow(any(), any(), any(), any());
+        verify(repository, never()).completeChapterReflow(any(), any(), any());
+        assertEquals("旧第一段完整摘要", s1.getSummary(), "内存原摘要对象也不被污染");
     }
 }

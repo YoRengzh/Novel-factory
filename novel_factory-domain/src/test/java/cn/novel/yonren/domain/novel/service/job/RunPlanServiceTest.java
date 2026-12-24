@@ -230,4 +230,16 @@ class RunPlanServiceTest {
         budget.setHardTotalTokens(2_500_000L);
         assertNull(service.validateBounded(), "配置 hardTotalTokens 后应通过有限性校验");
     }
+
+    @Test
+    void enabledPlanCannotOverrideFinaleOrPendingAudit() {
+        enablePlan(300, 10, 100, "CRITICAL");
+        var h = health(BatchHealthReport.Level.OK);
+        assertTrue(service.decide(12, 1, h, null).continueNext());
+        for (var state : List.of("PENDING_FINALE_AUDIT", "STORY_COMPLETED", "STORY_FORCE_CLOSED")) {
+            var decision = service.decide(12, 1, h, state);
+            assertFalse(decision.continueNext());
+            assertTrue(decision.reason().contains(state));
+        }
+    }
 }

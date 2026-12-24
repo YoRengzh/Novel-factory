@@ -255,6 +255,26 @@ class ChapterCommitRepositoryTest {
     }
 
     @Test
+    void committedPlanSurvivesRunRetention() throws Exception {
+        Path dir = storyDir("20260902-story-archive");
+        var body = chapter(1, "开端", "正文一");
+        var plan = ChapterPlanItemEntity.builder().chapterNo(1).goal("已采纳").build();
+        plan.setPlanBinding(new cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding(
+                1, null, "stage-1", 1, null, null, List.of(), List.of(), List.of(), null, "v1", List.of("必要交代")));
+        var archive = new ChapterCommitState.PlanArchive(plan, ChapterManuscript.of(body).hash(), Map.of("raw", "原始答复"));
+        repository.commitChapter(dir, body, new ChapterCommitState(List.of(summary(1, "梗概一")),
+                null, null, null, null, null, null, null, null, archive));
+        for (int i = 0; i < 23; i++) repository.createRunDirectory(dir, null);
+        assertEquals("已采纳", repository.readChapterPlanItem(dir, 1).getGoal());
+        var checkpoint = repository.snapshotCheckpoint(dir, CheckpointType.MANUAL, "归档测试");
+        Path file = dir.resolve(StorageKeys.MEMORY_DIR).resolve("committed-plan-1.json");
+        Files.delete(file);
+        repository.restoreCheckpoint(dir, checkpoint);
+        assertEquals(List.of("必要交代"), repository.readChapterPlanItem(dir, 1).getPlanBinding().requiredDeliveries());
+        assertTrue(Files.readString(file).contains("原始答复"));
+    }
+
+    @Test
     void commitChapter_stateVariantWritesBlueprintsAndStaysReplayable() throws Exception {
         Path storyDir = storyDir("20260902-story-0008");
         StageBlueprintEntity blueprint = new StageBlueprintEntity();
@@ -326,7 +346,8 @@ class ChapterCommitRepositoryTest {
         String rework = "交代尚未归港的渡船";
         var job = new GenerationJob("finale-then-cancel");
         var finale = mock(FinaleReviewService.class);
-        when(finale.review(any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(finale.review(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            assertEquals(repository.readChapter(storyDir, 1).getContent(), inv.getArgument(4, Map.class).get(1));
             assertEquals(List.of(1), repository.readCommittedChapterNumbers(storyDir));
             Files.setLastModifiedTime(chapterFile, committedTime);
             job.requestCancel();
@@ -339,6 +360,7 @@ class ChapterCommitRepositoryTest {
         var llm = mock(LlmGateway.class);
         when(llm.complete(any(), any())).thenReturn("{\"summary\":\"渡船靠岸。\"}");
         var gate = mock(QualityGate.class);
+        when(gate.auditEnabled()).thenReturn(true);
         when(gate.auditAndReviseIfEnabled(any(), any(), any(), any(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(cn.novel.yonren.domain.novel.model.valobj.quality.GateResult.of(List.of(), 0, 0));
         var candidate = mock(ChapterCandidateService.class);
@@ -358,10 +380,8 @@ class ChapterCommitRepositoryTest {
                 Map.entry("batchHealthService", new BatchHealthService()),
                 Map.entry("foreshadowScheduleService", new ForeshadowScheduleService()),
                 Map.entry("stageReportService", new StageReportService()),
-                Map.entry("foreshadowSettlementService", mock(ForeshadowSettlementService.class)),
                 Map.entry("storyMemoryService", mock(StoryMemoryService.class)),
-                Map.entry("qualityReviewService", mock(QualityReviewService.class)),
-                Map.entry("ledgerAdjudicateService", mock(LedgerAdjudicateService.class)),
+                Map.entry("qualityDebtService", new cn.novel.yonren.domain.novel.service.armory.memory.QualityDebtService()),
                 Map.entry("finaleReviewService", finale),
                 Map.entry("qualityGate", gate),
                 Map.entry("chapterCandidateService", candidate)
@@ -393,7 +413,7 @@ class ChapterCommitRepositoryTest {
 
         generate.apply(command, context);
 
-        verify(finale).review(any(), any(), any(), any(), any());
+        verify(finale).review(any(), any(), any(), any(), any(), any());
         assertEquals(committedTime, Files.getLastModifiedTime(chapterFile));
         var reopened = new StoryRepository();
         reopened.recoverChapterCommit(storyDir);
@@ -402,7 +422,10 @@ class ChapterCommitRepositoryTest {
         var stages = reopened.readStageBlueprints(storyDir);
         assertEquals(List.of(rework), stages.get(0).getFinaleAudit().getReworkTasks());
         assertEquals(2, stages.get(1).getStartChapter());
-        assertTrue(Files.readString(runDir.resolve(StorageKeys.CHAPTER_PLAN_FILE)).contains(rework));
+        assertEquals(1, stages.get(1).getReworkRound());
+        assertEquals(List.of(rework), stages.get(1).getRemainingFinaleBeats());
+        assertFalse(Files.readString(runDir.resolve(StorageKeys.CHAPTER_PLAN_FILE)).contains(rework),
+                "未规划的返工窗口不能伪装成已核验章计划");
     }
 
     @Test
@@ -674,28 +697,61 @@ class ChapterCommitRepositoryTest {
                 .restrictGeneratedRoutes(source, "【允许路线：退单】");
         var next = StageBlueprintEntity.builder().stageNo(2).volumeNo(1).startChapter(3).endChapter(4)
                 .mainLineByChapter(List.of(new StageBlueprintEntity.MainLineBeat(3, "发货"))).build();
-        var worker = new ChapterWorker();
-        ReflectionTestUtils.setField(worker, "storyRepository", repository);
-        ReflectionTestUtils.setField(worker, "stageExitReviewService", new StageExitReviewService((module, call) -> """
-                {"results":[{"conditionId":"B","verdict":"MET","chapterNo":2,"evidence":"订单正式取消。"}]}
-                """));
         String[] prose = {"沈砚接下订单。","订单正式取消。依约须退回订金。"};
+        var texts = new java.util.LinkedHashMap<Integer, String>();
         for (int no = 1; no <= 2; no++) {
             var history = repository.readChapterSummaries(dir);
             var item = ChapterPlanItemEntity.builder().chapterNo(no).title("第" + no + "章").build();
             var chapter = chapter(no, item.getTitle(), prose[no - 1]);
             var ms = ChapterManuscript.of(chapter);
+            texts.put(no, ms.content());
             var s = summaries.summarize(new StoryVO(), item, ms.content(), no, null, List.of(), history);
             s.setManuscriptHash(ms.hash());
             cn.novel.yonren.domain.novel.service.armory.memory.CharacterEvidenceBinder.bind(s, ms, history, false);
+            var priorView = NarrativeReplay.through(history, no - 1);
+            var bound = EventEvidenceBinder.bind(history, priorView, s, ms);
             var all = new java.util.ArrayList<>(history);
             all.add(s);
-            var ctx = DefaultArmoryFactory.DynamicContext.builder().stageBlueprints(List.of(source, next))
-                    .chapterSummaries(all).storyDir(dir).maxChapterCount(4).build();
             source.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(1, 2, all));
-            ReflectionTestUtils.invokeMethod(worker, "applyNarrativeDecisionAndFrame", config.getNarrative(),
-                    new StoryVO.Module(), source, no, ms, s, all, List.of(chapter), ctx, null);
-            var state = new ChapterCommitState(all, null, null, null, null, null, null, ctx.getStageBlueprints(), null);
+            List<cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision> decisions = new java.util.ArrayList<>();
+            if (no == 2) {
+                var o = source.getStageObjective();
+                var condB = o.conditions().get(0);
+                String quote = "订单正式取消。";
+                int idx = ms.content().indexOf(quote);
+                var rawEval = new cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.ConditionEvaluation(
+                        condB.conditionId(), condB.revision(), condB.description(), condB.kind(),
+                        cn.novel.yonren.domain.novel.model.valobj.narrative.ConditionVerdict.MET,
+                        List.of(new cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef(
+                                2, ms.hash(),
+                                cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef.SourceType.MANUSCRIPT,
+                                "test", idx, idx + quote.length(), quote, "EXPLICIT_NARRATION", "SUPPORT")),
+                        null, 1, 1);
+                var evals = cn.novel.yonren.domain.novel.service.armory.narrative.StageDecisionSupport.verified(List.of(rawEval), texts);
+                var preview = ChapterSummaryEntity.builder().chapterNo(no).manuscriptHash(ms.hash())
+                        .narrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.buildWithFacts(
+                                priorView, s, ms, bound.definitions(), bound.changes(), List.of(), List.of(), List.of(),
+                                config.getNarrative().getPolicyVersion())).build();
+                var prefix = new java.util.ArrayList<>(history);
+                prefix.add(preview);
+                var currentView = NarrativeReplay.through(prefix, no);
+                var dec = cn.novel.yonren.domain.novel.service.armory.narrative.StageTransitionPolicy.evaluate(
+                        new cn.novel.yonren.domain.novel.service.armory.narrative.StageTransitionPolicy.EvaluationContext(
+                                o, evals, currentView, no, ms.hash(),
+                                cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision.Scope.STAGE,
+                                false, true, false, false, java.util.Set.of()))
+                        .withExecutionControl(false, true, null)
+                        .withEvidenceRange(source.getEvidenceRangeFingerprint())
+                        .withObjectiveFingerprint(EffectiveRoutePolicy.fingerprint(o));
+                source.setStageDecision(dec);
+                decisions.add(dec);
+            }
+            s.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.buildWithFacts(
+                    priorView, s, ms, bound.definitions(), bound.changes(), decisions, List.of(), List.of(),
+                    config.getNarrative().getPolicyVersion()));
+            List<StageBlueprintEntity> blueprints = List.of(source, next);
+            EffectiveRoutePolicy.project(blueprints, next, all, no, 4, List.of(), config.getNarrative());
+            var state = new ChapterCommitState(all, null, null, null, null, null, null, blueprints, null);
             if (interruptAtHandoff && no == 2) {
                 var interrupted = new StoryRepository() {
                     @Override public void writeStageBlueprints(Path path, List<StageBlueprintEntity> stages) throws IOException {
@@ -732,14 +788,350 @@ class ChapterCommitRepositoryTest {
                 assertNull(EffectiveRoutePolicy.verifySource(restored, target, 3, saved));
                 var candidate = ChapterPlanItemEntity.builder().chapterNo(3).mainLineAdvance(action).build();
                 EffectiveRoutePolicy.bind(target, candidate, config.getNarrative());
-                var result = new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService()
-                        .prepare(new cn.novel.yonren.domain.novel.service.armory.narrative.EffectivePlanService.PrepareRequest(
-                                null, null, candidate, saved, target,
-                                dir, null, config.getNarrative(), false, null, null));
-                assertFalse(result.isBlocked(), result.blockReason());
-                assertTrue(result.impactReport().unconsumedConsequences().get(0).contains("退回订金"));
             }
         }
     }
 
+    @Test
+    void commitAndRecoverPreservesV2FactChangesAndBreakpointsIdentically() throws Exception {
+        Path dir = storyDir("20261218-story-v2-facts");
+        var ch1 = chapter(1, "立钥", "林默亲手将铜钥匙锁入内箱。");
+        var ms1 = ChapterManuscript.of(ch1);
+        var res1 = cn.novel.yonren.domain.novel.service.armory.narrative.FactTransitionPolicy.evaluate(
+                NarrativeReplay.through(List.of(), 0), ms1, List.of(
+                        cn.novel.yonren.domain.novel.service.armory.narrative.FactTransitionPolicy.CandidateChange.observation(
+                                "铜钥匙",
+                                cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange.Attribute.HOLDING,
+                                cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange.Operation.SET,
+                                "林默持有", "林默", "林默亲手将铜钥匙锁入内箱")));
+        var s1 = ChapterSummaryEntity.builder().chapterNo(1).title("立钥").summary("收好铜钥匙")
+                .manuscriptHash(ms1.hash()).build();
+        s1.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.buildWithFacts(
+                NarrativeReplay.through(List.of(), 0), s1, ms1, List.of(), List.of(), List.of(),
+                res1.admitted(), List.of(), "narrative-v2"));
+        repository.commitChapter(dir, ch1, new ChapterCommitState(List.of(s1), null, null, null, null, null, null, null, null));
+
+        var view1 = NarrativeReplay.through(repository.readChapterSummaries(dir), 1);
+        assertEquals("林默持有", view1.factOf("铜钥匙",
+                cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange.Attribute.HOLDING).value());
+
+        // 第2章写入 END 断点并在持久化阶段模拟中断，随后经 recoverChapterCommit 原子恢复
+        var ch2 = chapter(2, "失钥", "铜钥匙在渡口落入江底，再无踪迹。");
+        var ms2 = ChapterManuscript.of(ch2);
+        var res2 = cn.novel.yonren.domain.novel.service.armory.narrative.FactTransitionPolicy.evaluate(
+                view1, ms2, List.of(
+                        cn.novel.yonren.domain.novel.service.armory.narrative.FactTransitionPolicy.CandidateChange.observation(
+                                "铜钥匙",
+                                cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange.Attribute.HOLDING,
+                                cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange.Operation.END,
+                                null, null, "铜钥匙在渡口落入江底")));
+        var s2 = ChapterSummaryEntity.builder().chapterNo(2).title("失钥").summary("铜钥匙遗失")
+                .manuscriptHash(ms2.hash()).build();
+        s2.setNarrativeFrame(cn.novel.yonren.domain.novel.service.armory.narrative.NarrativeFrameBuilder.buildWithFacts(
+                view1, s2, ms2, List.of(), List.of(), List.of(), res2.admitted(), List.of(), "narrative-v2"));
+
+        List<ChapterSummaryEntity> expectedSummaries = List.of(s1, s2);
+        var interrupted = new StoryRepository() {
+            @Override
+            public void writeChapterSummaries(Path path, List<ChapterSummaryEntity> summaries) throws IOException {
+                throw new IOException("模拟 v2 摘要落盘中断");
+            }
+        };
+        assertThrows(IOException.class, () -> interrupted.commitChapter(dir, ch2,
+                new ChapterCommitState(expectedSummaries, null, null, null, null, null, null, null, null)));
+        assertTrue(Files.exists(journal(dir)));
+
+        var reopened = new StoryRepository();
+        reopened.recoverChapterCommit(dir);
+        assertFalse(Files.exists(journal(dir)));
+
+        var recoveredSummaries = reopened.readChapterSummaries(dir);
+        var recoveredView = NarrativeReplay.through(recoveredSummaries, 2);
+        var expectedView = NarrativeReplay.through(expectedSummaries, 2);
+        assertEquals(expectedView.viewHash(), recoveredView.viewHash());
+        assertEquals(expectedView.factPrefixFingerprint(), recoveredView.factPrefixFingerprint());
+        assertEquals(NarrativeReplay.FactStatus.ENDED, recoveredView.factOf("铜钥匙",
+                cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange.Attribute.HOLDING).status());
+        assertFalse(recoveredView.hasHistoryCorruption());
+    }
+
+
+    @Test
+    void miniArcRestoresOnlyCommittedFactsAndFinaleFromDisk() throws Exception {
+        var dir = storyDir("20261220-story-0001");
+        repository.writeStoryMeta(dir, new IStoryRepository.StoryMeta(2, "MINI_ARC"));
+        var first = summary(1, "约好周六归还");
+        first.setArcStart(ChapterSummaryEntity.ArcStart.builder().goal("借钥匙").build());
+        first.setArcOutcome("借到钥匙");
+        first.setArcOutcomeEvidence("借到了钥匙");
+        first.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange(
+                "归还日", "AGREEMENT", "周六", "SET", "约好周六归还", 1)));
+        repository.commitChapter(dir, chapter(1, "借用", "借到了钥匙，约好周六归还。"), List.of(first), null);
+
+        var restored = repository.readChapterSummaries(dir);
+        var view = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.view(restored, 2);
+        assertTrue(view.closed());
+        assertNull(ChapterSummaryEntity.completionOf(restored));
+        assertEquals("周六", view.facts().get(0).getValue());
+
+        var second = summary(2, "如约归还");
+        second.setArcStart(ChapterSummaryEntity.ArcStart.builder().goal("还钥匙").bible(view.facts()).build());
+        second.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange(
+                "归还日", "AGREEMENT", null, "END", "已经归还", 2)));
+        second.setTimePointEvidence("2002年6月29日");
+        second.setCompletionState("PENDING_FINALE_AUDIT");
+        repository.commitChapter(dir, chapter(2, "归还", "2002年6月29日，钥匙已经归还。"),
+                List.of(restored.get(0), second), null);
+        var pending = repository.readChapterSummaries(dir);
+        assertEquals("PENDING_FINALE_AUDIT", ChapterSummaryEntity.completionOf(pending));
+        pending.get(1).setFinaleAudit(cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity.builder()
+                .overallPass(true).note("终审完成").build());
+        pending.get(1).setCompletionState("STORY_COMPLETED");
+        repository.writeChapterSummaries(dir, pending);
+
+        var reopened = new StoryRepository();
+        var history = reopened.readChapterSummaries(dir);
+        assertEquals("MINI_ARC", reopened.readStoryMeta(dir).planningMode());
+        assertEquals("STORY_COMPLETED", ChapterSummaryEntity.completionOf(history));
+        assertTrue(history.get(1).getFinaleAudit().isOverallPass());
+        assertEquals("2002年6月29日", history.get(1).getTimePointEvidence());
+        assertTrue(cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.view(history, 3).facts().isEmpty());
+        assertTrue(reopened.readStageBlueprints(dir).isEmpty());
+    }
+
+    private ChapterCommitState arcState(List<ChapterSummaryEntity> summaries) {
+        return new ChapterCommitState(summaries, null, List.of(), null, null, null, null, null, null);
+    }
+
+    private ChapterCommitState.PlanArchive arcArchive(int no, ChapterContentEntity chapter, String summary) {
+        var plan = ChapterPlanItemEntity.builder().chapterNo(no).title(chapter.getTitle())
+                .goal(summary).build();
+        return new ChapterCommitState.PlanArchive(plan, ChapterManuscript.of(chapter).hash(),
+                Map.of("strategy", "MINI_ARC_WHOLE"));
+    }
+
+    @Test
+    void arcCommitPublishesWholeArcOnceAndKeepsLegacyBlueprintsUntouched() throws Exception {
+        Path dir = storyDir("20261223-story-0001");
+        repository.writeStoryMeta(dir, new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+        repository.commitChapter(dir, chapter(1, "旧章", "第一章正文"),
+                List.of(summary(1, "旧摘要")), null);
+        var legacyStage = StageBlueprintEntity.builder().stageNo(1).startChapter(1).endChapter(10)
+                .stageGoal("旧模式蓝图").build();
+        repository.writeStageBlueprints(dir, List.of(legacyStage));
+
+        var ch2 = chapter(2, "清晨询价", "林叔说：“留十块钱的货，最迟下周五回话。”\n\n阿青记下。");
+        var ch3 = chapter(3, "渡口耽搁", "去渡口的路上耽搁了两天。\n\n阿青没有付定金。");
+        var ch4 = chapter(4, "回话未定", "下周五还没到，阿青把话又核对了一遍。");
+        var s2 = summary(2, "林叔留货待回话");
+        s2.setManuscriptHash(ChapterManuscript.of(ch2).hash());
+        var s3 = summary(3, "赶路未付款");
+        s3.setManuscriptHash(ChapterManuscript.of(ch3).hash());
+        var s4 = summary(4, "本幕阿青询价留货，未付定金，等周五回话");
+        s4.setManuscriptHash(ChapterManuscript.of(ch4).hash());
+        s4.setStoryClock(cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock.builder()
+                .elapsedDays(2).displayTime("2002年6月20日 周四").build());
+        s4.setTimePoint("2002年6月20日 周四");
+        s4.setTimePointScope("CURRENT");
+        s4.setArcReview(ChapterSummaryEntity.ArcReview.builder()
+                .startChapter(2).brief(s4.getSummary())
+                .progress(List.of(ChapterSummaryEntity.ArcProgress.builder()
+                        .outlineRef("留货约定").outcome("只询价留货，尚未付定金")
+                        .chapterNo(2).paragraphStart(1).paragraphEnd(1)
+                        .evidence("留十块钱的货，最迟下周五回话").build()))
+                .build());
+        s4.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange(
+                "留货约定", "AGREEMENT", "十块钱的货最迟下周五回话", "SET", "留十块钱的货，最迟下周五回话",
+                2, "2-1", null, 1, 1)));
+
+        List<ChapterSummaryEntity> all = List.of(repository.readChapterSummaries(dir).get(0), s2, s3, s4);
+        repository.commitArc(dir, List.of(ch2, ch3, ch4), arcState(all), List.of(
+                arcArchive(2, ch2, s2.getSummary()), arcArchive(3, ch3, s3.getSummary()),
+                arcArchive(4, ch4, s4.getSummary())), repository.chapterWorkBasis(dir));
+
+        assertFalse(Files.exists(journal(dir)));
+        assertEquals(4, repository.readChapterNumbers(dir).size());
+        assertEquals("林叔说：“留十块钱的货，最迟下周五回话。”\n\n阿青记下。", repository.readChapter(dir, 2).getContent());
+        var saved = repository.readChapterSummaries(dir);
+        assertEquals(4, saved.size());
+        assertNull(saved.get(1).getArcReview());
+        assertNull(saved.get(1).getStoryClock());
+        assertNull(saved.get(2).getArcReview());
+        assertEquals(2, saved.get(3).getArcReview().getStartChapter());
+        assertEquals("留货约定", saved.get(3).getFactChanges().get(0).getKey());
+        assertEquals("2-1", saved.get(3).getFactChanges().get(0).getFactId());
+        assertEquals("清晨询价", repository.readChapterPlanItem(dir, 2).getTitle());
+        assertEquals("旧模式蓝图", repository.readStageBlueprints(dir).get(0).getStageGoal());
+
+        var map = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.replayFactMap(saved, 5);
+        assertEquals(1, map.size());
+        assertEquals("留货约定", map.values().iterator().next().getKey());
+    }
+
+    @Test
+    void arcCommitRecoversFromInterruptionsWithoutDuplicatesOrPrematureArcEndFacts() throws Exception {
+        for (String point : List.of("second-chapter", "summaries", "consistency-after-summaries")) {
+            Path dir = storyDir("20261223-story-010" + List.of("second-chapter", "summaries", "consistency-after-summaries").indexOf(point));
+            repository.commitChapter(dir, chapter(1, "前章", "前章正文"), List.of(summary(1, "前章摘要")), null);
+            var ch2 = chapter(2, "二", "第二章正文");
+            var ch3 = chapter(3, "三", "第三章正文");
+            var s1 = repository.readChapterSummaries(dir).get(0);
+            var s2 = summary(2, "第二章摘要");
+            var s3 = summary(3, "第三章摘要");
+            s3.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(2).brief("整幕回顾").build());
+            s3.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange(
+                    "身份", "IDENTITY", "账房掌柜", "SET", "第三章正文", 3, "3-1", null, 1, 1)));
+            List<ChapterSummaryEntity> all = List.of(s1, s2, s3);
+            var state = arcState(all);
+            var archives = List.of(arcArchive(2, ch2, "第二章摘要"), arcArchive(3, ch3, "第三章摘要"));
+            String basis = repository.chapterWorkBasis(dir);
+
+            StoryRepository failing = new StoryRepository() {
+                @Override
+                public void writeChapters(Path path, List<ChapterContentEntity> chapters) throws IOException {
+                    if ("second-chapter".equals(point) && chapters.get(0).getChapterNo() == 3) {
+                        throw new IOException("模拟第二章写入中断");
+                    }
+                    super.writeChapters(path, chapters);
+                }
+                @Override
+                public void writeChapterSummaries(Path path, List<ChapterSummaryEntity> summaries) throws IOException {
+                    if ("summaries".equals(point)) {
+                        throw new IOException("模拟摘要写入中断");
+                    }
+                    super.writeChapterSummaries(path, summaries);
+                }
+                @Override
+                public void writeConsistencyIndex(Path path, ConsistencyIndexEntity index) throws IOException {
+                    if ("consistency-after-summaries".equals(point)) {
+                        throw new IOException("模拟写状态后清日志前中断");
+                    }
+                    super.writeConsistencyIndex(path, index);
+                }
+            };
+            assertThrows(IOException.class, () -> failing.commitArc(dir, List.of(ch2, ch3), state, archives, basis));
+            assertTrue(Files.exists(journal(dir)));
+
+            // 已保存的中间章（本章首章 ch2）绝不能挂上幕尾事实或 arcReview；
+            // 若摘要已整体落盘（写状态后中断），对应整幕各章正文必须都已落盘。
+            List<ChapterSummaryEntity> diskBeforeRecover = repository.readChapterSummaries(dir);
+            if (diskBeforeRecover.size() >= 2) {
+                assertNull(diskBeforeRecover.get(1).getArcReview());
+                assertNull(diskBeforeRecover.get(1).getFactChanges());
+            }
+            boolean reviewOnDisk = diskBeforeRecover.stream().anyMatch(s -> s.getArcReview() != null);
+            if (reviewOnDisk) {
+                assertEquals(List.of(1, 2, 3), repository.readChapterNumbers(dir));
+            }
+
+            var reopened = new StoryRepository();
+            reopened.recoverChapterCommit(dir);
+            reopened.recoverChapterCommit(dir);
+            assertFalse(Files.exists(journal(dir)));
+            assertEquals(List.of(1, 2, 3), reopened.readChapterNumbers(dir));
+            assertEquals("第二章正文", reopened.readChapter(dir, 2).getContent());
+            assertEquals("第三章正文", reopened.readChapter(dir, 3).getContent());
+            var recovered = reopened.readChapterSummaries(dir);
+            assertEquals(3, recovered.size());
+            assertEquals("整幕回顾", recovered.get(2).getArcReview().getBrief());
+            assertEquals("3-1", recovered.get(2).getFactChanges().get(0).getFactId());
+            assertEquals("第三章正文", reopened.readChapter(dir, 3).getContent());
+        }
+    }
+
+    @Test
+    void arcCommitRefusesBasisDriftAndExternalEditDuringRecovery() throws Exception {
+        Path dir = storyDir("20261223-story-0200");
+        repository.commitChapter(dir, chapter(1, "前章", "原正文"), List.of(summary(1, "前章摘要")), null);
+        String basis = repository.chapterWorkBasis(dir);
+        repository.saveHumanEdit(dir, chapter(1, "前章", "作者手改原正文"), new IStoryRepository.PendingChapterEdit(1, false));
+
+        var ch2 = chapter(2, "二", "第二章正文");
+        var s2 = summary(2, "第二章摘要");
+        s2.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(2).brief("幕回顾").build());
+        var failing = new StoryRepository() {
+            @Override
+            public void writeChapterSummaries(Path path, List<ChapterSummaryEntity> summaries) throws IOException {
+                throw new IOException("中断");
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> repository.commitArc(dir,
+                List.of(ch2), arcState(List.of(summary(1, "前章摘要"), s2)), List.of(), basis));
+        assertEquals("作者手改原正文", repository.readChapter(dir, 1).getContent());
+        assertEquals(List.of(1), repository.readChapterNumbers(dir));
+
+        // 新依据下进入日志写入，随后外部改动第 2 章，恢复不得覆盖外部修改
+        String freshBasis = repository.chapterWorkBasis(dir);
+        var interrupted = new StoryRepository() {
+            @Override
+            public void writeChapterSummaries(Path path, List<ChapterSummaryEntity> summaries) throws IOException {
+                throw new IOException("中断在摘要前");
+            }
+        };
+        s2.setManuscriptHash(ChapterManuscript.of(ch2).hash());
+        assertThrows(IOException.class, () -> interrupted.commitArc(dir,
+                List.of(ch2), arcState(List.of(repository.readChapterSummaries(dir).get(0), s2)),
+                List.of(arcArchive(2, ch2, "第二章摘要")), freshBasis));
+        assertTrue(Files.exists(journal(dir)));
+        repository.writeChapters(dir, List.of(chapter(2, "外部标题", "外部改稿内容")));
+
+        var reopened = new StoryRepository();
+        assertThrows(IllegalStateException.class, () -> reopened.recoverChapterCommit(dir));
+        assertEquals("外部改稿内容", reopened.readChapter(dir, 2).getContent());
+        assertTrue(Files.exists(journal(dir)));
+    }
+
+    @Test
+    void cancellationUnderStoryLockLeavesNoJournalToReplay() throws Exception {
+        Path dir = storyDir("20261224-story-0001");
+        var chapter = chapter(1, "开端", "第一幕正文。");
+        var summary = summary(1, "首幕回顾");
+        summary.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1).brief("首幕回顾").build());
+        assertThrows(java.util.concurrent.CancellationException.class, () -> repository.commitArc(
+                dir, List.of(chapter), arcState(List.of(summary)), List.of(arcArchive(1, chapter, "首幕回顾")),
+                null, () -> { throw new java.util.concurrent.CancellationException(); }));
+        assertFalse(Files.exists(journal(dir)));
+        repository.recoverChapterCommit(dir);
+        assertTrue(repository.readChapterNumbers(dir).isEmpty());
+    }
+
+    @Test
+    void rollbackToCheckpointDropsLaterArcReviewsProgressFactsAndArchives() throws Exception {
+        Path dir = storyDir("20261224-story-0001");
+        repository.writeStoryMeta(dir, new IStoryRepository.StoryMeta(0, "MINI_ARC"));
+
+        var ch1 = chapter(1, "第一幕末", "主角拒绝了低价强买。\n\n只答应出租铺面。");
+        var s1 = summary(1, "第一幕回顾");
+        s1.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1).brief("第一幕回顾")
+                .progress(List.of(ChapterSummaryEntity.ArcProgress.builder().outlineRef("卖铺")
+                        .outcome("拒绝低价强买").chapterNo(1).evidence("拒绝了低价强买").build())).build());
+        s1.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange(
+                "铺面", "OTHER", "只租不卖", "SET", "只答应出租铺面", 1, "1-1", null, 2, 2)));
+        repository.commitArc(dir, List.of(ch1), arcState(List.of(s1)),
+                List.of(arcArchive(1, ch1, "第一幕回顾")), null);
+        String cp1 = repository.snapshotCheckpoint(dir, CheckpointType.MANUAL, "第一幕后");
+
+        var ch2 = chapter(2, "第二幕末", "后来主角反悔把铺子卖了。");
+        var s2 = summary(2, "第二幕回顾");
+        s2.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(2).brief("第二幕回顾").build());
+        s2.setFactChanges(List.of(new ChapterSummaryEntity.ArcFactChange(
+                "铺面", "OTHER", "已出售", "SET", "反悔把铺子卖了", 2, "2-1", null, 1, 1)));
+        repository.commitArc(dir, List.of(ch2), arcState(List.of(s1, s2)),
+                List.of(arcArchive(2, ch2, "第二幕回顾")), null);
+        assertEquals(2, repository.readChapterNumbers(dir).size());
+        assertTrue(cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.currentFacts(
+                repository.readChapterSummaries(dir), 3, null).stream()
+                .anyMatch(f -> "已出售".equals(f.getValue())));
+
+        repository.restoreCheckpoint(dir, cp1);
+        assertEquals(List.of(1), repository.readChapterNumbers(dir));
+        var restored = repository.readChapterSummaries(dir);
+        assertEquals(1, restored.size());
+        assertEquals("第一幕回顾", restored.get(0).getArcReview().getBrief());
+        assertEquals("只租不卖", restored.get(0).getFactChanges().get(0).getValue());
+        assertNull(repository.readChapterPlanItem(dir, 2));
+        assertEquals(1, cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.currentFacts(
+                restored, 2, null).size());
+        assertNoTmpResidue(dir);
+    }
 }

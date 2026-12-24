@@ -23,6 +23,27 @@ public final class StoryCommandAssembler {
 
     /** Qdrant 集合名保守白名单：字母数字开头，1-63 位，仅字母数字/下划线/连字符 */
     static final Pattern WORLD_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$");
+    private static final Pattern INLINE_CHARACTER_PROFILES = Pattern.compile("(?:^|[\\r\\n。！？；;\\s])主要人物\\s*[:：]\\s*");
+
+    /** 兼容把「主要人物：...」粘贴在「主人公」末尾的输入，拆出独立字段避免后续截断丢失配角与既定事实。 */
+    public static String[] splitProtagonistAndCharacters(String protagonist, String characterProfiles) {
+        if (StringUtils.isNotBlank(characterProfiles) || StringUtils.isBlank(protagonist)) {
+            return new String[]{protagonist, characterProfiles};
+        }
+        var matcher = INLINE_CHARACTER_PROFILES.matcher(protagonist);
+        if (!matcher.find()) {
+            return new String[]{protagonist, characterProfiles};
+        }
+        int splitStart = matcher.start();
+        // 保留前面的句末标点（如句号），仅从「主要人物」标签前切开
+        int labelStart = protagonist.indexOf("主要人物", splitStart);
+        String cleanProtagonist = labelStart > 0 ? protagonist.substring(0, labelStart).strip() : protagonist.strip();
+        String extractedCharacters = protagonist.substring(matcher.end()).strip();
+        if (extractedCharacters.isEmpty()) {
+            return new String[]{protagonist, characterProfiles};
+        }
+        return new String[]{cleanProtagonist.isEmpty() ? protagonist.strip() : cleanProtagonist, extractedCharacters};
+    }
 
     private StoryCommandAssembler() {
     }
@@ -30,6 +51,7 @@ public final class StoryCommandAssembler {
     public static ArmoryCommandEntity toCommand(StoryGenerateRequestDTO request, StoryProperties storyProperties) {
         String worldId = validateWorldId(request.getWorldId());
 
+        String[] splitCast = splitProtagonistAndCharacters(request.getProtagonist(), null);
         StoryContextEntity storyContextEntity = StoryContextEntity.builder()
                 .novel_title(request.getNovel_title())
                 .theme(request.getTheme())
@@ -38,7 +60,8 @@ public final class StoryCommandAssembler {
                 .perspective(request.getPerspective())
                 .targetAudience(request.getTargetAudience())
                 .tone(request.getTone())
-                .protagonist(request.getProtagonist())
+                .protagonist(splitCast[0])
+                .characterProfiles(splitCast[1])
                 .outline(request.getOutline())
                 .chapterGoal(request.getChapterGoal())
                 .chapterCount(request.getChapterCount())
@@ -54,6 +77,7 @@ public final class StoryCommandAssembler {
                 .resumeStoryDir(request.getResumeStoryDir())
                 .maxChapterCount(request.getMaxChapterCount())
                 .creativeNotes(request.getCreativeNotes())
+                .planningMode(request.getPlanningMode())
                 .build();
 
         // 默认模型配置装配上移至触发层：未显式传入 storyVO 时用 yml 配置补齐
@@ -104,6 +128,11 @@ public final class StoryCommandAssembler {
 
     public static int effectiveCheatUsageInterval(Integer interval) {
         return interval == null ? 3 : Math.max(1, interval);
+    }
+
+    /** 仅当作者或历史存档显式给出了使用频率时才返回正整数，未提供时返回 null，不强行默认推导 3 章纪律。 */
+    public static Integer explicitCheatUsageInterval(Integer interval) {
+        return interval == null ? null : Math.max(1, interval);
     }
 
     static String validateWorldId(String worldId) {
