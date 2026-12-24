@@ -50,6 +50,12 @@ public class StoryGenerateRequestDTO {
 
     /** 可选人物深度模式；缺省/OFF不新增卡片、上下文或模型调用。 */
     private String characterDepthMode;
+
+    /**
+     * 可选规划模式（仅新书创建时生效）：LEGACY 原卷/阶段蓝图链路；MINI_ARC 小幕推进。
+     * 缺省时使用 story.new-book-planning-mode；续写已建书始终沿用原书固化模式。
+     */
+    private String planningMode;
 }
 
 

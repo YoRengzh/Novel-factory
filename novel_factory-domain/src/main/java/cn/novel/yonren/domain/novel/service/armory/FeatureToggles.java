@@ -41,6 +41,8 @@ public class FeatureToggles {
     public static final String CANDIDATE = "candidate";
     /** 账本挂起事实裁决（每章至多 1 次） */
     public static final String LEDGER_ADJUDICATE = "ledgerAdjudicate";
+    /** 章节摘要自动挖伏笔与旧伏笔账全链路（默认关闭：停用每章自动挖伏笔，旧自动伏笔账不注入摘要/规划/写手、不触发自动核销、阶段清账与健康扣分；保留历史数据与作者手工安排，显式开启恢复原流程） */
+    public static final String AUTO_EXTRACT_FORESHADOW = "autoExtractForeshadow";
     /** 全书质量评分（每 N 章抽样） */
     public static final String QUALITY_REVIEW = "qualityReview";
     /** 动态资料选择与注入（每章 1 次小调用 + 注入字符预算） */
@@ -73,6 +75,8 @@ public class FeatureToggles {
                 "触发时 +2 次整章级调用（约 20 分钟）"),
         LEDGER_ADJUDICATE(FeatureToggles.LEDGER_ADJUDICATE, "账本事实裁决",
                 "回读正文判定悬而未决的状态/一致性事实；关掉则挂起项按未成立处理", "每章至多 1 次调用"),
+        AUTO_EXTRACT_FORESHADOW(FeatureToggles.AUTO_EXTRACT_FORESHADOW, "摘要自动挖伏笔",
+                "默认关闭：停用每章自动挖伏笔，且旧自动伏笔账不注入摘要/规划/写手、不触发自动核销、阶段清账与健康扣分；保留历史数据与作者手工安排，显式开启恢复原流程", "不增加调用，关闭可消除自动伏笔噪音"),
         QUALITY_REVIEW(FeatureToggles.QUALITY_REVIEW, "全书质量评分",
                 "每 N 章抽样打分写趋势；低频高价值，但会额外调用", "每 10 章约 3 次调用"),
         REFERENCE_SELECTOR(FeatureToggles.REFERENCE_SELECTOR, "动态资料注入",
@@ -200,6 +204,7 @@ public class FeatureToggles {
                     && storyProperties.getCandidate().isEnabled();
             case LEDGER_ADJUDICATE -> storyProperties.getLedgerAdjudicate() != null
                     && storyProperties.getLedgerAdjudicate().isEnabled();
+            case AUTO_EXTRACT_FORESHADOW -> storyProperties.isAutoExtractForeshadowEnabled();
             case QUALITY_REVIEW -> qualityReviewProperties.isEnabled();
             case REFERENCE_SELECTOR -> referenceSelectorProperties.isEnabled();
             case STORY_MEMORY -> storyMemoryProperties.isEnabled();
@@ -234,6 +239,11 @@ public class FeatureToggles {
             case LEDGER_ADJUDICATE -> {
                 if (storyProperties.getLedgerAdjudicate() != null) {
                     storyProperties.getLedgerAdjudicate().setEnabled(value);
+                }
+            }
+            case AUTO_EXTRACT_FORESHADOW -> {
+                if (storyProperties.getSummary() != null) {
+                    storyProperties.getSummary().setAutoExtractForeshadow(value);
                 }
             }
             case QUALITY_REVIEW -> qualityReviewProperties.setEnabled(value);

@@ -99,18 +99,24 @@ public class LlmRuntimeConfig {
         /** 全局选中的中转站 id；null/空=手动模式（沿用 baseUrl/apiKey 覆盖字段与 yml 静态值） */
         private String providerId;
 
-        /** 叙事动态控制覆盖（mode / maxAutoScope / stageTransition / strictCharacterSupport）；null=沿用 yml 静态值 */
+        /** 叙事、规划和因果核验运行时覆盖；null=沿用 yml 静态值 */
         private NarrativeOverlay narrative;
 
         @Data
         public static class NarrativeOverlay {
+            private String planStrategy;
+            private Boolean rollingSingleChapter;
+            private String planMode;
+            private String actionDependencyMode;
             private String mode;
             private String maxAutoScope;
             private String stageTransition;
             private Boolean strictCharacterSupport;
 
             public boolean isEmpty() {
-                return StringUtils.isBlank(mode) && StringUtils.isBlank(maxAutoScope)
+                return StringUtils.isBlank(planStrategy) && rollingSingleChapter == null
+                        && StringUtils.isBlank(planMode) && StringUtils.isBlank(actionDependencyMode)
+                        && StringUtils.isBlank(mode) && StringUtils.isBlank(maxAutoScope)
                         && StringUtils.isBlank(stageTransition) && strictCharacterSupport == null;
             }
         }
@@ -218,6 +224,10 @@ public class LlmRuntimeConfig {
     private volatile StoryProperties.NarrativeProperties.AutoScope staticNarrativeScope;
     private volatile StoryProperties.NarrativeProperties.StageTransitionMode staticNarrativeStageTransition;
     private volatile Boolean staticNarrativeStrictSupport;
+    private StoryProperties.PlanProperties.Strategy staticPlanStrategy;
+    private Boolean staticRollingSingleChapter;
+    private StoryProperties.CausalityProperties.Mode staticPlanMode;
+    private StoryProperties.CausalityProperties.Mode staticActionDependencyMode;
 
     /** 资料选择器静态模式（viewFull 全量视图用；未注入时资料选择器生效值退化为纯覆盖判断） */
     private volatile ReferenceSelectorProperties referenceSelectorProperties;
@@ -232,7 +242,13 @@ public class LlmRuntimeConfig {
             this.staticNarrativeStageTransition = n.getStageTransition() == null
                     ? StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE : n.getStageTransition();
             this.staticNarrativeStrictSupport = n.isStrictCharacterSupport();
-            applyNarrative(this.overlay == null ? null : this.overlay.getNarrative());
+            var plan = storyProperties.getPlan();
+            var causality = storyProperties.getCausality();
+            this.staticPlanStrategy = plan.getStrategy();
+            this.staticRollingSingleChapter = plan.isRollingSingleChapter();
+            this.staticPlanMode = causality.getPlanMode();
+            this.staticActionDependencyMode = causality.getActionDependencyMode();
+            applyNarrative(this.overlay == null ? null : this.overlay.getNarrative(), false);
         }
     }
 
@@ -270,11 +286,11 @@ public class LlmRuntimeConfig {
     public synchronized LlmConfigDTO save(LlmConfigSaveRequestDTO request) {
         Overlay next = new Overlay();
         if (request.isReset()) {
+            applyNarrative(null, true);
             overlay = next;
             if (featureToggles != null) {
                 featureToggles.apply(null);
             }
-            applyNarrative(null);
             persist(next);
             log.info("LLM 运行时覆盖已清空，回退静态配置");
             return view();
@@ -329,6 +345,8 @@ public class LlmRuntimeConfig {
         mergeReferenceMode(current, next, request);
         mergeToggles(current, next, request);
         mergeNarrative(current, next, request);
+        // 先校验完整组合，非法保存不得改变运行配置或覆盖文件。
+        applyNarrative(next.getNarrative(), true);
         overlay = next;
         // 新一轮保存后重置同名兜底告警：再次配错时还能提醒一次
         sameNameFallbackWarned = false;
@@ -337,7 +355,6 @@ public class LlmRuntimeConfig {
         if (featureToggles != null) {
             featureToggles.apply(next.getToggles());
         }
-        applyNarrative(next.getNarrative());
         // ⚠️ 绝不打印整个 Overlay：Lombok @Data 的 toString 会带出 apiKey / embedApiKey /
         // 每个场景的 apiKey 明文，而这条 INFO 会落到 data/log/log_info.log（保留 15 天、随排障日志外发）。
         // view() 特意做了掩码，日志这里必须同口径
@@ -362,36 +379,38 @@ public class LlmRuntimeConfig {
             return;
         }
         LlmConfigSaveRequestDTO.NarrativeOverride incoming = request.getNarrative();
-        Overlay.NarrativeOverlay base = current == null ? null : current.getNarrative();
+        Overlay.NarrativeOverlay base = sanitizeNarrativeOverlay(current == null ? null : current.getNarrative());
         if (incoming == null) {
             next.setNarrative(base);
             return;
         }
+        // 单轨精简后仅保留单章滚动规划（rollingSingleChapter）运行时覆盖；
+        // 旧版 ADAPTIVE / narrative=APPLY / planMode=ENFORCE 等退役字段不再允许写入覆盖，
+        // 避免前端下线控件后遗留值在后台长期劫持摘要与规划链路。
         Overlay.NarrativeOverlay merged = new Overlay.NarrativeOverlay();
-        if (incoming.getMode() != null) {
-            String trimmed = StringUtils.trimToNull(incoming.getMode());
-            merged.setMode(trimmed == null ? null : parseNarrativeMode(trimmed).name());
-        } else if (base != null) {
-            merged.setMode(base.getMode());
-        }
-        if (incoming.getMaxAutoScope() != null) {
-            String trimmed = StringUtils.trimToNull(incoming.getMaxAutoScope());
-            merged.setMaxAutoScope(trimmed == null ? null : parseNarrativeScope(trimmed).name());
-        } else if (base != null) {
-            merged.setMaxAutoScope(base.getMaxAutoScope());
-        }
-        if (incoming.getStageTransition() != null) {
-            String trimmed = StringUtils.trimToNull(incoming.getStageTransition());
-            merged.setStageTransition(trimmed == null ? null : parseNarrativeStageTransition(trimmed).name());
-        } else if (base != null) {
-            merged.setStageTransition(base.getStageTransition());
-        }
-        if (incoming.getStrictCharacterSupport() != null) {
-            merged.setStrictCharacterSupport(incoming.getStrictCharacterSupport());
-        } else if (base != null) {
-            merged.setStrictCharacterSupport(base.getStrictCharacterSupport());
-        }
+        merged.setRollingSingleChapter(incoming.getRollingSingleChapter() != null
+                ? incoming.getRollingSingleChapter() : base == null ? null : base.getRollingSingleChapter());
         next.setNarrative(merged.isEmpty() ? null : merged);
+    }
+
+    private static Overlay.NarrativeOverlay sanitizeNarrativeOverlay(Overlay.NarrativeOverlay source) {
+        if (source == null || source.getRollingSingleChapter() == null) {
+            return null;
+        }
+        Overlay.NarrativeOverlay clean = new Overlay.NarrativeOverlay();
+        clean.setRollingSingleChapter(source.getRollingSingleChapter());
+        return clean;
+    }
+
+    private static <E extends Enum<E>> String mergeEnum(String incoming, String previous, Class<E> type, String label) {
+        if (incoming == null) return previous;
+        String trimmed = StringUtils.trimToNull(incoming);
+        if (trimmed == null) return null;
+        try {
+            return Enum.valueOf(type, trimmed.toUpperCase(java.util.Locale.ROOT)).name();
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("不支持的" + label + "：" + incoming);
+        }
     }
 
     private static StoryProperties.NarrativeProperties.Mode parseNarrativeMode(String raw) {
@@ -418,7 +437,7 @@ public class LlmRuntimeConfig {
         }
     }
 
-    private void applyNarrative(Overlay.NarrativeOverlay narrativeOverlay) {
+    private void applyNarrative(Overlay.NarrativeOverlay narrativeOverlay, boolean validate) {
         StoryProperties props = this.storyProperties;
         if (props == null || props.getNarrative() == null) {
             return;
@@ -445,13 +464,37 @@ public class LlmRuntimeConfig {
                 ? parseNarrativeStageTransition(narrativeOverlay.getStageTransition()) : baseTransition);
         target.setStrictCharacterSupport(narrativeOverlay != null && narrativeOverlay.getStrictCharacterSupport() != null
                 ? narrativeOverlay.getStrictCharacterSupport() : baseStrict);
+        var view = toNarrativeView(props, narrativeOverlay);
+        var plan = new StoryProperties.PlanProperties();
+        plan.setBranches(props.getPlan().getBranches());
+        plan.setStrategy(StoryProperties.PlanProperties.Strategy.valueOf(view.getEffectivePlanStrategy()));
+        plan.setRollingSingleChapter(view.isEffectiveRollingSingleChapter());
+        var causality = new StoryProperties.CausalityProperties();
+        causality.setAuditMode(props.getCausality().getAuditMode());
+        causality.setPlanMode(StoryProperties.CausalityProperties.Mode.valueOf(view.getEffectivePlanMode()));
+        causality.setActionDependencyMode(StoryProperties.CausalityProperties.Mode.valueOf(view.getConfiguredActionDependencyMode()));
+        if (validate) {
+            var candidate = new StoryProperties();
+            candidate.setPlan(plan);
+            candidate.setNarrative(target);
+            candidate.setCausality(causality);
+            try {
+                candidate.validatePlanning();
+            } catch (IllegalStateException e) {
+                throw new IllegalArgumentException(e.getMessage(), e);
+            }
+        }
         props.setNarrative(target);
+        props.setPlan(plan);
+        props.setCausality(causality);
+        log.info("规划运行时配置已应用：strategy={}, rollingSingleChapter={}, planMode={}, actionDependencyMode={}, effectiveActionDependencyMode={}",
+                plan.getStrategy(), plan.isRollingSingleChapter(), causality.getPlanMode(),
+                causality.getActionDependencyMode(), causality.effectiveActionDependencyMode());
         log.info("叙事运行时配置已应用：mode={}, maxAutoScope={}, stageTransition={}, strictCharacterSupport={}",
                 target.getMode(), target.getMaxAutoScope(), target.getStageTransition(), target.isStrictCharacterSupport());
     }
 
-    private LlmConfigDTO.NarrativeConfigView toNarrativeView(StoryProperties statics) {
-        Overlay.NarrativeOverlay ov = overlay == null ? null : overlay.getNarrative();
+    private LlmConfigDTO.NarrativeConfigView toNarrativeView(StoryProperties statics, Overlay.NarrativeOverlay ov) {
         var live = statics == null ? null : statics.getNarrative();
         var sMode = staticNarrativeMode != null ? staticNarrativeMode
                 : (live != null && live.getMode() != null ? live.getMode() : StoryProperties.NarrativeProperties.Mode.OFF);
@@ -463,6 +506,27 @@ public class LlmRuntimeConfig {
                 : (live != null && live.isStrictCharacterSupport());
 
         LlmConfigDTO.NarrativeConfigView view = new LlmConfigDTO.NarrativeConfigView();
+        var plan = statics == null ? new StoryProperties.PlanProperties() : statics.getPlan();
+        var causality = statics == null ? new StoryProperties.CausalityProperties() : statics.getCausality();
+        var strategy = staticPlanStrategy != null ? staticPlanStrategy : plan.getStrategy();
+        boolean rolling = staticRollingSingleChapter != null ? staticRollingSingleChapter : plan.isRollingSingleChapter();
+        var planMode = staticPlanMode != null ? staticPlanMode : causality.getPlanMode();
+        var actionMode = staticActionDependencyMode != null ? staticActionDependencyMode : causality.getActionDependencyMode();
+        view.setStaticPlanStrategy(strategy.name());
+        view.setOverridePlanStrategy(ov == null ? null : ov.getPlanStrategy());
+        view.setEffectivePlanStrategy(StringUtils.defaultIfBlank(view.getOverridePlanStrategy(), strategy.name()));
+        view.setStaticRollingSingleChapter(rolling);
+        view.setOverrideRollingSingleChapter(ov == null ? null : ov.getRollingSingleChapter());
+        view.setEffectiveRollingSingleChapter(view.getOverrideRollingSingleChapter() != null
+                ? view.getOverrideRollingSingleChapter() : rolling);
+        view.setStaticPlanMode(planMode.name());
+        view.setOverridePlanMode(ov == null ? null : ov.getPlanMode());
+        view.setEffectivePlanMode(StringUtils.defaultIfBlank(view.getOverridePlanMode(), planMode.name()));
+        view.setStaticActionDependencyMode(actionMode.name());
+        view.setOverrideActionDependencyMode(ov == null ? null : ov.getActionDependencyMode());
+        view.setConfiguredActionDependencyMode(StringUtils.defaultIfBlank(view.getOverrideActionDependencyMode(), actionMode.name()));
+        view.setEffectiveActionDependencyMode("ENFORCE".equals(view.getEffectivePlanMode())
+                ? view.getConfiguredActionDependencyMode() : "OFF");
         view.setStaticMode(sMode.name());
         view.setOverrideMode(ov == null ? null : ov.getMode());
         view.setEffectiveMode(ov != null && StringUtils.isNotBlank(ov.getMode()) ? ov.getMode() : sMode.name());
@@ -829,6 +893,7 @@ public class LlmRuntimeConfig {
             copy.setProviders(providers);
         }
         copy.setProviderId(source.getProviderId());
+        copy.setNarrative(source.getNarrative());
         return copy;
     }
 
@@ -1436,7 +1501,7 @@ public class LlmRuntimeConfig {
         dto.setEffectiveReferenceMode(effectiveReferenceMode(referenceSelectorStatics));
         // 功能开关：静态值 + 覆盖值 + 生效值（开关 bean 未注入时返回空表，前端不渲染该区）
         dto.setToggles(featureToggles == null ? List.of() : featureToggles.view());
-        dto.setNarrative(toNarrativeView(statics));
+        dto.setNarrative(toNarrativeView(statics, overlay == null ? null : overlay.getNarrative()));
         StoryVO.Module module = statics == null ? null : statics.getModule();
         if (module == null) {
             return dto;
@@ -1659,6 +1724,31 @@ public class LlmRuntimeConfig {
             // 设定集已改用全局模型，旧场景条目也不参与后续的中转站校验。
             if (loaded.getScenes() != null) {
                 loaded.getScenes().remove("setting-draft");
+                // 原 chapter-beats 场景已更名为 character-design：旧覆盖迁移到新键，避免已配模型静默失效。
+                if (loaded.getScenes().containsKey("chapter-beats")) {
+                    SceneOverlay legacyDesign = loaded.getScenes().remove("chapter-beats");
+                    if (legacyDesign != null && !loaded.getScenes().containsKey("character-design")) {
+                        loaded.getScenes().put("character-design", legacyDesign);
+                    }
+                }
+            }
+            // 单轨精简升级迁移：自动剥离磁盘旧覆盖里残留的退役叙事/策略字段（ADAPTIVE/APPLY/ENFORCE 等），
+            // 仅保留 rollingSingleChapter，避免老配置继续劫持摘要模板与规划链路。
+            if (loaded.getNarrative() != null) {
+                Overlay.NarrativeOverlay raw = loaded.getNarrative();
+                Overlay.NarrativeOverlay clean = sanitizeNarrativeOverlay(raw);
+                boolean stripped = StringUtils.isNotBlank(raw.getPlanStrategy())
+                        || StringUtils.isNotBlank(raw.getPlanMode())
+                        || StringUtils.isNotBlank(raw.getActionDependencyMode())
+                        || StringUtils.isNotBlank(raw.getMode())
+                        || StringUtils.isNotBlank(raw.getMaxAutoScope())
+                        || StringUtils.isNotBlank(raw.getStageTransition())
+                        || raw.getStrictCharacterSupport() != null;
+                loaded.setNarrative(clean);
+                if (stripped) {
+                    log.info("已自动清理旧版退役叙事覆盖字段，仅保留 rollingSingleChapter={}",
+                            clean == null ? "静态默认" : clean.getRollingSingleChapter());
+                }
             }
             return loaded;
         } catch (Exception e) {

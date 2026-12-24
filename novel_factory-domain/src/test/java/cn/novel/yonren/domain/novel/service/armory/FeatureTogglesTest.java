@@ -118,4 +118,26 @@ class FeatureTogglesTest {
         String candidateHint = FeatureToggles.Def.CANDIDATE.getCostHint();
         assertTrue(candidateHint.contains("20"), "候选选优的提示必须写明耗时量级：" + candidateHint);
     }
+
+    @Test
+    void autoExtractForeshadowToggleReadsWritesAndRestoresStaticFalse() {
+        StoryProperties story = storyProperties();
+        assertFalse(story.getSummary().isAutoExtractForeshadow(), "默认静态值应为 false");
+        FeatureToggles toggles = toggles(story);
+
+        assertFalse(toggles.effective(FeatureToggles.AUTO_EXTRACT_FORESHADOW));
+        toggles.apply(Map.of(FeatureToggles.AUTO_EXTRACT_FORESHADOW, true));
+        assertTrue(story.getSummary().isAutoExtractForeshadow(), "覆盖为 true 必须写回 StoryProperties");
+        assertTrue(toggles.effective(FeatureToggles.AUTO_EXTRACT_FORESHADOW));
+
+        LlmConfigDTO.ToggleView row = toggles.view().stream()
+                .filter(r -> FeatureToggles.AUTO_EXTRACT_FORESHADOW.equals(r.getKey()))
+                .findFirst().orElseThrow();
+        assertFalse(row.isStaticValue());
+        assertEquals(Boolean.TRUE, row.getOverrideValue());
+        assertTrue(row.isEffectiveValue());
+
+        toggles.apply(Map.of());
+        assertFalse(story.getSummary().isAutoExtractForeshadow(), "清空覆盖必须回退静态值 false");
+    }
 }

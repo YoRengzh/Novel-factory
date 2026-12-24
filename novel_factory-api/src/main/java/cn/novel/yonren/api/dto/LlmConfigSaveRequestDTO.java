@@ -66,6 +66,10 @@ public class LlmConfigSaveRequestDTO {
     /** 叙事动态控制覆盖条目：null=保持现状，空串=清除该项覆盖回退静态 yml */
     @Data
     public static class NarrativeOverride {
+        private String planStrategy;
+        private Boolean rollingSingleChapter;
+        private String planMode;
+        private String actionDependencyMode;
         private String mode;
         private String maxAutoScope;
         private String stageTransition;

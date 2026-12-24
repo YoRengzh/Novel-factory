@@ -25,21 +25,19 @@ story:
     #「启用场景级 API」总开关管：关闭时所有场景强制走全局地址密钥，场景自带一律不生效。
     scene-models:
       stage-blueprint:
-        model: deepseek-v4-pro
-        # 全局模型覆盖可能启用思考型模型，输出上限需给思考和结构化蓝图共同留出空间。
-        # 上限只是天花板，不改变实际输出量。
-        max-tokens: 65536
-        temperature: 0.7 # 非推理模型，沿用常规采样温度（>0 保证方向分支有差异）；kimi-k3 才是必须 1.0
+        model: qwen3.7-plus
+        max-tokens: 8192
+        temperature: 0.7
         enable-thinking: false
       chapter-plan:
         # 结构化章节计划：关闭思考，保持低延时低成本输出
-        model: qwen3.8-max
+        model: qwen3.7-plus
         max-tokens: 6144
         temperature: 0.5
         enable-thinking: false
-      chapter-beats:
+      character-design:
         model: qwen3.8-flash
-        # 节拍输出上限需覆盖结构化正文与可能的思考开销，避免空输出触发额外降级调用。
+        # 人物决策卡输出上限需覆盖结构化卡片与可能的思考开销，避免空输出触发额外降级调用。
         # 上限只是天花板，不改变实际输出量。
         max-tokens: 16384
         temperature: 0.3
@@ -77,7 +75,7 @@ story:
         temperature: 0.4
         enable-thinking: false
       summary:
-        model: qwen3.8-flash
+        model: qwen3.7-plus
         max-tokens: 4096
         temperature: 0.2
         enable-thinking: false
@@ -129,9 +127,7 @@ story:
 
     fallback-model:
       model: deepseek-v4.1-flash
-      # 兜底预算需覆盖原场景的输出形态，避免降级后可用预算反而不足。
-      # 上限只是天花板，不改变实际输出量。
-      max-tokens: 100000
+      max-tokens: 16384
       temperature: 0.3
       enable-thinking: false
 
@@ -158,9 +154,12 @@ story:
     stop-on-health-level: CRITICAL
 
   # 正文材料组装方式（正文模型实际看到什么）：
-  #   LEGACY = 由 chapter-beats 场景的模型把完整背景压成分段任务摘要，写手只看压缩结果。
+  #   LEGACY = 由写作计划场景的模型把完整背景压成分段任务摘要，写手只看压缩结果。
   #   DIRECT（默认）= 直接组装本书场景、前情与作者要求，不自动插入题材范文。
   writer-context-mode: DIRECT
+  # 新书默认规划模式：LEGACY=原卷/阶段蓝图链路；MINI_ARC=作者大纲→当前小幕→单章计划→正文。
+  # 只影响新书创建时的默认值；已建书沿用创建时固化的模式，不随此项切换。
+  new-book-planning-mode: MINI_ARC
   # DIRECT 暂固定整章直通；分段预算预留，知识时序和场内工作态完成前不启用。
   # 整章直通不会自动隔离场景间的知识边界。
   writer-context-section-chars: 0
@@ -187,6 +186,8 @@ story:
   causality:
     # 计划前提核验：OFF 不调用；OBSERVE 只记录；ENFORCE 可驳回计划。
     plan-mode: OFF
+    # 复用 plan-mode=ENFORCE 的单章审核。OBSERVE 只观察，ENFORCE 在 narrative=APPLY 且允许自动处置时检查写前准入。
+    action-dependency-mode: OFF
     # 正文交付验收（不是计划审查）：检查正文是否兑现当前计划的场景/步骤/关键事件。
     # OFF = NOT_CHECKED，保持既有行为；OBSERVE = 记录报告与稿件/计划 hash，不因报告阻断提交；
     # ENFORCE = 仅同稿同计划 PASS 可提交，ISSUE/UNKNOWN/缺失或过期报告均不放行。
@@ -194,10 +195,9 @@ story:
     # 当前维持 OFF 兼容：本地 Mock 仅证明控制流，真实模型校准需授权，校准后显式改为 ENFORCE 才拦截。
     audit-mode: OFF
 
-  # 全书总章数上限（完结保护）：enforce-chapter-limit=true 时强制 max-chapter-count，
-  # 续写偏移达到上限即拒绝生成（故事已完结）；本批超出的章节数会被自动截断
+  # 全书总章数上限（完结保护）：默认关闭统一 188 章限制，由作者在具体书目显式设置；已有书的固化上限仍生效
   constraints:
-    enforce-chapter-limit: true
+    enforce-chapter-limit: false
     max-chapter-count: 188
 
   # 向量库连接（Qdrant gRPC 端口；6333 为 REST/dashboard，WSL2 localhost 自动转发）
@@ -205,10 +205,10 @@ story:
     host: localhost
     port: 6334
 
-  # 章节审校开关
+  # 章节审校开关：改为作者按需手动发起，默认不在每章写作后自动拦截
   audit:
-    enabled: true
-    enforce-minimum-chapter-length: true
+    enabled: false
+    enforce-minimum-chapter-length: false
 
   # 已废弃：原逐段建议链路已彻底移除，由下方 prose-scalpel 替代（仅保留兼容历史绑定）
   paragraph-audit:
@@ -221,9 +221,9 @@ story:
     max-attempts: 2
     patch-enabled: true
 
-  # 主编轻精修（信号门控刮油刀）：剥离旁白注解、自我解释与“动作+冒号+短台词”机械交替
+  # 主编轻精修（刮油刀）：改为作者按需使用，默认不在每章写后自动改稿
   prose-scalpel:
-    enabled: true
+    enabled: false
     max-patches: 6
     gate-by-signals: true
 
@@ -243,7 +243,7 @@ story:
     rewrite-max-tokens: 16384
 
   ledger-adjudicate:
-    enabled: true
+    enabled: false
     max-items: 12
 
   # 独立伏笔灰区裁决；关闭时不发起额外模型调用。
@@ -253,12 +253,17 @@ story:
     candidate-limit: 20
     timeout-seconds: 60
 
+  # 章节摘要行为配置：默认关闭：停用每章自动挖伏笔，且旧自动伏笔账不注入摘要/规划/写手、
+  # 不触发自动核销、阶段清账与健康扣分；保留历史数据与作者手工安排，显式开启恢复原流程
+  summary:
+    auto-extract-foreshadow: false
+
   budget:
     warn-total-tokens: 1200000
     hard-total-tokens: 2500000
 
   quality-review:
-    enabled: true
+    enabled: false
     interval-chapters: 10
     sample-size: 3
     max-chapter-chars: 6000
@@ -266,6 +271,8 @@ story:
 
   plan:
     branches: 1
+    # ADAPTIVE 需显式启用计划因果核验及行动依赖，不会自动开启模型调用。
+    strategy: LEGACY
     rolling-single-chapter: true
 
   # 动态参考资料选择器（skill 式按需注入）：索引交给 LLM 挑选，命中的资料全文注入

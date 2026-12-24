@@ -641,6 +641,28 @@ class LlmRuntimeConfigTest {
     }
 
     @Test
+    void legacyChapterBeatsOverrideMigratesToCharacterDesign() throws Exception {
+        Path file = tmp.resolve("override.json");
+        Files.writeString(file, """
+                {"scenes":{"chapter-beats":{"model":"old-design-model","maxTokens":4096},
+                           "audit":{"model":"audit-model"}}}
+                """);
+        LlmRuntimeConfig config = new LlmRuntimeConfig(file);
+        StoryProperties statics = new StoryProperties();
+        statics.setModule(staticModule());
+
+        assertEquals("old-design-model",
+                config.applyModel(ModelScene.CHARACTER_DESIGN, statics.getModule().getChatModel()).getModel());
+        assertEquals(Long.valueOf(4096L),
+                config.applyModel(ModelScene.CHARACTER_DESIGN, statics.getModule().getChatModel()).getMaxTokens());
+        assertEquals("audit-model",
+                config.applyModel(ModelScene.CHAPTER_AUDIT, statics.getModule().getChatModel()).getModel());
+        assertTrue(config.view(statics).getScenes().stream().anyMatch(row ->
+                "character-design".equals(row.getKey()) && row.isOverridden()));
+        assertFalse(config.view(statics).getScenes().stream().anyMatch(row -> "chapter-beats".equals(row.getKey())));
+    }
+
+    @Test
     void legacySettingDraftOverrideIsIgnoredAndRemovedOnSave() throws Exception {
         Path file = tmp.resolve("override.json");
         Files.writeString(file, """
@@ -1059,59 +1081,80 @@ class LlmRuntimeConfigTest {
     }
 
     @Test
-    void narrativeOverridePersistsAppliesToBeanAndResetsCleanly(@TempDir Path tempDir) {
+    void narrativeOverridePersistsRollingSwitchAndStripsRetiredFields(@TempDir Path tempDir) throws Exception {
         Path file = tempDir.resolve("llm-config-override.json");
+        // 模拟老版本遗留在磁盘上的 ADAPTIVE / narrative=APPLY / planMode=ENFORCE 覆盖文件
+        Files.writeString(file, """
+                {
+                  "narrative": {
+                    "planStrategy": "ADAPTIVE",
+                    "rollingSingleChapter": false,
+                    "planMode": "ENFORCE",
+                    "actionDependencyMode": "OBSERVE",
+                    "mode": "APPLY",
+                    "maxAutoScope": "L2",
+                    "stageTransition": "APPLY",
+                    "strictCharacterSupport": true
+                  }
+                }
+                """);
+
         StoryProperties props = new StoryProperties();
         LlmRuntimeConfig config = new LlmRuntimeConfig(file);
         config.setStoryProperties(props);
 
-        // 1. 保存叙事覆盖：APPLY / L2 / OBSERVE / strictCharacterSupport=true
-        LlmConfigSaveRequestDTO req = new LlmConfigSaveRequestDTO();
-        LlmConfigSaveRequestDTO.NarrativeOverride ov = new LlmConfigSaveRequestDTO.NarrativeOverride();
-        ov.setMode("APPLY");
-        ov.setMaxAutoScope("L2");
-        ov.setStageTransition("OBSERVE");
-        ov.setStrictCharacterSupport(true);
-        req.setNarrative(ov);
-        var inFlight = props.getNarrative();
-        config.save(req);
-        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, inFlight.getMode());
-        assertFalse(inFlight.isStrictCharacterSupport());
-
-        assertEquals(StoryProperties.NarrativeProperties.Mode.APPLY, props.getNarrative().getMode());
-        assertEquals(StoryProperties.NarrativeProperties.AutoScope.L2, props.getNarrative().getMaxAutoScope());
-        assertEquals(StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE, props.getNarrative().getStageTransition());
-        assertTrue(props.getNarrative().isStrictCharacterSupport());
+        // 1. 加载旧覆盖时自动清理退役字段，仅保留 rollingSingleChapter=false
+        assertFalse(props.adaptivePlanning());
+        assertFalse(props.getPlan().isRollingSingleChapter());
+        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, props.getNarrative().getMode());
+        assertEquals(StoryProperties.NarrativeProperties.AutoScope.NONE, props.getNarrative().getMaxAutoScope());
+        assertEquals(StoryProperties.CausalityProperties.Mode.OFF, props.getCausality().getPlanMode());
+        assertFalse(props.getNarrative().isStrictCharacterSupport());
 
         LlmConfigDTO full = config.viewFull();
         assertNotNull(full.getNarrative());
         assertTrue(full.getNarrative().isOverridden());
-        assertEquals("OFF", full.getNarrative().getStaticMode());
-        assertEquals("APPLY", full.getNarrative().getEffectiveMode());
-        assertEquals("L2", full.getNarrative().getEffectiveMaxAutoScope());
+        assertEquals("OFF", full.getNarrative().getEffectiveMode());
+        assertEquals("LEGACY", full.getNarrative().getEffectivePlanStrategy());
+        assertFalse(full.getNarrative().isEffectiveRollingSingleChapter());
 
-        // 2. 重启从磁盘恢复覆盖
+        // 2. 通过接口提交退役字段时忽略之，仅持久化 rollingSingleChapter
+        LlmConfigSaveRequestDTO req = new LlmConfigSaveRequestDTO();
+        LlmConfigSaveRequestDTO.NarrativeOverride ov = new LlmConfigSaveRequestDTO.NarrativeOverride();
+        ov.setPlanStrategy("ADAPTIVE");
+        ov.setMode("APPLY");
+        ov.setMaxAutoScope("L2");
+        ov.setPlanMode("ENFORCE");
+        ov.setRollingSingleChapter(true);
+        req.setNarrative(ov);
+        config.save(req);
+
+        assertFalse(props.adaptivePlanning());
+        assertTrue(props.getPlan().isRollingSingleChapter());
+        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, props.getNarrative().getMode());
+
+        // 3. 重启从磁盘恢复：rollingSingleChapter=true 保留，中转站等其他设置不受影响
+        var provider = new LlmConfigSaveRequestDTO.ProviderSave();
+        provider.setName("测试站");
+        provider.setBaseUrl("https://example.invalid/v1");
+        var providerRequest = new LlmConfigSaveRequestDTO();
+        providerRequest.setProviders(Map.of("provider", provider));
+        config.save(providerRequest);
+        config.cacheProviderModels("provider", List.of("test-model"));
+
         StoryProperties rebootProps = new StoryProperties();
         LlmRuntimeConfig rebooted = new LlmRuntimeConfig(file);
         rebooted.setStoryProperties(rebootProps);
-        assertEquals(StoryProperties.NarrativeProperties.Mode.APPLY, rebootProps.getNarrative().getMode());
-        assertEquals(StoryProperties.NarrativeProperties.AutoScope.L2, rebootProps.getNarrative().getMaxAutoScope());
-        assertTrue(rebootProps.getNarrative().isStrictCharacterSupport());
+        assertFalse(rebootProps.adaptivePlanning());
+        assertTrue(rebootProps.getPlan().isRollingSingleChapter());
+        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, rebootProps.getNarrative().getMode());
+        assertEquals(List.of("test-model"), rebooted.providerOf("provider").getModels());
 
-        // 3. 非法枚举值被拒
-        LlmConfigSaveRequestDTO bad = new LlmConfigSaveRequestDTO();
-        LlmConfigSaveRequestDTO.NarrativeOverride badOv = new LlmConfigSaveRequestDTO.NarrativeOverride();
-        badOv.setMaxAutoScope("L99");
-        bad.setNarrative(badOv);
-        assertThrows(IllegalArgumentException.class, () -> rebooted.save(bad));
-
-        // 4. resetNarrative=true 精确回退静态默认值
+        // 4. resetNarrative=true 精确回退静态默认值且保留中转站配置
         LlmConfigSaveRequestDTO resetReq = new LlmConfigSaveRequestDTO();
         resetReq.setResetNarrative(true);
         rebooted.save(resetReq);
-        assertEquals(StoryProperties.NarrativeProperties.Mode.OFF, rebootProps.getNarrative().getMode());
-        assertEquals(StoryProperties.NarrativeProperties.AutoScope.NONE, rebootProps.getNarrative().getMaxAutoScope());
-        assertFalse(rebootProps.getNarrative().isStrictCharacterSupport());
         assertFalse(rebooted.viewFull().getNarrative().isOverridden());
+        assertEquals(List.of("test-model"), rebooted.providerOf("provider").getModels());
     }
 }

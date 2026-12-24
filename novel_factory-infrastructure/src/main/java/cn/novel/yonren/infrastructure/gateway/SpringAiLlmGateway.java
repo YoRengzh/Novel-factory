@@ -428,7 +428,8 @@ public class SpringAiLlmGateway implements LlmGateway {
 
     /** 单次真实调用：消息组装 + 每调用级 runtime options 合并（按协议选择 options 类型） */
     ChatResponse callOnce(StoryVO.Module effective, StoryVO.Module.ChatModel selected, LlmCall call) {
-        ChatModel chatModel = chatModel(effective, selected, call.getScene());
+        StoryVO.Module.ChatModel effectiveSelected = applyCallThinkingOverride(selected, call);
+        ChatModel chatModel = chatModel(effective, effectiveSelected, call.getScene());
         List<Message> messages = new ArrayList<>();
         if (StringUtils.isNotBlank(call.getSystemPrompt())) {
             messages.add(new SystemMessage(call.getSystemPrompt()));
@@ -436,7 +437,25 @@ public class SpringAiLlmGateway implements LlmGateway {
         messages.add(new UserMessage(call.getUserPrompt()));
         // 每调用级覆盖项走 Prompt 的 runtime options，与模型默认参数合并。
         // Responses 客户端按 ChatOptions 接口读取，复用 OpenAiChatOptions 载体即可
-        return chatModel.call(new Prompt(messages, callOptions(effective, selected, call)));
+        return chatModel.call(new Prompt(messages, callOptions(effective, effectiveSelected, call)));
+    }
+
+    private static StoryVO.Module.ChatModel applyCallThinkingOverride(StoryVO.Module.ChatModel selected, LlmCall call) {
+        if (selected == null || call == null || call.getEnableThinking() == null
+                || java.util.Objects.equals(selected.getEnableThinking(), call.getEnableThinking())) {
+            return selected;
+        }
+        StoryVO.Module.ChatModel copy = new StoryVO.Module.ChatModel();
+        copy.setModel(selected.getModel());
+        copy.setMaxTokens(selected.getMaxTokens());
+        copy.setTemperature(selected.getTemperature());
+        copy.setEnableThinking(call.getEnableThinking());
+        copy.setBaseUrl(selected.getBaseUrl());
+        copy.setApiKey(selected.getApiKey());
+        copy.setProtocol(selected.getProtocol());
+        copy.setCompletionsPath(selected.getCompletionsPath());
+        copy.setReadTimeoutSeconds(selected.getReadTimeoutSeconds());
+        return copy;
     }
 
     /**

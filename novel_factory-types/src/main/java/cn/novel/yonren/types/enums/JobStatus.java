@@ -19,5 +19,21 @@ public enum JobStatus {
     COMPLETED,
 
     /** 已取消 */
-    CANCELLED
+    CANCELLED,
+
+    /** 章节已保留，等待重新分配预算。 */
+    BUDGET_EXCEEDED,
+
+    /** 计划与已确认的事实冲突，必须先调整。 */
+    PLAN_ADJUSTMENT_REQUIRED,
+
+    /** 已提交末章，终审缺答，禁止自动续写。 */
+    PENDING_FINALE_AUDIT;
+
+    public boolean terminal() {
+        return switch (this) {
+            case CREATED, RUNNING, CANCELLING -> false;
+            default -> true;
+        };
+    }
 }

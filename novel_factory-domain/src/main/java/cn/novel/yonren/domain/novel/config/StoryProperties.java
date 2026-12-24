@@ -1,6 +1,7 @@
 package cn.novel.yonren.domain.novel.config;
 
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -32,7 +33,19 @@ public class StoryProperties {
     // 预算熔断（按作业累计 token 超阈值停机）
     private BudgetProperties budget = new BudgetProperties();
     // 章节计划（分支推演版数等）
-    private PlanProperties plan = new PlanProperties();
+    private volatile PlanProperties plan = new PlanProperties();
+
+    public boolean adaptivePlanning() {
+        return plan != null && plan.strategy == PlanProperties.Strategy.ADAPTIVE;
+    }
+
+    public boolean dynamicPlanning() {
+        return plan != null && plan.strategy == PlanProperties.Strategy.DYNAMIC;
+    }
+
+    public void validatePlanning() {
+        // 单轨精简模式：不再强制要求叠加叙事 APPLY / 计划因果 ENFORCE / 行动依赖等联动开关。
+    }
     // 账本挂起事实裁决（L1 兜底：LLM 判定 + 引文回检）
     private LedgerAdjudicateProperties ledgerAdjudicate = new LedgerAdjudicateProperties();
     // 章内伏笔灰区裁决：独立开关和预算，不复用账本裁决配置。
@@ -40,14 +53,24 @@ public class StoryProperties {
     // 无人值守续写计划（自续批；默认关闭，开启后作业会自动连续花 token）
     private RunPlanProperties runPlan = new RunPlanProperties();
     // 场景因果核验：planMode 检查计划前提，auditMode 验收正文交付；各自默认 OFF
-    private CausalityProperties causality = new CausalityProperties();
+    private volatile CausalityProperties causality = new CausalityProperties();
+
+    /**
+     * 新书默认规划模式：LEGACY=原卷/阶段蓝图链路；MINI_ARC=作者大纲→当前小幕→单章计划→正文。
+     * 只影响新书创建时的默认值；已建书在 story-meta.json 中固化自身模式，不随此配置切换。
+     */
+    private String newBookPlanningMode = PlanningMode.MINI_ARC.name();
+
+    public PlanningMode newBookPlanningMode() {
+        return PlanningMode.normalize(newBookPlanningMode);
+    }
 
     /**
      * 正文材料组装方式：LEGACY 用 LLM 把完整背景压成分段任务摘要（旧行为，默认保持兼容）；
      * DIRECT 由代码确定性组装——场景原文照录、只给本段在场人物状态，不经中间模型改写。
      * 切换后可用同一批故事与模型做 A/B 对照，定位"信息断流"与"提示词拥挤"各占多少。
      */
-    private WriterContextMode writerContextMode = WriterContextMode.LEGACY;
+    private WriterContextMode writerContextMode = WriterContextMode.DIRECT;
 
     /**
      * 预留分段预算；生产 DIRECT 当前固定整章一段，不以字数切段冒充知识隔离。
@@ -66,6 +89,14 @@ public class StoryProperties {
     /** 叙事证据抽取与动态路线配置：默认 OFF，保持既有行为与提示词零变化。 */
     private volatile NarrativeProperties narrative = new NarrativeProperties();
 
+    /** 章节摘要行为配置（默认关闭：停用每章自动挖伏笔，旧自动伏笔账退出摘要/规划/写手/阶段清账与体检，保留历史数据与作者手工安排） */
+    private SummaryProperties summary = new SummaryProperties();
+
+    /** 是否启用自动伏笔全链路（默认 false；显式开启或经 FeatureToggles 动态覆盖为 true 时恢复原流程）。 */
+    public boolean isAutoExtractForeshadowEnabled() {
+        return summary != null && summary.isAutoExtractForeshadow();
+    }
+
     public StoryVO toStoryVO() {
         StoryVO storyVO = new StoryVO();
         storyVO.setDefaults(defaults);
@@ -77,8 +108,8 @@ public class StoryProperties {
 
     @Data
     public static class AuditProperties {
-        /** 是否开启审校 */
-        private boolean enabled = true;
+        /** 是否开启自动审校（单轨精简默认关闭，改为按需手动审校） */
+        private boolean enabled = false;
         /** 是否执行正文有效字符数硬门禁（1500 参考线**告警**） */
         private boolean enforceMinimumChapterLength = true;
 
@@ -169,6 +200,8 @@ public class StoryProperties {
 
     @Data
     public static class PlanProperties {
+        public enum Strategy { LEGACY, ADAPTIVE, DYNAMIC }
+        private Strategy strategy = Strategy.LEGACY;
         /** 批次计划分支推演版数：1=单稿（默认），2=稳健/进取两版自评风险后由 chapter-judge 评审择优 */
         private int branches = 1;
 
@@ -183,8 +216,8 @@ public class StoryProperties {
      */
     @Data
     public static class LedgerAdjudicateProperties {
-        /** 是否开启账本挂起裁决 */
-        private boolean enabled = true;
+        /** 是否开启账本挂起裁决（默认关闭，状态核销已合并进摘要） */
+        private boolean enabled = false;
         /** 单章单次裁决的挂起项上限：超出部分本章不裁（防 prompt/输出去膨胀），仍保留在挂起层 */
         private int maxItems = 12;
     }
@@ -242,6 +275,13 @@ public class StoryProperties {
 
         /** 计划期核验模式；默认 OFF，不新增任何调用与费用 */
         private Mode planMode = Mode.OFF;
+
+        /** 单章行动依赖复核搭载于已有的强制计划审核。仅 ENFORCE 可参与写前准入。 */
+        private Mode actionDependencyMode = Mode.OFF;
+
+        public Mode effectiveActionDependencyMode() {
+            return planMode == Mode.ENFORCE && actionDependencyMode != null ? actionDependencyMode : Mode.OFF;
+        }
 
         /**
          * 正文交付验收模式（与 planMode 独立）：
@@ -309,6 +349,13 @@ public class StoryProperties {
         private int stallReviewAfterTouches = 2;
         /** 叙事帧与决策策略版本号 */
         private String policyVersion = "narrative-v1";
+    }
+
+    /** 章节摘要行为配置 */
+    @Data
+    public static class SummaryProperties {
+        /** 是否启用每章自动挖伏笔与自动伏笔账全链路（默认 false：旧自动伏笔账不注入摘要/规划/写手，不触发自动核销、阶段清账与健康扣分；保留历史数据与作者手工安排，显式开启恢复原流程） */
+        private boolean autoExtractForeshadow = false;
     }
 
 }

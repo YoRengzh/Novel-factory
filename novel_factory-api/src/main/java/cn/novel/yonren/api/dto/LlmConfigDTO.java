@@ -132,6 +132,19 @@ public class LlmConfigDTO {
     /** 叙事引擎动态控制视图 */
     @Data
     public static class NarrativeConfigView {
+        private String staticPlanStrategy;
+        private String overridePlanStrategy;
+        private String effectivePlanStrategy;
+        private boolean staticRollingSingleChapter;
+        private Boolean overrideRollingSingleChapter;
+        private boolean effectiveRollingSingleChapter;
+        private String staticPlanMode;
+        private String overridePlanMode;
+        private String effectivePlanMode;
+        private String staticActionDependencyMode;
+        private String overrideActionDependencyMode;
+        private String configuredActionDependencyMode;
+        private String effectiveActionDependencyMode;
         private String staticMode;
         private String overrideMode;
         private String effectiveMode;

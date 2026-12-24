@@ -38,4 +38,7 @@ public class LlmCall {
     @Builder.Default
     private Boolean jsonMode = Boolean.TRUE;
 
+    /** 覆盖：是否启用思考模式；null 表示继承场景/全局配置，false 强制关闭思考（用于轻量非正文调用止损） */
+    private Boolean enableThinking;
+
 }

@@ -95,12 +95,21 @@ public final class ModelFallbackChain {
                                                      StoryVO.Module.ChatModel primary) {
         StoryVO.Module.ChatModel merged = new StoryVO.Module.ChatModel();
         merged.setModel(fallback.getModel().trim());
-        merged.setMaxTokens(fallback.getMaxTokens() != null
-                ? fallback.getMaxTokens() : primary.getMaxTokens());
+        // 兜底输出上限不突破主场景天花板，防止 4096 摘要/规划降级后被 100k 兜底上限烧穿
+        Long mergedMaxTokens;
+        if (fallback.getMaxTokens() != null && primary.getMaxTokens() != null) {
+            mergedMaxTokens = Math.min(fallback.getMaxTokens(), primary.getMaxTokens());
+        } else {
+            mergedMaxTokens = fallback.getMaxTokens() != null ? fallback.getMaxTokens() : primary.getMaxTokens();
+        }
+        merged.setMaxTokens(mergedMaxTokens);
         merged.setTemperature(fallback.getTemperature() != null
                 ? fallback.getTemperature() : primary.getTemperature());
-        merged.setEnableThinking(fallback.getEnableThinking() != null
-                ? fallback.getEnableThinking() : primary.getEnableThinking());
+        // 主场景显式关闭思考时，兜底同步保持关闭，避免静默泄漏思考 token
+        Boolean mergedThinking = Boolean.FALSE.equals(primary.getEnableThinking())
+                ? Boolean.FALSE
+                : (fallback.getEnableThinking() != null ? fallback.getEnableThinking() : primary.getEnableThinking());
+        merged.setEnableThinking(mergedThinking);
         merged.setBaseUrl(StringUtils.isNotBlank(fallback.getBaseUrl())
                 ? fallback.getBaseUrl() : primary.getBaseUrl());
         merged.setApiKey(StringUtils.isNotBlank(fallback.getApiKey())

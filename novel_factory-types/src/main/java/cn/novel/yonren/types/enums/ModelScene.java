@@ -12,8 +12,8 @@ public enum ModelScene {
     /** 章节计划（写大纲） */
     CHAPTER_PLAN("chapter-plan", "章节计划", false, Tier.STRUCTURED, false),
 
-    /** 章节写作计划（每章正文前把计划拆成分段写作任务；每章一次的高频小输出任务，独立场景以便与批次计划分开配模型） */
-    CHAPTER_BEATS("chapter-beats", "章节写作计划", false, Tier.STRUCTURED, false),
+    /** 人物决策设计（阶段新增明确人物时补卡，生成人物决策卡） */
+    CHARACTER_DESIGN("character-design", "人物决策设计", false, Tier.STRUCTURED, false),
 
     /** 正文（逐章生成） */
     CHAPTER_CONTENT("chapter-content", "章节正文", false, Tier.WRITING, false),

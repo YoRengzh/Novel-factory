@@ -111,7 +111,7 @@ class StoryPropertiesBindingTest {
         assertEquals(6, adjudicate.getMaxItems());
         assertEquals(20, adjudicate.getCandidateLimit());
         assertEquals(60, adjudicate.getTimeoutSeconds());
-        assertTrue(properties.getLedgerAdjudicate().isEnabled());
+        assertFalse(properties.getLedgerAdjudicate().isEnabled());
         assertEquals(12, properties.getLedgerAdjudicate().getMaxItems());
 
         var models = properties.getModule().getSceneModels();
@@ -177,10 +177,10 @@ class StoryPropertiesBindingTest {
                             + "然后把名字加进本测试的 callable 集合；若是拼错了就改 yml。");
         }
 
-        // 抽查：节拍输出上限必须高于思考预算。低于约 8192 时，代理可能分配固定 10000
+        // 抽查：人物决策卡输出上限必须高于思考预算。低于约 8192 时，代理可能分配固定 10000
         // 思考预算并耗尽正文容量；上限 16384 只提供余量，不改变实际输出量。
-        StoryVO.Module.ChatModel beats = sceneModels.get("chapter-beats");
-        assertEquals(16384L, beats.getMaxTokens().longValue(), "节拍上限需高于思考量，避免烧穿后降级");
+        StoryVO.Module.ChatModel design = sceneModels.get("character-design");
+        assertEquals(16384L, design.getMaxTokens().longValue(), "人物决策卡上限需高于思考量，避免烧穿后降级");
 
         // 抽查：正文温度 0.8（轻装写作模式释放表达张力）
         assertEquals(0.8, sceneModels.get("chapter-content").getTemperature(), 0.001, "正文温度应为 0.8");
@@ -236,8 +236,13 @@ class StoryPropertiesBindingTest {
         assertEquals(List.of(primary.getModel(), fallback.getModel()),
                 chain.stream().map(StoryVO.Module.ChatModel::getModel).toList(),
                 "主模型 → 全局兜底必须为两站：" + (scene == null ? "全局" : scene.getConfigKey()));
-        assertEquals(fallback.getMaxTokens(), chain.get(1).getMaxTokens(), "兜底必须使用独立的输出上限");
-        assertEquals(fallback.getEnableThinking(), chain.get(1).getEnableThinking(), "兜底必须保持独立的思考设置");
+        Long expectedMaxTokens = (primary.getMaxTokens() != null && fallback.getMaxTokens() != null)
+                ? Math.min(primary.getMaxTokens(), fallback.getMaxTokens())
+                : (primary.getMaxTokens() != null ? primary.getMaxTokens() : fallback.getMaxTokens());
+        assertEquals(expectedMaxTokens, chain.get(1).getMaxTokens(), "兜底输出上限不得超过主场景上限");
+        Boolean expectedThinking = Boolean.FALSE.equals(primary.getEnableThinking())
+                ? Boolean.FALSE : fallback.getEnableThinking();
+        assertEquals(expectedThinking, chain.get(1).getEnableThinking(), "主场景关思考时兜底必须保持关思考");
     }
 
     @Test
@@ -252,7 +257,10 @@ class StoryPropertiesBindingTest {
         assertEquals(StoryProperties.WriterContextMode.DIRECT, properties.getWriterContextMode());
         assertFalse(properties.getParagraphAudit().isEnabled());
         assertTrue(properties.getPlan().isRollingSingleChapter());
-        assertTrue(properties.getProseScalpel().isEnabled());
+        assertFalse(properties.getAudit().isEnabled());
+        assertFalse(properties.getProseScalpel().isEnabled());
+        assertFalse(properties.getSummary().isAutoExtractForeshadow(),
+                "novel-generation.yml 应默认关闭每章摘要自动挖伏笔");
         assertTrue(properties.getProseScalpel().isGateBySignals());
         assertEquals(6, properties.getProseScalpel().getMaxPatches());
 
@@ -301,5 +309,24 @@ class StoryPropertiesBindingTest {
         assertEquals(2, properties.getNarrative().getMaxReplansPerCause());
         assertEquals(4, properties.getNarrative().getStallReviewAfterTouches());
         assertEquals("narrative-v2", properties.getNarrative().getPolicyVersion());
+    }
+
+    @Test
+    void bindsSummaryAutoExtractForeshadowDefaultFalseAndOverridableTrue() {
+        StoryProperties defaults = new StoryProperties();
+        assertFalse(defaults.getSummary().isAutoExtractForeshadow(),
+                "Java 默认应关闭每章摘要自动挖伏笔");
+        assertFalse(defaults.isAutoExtractForeshadowEnabled(),
+                "便捷读取方法默认应返回 false");
+        defaults.setSummary(null);
+        assertFalse(defaults.isAutoExtractForeshadowEnabled(),
+                "summary 为空时应安全返回 false");
+
+        Binder binder = new Binder(new MapConfigurationPropertySource(Map.of(
+                "story.summary.auto-extract-foreshadow", "true")));
+        StoryProperties properties = binder.bind("story", StoryProperties.class)
+                .orElseThrow(() -> new AssertionError("story.summary 绑定失败"));
+        assertTrue(properties.getSummary().isAutoExtractForeshadow());
+        assertTrue(properties.isAutoExtractForeshadowEnabled());
     }
 }

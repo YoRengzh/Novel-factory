@@ -134,10 +134,15 @@ public class LlmInvokeService {
                 .build());
         log.info("LLM 调用完成，scene: {}, 模型场景: {}, 注入规则数: {}", scene, modelScene, rules.size());
 
-        // 记录实际使用的 prompt（复盘用）
+        // 记录实际使用的 prompt（复盘用）；小幕按幕首章号与职责标签区分，避免同路由调用相互覆盖
         if (usedPromptMap != null) {
-            String prefix = scene == PromptScene.CHAPTER_CONTENT && ctx.getChapterNo() != null
-                    ? "chapter-" + ctx.getChapterNo() + ":" : "";
+            String prefix;
+            if (ctx != null && ctx.isMiniArcMode()) {
+                prefix = label + ":";
+            } else {
+                prefix = scene == PromptScene.CHAPTER_CONTENT && ctx != null && ctx.getChapterNo() != null
+                        ? "chapter-" + ctx.getChapterNo() + ":" : "";
+            }
             if (!systemText.isBlank()) {
                 usedPromptMap.put(prefix + "system", systemText);
             }

@@ -9,6 +9,8 @@ import java.util.Map;
  */
 @Data
 public class JobStatusResponseDTO {
+    private String completionState;
+    private String finaleNote;
 
     /** 作业 ID（轮询/取消/计划裁决等接口的定位键） */
     private String jobId;

@@ -19,8 +19,8 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "story.quality-review")
 public class QualityReviewProperties {
 
-    /** 总开关：关闭后不评分、不写趋势文件（零 LLM 成本） */
-    private boolean enabled = true;
+    /** 总开关：默认关闭，按需手动触发（零自动 LLM 成本） */
+    private boolean enabled = false;
 
     /** 评分窗口长度（章）：每完成这么多章评一次 */
     private int intervalChapters = 10;
