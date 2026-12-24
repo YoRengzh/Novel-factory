@@ -38,7 +38,7 @@ public final class PlaceTrajectoryPolicy {
         if (StringUtils.isNotBlank(summary.getPlacePoint())) {
             return summary.getPlacePoint().trim();
         }
-        return extractFromTimePoint(summary.getTimePoint());
+        return extractFromTimePoint(summary.establishedTimePoint());
     }
 
     /** 老数据回退口径：按分隔符切段取最后一段（长度 ≥2 才采用），两端口径见类注释 */

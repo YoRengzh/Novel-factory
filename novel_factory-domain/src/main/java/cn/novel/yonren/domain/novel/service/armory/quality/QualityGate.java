@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
+import cn.novel.yonren.domain.novel.service.armory.memory.FactAuthority;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.valobj.plan.FactReference;
 import cn.novel.yonren.domain.novel.service.armory.plan.FactReferenceSource;
@@ -142,7 +143,7 @@ public class QualityGate {
         if (writerContext != null) writerContext.checkCancellation();
         ChapterTextMetrics metrics = chapterMetrics == null ? new ChapterTextMetrics() : chapterMetrics;
         DeliveryReviewPolicy.assertConfiguration(storyProperties);
-        Mode deliveryMode = DeliveryReviewPolicy.mode(storyProperties);
+        Mode deliveryMode = DeliveryReviewPolicy.notApplicable(item) ? Mode.OFF : DeliveryReviewPolicy.mode(storyProperties);
         // 原始 item 仅用于版本绑定（确保 planHash 与原计划一致）与留档，审校/修订渲染统一消费核验副本。
         DeliveryReviewPolicy.Contract deliveryContract = deliveryMode == Mode.OFF ? null
                 : DeliveryReviewPolicy.contract(item);
@@ -220,17 +221,15 @@ public class QualityGate {
                 .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < globalNo)
                 .sorted(java.util.Comparator.comparingInt(ChapterSummaryEntity::getChapterNo))
                 .toList();
-        // 已登记的禁泄限制是独立来源，不能从普通伏笔清单或前情反推出限制。
-        ChapterMemoryService.SecrecyGuard secrecyGuard = chapterMemoryService.buildSecrecyGuard(history, item);
-        List<ChapterIssueEntity> secrecyIssues = (chapterContent == null || secrecyGuard.isEmpty()) ? List.of()
-                : SecrecyViolationPolicy.check(chapterContent.getContent(), secrecyGuard.keywords());
-        if (!secrecyIssues.isEmpty()) {
-            log.warn("第 {} 章禁泄清单命中 {} 条：{}", globalNo, secrecyIssues.size(),
-                    secrecyIssues.stream().map(ChapterIssueEntity::getDescription).toList());
-        }
+        // 自动猜词禁泄已下线：手动审校不再按模型推测的 payoffHints 逐字判错；
+        // 作者明确写下的保密/揭晓限制继续经作者设定与原文传递。
+        ChapterMemoryService.SecrecyGuard secrecyGuard = ChapterMemoryService.NO_SECRECY;
+        List<ChapterIssueEntity> secrecyIssues = List.of();
         // 大纲偏离检测（机械预检）：关键事件词面覆盖率过低时给审校注入加审预警（WARN 语义，不直接 BLOCKING）
+        var writingPlan = preHydratedFacts != null && preHydratedFacts.resolvedItem() != null
+                ? preHydratedFacts.resolvedItem() : item;
         String adherenceHint = chapterContent == null ? null
-                : PlanAdherencePolicy.renderLowCoverageHint(item.getKeyEvents(), chapterContent.getContent());
+                : PlanAdherencePolicy.renderLowCoverageHint(writingPlan.getKeyEvents(), chapterContent.getContent());
         // 对白数量仅作观测，不进审稿条件或修订指令。
         int dialogueCount = chapterContent == null ? 0 : ContentDensityPolicy.countDialogue(chapterContent.getContent());
         log.info("第 {} 章对白数量观测：{}（不作为数量准入或补稿要求）", globalNo, dialogueCount);
@@ -397,13 +396,14 @@ public class QualityGate {
                     storyContext.getWorldSetting(), storyContext.getProtagonist());
         }
         FactReferenceSource.HydratedFacts hydratedFacts = preHydratedFacts != null ? preHydratedFacts
-                : (storyRepository != null && storyDir != null
-                        ? FactReferenceSource.hydrateForWriting(item, history, globalNo, storyRepository, storyDir)
-                        : null);
+                : FactReferenceSource.lookupActive(item, history, globalNo);
+        if (hydratedFacts == null && storyRepository != null && storyDir != null) {
+            hydratedFacts = FactReferenceSource.hydrateForWriting(item, history, globalNo, storyRepository, storyDir);
+        }
         ChapterPlanItemEntity reviewItem = hydratedFacts != null && hydratedFacts.resolvedItem() != null
                 ? hydratedFacts.resolvedItem() : item;
-        String sceneCoverageHint = sceneCoverageHint(item, manuscript);
-        String characterBoundaryHint = renderCharacterExpressionBoundaries(storyContext, item, globalNo);
+        String sceneCoverageHint = sceneCoverageHint(reviewItem, manuscript);
+        String characterBoundaryHint = renderCharacterExpressionBoundaries(storyContext, reviewItem, globalNo);
         if (StringUtils.isBlank(characterBoundaryHint)) {
             characterBoundaryHint = renderFallbackAgeBoundaryForAudit(storyContext, history);
         }
@@ -414,12 +414,12 @@ public class QualityGate {
                 secrecyGuard.promptBlock(), secrecyGuard.keywords(), supersededFacts, mechanismDue == null ? null
                         : StringUtils.defaultIfBlank(ConsistencyIndexService.mechanismName(story), "本书设定中的核心能力"))
                 .withVerifiedPlan(hydratedFacts);
+        if (preHydratedFacts != null) auditEvidence = auditEvidence.withWriterEnding(reviewItem.getEndingHook());
         boolean scoped = writerContext != null && writerContext.scope() != RewriteContext.Scope.LEGACY;
         String reviseForeshadowing = scoped ? joinBlocks(registerContract, characterBoundaryHint)
                 : joinBlocks(joinBlocks(joinBlocks(foreshadowing, secrecyGuard.promptBlock()),
                         registerContract), characterBoundaryHint);
 
-        // 审校调用在 try 之外：解析/重试均失败时 AppException 直接终止本批
         List<ChapterIssueEntity> currentMechanicalBlocking = new java.util.ArrayList<>(mechanicalBlocking);
         List<ChapterIssueEntity> currentSemanticBlocking = new java.util.ArrayList<>();
         int minorCount = 0;
@@ -433,10 +433,19 @@ public class QualityGate {
         String planAdjustmentReason = null;
         if (auditEnabled()) {
             semanticFeedbackHash = ChapterManuscript.of(chapterContent).hash();
-            AuditResultEntity auditResult = chapterAuditService.auditWithEvidence(requestParameter.getStoryVO(), item,
-                    chapterContent.getContent(), ledgerPrompt, foreshadowing, styleStat, globalNo, auditGuard,
-                    deliveryContract == null ? null : deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext),
-                    auditEvidence);
+            AuditResultEntity auditResult;
+            try {
+                auditResult = chapterAuditService.auditWithEvidence(requestParameter.getStoryVO(), item,
+                        chapterContent.getContent(), ledgerPrompt, foreshadowing, styleStat, globalNo, auditGuard,
+                        deliveryContract == null ? null : deliveryRequest(deliveryContract, chapterContent, deliveryMode, writerContext),
+                        auditEvidence);
+            } catch (ChapterAuditService.AuditUnavailable unavailable) {
+                log.warn("第 {} 章未完成语义审核：{}", globalNo, unavailable.getInfo());
+                auditResult = new AuditResultEntity();
+                auditResult.setAuditUnavailable(true);
+                auditVerifyDegraded = true;
+                semanticFeedbackHash = null;
+            }
             if (deliveryContract != null) {
                 deliveryReview = DeliveryReviewPolicy.ensureBound(auditResult == null ? null : auditResult.getDeliveryReview(),
                         item, ChapterManuscript.of(chapterContent), deliveryMode == Mode.ENFORCE);
@@ -947,14 +956,13 @@ public class QualityGate {
         List<String> facts = new java.util.ArrayList<>();
         if (history.isEmpty()) return facts;
         for (ChapterSummaryEntity summary : history) {
-            facts.add(summary.getSummary());
-            facts.add(summary.getTimePoint());
+            // 摘要与摘录供审校寻找线索，不能自行证明冲突。
+            facts.add(summary.establishedTimePoint());
             facts.add(summary.getPlacePoint());
             if (!ledger.realmDisabled()) facts.add(ChapterMemoryService.confirmedRealm(summary.getCultivationRealm()));
-            if (summary.getVerifiableDetails() != null) facts.addAll(summary.getVerifiableDetails());
             if (summary.getConsistencyFacts() != null) {
                 for (var fact : summary.getConsistencyFacts()) {
-                    if (fact == null || StringUtils.isAnyBlank(fact.getSubject(), fact.getValue())) continue;
+                    if (!FactAuthority.isWorldFact(fact)) continue;
                     facts.add(fact.getSubject() + "：" + fact.getValue());
                     facts.add(fact.getEvidence());
                 }
@@ -1224,7 +1232,7 @@ public class QualityGate {
         if (density >= line) {
             return List.of();
         }
-        List<String> declaredScenes = item.getDialogueScenes();
+        List<String> declaredScenes = Integer.valueOf(2).equals(item.getSchemaVersion()) ? List.of() : item.getDialogueScenes();
         List<String> missing = DialoguePresencePolicy.missingScenes(declaredScenes, content);
         ChapterIssueEntity issue = new ChapterIssueEntity();
         issue.setDimension("aesthetic");

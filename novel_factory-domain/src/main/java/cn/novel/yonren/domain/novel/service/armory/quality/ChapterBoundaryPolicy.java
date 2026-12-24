@@ -128,13 +128,16 @@ public final class ChapterBoundaryPolicy {
             // 2. IMMEDIATE 模式下检查咬合锚实词落位
             if (StringUtils.isNotBlank(continuity.getCarryoverAnchor())) {
                 if (!matchesCarryoverAnchor(firstThree, continuity.getCarryoverAnchor(), item, prev)) {
+                    boolean adaptive = item.getPlanBinding() != null && item.getPlanBinding().requiredDeliveries() != null;
                     issues.add(ChapterIssueEntity.builder()
                             .dimension("continuity")
-                            .severity("BLOCKING")
+                            .severity(adaptive ? "MINOR" : "BLOCKING")
                             .evidence(StringUtils.left(firstTwo, 80))
-                            .description("计划要求无缝紧接“" + continuity.getCarryoverAnchor()
+                            .description(adaptive ? "前三段未命中承接词，请对照上章实际结尾核对"
+                                    : "计划要求无缝紧接“" + continuity.getCarryoverAnchor()
                                     + "”，但正文前三段未承接上章结尾的关键人物、物件或动作")
-                            .suggestion("重写开篇前两段，使首段直接咬住「" + continuity.getCarryoverAnchor() + "」")
+                            .suggestion(adaptive ? "仅在实际发生衔接断裂时调整开篇"
+                                    : "重写开篇前两段，使首段直接咬住「" + continuity.getCarryoverAnchor() + "」")
                             .build());
                 }
             }

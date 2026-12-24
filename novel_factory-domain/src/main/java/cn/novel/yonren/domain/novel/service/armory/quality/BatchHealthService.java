@@ -32,8 +32,12 @@ public class BatchHealthService {
     @Autowired(required = false)
     private StoryProperties storyProperties;
 
-    void setStoryProperties(StoryProperties storyProperties) {
+    public void setStoryProperties(StoryProperties storyProperties) {
         this.storyProperties = storyProperties;
+    }
+
+    private boolean isAutoExtractForeshadowEnabled() {
+        return storyProperties == null || storyProperties.isAutoExtractForeshadowEnabled();
     }
 
     private boolean isDirectMode() {
@@ -207,6 +211,42 @@ public class BatchHealthService {
                 foreshadowHistory == null ? summaries : foreshadowHistory);
     }
 
+    /**
+     * 小幕书的批次体检：省略旧蓝图覆盖、悬念阶梯、阶段退出、旧账本完整度与伏笔滞留等不适用指标，
+     * 保留通用质量、费用、实际大纲偏差观测；不把缺数据展示成满分。
+     */
+    public BatchHealthReport assessMiniArc(List<ChapterSummaryEntity> summaries,
+                                           List<QualityDebtEntity> debts,
+                                           CandidateSampleService.CandidateStats candidates,
+                                           String chapterGoal,
+                                           List<String> qualityTrendLines) {
+        List<ChapterSummaryEntity> chapters = summaries == null ? List.of() : summaries.stream()
+                .filter(s -> s != null && s.getChapterNo() != null)
+                .sorted(Comparator.comparing(ChapterSummaryEntity::getChapterNo))
+                .toList();
+        List<BatchHealthReport.Metric> metrics = new ArrayList<>();
+        List<String> recommendations = new ArrayList<>();
+        if (chapters.size() < MIN_SAMPLE_CHAPTERS) {
+            return new BatchHealthReport(chapters.size(), metrics, BatchHealthReport.Level.OK,
+                    List.of("小幕模式样本不足 " + MIN_SAMPLE_CHAPTERS + " 章，体检结论不可信；" + THRESHOLD_NOTE));
+        }
+        addNewPlaceRate(metrics, recommendations, chapters);
+        addTransitionShare(metrics, recommendations, chapters);
+        addTransitionRun(metrics, recommendations, chapters);
+        addLowDensityShare(metrics, recommendations, chapters);
+        addOversizedChapterShare(metrics, recommendations, chapters);
+        addUnresolvedDebt(metrics, recommendations, debts);
+        addDialogueMetrics(metrics, recommendations, chapters);
+        addCandidateMetrics(metrics, recommendations, chapters.size(), candidates);
+        addGenerationModeShare(metrics, recommendations, chapters);
+        addOutlinePacing(metrics, recommendations, chapters, chapterGoal);
+        addQualityReview(metrics, recommendations,
+                cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService
+                        .latestSnapshot(qualityTrendLines));
+        BatchHealthReport.Level overall = overall(metrics);
+        return new BatchHealthReport(chapters.size(), metrics, overall, recommendations);
+    }
+
     private BatchHealthReport assess(List<ChapterSummaryEntity> summaries,
                                      List<QualityDebtEntity> debts,
                                      List<StageBlueprintEntity> blueprints,
@@ -253,13 +293,15 @@ public class BatchHealthService {
         // 进度对齐——大纲（chapterGoal）按章段预算的时间/年龄 vs 时序锚实际值。
         // chapterGoal 缺失或无结构时豁免（fail-soft，与 stagePlanningCoverage 的 legacy 豁免同款）
         addOutlinePacing(metrics, recommendations, chapters, chapterGoal);
-        int currentChapter = chapters.get(chapters.size() - 1).getChapterNo();
-        var projection = ForeshadowReplay.through(foreshadowHistory, settlements, currentChapter);
-        var foreshadow = ForeshadowSpanPolicy.analyze(projection, currentChapter);
-        addForeshadowSpan(metrics, recommendations, ForeshadowSpanPolicy.unlabeledRate(projection), foreshadow.spans());
-        addForeshadowPending(metrics, recommendations, foreshadow.pending(), projection);
-        addForeshadowMissed(metrics, recommendations, currentChapter, foreshadow.pending(), projection);
-        addSettlementAudit(metrics, recommendations, settlements);
+        if (isAutoExtractForeshadowEnabled()) {
+            int currentChapter = chapters.get(chapters.size() - 1).getChapterNo();
+            var projection = ForeshadowReplay.through(foreshadowHistory, settlements, currentChapter);
+            var foreshadow = ForeshadowSpanPolicy.analyze(projection, currentChapter);
+            addForeshadowSpan(metrics, recommendations, ForeshadowSpanPolicy.unlabeledRate(projection), foreshadow.spans());
+            addForeshadowPending(metrics, recommendations, foreshadow.pending(), projection);
+            addForeshadowMissed(metrics, recommendations, currentChapter, foreshadow.pending(), projection);
+            addSettlementAudit(metrics, recommendations, settlements);
+        }
         // 主观质量评分（唯一的 LLM 打分通道）与"评分-机械背离"：读数与自检，不作门禁
         addQualityReview(metrics, recommendations,
                 cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService
@@ -674,10 +716,12 @@ public class BatchHealthService {
                 worst = run;
             }
         }
-        BatchHealthReport.Level level = lowerIsBetter(worst.length(), SUSPENSE_HOLD_OK, SUSPENSE_HOLD_DEGRADED);
+        boolean observe = storyProperties != null && storyProperties.adaptivePlanning();
+        BatchHealthReport.Level level = observe ? BatchHealthReport.Level.OK
+                : lowerIsBetter(worst.length(), SUSPENSE_HOLD_OK, SUSPENSE_HOLD_DEGRADED);
         metrics.add(new BatchHealthReport.Metric("suspenseHold", "主线最长停留",
                 worst.length(), "章",
-                "≤2 章（连续停留在同一悬念档位的最大章数；≥3 即与计划闸门同源的违规，无历史基线）",
+                observe ? "仅观察同档停留，实际推进另核验" : "≤2 章（连续停留在同一悬念档位的最大章数）",
                 BatchHealthReport.Direction.LOWER_IS_BETTER, level,
                 worst.length() <= 1 ? "无停留（主线逐章推进）"
                         : "最长停留 " + worst.length() + " 章（第 " + worst.startChapterNo()
@@ -1319,21 +1363,21 @@ public class BatchHealthService {
             return; // 该段无数值时间标记（境界纪年等）——不臆造，豁免
         }
         int lag = Math.max(ageLag, yearLag);
-        String lagDesc = (ageLag >= 0 ? "年龄预算 " + budget.ageEnd() + " 岁 vs 实际 " + actualAge + " 岁" : "")
-                + (ageLag >= 0 && yearLag >= 0 ? "；" : "")
-                + (yearLag >= 0 ? "年份预算 " + budget.yearStart() + " vs 实际 " + actualYear : "");
+        int remaining = Math.max(0, budget.endChapter() - writtenEnd);
+        String actualDesc = (actualYear != null ? actualYear + "年" : "年份未知")
+                + (actualAge != null ? " / " + actualAge + "岁" : "");
+        String targetDesc = StringUtils.defaultIfBlank(budget.timeLabel(), "未标时间范围");
         BatchHealthReport.Level level = lag >= 3 ? BatchHealthReport.Level.DEGRADED
                 : lag >= 1 ? BatchHealthReport.Level.WATCH : BatchHealthReport.Level.OK;
         metrics.add(new BatchHealthReport.Metric("outlinePacing", "进度对齐",
-                lag, "段", "≤1 段（大纲章段预算的时间标记 vs 时序锚实际值；滞后即正文落后于大纲路标）",
+                lag, "年", "参考对照：当前段剩余空间与实际可信时点（不向规划下发强制跳时指令）",
                 BatchHealthReport.Direction.LOWER_IS_BETTER, level,
-                "第 " + writtenEnd + " 章按大纲应处【" + budget.startChapter() + "-" + budget.endChapter()
-                        + "章 " + StringUtils.defaultString(budget.timeLabel()) + "】段｜" + lagDesc));
+                "已写至第 " + writtenEnd + " 章，当前大纲段第 " + budget.startChapter() + "-" + budget.endChapter()
+                        + " 章（余 " + remaining + " 章，目标：" + targetDesc + "）｜实际可信时点：" + actualDesc));
         if (level != BatchHealthReport.Level.OK) {
-            recommendations.add("进度滞后约 " + lag + " 年：大纲把第 " + budget.startChapter() + "-"
-                    + budget.endChapter() + " 章预算给了【" + StringUtils.defaultString(budget.timeLabel())
-                    + "】段，实际剧情仍在更早时段。两条出路：①规划层加速（跳月/压缩日常，观察后续批次滞后是否收敛）；"
-                    + "②承认慢节奏，重排大纲章段预算。不应长期维持现状——路标与正文漂移会越滚越大。");
+            recommendations.add("节奏参考：已写至第 " + writtenEnd + " 章（当前段第 " + budget.startChapter() + "-"
+                    + budget.endChapter() + " 章余 " + remaining + " 章，目标 " + targetDesc
+                    + "，实际可信时点 " + actualDesc + "）。如需调整时间跨度，可在下批创作要点中指定或调整大纲段范围。");
         }
     }
 

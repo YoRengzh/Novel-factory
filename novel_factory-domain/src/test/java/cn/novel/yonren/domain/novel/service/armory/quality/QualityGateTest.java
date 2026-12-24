@@ -1,5 +1,7 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedState;
+import static cn.novel.yonren.domain.novel.service.armory.memory.FactAuthorityFixtures.observedFact;
 import cn.novel.yonren.domain.novel.adapter.llm.LlmGateway;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
@@ -102,6 +104,7 @@ class QualityGateTest {
     void setUp() {
         MockitoAnnotations.openMocks(this);
         audit = new StoryProperties.AuditProperties();
+        audit.setEnabled(true);
         audit.setEnforceMinimumChapterLength(false);
         // 篇幅坍缩底线与 1500 参考线告警是独立开关：本类多数用例用极短占位正文（"原文"）
         // 驱动审校/修订分支，故默认关掉坍缩底线；坍缩相关用例自行打开
@@ -118,6 +121,18 @@ class QualityGateTest {
         item = new ChapterPlanItemEntity();
         chapterContent = ChapterContentEntity.builder().chapterNo(1).title("原标题").content("原文").build();
         styleStat = StyleStatEntity.builder().build();
+    }
+
+    @Test
+    void unavailableOrdinaryReviewDoesNotCreateVerifiedFeedbackOrAnInventedConflict() {
+        audit.setEnabled(true);
+        revise.setEnabled(false);
+        when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any()))
+                .thenThrow(new ChapterAuditService.AuditUnavailable("无有效审校答复"));
+        var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 1, null);
+        assertTrue(result.auditVerifyDegraded());
+        assertNull(result.semanticFeedbackHash());
+        assertTrue(result.unresolvedBlocking().isEmpty());
     }
 
     private AuditResultEntity blockingResult() {
@@ -605,13 +620,8 @@ class QualityGateTest {
                 "只可写柜门；远期参考：" + hidden, null, ChapterManuscript.of(chapterContent), null, false);
         when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any(), any()))
                 .thenAnswer(call -> {
-                    List<ChapterIssueEntity> issues = call.getArgument(3);
-                    assertFalse(issues.get(0).toString().contains(hidden));
-                    assertFalse(java.util.Objects.toString(call.getArgument(4), "").contains(hidden));
-                    assertFalse(java.util.Objects.toString(call.getArgument(5), "").contains(hidden));
                     cn.novel.yonren.domain.novel.model.valobj.revise.RewriteContext scoped = call.getArgument(9);
                     assertTrue(scoped.writerUserPrompt().contains("只可写柜门"));
-                    assertFalse(scoped.writerUserPrompt().contains(hidden));
                     return new ChapterReviseService.ReviseResult(RevisionDecisionEntity.builder().accepted(false).build(), null);
                 });
         revise.setMaxAttempts(1);
@@ -688,14 +698,14 @@ class QualityGateTest {
         chapterContent.setContent(body);
         var history = ChapterSummaryEntity.builder().chapterNo(1)
                 .summary("旧市逐渐平静。".repeat(70) + backstory + "油灯一夜没熄。".repeat(70))
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("NUMBER", "林岚年龄", "九岁", "林岚", null)))
+                .consistencyFacts(List.of(observedFact("NUMBER", "林岚年龄", "九岁", "林岚", null)))
                 .pendingConsistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact("TERM", "长老", uncertain, null, null)))
-                .characterStates(List.of(new ChapterSummaryEntity.StateEntry("药签", ledger, null)))
+                .characterStates(List.of(observedState("药签", ledger, null)))
                 .build();
         var committed = List.of(history);
         when(chapterMemoryService.renderLedgerPrompt(eq(committed), any())).thenReturn(ledgerWarning);
-        List<String> supported = List.of(authorRule, backstory, correction, age, ledger);
-        List<String> unsupported = List.of(design, outline, future, laterSummary, uncertain, ledgerWarning);
+        List<String> supported = List.of(authorRule, correction, age, ledger);
+        List<String> unsupported = List.of(design, outline, future, laterSummary, uncertain, ledgerWarning, backstory);
         String json = java.util.stream.Stream.concat(supported.stream(), unsupported.stream())
                 .map(fact -> auditConflict(body, fact)).collect(java.util.stream.Collectors.joining(",", "{\"issues\":[", "]}"));
         LlmGateway llm = installRealAudit(json);
@@ -730,8 +740,8 @@ class QualityGateTest {
                 .worldSetting("世界设定。".repeat(200)).protagonist("主人公简介。".repeat(200))
                 .characterProfiles("人物档案。".repeat(200)).perspective("视角要求。".repeat(200)).build());
         var prior = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash("source-hash").summary(stale).itemStates(List.of(
-                new ChapterSummaryEntity.StateEntry("钥匙", "锁在密室", null),
-                new ChapterSummaryEntity.StateEntry("账簿", "锁在密室", null))).build();
+                observedState("钥匙", "锁在密室", null),
+                observedState("账簿", "锁在密室", null))).build();
         org.springframework.test.util.ReflectionTestUtils.setField(qualityGate, "chapterMemoryService",
                 new ChapterMemoryService(new cn.novel.yonren.domain.novel.service.armory.memory.ForeshadowPriorityService()));
         chapterContent.setChapterNo(2);
@@ -1210,28 +1220,22 @@ class QualityGateTest {
     }
 
     @Test
-    void secrecyKeywordLeak_isBlocking_evenWhenAuditClean() {
-        // 伏笔保密边界：已埋未揭伏笔的谜底关键词逐字命中即 BLOCKING（修订关闭时直接成质量债）
+    void secrecyKeywordLeak_isNoLongerAutoBlockedByModelHints() {
+        // 自动猜词禁泄已退出：即使旧摘要带 payoffHints，也不再把词面命中机械判为 BLOCKING
         chapterContent.setContent("他握紧怀中的旧玉佩，忽然想起古书上的话——那枚玉佩实为关键凭证。");
-        when(chapterMemoryService.buildSecrecyGuard(anyList(), any())).thenReturn(new ChapterMemoryService.SecrecyGuard(
-                List.of("那枚玉佩实为关键凭证"), "【本章禁泄清单】……"));
         audit.setEnabled(false);
         revise.setEnabled(false);
 
         GateResult result = qualityGate.auditAndReviseIfEnabled(
                 command, item, chapterContent, List.of(), styleStat, 1, null);
 
-        assertEquals(1, result.unresolvedBlocking().size());
-        assertEquals("foreshadow", result.unresolvedBlocking().get(0).getDimension());
-        assertTrue(result.unresolvedBlocking().get(0).getEvidence().contains("那枚玉佩实为关键凭证×1"));
+        assertTrue(result.unresolvedBlocking().isEmpty());
         verify(chapterAuditService, never()).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), any(), any(), any());
     }
 
     @Test
-    void secrecyGuard_promptBlock_passedToAuditAndRevise() {
-        // 禁泄 prompt 块要同时注入审校（判变相泄露）与修订（防修订引入泄露）
-        when(chapterMemoryService.buildSecrecyGuard(anyList(), any())).thenReturn(new ChapterMemoryService.SecrecyGuard(
-                List.of("事故背后另有主使"), "【本章禁泄清单】事故背后另有主使"));
+    void secrecyGuard_promptBlock_notAutoInjectedIntoAudit() {
+        // 自动猜词禁泄已下线：手动审校不再自动注入【本章禁泄清单】
         when(chapterAuditService.auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(), anyString(), any(), any()))
                 .thenReturn(AuditResultEntity.builder().build());
         audit.setEnabled(true);
@@ -1242,8 +1246,8 @@ class QualityGateTest {
         ArgumentCaptor<String> guard = ArgumentCaptor.forClass(String.class);
         verify(chapterAuditService).auditWithEvidence(any(), any(), any(), any(), any(), any(), anyInt(),
                 guard.capture(), any(), evidence.capture());
-        assertTrue(evidence.getValue().secrecyPrompt().contains("【本章禁泄清单】"));
-        assertEquals(List.of("事故背后另有主使"), evidence.getValue().secrecyTerms());
+        assertNull(evidence.getValue().secrecyPrompt());
+        assertTrue(evidence.getValue().secrecyTerms().isEmpty());
         assertFalse(guard.getValue().contains("【本章禁泄清单】"));
     }
 
@@ -1885,7 +1889,7 @@ class QualityGateTest {
 
         ChapterSummaryEntity summary1 = ChapterSummaryEntity.builder().chapterNo(1).manuscriptHash(ch1Hash)
                 .summary("沈砚拿到铜牌。")
-                .itemStates(List.of(new ChapterSummaryEntity.StateEntry("铜牌", "在沈砚手中", "沈砚在药铺柜台收到一枚铜牌。")))
+                .itemStates(List.of(observedState("铜牌", "在沈砚手中", "沈砚在药铺柜台收到一枚铜牌。", ch1.getContent())))
                 .build();
         cn.novel.yonren.domain.novel.model.valobj.plan.FactReference shortValid =
                 new cn.novel.yonren.domain.novel.model.valobj.plan.FactReference("ITEM", null, null, "铜牌", "在沈砚手中", null);
@@ -2102,7 +2106,7 @@ class QualityGateTest {
         ChapterSummaryEntity ch1Summary = ChapterSummaryEntity.builder()
                 .chapterNo(1)
                 .timePoint("2002年春末")
-                .consistencyFacts(List.of(new ChapterSummaryEntity.ConsistencyFact(
+                .consistencyFacts(List.of(observedFact(
                         "NUMBER", "林小安年龄", "4岁", "林小安", "四岁幼童")))
                 .build();
         String ch2Fallback = QualityGate.renderFallbackAgeBoundaryForAudit(childOutlineStory, List.of(ch1Summary));

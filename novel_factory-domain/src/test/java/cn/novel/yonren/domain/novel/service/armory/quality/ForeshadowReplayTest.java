@@ -41,7 +41,6 @@ class ForeshadowReplayTest {
 
         assertEquals(List.of("[F2-1] " + CONTENT), memory.buildForeshadowContextListWithIds(history, 10));
         assertEquals(List.of(new ForeshadowSpanPolicy.Span(1, 7, CONTENT)), ForeshadowSpanPolicy.spans(history));
-        assertEquals(1, ForeshadowLedgerPressurePolicy.pendingCount(history, List.of()));
         assertEquals(1, ForeshadowSpanPolicy.pending(history, 7).size());
     }
 

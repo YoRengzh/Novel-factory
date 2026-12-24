@@ -98,6 +98,26 @@ public final class EvidenceMatch {
         if (text == null || text.isEmpty()) {
             return "";
         }
+        return normalize(text, null);
+    }
+
+    public record Span(int start, int end) {}
+
+    /** 只定位连续引文。返回原稿 UTF-16 偏移，排版归一化不授予语义权限。 */
+    public static Span uniqueSpan(String evidence, String content) {
+        if (content == null || evidence == null || !hasSubstantiveChar(evidence)) return null;
+        int index = content.indexOf(evidence);
+        if (index >= 0) return index == content.lastIndexOf(evidence) ? new Span(index, index + evidence.length()) : null;
+        String key = normalize(evidence);
+        if (!hasSubstantiveChar(key)) return null;
+        int[] offsets = new int[content.length()];
+        String haystack = normalize(content, offsets);
+        int first = haystack.indexOf(key);
+        if (first < 0 || first != haystack.lastIndexOf(key)) return null;
+        return new Span(offsets[first], offsets[first + key.length() - 1] + 1);
+    }
+
+    private static String normalize(String text, int[] offsets) {
         int len = text.length();
         StringBuilder sb = new StringBuilder(len);
         for (int i = 0; i < len; i++) {
@@ -113,8 +133,10 @@ public final class EvidenceMatch {
             if (c == '“' || c == '”' || c == '‘' || c == '’' || c == '\'') {
                 c = '"';
             }
+            if (offsets != null) offsets[sb.length()] = i;
             sb.append(c);
         }
+        if (offsets != null) return sb.toString();
         int start = 0;
         int end = sb.length();
         while (start < end) {

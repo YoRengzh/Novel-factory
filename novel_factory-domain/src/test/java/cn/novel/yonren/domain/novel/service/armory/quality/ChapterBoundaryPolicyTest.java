@@ -48,6 +48,11 @@ class ChapterBoundaryPolicyTest {
                 + "陆远山把传单折了两折塞回口袋：“不去，先去厂里问老赵。”";
         List<ChapterIssueEntity> clean = ChapterBoundaryPolicy.checkOpeningContinuity(plan, goodOpening, List.of(prev));
         assertTrue(clean.isEmpty());
+        plan.setPlanBinding(new cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding(
+                2, null, null, null, null, null, null, null, null, null, null, List.of()));
+        var observed = ChapterBoundaryPolicy.checkOpeningContinuity(plan, badOpening, List.of(prev));
+        assertTrue(observed.stream().anyMatch(i -> "MINOR".equals(i.getSeverity()) && i.getDescription().contains("承接词")));
+        assertTrue(observed.stream().anyMatch(i -> "BLOCKING".equals(i.getSeverity()) && i.getDescription().contains("跨日")));
     }
 
     @Test

@@ -63,6 +63,11 @@ public final class DeliveryReviewPolicy {
         return properties.getCausality().getAuditMode();
     }
 
+    public static boolean notApplicable(ChapterPlanItemEntity item) {
+        return item != null && item.getPlanBinding() != null && List.of().equals(item.getPlanBinding().requiredDeliveries())
+                && !EffectiveRoutePolicy.hasRoute(item);
+    }
+
     public static void assertConfiguration(StoryProperties properties) {
         if (mode(properties) == Mode.ENFORCE
                 && (properties.getAudit() == null || !properties.getAudit().isEnabled())) {
@@ -75,7 +80,19 @@ public final class DeliveryReviewPolicy {
         Map<String, Target> targets = new LinkedHashMap<>();
         List<String> diagnostics = new ArrayList<>();
         boolean scenes = item != null && Integer.valueOf(2).equals(item.getSchemaVersion());
-        if (scenes) {
+        var requiredDeliveries = item == null || item.getPlanBinding() == null ? null
+                : item.getPlanBinding().requiredDeliveries();
+        if (requiredDeliveries != null) {
+            for (int i = 0; i < requiredDeliveries.size(); i++) {
+                String required = requiredDeliveries.get(i);
+                if (StringUtils.isBlank(required)) {
+                    diagnostics.add("DELIVERY_PLAN_INVALID: 到期义务缺失");
+                    continue;
+                }
+                String id = "delivery:" + (i + 1);
+                addTarget(targets, diagnostics, new Target(id, null, Map.of("requiredDeliveries[" + i + "]", required)));
+            }
+        } else if (scenes) {
             if (item.getScenes() != null) {
                 for (ScenePlan scene : item.getScenes()) addScene(targets, diagnostics, scene);
             }
@@ -87,7 +104,10 @@ public final class DeliveryReviewPolicy {
                 addTarget(targets, diagnostics, new Target(id, null, Map.of("keyEvents[" + i + "]", event)));
             }
         }
-        if (targets.isEmpty()) diagnostics.add("DELIVERY_PLAN_EMPTY: 没有可核验的权威场景或关键事件");
+        if (requiredDeliveries == null && targets.isEmpty()) diagnostics.add("DELIVERY_PLAN_EMPTY: 没有可核验的权威场景或关键事件");
+        if (EffectiveRoutePolicy.hasRoute(item) && StringUtils.isBlank(item.getMainLineAdvance())) {
+            diagnostics.add("DELIVERY_PLAN_INVALID: 缺少路线行动");
+        }
         if (EffectiveRoutePolicy.hasRoute(item) && StringUtils.isNotBlank(item.getMainLineAdvance())) {
             addTarget(targets, diagnostics, new Target("route:" + item.getChapterNo(), null,
                     Map.of("mainLineAdvance", item.getMainLineAdvance())));
@@ -438,6 +458,7 @@ public final class DeliveryReviewPolicy {
 
     private static boolean isObligationField(String field) {
         if (field == null) return false;
+        if (field.equals("mainLineAdvance") || field.startsWith("requiredDeliveries[")) return true;
         if (field.startsWith("keyEvents[") || field.equals("outcome") || field.equals("function")) return true;
         if (field.startsWith("causality.steps[")) {
             return List.of(".action", ".response", ".because").stream().anyMatch(field::endsWith);

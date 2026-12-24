@@ -585,6 +585,13 @@ class BatchHealthServiceTest {
         assertTrue(metric(report, "suspenseHold").detail().contains("第 1-6 章"));
         assertEquals(BatchHealthReport.Level.DEGRADED, metric(report, "suspenseHold").level());
         assertTrue(report.recommendations().stream().anyMatch(r -> r.contains("主线停留过长")));
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        props.getPlan().setStrategy(cn.novel.yonren.domain.novel.config.StoryProperties.PlanProperties.Strategy.ADAPTIVE);
+        var adaptive = new BatchHealthService();
+        adaptive.setStoryProperties(props);
+        var observed = metric(adaptive.assess(chapters, List.of(), blueprints), "suspenseHold");
+        assertEquals(6.0, observed.value(), 0.001);
+        assertEquals(BatchHealthReport.Level.OK, observed.level());
     }
 
     @Test
@@ -869,5 +876,45 @@ class BatchHealthServiceTest {
         assertTrue(metric(report, "foreshadowPending").detail().contains("待核验回收 1 条"),
                 metric(report, "foreshadowPending").detail());
         assertTrue(report.recommendations().stream().anyMatch(r -> r.contains("伏笔灰区裁决未启用")));
+    }
+
+    @Test
+    @DisplayName("默认关闭自动伏笔时：旧自动伏笔不计入体检、不扣分不阻断交付，重新开启后恢复")
+    void autoExtractForeshadowOffSkipsLegacyForeshadowHealthMetricsAndRestoresWhenReenabled() {
+        List<ChapterSummaryEntity> history = healthyChapters(12);
+        for (int i = 0; i < 5; i++) {
+            String content = "陈年自动伏笔-" + (i + 1);
+            var seed = new ChapterSummaryEntity.SeedEntry(content, "原文摘录" + (i + 1), 4);
+            seed.setForeshadowId("F" + (i + 1) + "-1");
+            seed.setResolvable(true);
+            seed.setScheduledPayoffChapter(5);
+            history.get(i).setForeshadowingNew(List.of(content));
+            history.get(i).setForeshadowSeeds(List.of(seed));
+        }
+        var settlement = ForeshadowSettlementEntity.builder().stageEndChapter(6).decisions(List.of(
+                ForeshadowSettlementEntity.SettlementDecision.builder()
+                        .chapterNo(1).foreshadowId("F1-1").content("陈年自动伏笔-1")
+                        .decision(ForeshadowSettlementEntity.DECISION_DONE).actualPayoffChapter(6).build())).build();
+
+        var props = new cn.novel.yonren.domain.novel.config.StoryProperties();
+        assertFalse(props.isAutoExtractForeshadowEnabled());
+        service.setStoryProperties(props);
+
+        BatchHealthReport offReport = service.assess(history, List.of(), List.of(), null, List.of(settlement));
+        assertFalse(metricOrNone(offReport, "foreshadowPending"), "关闭时不得计入 foreshadowPending");
+        assertFalse(metricOrNone(offReport, "foreshadowMissed"), "关闭时不得计入 foreshadowMissed");
+        assertFalse(metricOrNone(offReport, "foreshadowSpan"), "关闭时不得计入 foreshadowSpan");
+        assertFalse(metricOrNone(offReport, "foreshadowUnlabeled"), "关闭时不得计入 foreshadowUnlabeled");
+        assertFalse(metricOrNone(offReport, "foreshadowSilentPayoff"), "关闭时不得计入 foreshadowSilentPayoff");
+        assertEquals(BatchHealthReport.Level.OK, offReport.overall(), "旧自动伏笔不得拉低健康评级或阻断交付");
+        assertEquals(1, history.get(0).getForeshadowSeeds().size(), "体检不得删除历史自动伏笔记录");
+
+        // 显式重新开启后，旧自动伏笔指标完整恢复
+        props.getSummary().setAutoExtractForeshadow(true);
+        BatchHealthReport onReport = service.assess(history, List.of(), List.of(), null, List.of(settlement));
+        assertTrue(metricOrNone(onReport, "foreshadowPending"));
+        assertTrue(metricOrNone(onReport, "foreshadowMissed"));
+        assertTrue(metricOrNone(onReport, "foreshadowSilentPayoff"));
+        assertEquals(BatchHealthReport.Level.DEGRADED, metric(onReport, "foreshadowMissed").level());
     }
 }

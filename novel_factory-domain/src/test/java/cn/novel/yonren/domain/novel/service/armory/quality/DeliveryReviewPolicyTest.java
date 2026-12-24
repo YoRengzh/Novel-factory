@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.quality;
 
+import cn.novel.yonren.domain.novel.model.valobj.narrative.PlanBinding;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.Mode;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
@@ -434,5 +435,27 @@ class DeliveryReviewPolicyTest {
                 List.of());
         assertTrue(DeliveryReviewPolicy.coversPlanEvidence(v2Item, v2Review, "交接"),
                 "同一 scene:counter 下的 function 字段应按 target 归属判为已覆盖");
+    }
+
+    @Test
+    void adaptiveContractSeparatesNoObligationFromMissingAndVerifiesRoute() {
+        var item = scenePlan();
+        assertFalse(DeliveryReviewPolicy.notApplicable(item));
+        var binding = new PlanBinding(1, null, "stage-1", 1, null, null, List.of(), List.of(),
+                List.of(), null, "test", List.of());
+        item.setPlanBinding(binding);
+        assertTrue(DeliveryReviewPolicy.notApplicable(item));
+        item.setPlanBinding(binding.withDeliveries(List.of("交付凭条")));
+        var r = request(item, "林岚交出凭条。", true);
+        assertTrue(DeliveryReviewPolicy.consume(r, List.of(check("delivery:1", null, CausalVerdict.Status.PASS,
+                r.manuscript().content(), "requiredDeliveries[0]", "交付凭条", null))).passed());
+        var dep = new PlanBinding.Dependency(PlanBinding.DependencyKind.REQUIRES_ROUTE,"r1","ACTIVE","stage-1/r1");
+        item.setPlanBinding(new PlanBinding(1, null, "stage-1", 2, null, null, List.of(), List.of(dep),
+                List.of(), null, "test", List.of()));
+        item.setMainLineAdvance("交付凭条");
+        assertFalse(DeliveryReviewPolicy.notApplicable(item));
+        r = request(item, "林岚交出凭条。", true);
+        assertTrue(DeliveryReviewPolicy.consume(r, List.of(check("route:1", null, CausalVerdict.Status.PASS,
+                r.manuscript().content(), "mainLineAdvance", "交付凭条", null))).passed());
     }
 }

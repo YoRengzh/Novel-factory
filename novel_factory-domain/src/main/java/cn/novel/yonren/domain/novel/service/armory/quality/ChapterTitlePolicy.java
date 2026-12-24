@@ -13,8 +13,8 @@ import java.util.regex.Pattern;
 
 public final class ChapterTitlePolicy {
 
-    /** 注入规划 prompt 的已用标题数量上限（按最近使用倒序取；超出部分只报计数） */
-    public static final int RENDER_LIMIT = 300;
+    /** 注入规划 prompt 的近期已用标题数量上限（按最近使用倒序取；全书查重仍扫描全量历史） */
+    public static final int RENDER_LIMIT = 12;
 
     /** 等价键需剔除的字符：空白 + 中英文常见标点（标题里的标点不承载区分语义） */
     private static final Pattern IGNORED_CHARS =
