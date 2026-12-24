@@ -2,6 +2,8 @@ package cn.novel.yonren.domain.novel.service.armory.narrative;
 
 import cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.FactEventLink;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent;
@@ -39,6 +41,18 @@ public final class NarrativeHashSupport {
                 + "|" + (evidenceOffset == null ? -1 : evidenceOffset)
                 + "|" + seq;
         return "chg-" + ChapterManuscript.digest(raw).substring(0, 16);
+    }
+
+    /** 计算确定性事实版本键：H(previousHash, manuscriptHash, objectKey, attribute, evidenceOffset, seq)。 */
+    public static String factVersionId(String previousHash, String manuscriptHash, String objectKey,
+                                       FactChange.Attribute attribute, Integer evidenceOffset, int seq) {
+        String raw = Objects.toString(previousHash, NarrativeFrame.GENESIS_HASH)
+                + "|" + Objects.toString(manuscriptHash, "")
+                + "|" + Objects.toString(objectKey, "")
+                + "|" + (attribute == null ? "" : attribute.name())
+                + "|" + (evidenceOffset == null ? -1 : evidenceOffset)
+                + "|" + seq;
+        return "fv-" + ChapterManuscript.digest(raw).substring(0, 16);
     }
 
     /** 计算不包含 frameHash 自身的确定性帧摘要。 */
@@ -154,6 +168,56 @@ public final class NarrativeHashSupport {
                     });
         }
 
+        // 仅 v2 帧编码 factChanges 与 factEventLinks，确保 v1 历史帧哈希字节级兼容。
+        if (Integer.valueOf(NarrativeFrame.SCHEMA_VERSION_V2).equals(frame.schemaVersion())) {
+            if (frame.factChanges() != null && !frame.factChanges().isEmpty()) {
+                frame.factChanges().stream()
+                        .filter(Objects::nonNull)
+                        .sorted(Comparator.comparing(fc -> Objects.toString(fc.versionId(), "")))
+                        .forEach(fc -> {
+                            sb.append("\nFC:")
+                                    .append(Objects.toString(fc.versionId(), "")).append('|')
+                                    .append(Objects.toString(fc.objectKey(), "")).append('|')
+                                    .append(fc.attribute()).append('|')
+                                    .append(fc.operation()).append('|')
+                                    .append(Objects.toString(fc.value(), "")).append('|')
+                                    .append(Objects.toString(fc.relatedEntity(), "")).append('|')
+                                    .append(Objects.toString(fc.replacesVersionId(), "")).append('|')
+                                    .append(joinSorted(fc.directDependencyVersionIds())).append('|')
+                                    .append(fc.chapterNo()).append('|')
+                                    .append(fc.sequenceInChapter()).append('|')
+                                    .append(Objects.toString(fc.note(), ""));
+                            EvidenceRef ref = fc.evidenceRef();
+                            if (ref != null) {
+                                sb.append(";EV:")
+                                        .append(ref.chapterNo()).append(',')
+                                        .append(Objects.toString(ref.manuscriptHash(), "")).append(',')
+                                        .append(ref.sourceType()).append(',')
+                                        .append(Objects.toString(ref.sourceId(), "")).append(',')
+                                        .append(ref.start()).append(',')
+                                        .append(ref.end()).append(',')
+                                        .append(Objects.toString(ref.quote(), "")).append(',')
+                                        .append(Objects.toString(ref.attribution(), "")).append(',')
+                                        .append(Objects.toString(ref.scope(), ""));
+                            }
+                        });
+            }
+            if (frame.factEventLinks() != null && !frame.factEventLinks().isEmpty()) {
+                frame.factEventLinks().stream()
+                        .filter(Objects::nonNull)
+                        .sorted(Comparator
+                                .comparing((FactEventLink l) -> Objects.toString(l.eventId(), ""))
+                                .thenComparing(l -> Objects.toString(l.eventChangeId(), ""))
+                                .thenComparing(l -> Objects.toString(l.factVersionId(), "")))
+                        .forEach(l -> sb.append("\nFEL:")
+                                .append(Objects.toString(l.eventId(), "")).append('|')
+                                .append(Objects.toString(l.eventChangeId(), "")).append('|')
+                                .append(Objects.toString(l.factVersionId(), "")).append('|')
+                                .append(Objects.toString(l.objectKey(), "")).append('|')
+                                .append(l.attribute()));
+            }
+        }
+
         return ChapterManuscript.digest(sb.toString());
     }
 
@@ -174,7 +238,9 @@ public final class NarrativeHashSupport {
                 raw.newDefinitions(),
                 raw.changes(),
                 raw.stageDecisions(),
-                raw.nextDirective());
+                raw.nextDirective(),
+                raw.factChanges(),
+                raw.factEventLinks());
     }
 
     /** 阶段防循环去重键：H(目标版本 + 条件评估集合 + 阻断原因)。 */

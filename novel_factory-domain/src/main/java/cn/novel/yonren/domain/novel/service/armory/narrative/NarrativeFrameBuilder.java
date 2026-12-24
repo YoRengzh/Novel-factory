@@ -3,6 +3,8 @@ package cn.novel.yonren.domain.novel.service.armory.narrative;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.FactEventLink;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.StoryEvent;
@@ -30,6 +32,24 @@ public final class NarrativeFrameBuilder {
                                        List<EventChange> candidateChanges,
                                        List<StageDecision> stageDecisions,
                                        String policyVersion) {
+        return buildWithFacts(priorView, summary, manuscript, newDefinitions, candidateChanges,
+                stageDecisions, null, null, policyVersion);
+    }
+
+    /**
+     * 支持可选 v2 窄范围事实增量与稀疏事件关联的签发入口：
+     * 当 factChanges 与 factEventLinks 均为空时保持 v1 格式以兼容历史金样；
+     * 存在已准入事实时签发 schemaVersion=2，由程序重算确定性 versionId 并绑定本章稿件哈希。
+     */
+    public static NarrativeFrame buildWithFacts(NarrativeReplay.NarrativeView priorView,
+                                                ChapterSummaryEntity summary,
+                                                ChapterManuscript manuscript,
+                                                List<StoryEvent> newDefinitions,
+                                                List<EventChange> candidateChanges,
+                                                List<StageDecision> stageDecisions,
+                                                List<FactChange> candidateFactChanges,
+                                                List<FactEventLink> candidateFactEventLinks,
+                                                String policyVersion) {
         Objects.requireNonNull(manuscript, "manuscript");
         int chapterNo = manuscript.chapterNo();
         String manuscriptHash = manuscript.hash();
@@ -72,9 +92,46 @@ public final class NarrativeFrameBuilder {
                     candidate.note()));
         }
 
+        boolean hasFactChanges = candidateFactChanges != null && candidateFactChanges.stream().anyMatch(Objects::nonNull);
+        boolean hasFactLinks = candidateFactEventLinks != null && candidateFactEventLinks.stream().anyMatch(Objects::nonNull);
+        List<FactChange> normalizedFacts = null;
+        List<FactEventLink> normalizedLinks = null;
+        int schemaVersion = NarrativeFrame.SCHEMA_VERSION;
+        if (hasFactChanges || hasFactLinks) {
+            schemaVersion = NarrativeFrame.SCHEMA_VERSION_V2;
+            normalizedFacts = new ArrayList<>();
+            int factSeq = 0;
+            if (candidateFactChanges != null) {
+                for (FactChange fc : candidateFactChanges) {
+                    if (fc == null) continue;
+                    EvidenceRef boundEv = fc.evidenceRef() == null ? null
+                            : bindEvidenceRefs(List.of(fc.evidenceRef()), chapterNo, manuscriptHash).get(0);
+                    Integer start = boundEv != null && boundEv.hasValidSpan() ? boundEv.start() : null;
+                    int order = fc.sequenceInChapter() != null ? fc.sequenceInChapter() : factSeq;
+                    String versionId = NarrativeHashSupport.factVersionId(
+                            previousHash, manuscriptHash, fc.objectKey(), fc.attribute(), start, factSeq++);
+                    normalizedFacts.add(new FactChange(
+                            versionId,
+                            fc.objectKey(),
+                            fc.attribute(),
+                            fc.operation(),
+                            fc.value(),
+                            fc.relatedEntity(),
+                            fc.replacesVersionId(),
+                            boundEv,
+                            fc.directDependencyVersionIds(),
+                            chapterNo,
+                            order,
+                            fc.note()));
+                }
+            }
+            normalizedLinks = candidateFactEventLinks == null ? List.of()
+                    : candidateFactEventLinks.stream().filter(Objects::nonNull).toList();
+        }
+
         String nextDirective = resolveDirective(priorView, stageDecisions);
         NarrativeFrame raw = new NarrativeFrame(
-                NarrativeFrame.SCHEMA_VERSION,
+                schemaVersion,
                 chapterNo,
                 manuscriptHash,
                 previousHash,
@@ -84,7 +141,9 @@ public final class NarrativeFrameBuilder {
                 newDefinitions == null ? List.of() : List.copyOf(newDefinitions),
                 normalizedChanges,
                 stageDecisions == null ? List.of() : List.copyOf(stageDecisions),
-                nextDirective);
+                nextDirective,
+                normalizedFacts,
+                normalizedLinks);
         return NarrativeHashSupport.withComputedFrameHash(raw);
     }
 

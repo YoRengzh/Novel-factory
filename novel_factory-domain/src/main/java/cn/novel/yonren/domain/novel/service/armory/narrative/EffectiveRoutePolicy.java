@@ -215,6 +215,7 @@ public final class EffectiveRoutePolicy {
 
     public static void bind(List<StageBlueprintEntity> stages, StageBlueprintEntity stage,
                             List<ChapterSummaryEntity> history, ChapterPlanItemEntity item, NarrativeProperties props) {
+        var required = item.getPlanBinding() == null ? null : item.getPlanBinding().requiredDeliveries();
         var route = activeAt(stages, stage, item.getChapterNo(), history);
         if (route == null) {
             if (hasRoute(item)) item.setPlanBinding(null);
@@ -225,7 +226,7 @@ public final class EffectiveRoutePolicy {
                 item.setPlanBinding(null);
                 item.setPlanBinding(new PlanBinding(item.getChapterNo(), DeliveryReviewPolicy.contract(item).planHash(),
                         o.objectiveId(), o.revision(), null, null, List.of(), List.of(), List.copyOf(locks),
-                        null, props.getPolicyVersion()));
+                        null, props.getPolicyVersion(), required));
             }
             return;
         }
@@ -234,7 +235,7 @@ public final class EffectiveRoutePolicy {
         route.changes().stream().filter(c -> c.chapterNo() == item.getChapterNo()).forEach(c -> locks.addAll(c.scheduleRefs()));
         item.setPlanBinding(new PlanBinding(item.getChapterNo(), DeliveryReviewPolicy.contract(item).planHash(),
                 route.objectiveId(), route.routeRevision(), null, null, route.eventRefs(), List.of(dependency(route)),
-                locks, null, null));
+                locks, null, null, required));
     }
 
     public static String issue(StageBlueprintEntity stage, ChapterPlanItemEntity item, List<ChapterSummaryEntity> history) {
@@ -294,7 +295,7 @@ public final class EffectiveRoutePolicy {
             String objectiveId = stage.getStageNo() == null ? null : "stage-" + stage.getStageNo();
             item.setPlanBinding(new PlanBinding(item.getChapterNo(), null, objectiveId, 1,
                     null, null, remainingEvents, remainingDeps, List.of(),
-                    null, props == null ? old.policyVersion() : props.getPolicyVersion()));
+                    null, props == null ? old.policyVersion() : props.getPolicyVersion(), old.requiredDeliveries()));
         }
     }
 

@@ -2,6 +2,8 @@ package cn.novel.yonren.domain.novel.service.armory.narrative;
 
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.EventChange;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.FactChange;
+import cn.novel.yonren.domain.novel.model.valobj.narrative.FactEventLink;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeDiagnostic;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.NarrativeFrame;
 import cn.novel.yonren.domain.novel.model.valobj.narrative.StageDecision;
@@ -39,6 +41,37 @@ public final class NarrativeReplay {
     private NarrativeReplay() {
     }
 
+    /** 对象+属性唯一键：已接管试点属性按该粒度隔离读写，绝不因单属性接管丢掉整本旧账。 */
+    public record FactPropertyKey(String objectKey, FactChange.Attribute attribute) {
+    }
+
+    /** 属性在当前截点的投影状态：区分已确认、明确终止与挂起待核，均不得向前查找复活旧值。 */
+    public enum FactStatus {
+        CONFIRMED,
+        ENDED,
+        SUSPENDED
+    }
+
+    public record FactProjection(
+            String objectKey,
+            FactChange.Attribute attribute,
+            FactStatus status,
+            String value,
+            String relatedEntity,
+            String versionId,
+            int chapterNo,
+            cn.novel.yonren.domain.novel.model.valobj.narrative.EvidenceRef evidenceRef,
+            String reason,
+            List<String> historyVersionIds) {
+        public FactProjection {
+            historyVersionIds = historyVersionIds == null ? List.of() : List.copyOf(historyVersionIds);
+        }
+
+        public boolean isConfirmed() {
+            return status == FactStatus.CONFIRMED;
+        }
+    }
+
     /** 确定性重放产出的内存只读叙事视图；缓存失效时可随时丢弃重算。 */
     public record NarrativeView(
             int throughChapter,
@@ -58,7 +91,11 @@ public final class NarrativeReplay {
             List<NarrativeDiagnostic> diagnostics,
             Set<String> untrustedEventIds,
             Set<String> staleObjectiveIds,
-            Integer firstCorruptedChapter) {
+            Integer firstCorruptedChapter,
+            Map<FactPropertyKey, FactProjection> factStates,
+            Map<String, FactChange> factVersions,
+            List<FactEventLink> factEventLinks,
+            String factPrefixFingerprint) {
 
         public NarrativeView(
                 int throughChapter,
@@ -78,7 +115,34 @@ public final class NarrativeReplay {
             this(throughChapter, lastFrameHash, baseThroughChapter, events, eventAliases,
                     openEventIds, dormantEventIds, closedEventIds, unconsumedConsequences,
                     stallReviewEventIds, dueRecheckEventIds, pendingVerifications, latestDecisions,
-                    viewHash, List.of(), Set.of(), Set.of(), null);
+                    viewHash, List.of(), Set.of(), Set.of(), null,
+                    Map.of(), Map.of(), List.of(), null);
+        }
+
+        public NarrativeView(
+                int throughChapter,
+                String lastFrameHash,
+                int baseThroughChapter,
+                Map<String, EventLifecyclePolicy.EventState> events,
+                Map<String, String> eventAliases,
+                List<String> openEventIds,
+                List<String> dormantEventIds,
+                List<String> closedEventIds,
+                List<String> unconsumedConsequences,
+                List<String> stallReviewEventIds,
+                List<String> dueRecheckEventIds,
+                List<String> pendingVerifications,
+                Map<String, StageDecision> latestDecisions,
+                String viewHash,
+                List<NarrativeDiagnostic> diagnostics,
+                Set<String> untrustedEventIds,
+                Set<String> staleObjectiveIds,
+                Integer firstCorruptedChapter) {
+            this(throughChapter, lastFrameHash, baseThroughChapter, events, eventAliases,
+                    openEventIds, dormantEventIds, closedEventIds, unconsumedConsequences,
+                    stallReviewEventIds, dueRecheckEventIds, pendingVerifications, latestDecisions,
+                    viewHash, diagnostics, untrustedEventIds, staleObjectiveIds, firstCorruptedChapter,
+                    Map.of(), Map.of(), List.of(), null);
         }
 
         public NarrativeView {
@@ -95,6 +159,52 @@ public final class NarrativeReplay {
             diagnostics = diagnostics == null ? List.of() : List.copyOf(diagnostics);
             untrustedEventIds = untrustedEventIds == null ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(untrustedEventIds));
             staleObjectiveIds = staleObjectiveIds == null ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(staleObjectiveIds));
+            factStates = factStates == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(factStates));
+            factVersions = factVersions == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(factVersions));
+            factEventLinks = factEventLinks == null ? List.of() : List.copyOf(factEventLinks);
+        }
+
+        public FactProjection factOf(String objectKey, FactChange.Attribute attribute) {
+            if (objectKey == null || attribute == null) {
+                return null;
+            }
+            return factStates.get(new FactPropertyKey(objectKey.trim(), attribute));
+        }
+
+        public boolean isFactManaged(String objectKey, FactChange.Attribute attribute) {
+            return factOf(objectKey, attribute) != null;
+        }
+
+        public boolean hasManagedFactForObject(String objectKey) {
+            if (objectKey == null || objectKey.isBlank() || factStates.isEmpty()) {
+                return false;
+            }
+            String key = objectKey.trim();
+            return factStates.keySet().stream().anyMatch(k -> key.equals(k.objectKey()));
+        }
+
+        public boolean isObjectBlockedByBreakpoint(String objectKey) {
+            if (objectKey == null || objectKey.isBlank() || factStates.isEmpty()) {
+                return false;
+            }
+            String key = objectKey.trim();
+            return factStates.values().stream()
+                    .anyMatch(p -> key.equals(p.objectKey()) && !p.isConfirmed());
+        }
+
+        public List<FactProjection> factStatesOfObject(String objectKey) {
+            if (objectKey == null || objectKey.isBlank() || factStates.isEmpty()) {
+                return List.of();
+            }
+            String key = objectKey.trim();
+            return factStates.values().stream().filter(p -> key.equals(p.objectKey())).toList();
+        }
+
+        public boolean isFactVersionConfirmed(String versionId) {
+            if (versionId == null || versionId.isBlank()) {
+                return false;
+            }
+            return factVersions.containsKey(versionId);
         }
 
         public EventLifecyclePolicy.EventState eventOf(String eventId) {
@@ -217,6 +327,10 @@ public final class NarrativeReplay {
         Set<String> seenChangeIds = new HashSet<>();
         Set<String> consumedConsequences = new HashSet<>();
         Map<String, StageDecision> latestDecisions = new LinkedHashMap<>();
+        Map<FactPropertyKey, FactProjection> factStates = new LinkedHashMap<>();
+        Map<String, FactChange> factVersions = new LinkedHashMap<>();
+        Set<String> brokenFactVersionIds = new HashSet<>();
+        List<FactEventLink> factEventLinks = new ArrayList<>();
         String lastFrameHash = NarrativeFrame.GENESIS_HASH;
         int baseThroughChapter = 0;
         boolean sawValidFrame = false;
@@ -272,6 +386,15 @@ public final class NarrativeReplay {
             }
             NarrativeFrame frame = summary.getNarrativeFrame();
             if (frame == null) {
+                continue;
+            }
+            if (frame.schemaVersion() != null
+                    && (frame.schemaVersion() < NarrativeFrame.SCHEMA_VERSION
+                    || frame.schemaVersion() > NarrativeFrame.SCHEMA_VERSION_V2)) {
+                String msg = "第" + chNo + "章帧版本 v" + frame.schemaVersion() + " 不受当前程序支持，请升级后再读写";
+                pendingVerifications.add(msg);
+                diagnostics.add(NarrativeDiagnostic.historyCorrupted(chNo, null, msg));
+                firstCorruptedChapter = firstCorruptedChapter == null ? chNo : Math.min(firstCorruptedChapter, chNo);
                 continue;
             }
             if (!Objects.equals(frame.chapterNo(), chNo)) {
@@ -370,6 +493,18 @@ public final class NarrativeReplay {
                 }
             }
 
+            if (frame.factChanges() != null && !frame.factChanges().isEmpty()) {
+                replayChapterFactChanges(chNo, frame, factStates, factVersions, brokenFactVersionIds,
+                        diagnostics, pendingVerifications);
+            }
+            if (frame.factEventLinks() != null && !frame.factEventLinks().isEmpty()) {
+                for (FactEventLink link : frame.factEventLinks()) {
+                    if (link != null) {
+                        factEventLinks.add(link);
+                    }
+                }
+            }
+
             if (frame.stageDecisions() != null) {
                 for (StageDecision decision : frame.stageDecisions()) {
                     if (decision != null && decision.scope() != null && decision.objectiveId() != null) {
@@ -398,6 +533,25 @@ public final class NarrativeReplay {
             pendingVerifications.add(msg);
             diagnostics.add(NarrativeDiagnostic.historyCorrupted(gapStart, gapStart + "-" + throughChapter, msg));
             firstCorruptedChapter = firstCorruptedChapter == null ? gapStart : Math.min(firstCorruptedChapter, gapStart);
+        }
+
+        // 跨层稀疏关联检查：仅将依赖已失效/断点事实版本的关联事件标为不可信，独立事件不受影响
+        for (FactEventLink link : factEventLinks) {
+            if (link == null || link.eventId() == null || link.eventId().isBlank()) continue;
+            String canonicalEvt = EventLifecyclePolicy.resolveCanonicalId(link.eventId(), aliases);
+            boolean versionBroken = link.factVersionId() != null && !link.factVersionId().isBlank()
+                    && (!factVersions.containsKey(link.factVersionId()) || brokenFactVersionIds.contains(link.factVersionId()));
+            FactProjection currentProp = (link.objectKey() != null && link.attribute() != null)
+                    ? factStates.get(new FactPropertyKey(link.objectKey().trim(), link.attribute())) : null;
+            boolean propBroken = currentProp != null && !currentProp.isConfirmed()
+                    && (link.factVersionId() == null || Objects.equals(link.factVersionId(), currentProp.versionId())
+                    || currentProp.historyVersionIds().contains(link.factVersionId()));
+            if (versionBroken || propBroken) {
+                untrustedEventIds.add(canonicalEvt);
+                String reason = "事件[" + canonicalEvt + "]所依赖的事实属性[" + link.objectKey() + ":" + link.attribute()
+                        + "]版本已失效或处于断点待核";
+                diagnostics.add(NarrativeDiagnostic.eventDependencyInvalid(throughChapter, canonicalEvt, link.factVersionId(), reason));
+            }
         }
 
         // 依赖传递：父事件不可信时，衍生子事件同步标为不可信；独立事件不受影响
@@ -440,8 +594,10 @@ public final class NarrativeReplay {
             }
         }
         List<String> unconsumedList = List.copyOf(unconsumed);
+        String factFingerprint = computeFactPrefixFingerprint(factStates, factEventLinks);
         String viewHash = computeViewHash(throughChapter, lastFrameHash, events, aliases,
-                unconsumedList, stallReviewIds, dueRecheckIds, pendingVerifications, latestDecisions);
+                unconsumedList, stallReviewIds, dueRecheckIds, pendingVerifications, latestDecisions,
+                factStates, factEventLinks);
         return new NarrativeView(
                 throughChapter,
                 lastFrameHash,
@@ -460,7 +616,139 @@ public final class NarrativeReplay {
                 diagnostics,
                 untrustedEventIds,
                 staleObjectiveIds,
-                firstCorruptedChapter);
+                firstCorruptedChapter,
+                factStates,
+                factVersions,
+                factEventLinks,
+                factFingerprint);
+    }
+
+    private static void replayChapterFactChanges(int chNo,
+                                                 NarrativeFrame frame,
+                                                 Map<FactPropertyKey, FactProjection> factStates,
+                                                 Map<String, FactChange> factVersions,
+                                                 Set<String> brokenFactVersionIds,
+                                                 List<NarrativeDiagnostic> diagnostics,
+                                                 List<String> pendingVerifications) {
+        List<FactChange> ordered = frame.factChanges().stream()
+                .filter(Objects::nonNull)
+                .sorted(Comparator
+                        .comparingInt((FactChange fc) -> fc.sequenceInChapter() == null ? Integer.MAX_VALUE : fc.sequenceInChapter())
+                        .thenComparingInt(fc -> fc.evidenceRef() != null && fc.evidenceRef().start() != null
+                                ? fc.evidenceRef().start() : Integer.MAX_VALUE)
+                        .thenComparing(fc -> Objects.toString(fc.versionId(), "")))
+                .toList();
+
+        for (FactChange fc : ordered) {
+            if (fc.objectKey() == null || fc.objectKey().isBlank() || fc.attribute() == null || fc.operation() == null) {
+                continue;
+            }
+            if (fc.chapterNo() != null && fc.chapterNo() > chNo) {
+                String msg = "第" + chNo + "章事实变化引用未来章号：" + fc.chapterNo();
+                pendingVerifications.add(msg);
+                diagnostics.add(NarrativeDiagnostic.historyCorrupted(chNo, null, msg));
+                continue;
+            }
+            String versionId = fc.versionId();
+            if (versionId != null && !versionId.isBlank() && factVersions.containsKey(versionId)) {
+                String msg = "第" + chNo + "章事实版本键重复：" + versionId;
+                pendingVerifications.add(msg);
+                diagnostics.add(NarrativeDiagnostic.historyCorrupted(chNo, null, msg));
+                continue;
+            }
+
+            FactPropertyKey key = new FactPropertyKey(fc.objectKey().trim(), fc.attribute());
+            FactProjection prev = factStates.get(key);
+            List<String> history = new ArrayList<>();
+            if (prev != null) {
+                history.addAll(prev.historyVersionIds());
+                if (prev.versionId() != null && !history.contains(prev.versionId())) {
+                    history.add(prev.versionId());
+                }
+            }
+
+            // 检查直接依赖版本：若依赖了已被撤销、不存在或已断点的前置版本，仅冻结受影响的当前属性（SUSPENDED），绝不沿用同值旧记录
+            String brokenDep = null;
+            if (fc.directDependencyVersionIds() != null) {
+                for (String depId : fc.directDependencyVersionIds()) {
+                    if (depId == null || depId.isBlank()) continue;
+                    if (!factVersions.containsKey(depId) || brokenFactVersionIds.contains(depId)) {
+                        brokenDep = depId;
+                        break;
+                    }
+                }
+            }
+            if (brokenDep != null) {
+                if (versionId != null && !versionId.isBlank()) {
+                    brokenFactVersionIds.add(versionId);
+                }
+                String reason = "直接依赖事实版本[" + brokenDep + "]已失效，当前属性挂起待核";
+                factStates.put(key, new FactProjection(key.objectKey(), key.attribute(), FactStatus.SUSPENDED,
+                        null, null, versionId, chNo, fc.evidenceRef(), reason, history));
+                diagnostics.add(NarrativeDiagnostic.eventDependencyInvalid(chNo, key.objectKey() + ":" + key.attribute(),
+                        brokenDep, reason));
+                continue;
+            }
+
+            switch (fc.operation()) {
+                case SET -> {
+                    if (versionId != null && !versionId.isBlank()) {
+                        factVersions.put(versionId, fc);
+                    }
+                    factStates.put(key, new FactProjection(key.objectKey(), key.attribute(), FactStatus.CONFIRMED,
+                            fc.value(), fc.relatedEntity(), versionId, chNo, fc.evidenceRef(), fc.note(), history));
+                }
+                case END -> {
+                    if (versionId != null && !versionId.isBlank()) {
+                        factVersions.put(versionId, fc);
+                        brokenFactVersionIds.add(versionId);
+                    }
+                    factStates.put(key, new FactProjection(key.objectKey(), key.attribute(), FactStatus.ENDED,
+                            null, null, versionId, chNo, fc.evidenceRef(),
+                            fc.note() != null ? fc.note() : "属性已明确终止", history));
+                }
+                case SUSPEND -> {
+                    if (versionId != null && !versionId.isBlank()) {
+                        factVersions.put(versionId, fc);
+                        brokenFactVersionIds.add(versionId);
+                    }
+                    factStates.put(key, new FactProjection(key.objectKey(), key.attribute(), FactStatus.SUSPENDED,
+                            null, null, versionId, chNo, fc.evidenceRef(),
+                            fc.note() != null ? fc.note() : "原值已不可靠，属性挂起待核", history));
+                }
+            }
+        }
+    }
+
+    private static String computeFactPrefixFingerprint(Map<FactPropertyKey, FactProjection> factStates,
+                                                       List<FactEventLink> factEventLinks) {
+        if ((factStates == null || factStates.isEmpty()) && (factEventLinks == null || factEventLinks.isEmpty())) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (factStates != null) {
+            factStates.entrySet().stream()
+                    .sorted(Comparator.comparing((Map.Entry<FactPropertyKey, FactProjection> e) -> e.getKey().objectKey())
+                            .thenComparing(e -> e.getKey().attribute().name()))
+                    .forEach(e -> {
+                        FactProjection p = e.getValue();
+                        sb.append("|F:").append(p.objectKey()).append(':').append(p.attribute().name())
+                                .append('=').append(p.status().name())
+                                .append('/').append(Objects.toString(p.value(), ""))
+                                .append('/').append(Objects.toString(p.relatedEntity(), ""))
+                                .append('@').append(Objects.toString(p.versionId(), ""))
+                                .append('#').append(p.chapterNo());
+                    });
+        }
+        if (factEventLinks != null) {
+            factEventLinks.stream()
+                    .filter(Objects::nonNull)
+                    .sorted(Comparator.comparing((FactEventLink l) -> Objects.toString(l.eventId(), ""))
+                            .thenComparing(l -> Objects.toString(l.factVersionId(), "")))
+                    .forEach(l -> sb.append("|FL:").append(Objects.toString(l.eventId(), ""))
+                            .append("->").append(Objects.toString(l.factVersionId(), "")));
+        }
+        return ChapterManuscript.digest(sb.toString());
     }
 
     private static void propagateUntrustedEvents(Map<String, EventLifecyclePolicy.EventState> events,
@@ -502,7 +790,9 @@ public final class NarrativeReplay {
                                           List<String> stallReviewIds,
                                           List<String> dueRecheckIds,
                                           List<String> pendingVerifications,
-                                          Map<String, StageDecision> latestDecisions) {
+                                          Map<String, StageDecision> latestDecisions,
+                                          Map<FactPropertyKey, FactProjection> factStates,
+                                          List<FactEventLink> factEventLinks) {
         StringBuilder sb = new StringBuilder();
         sb.append("through=").append(throughChapter)
                 .append("|last=").append(lastFrameHash);
@@ -525,6 +815,11 @@ public final class NarrativeReplay {
                 .forEach(d -> sb.append("|D:").append(d.getKey()).append('=')
                         .append(d.getValue().verdict()).append(':')
                         .append(d.getValue().dedupKey()));
+        // 仅当存在 v2 事实状态或稀疏关联时追加，确保 v1 视图哈希 100% 字节级兼容。
+        String factFp = computeFactPrefixFingerprint(factStates, factEventLinks);
+        if (factFp != null) {
+            sb.append("|FACTFP:").append(factFp);
+        }
         return ChapterManuscript.digest(sb.toString());
     }
 }

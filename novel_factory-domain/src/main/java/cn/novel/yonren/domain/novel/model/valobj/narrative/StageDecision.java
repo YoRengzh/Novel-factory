@@ -28,7 +28,19 @@ public record StageDecision(
         String evidenceRangeFingerprint,
         String objectiveFingerprint,
         Boolean executionAuthorized,
-        String executionBlockedReason) {
+        String executionBlockedReason,
+        String factPrefixFingerprint,
+        String policyVersion) {
+
+    public StageDecision(Scope scope, String objectiveId, Integer revision, Integer chapterNo,
+                         String manuscriptHash, Verdict verdict, String routeId, List<ConditionEvaluation> results,
+                         List<String> blockers, List<String> carryRefs, String reasonCode, Integer effectiveFrom,
+                         String dedupKey, boolean shadowOnly, String range, String objectiveFingerprint,
+                         Boolean executionAuthorized, String executionBlockedReason) {
+        this(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId, results,
+                blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly, range, objectiveFingerprint,
+                executionAuthorized, executionBlockedReason, null, null);
+    }
 
     public StageDecision(Scope scope, String objectiveId, Integer revision, Integer chapterNo,
                          String manuscriptHash, Verdict verdict, String routeId, List<ConditionEvaluation> results,
@@ -36,7 +48,7 @@ public record StageDecision(
                          String dedupKey, boolean shadowOnly, String range, String objectiveFingerprint) {
         this(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId, results,
                 blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly, range, objectiveFingerprint,
-                null, null);
+                null, null, null, null);
     }
 
     public StageDecision(Scope scope, String objectiveId, Integer revision, Integer chapterNo,
@@ -44,13 +56,14 @@ public record StageDecision(
                          List<String> blockers, List<String> carryRefs, String reasonCode, Integer effectiveFrom,
                          String dedupKey, boolean shadowOnly, String range) {
         this(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId, results,
-                blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly, range, null, null, null);
+                blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly, range, null, null, null, null, null);
     }
 
     public StageDecision withObjectiveFingerprint(String fingerprint) {
         return new StageDecision(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId,
                 conditionResults, blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly,
-                evidenceRangeFingerprint, fingerprint, executionAuthorized, executionBlockedReason);
+                evidenceRangeFingerprint, fingerprint, executionAuthorized, executionBlockedReason,
+                factPrefixFingerprint, policyVersion);
     }
 
     public StageDecision(Scope scope, String objectiveId, Integer revision, Integer chapterNo,
@@ -58,19 +71,28 @@ public record StageDecision(
                          List<String> blockers, List<String> carryRefs, String reasonCode, Integer effectiveFrom,
                          String dedupKey, boolean shadowOnly) {
         this(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId, results,
-                blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly, null, null, null, null);
+                blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly, null, null, null, null, null, null);
     }
 
     public StageDecision withEvidenceRange(String fingerprint) {
         return new StageDecision(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId,
                 conditionResults, blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly,
-                fingerprint, objectiveFingerprint, executionAuthorized, executionBlockedReason);
+                fingerprint, objectiveFingerprint, executionAuthorized, executionBlockedReason,
+                factPrefixFingerprint, policyVersion);
     }
 
     public StageDecision withExecutionControl(boolean shadow, boolean authorized, String blockedReason) {
         return new StageDecision(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId,
                 conditionResults, blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadow,
-                evidenceRangeFingerprint, objectiveFingerprint, authorized, blockedReason);
+                evidenceRangeFingerprint, objectiveFingerprint, authorized, blockedReason,
+                factPrefixFingerprint, policyVersion);
+    }
+
+    public StageDecision withFactBasis(String factPrefixFingerprint, String policyVersion) {
+        return new StageDecision(scope, objectiveId, revision, chapterNo, manuscriptHash, verdict, routeId,
+                conditionResults, blockers, carryRefs, reasonCode, effectiveFrom, dedupKey, shadowOnly,
+                evidenceRangeFingerprint, objectiveFingerprint, executionAuthorized, executionBlockedReason,
+                factPrefixFingerprint, policyVersion);
     }
 
     public enum Verdict {

@@ -133,12 +133,34 @@ public final class StageDecisionSupport {
     }
 
     public static boolean reusable(StageBlueprintEntity stage, StageObjective objective) {
+        return reusable(stage, objective, null, null);
+    }
+
+    /**
+     * 复用校验：除目标指纹与正文区间指纹外，同步核对决策之前的事实前缀指纹与策略版本，
+     * 防止同稿作者更正、v2 事实断点变更或策略升级时错误复用旧阶段裁决。
+     */
+    public static boolean reusable(StageBlueprintEntity stage, StageObjective objective,
+                                   NarrativeReplay.NarrativeView preDecisionView, String policyVersion) {
         var cached = stage.getStageDecision();
-        return cached != null && EffectiveRoutePolicy.fingerprint(objective).equals(cached.objectiveFingerprint())
-                && cached.conditionResults() != null && cached.evidenceRangeFingerprint() != null
-                && cached.evidenceRangeFingerprint().equals(stage.getEvidenceRangeFingerprint())
-                && Objects.equals(cached.revision(), objective.revision())
-                && Objects.equals(cached.objectiveId(), objective.objectiveId());
+        if (cached == null || !EffectiveRoutePolicy.fingerprint(objective).equals(cached.objectiveFingerprint())
+                || cached.conditionResults() == null || cached.evidenceRangeFingerprint() == null
+                || !cached.evidenceRangeFingerprint().equals(stage.getEvidenceRangeFingerprint())
+                || !Objects.equals(cached.revision(), objective.revision())
+                || !Objects.equals(cached.objectiveId(), objective.objectiveId())) {
+            return false;
+        }
+        String currentFactFp = preDecisionView == null ? null : preDecisionView.factPrefixFingerprint();
+        if (currentFactFp != null || cached.factPrefixFingerprint() != null) {
+            if (!Objects.equals(currentFactFp, cached.factPrefixFingerprint())) {
+                return false;
+            }
+        }
+        if (StringUtils.isNotBlank(policyVersion) && StringUtils.isNotBlank(cached.policyVersion())
+                && !policyVersion.equals(cached.policyVersion())) {
+            return false;
+        }
+        return true;
     }
 
     private static final Pattern SUBJECTIVE = Pattern.compile("据说|听说|传言|传闻|相信|以为|听人说|怀疑|猜测|假如|或许|打算|准备要|可能");

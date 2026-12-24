@@ -22,10 +22,30 @@ public record NarrativeFrame(
         List<StoryEvent> newDefinitions,
         List<EventChange> changes,
         List<StageDecision> stageDecisions,
-        String nextDirective) {
+        String nextDirective,
+        List<FactChange> factChanges,
+        List<FactEventLink> factEventLinks) {
 
     public static final int SCHEMA_VERSION = 1;
+    public static final int SCHEMA_VERSION_V2 = 2;
     public static final String GENESIS_HASH = "GENESIS";
+
+    /** 兼容既有 v1 构造器：不写入 v2 可选事实增量字段，保证旧测试与 v1 帧零改动。 */
+    public NarrativeFrame(
+            Integer schemaVersion,
+            Integer chapterNo,
+            String manuscriptHash,
+            String previousHash,
+            String frameHash,
+            Integer baseThroughChapter,
+            String configVersion,
+            List<StoryEvent> newDefinitions,
+            List<EventChange> changes,
+            List<StageDecision> stageDecisions,
+            String nextDirective) {
+        this(schemaVersion, chapterNo, manuscriptHash, previousHash, frameHash, baseThroughChapter,
+                configVersion, newDefinitions, changes, stageDecisions, nextDirective, null, null);
+    }
 
     public NarrativeFrame {
         if (newDefinitions != null) {
@@ -36,6 +56,12 @@ public record NarrativeFrame(
         }
         if (stageDecisions != null) {
             stageDecisions = Collections.unmodifiableList(new ArrayList<>(stageDecisions));
+        }
+        if (factChanges != null) {
+            factChanges = Collections.unmodifiableList(new ArrayList<>(factChanges));
+        }
+        if (factEventLinks != null) {
+            factEventLinks = Collections.unmodifiableList(new ArrayList<>(factEventLinks));
         }
     }
 }

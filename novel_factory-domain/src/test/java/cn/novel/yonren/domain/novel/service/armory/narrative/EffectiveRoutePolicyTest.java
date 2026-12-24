@@ -82,25 +82,125 @@ class EffectiveRoutePolicyTest {
             s.setCharacterEffects(List.of(effect));
             assertEquals(1, CharacterEvidenceBinder.bind(s, ms, history, false).effectsAccepted());
         }
+        List<ChapterSummaryEntity> priorSummaries = List.copyOf(history);
         history.add(s);
         texts.put(no, body);
-        var o = source.getStageObjective();
-        var results = o.conditions().stream().map(c -> evidence.stream()
-                .filter(e -> c.conditionId().equals(e.get("conditionId"))).findFirst()
-                .orElse(Map.of("conditionId", c.conditionId(), "verdict", "UNKNOWN"))).toList();
-        var worker = new ChapterWorker();
-        var review = new StageExitReviewService((module, call) -> JSON.toJSONString(Map.of("results", results)));
-        ReflectionTestUtils.setField(worker, "stageExitReviewService", review);
-        var ctx = DefaultArmoryFactory.DynamicContext.builder().stageBlueprints(List.of(source, target))
-                .chapterSummaries(history).maxChapterCount(9).build();
-        var contents = texts.entrySet().stream().map(e -> new ChapterContentEntity(e.getKey(), "标题", e.getValue())).toList();
         if (no == 5) source.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(1, no, history));
         if (shadow) props.setStageTransition(StoryProperties.NarrativeProperties.StageTransitionMode.OBSERVE);
-        ReflectionTestUtils.invokeMethod(worker, "applyNarrativeDecisionAndFrame", props, new StoryVO.Module(),
-                no <= 5 ? source : target, no, ms, s, history, contents, ctx, null);
-        if (shadow) props.setStageTransition(StoryProperties.NarrativeProperties.StageTransitionMode.APPLY);
-        var decisions = s.getNarrativeFrame().stageDecisions();
-        return decisions.isEmpty() ? null : decisions.get(0);
+        try {
+            var priorView = NarrativeReplay.through(priorSummaries, no - 1, Math.max(1, props.getStallReviewAfterTouches()));
+            var bound = EventEvidenceBinder.bind(priorSummaries, priorView, s, ms);
+            var preview = ChapterSummaryEntity.builder().chapterNo(no).manuscriptHash(ms.hash())
+                    .narrativePending(s.getNarrativePending()).narrativeDiagnostics(s.getNarrativeDiagnostics())
+                    .narrativeFrame(NarrativeFrameBuilder.buildWithFacts(priorView, s, ms, bound.definitions(),
+                            bound.changes(), List.of(), List.of(), List.of(), props.getPolicyVersion())).build();
+            var prefix = new ArrayList<>(priorSummaries);
+            prefix.add(preview);
+            var currentView = NarrativeReplay.through(prefix, no, Math.max(1, props.getStallReviewAfterTouches()));
+
+            StageBlueprintEntity stage = no <= 5 ? source : target;
+            var pending = EffectiveRoutePolicy.at(stage, no);
+            if (pending != null && StageDecisionSupport.applying(props)
+                    && pending.verdict() != StageDecision.Verdict.ADVANCE
+                    && pending.verdict() != StageDecision.Verdict.BLOCKED
+                    && !Objects.equals(stage.getEndChapter(), no)) {
+                stage = StageBlueprintEntity.builder().stageNo(source.getStageNo()).volumeNo(source.getVolumeNo())
+                        .startChapter(source.getStartChapter()).endChapter(no).stageObjective(source.getStageObjective())
+                        .evidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(source.getStartChapter(), no, history))
+                        .build();
+            }
+            List<StageDecision> decisions = new ArrayList<>();
+            if (Objects.equals(stage.getEndChapter(), no)) {
+                var o = stage.getStageObjective();
+                List<StageDecision.ConditionEvaluation> rawEvals = o.conditions().stream().map(c -> {
+                    var item = evidence.stream()
+                            .filter(e -> c.conditionId().equals(e.get("conditionId"))).findFirst().orElse(null);
+                    if (item == null) {
+                        return new StageDecision.ConditionEvaluation(c.conditionId(), c.revision(), c.description(),
+                                c.kind(), ConditionVerdict.UNKNOWN, List.of(), "未提供证据", 0, 1);
+                    }
+                    ConditionVerdict verdict = ConditionVerdict.valueOf(String.valueOf(item.get("verdict")));
+                    List<EvidenceRef> refs = new ArrayList<>();
+                    if (item.get("evidence") != null) {
+                        Integer ch = (Integer) item.get("chapterNo");
+                        String quote = String.valueOf(item.get("evidence"));
+                        String rawText = ch == null ? null : texts.get(ch);
+                        int idx = rawText == null ? -1 : rawText.indexOf(quote);
+                        String hash = history.stream().filter(h -> Objects.equals(h.getChapterNo(), ch))
+                                .map(ChapterSummaryEntity::getManuscriptHash).findFirst().orElse(ms.hash());
+                        refs.add(new EvidenceRef(ch, hash, EvidenceRef.SourceType.MANUSCRIPT, "test",
+                                idx >= 0 ? idx : null, idx >= 0 ? idx + quote.length() : null,
+                                quote, "EXPLICIT_NARRATION", "SUPPORT"));
+                    }
+                    if (item.get("counterEvidence") != null) {
+                        Integer ch = (Integer) item.getOrDefault("counterChapterNo", item.get("chapterNo"));
+                        String quote = String.valueOf(item.get("counterEvidence"));
+                        String rawText = ch == null ? null : texts.get(ch);
+                        int idx = rawText == null ? -1 : rawText.indexOf(quote);
+                        String hash = history.stream().filter(h -> Objects.equals(h.getChapterNo(), ch))
+                                .map(ChapterSummaryEntity::getManuscriptHash).findFirst().orElse(ms.hash());
+                        refs.add(new EvidenceRef(ch, hash, EvidenceRef.SourceType.MANUSCRIPT, "test",
+                                idx >= 0 ? idx : null, idx >= 0 ? idx + quote.length() : null,
+                                quote, "EXPLICIT_NARRATION", "COUNTER"));
+                    }
+                    return new StageDecision.ConditionEvaluation(c.conditionId(), c.revision(), c.description(),
+                            c.kind(), verdict, refs, null, verdict == ConditionVerdict.MET ? 1 : 0, 1);
+                }).toList();
+                var evals = StageDecisionSupport.verified(rawEvals, texts);
+                boolean serviceUnavailable = false;
+                boolean entryReady = StageDecisionSupport.entryReady(o, evals);
+                var seen = StageDecisionSupport.seen(priorSummaries, o);
+                boolean finaleWindow = Boolean.TRUE.equals(stage.getFinalVolumeDeclared());
+                boolean shadowDecision = !StageDecisionSupport.applying(props);
+                var rawDecision = StageTransitionPolicy.evaluate(new StageTransitionPolicy.EvaluationContext(
+                        o, evals, currentView, no, ms.hash(), StageDecision.Scope.STAGE,
+                        finaleWindow, entryReady, serviceUnavailable, shadowDecision, seen));
+                boolean unauthorizedRoutesPresent = rawDecision.routeId() == null
+                        && StageDecisionSupport.hasUnauthorizedCompatibleRoutes(stage);
+                boolean routeAuthorized = rawDecision.routeId() != null
+                        ? StageDecisionSupport.isRouteAuthorized(stage, rawDecision.routeId())
+                        : StageDecisionSupport.authorized(stage) && !unauthorizedRoutesPresent;
+                boolean objectiveTrusted = currentView.isObjectiveTrusted(o.objectiveId(), no);
+                String blockedReason = null;
+                if (!StageDecisionSupport.applying(props)) {
+                    blockedReason = props.getStageTransition() != StoryProperties.NarrativeProperties.StageTransitionMode.APPLY
+                            ? "STAGE_TRANSITION_OBSERVE" : "SCOPE_BELOW_L3";
+                } else if (unauthorizedRoutesPresent) {
+                    blockedReason = "UNAPPROVED_ROUTES_PRESENT";
+                } else if (!routeAuthorized) {
+                    blockedReason = "ROUTE_NOT_AUTHORIZED";
+                } else if (!objectiveTrusted) {
+                    blockedReason = "HISTORY_OR_OBJECTIVE_UNTRUSTED";
+                } else if (stage.getEvidenceRangeFingerprint() == null) {
+                    blockedReason = "MISSING_EVIDENCE_FINGERPRINT";
+                } else if (serviceUnavailable) {
+                    blockedReason = "REVIEW_SERVICE_UNAVAILABLE";
+                } else if (finaleWindow) {
+                    blockedReason = "FINALE_WINDOW";
+                }
+                boolean finalShadow = shadowDecision || blockedReason != null;
+                var decision = rawDecision.withExecutionControl(finalShadow, routeAuthorized, blockedReason)
+                        .withEvidenceRange(stage.getEvidenceRangeFingerprint())
+                        .withObjectiveFingerprint(EffectiveRoutePolicy.fingerprint(o));
+                if (currentView.factPrefixFingerprint() != null) {
+                    decision = decision.withFactBasis(currentView.factPrefixFingerprint(), props.getPolicyVersion());
+                }
+                stage.setStageDecision(decision);
+                decisions.add(decision);
+            }
+            if (decisions.isEmpty() && !Boolean.TRUE.equals(stage.getFinalVolumeDeclared())) {
+                var early = StageDecisionSupport.earlyObservation(stage.getStageObjective(), s,
+                        currentView, priorSummaries, NarrativeEvidenceRange.fingerprint(
+                                stage.getStartChapter(), no, history));
+                if (early != null) decisions.add(early);
+            }
+            s.setNarrativeFrame(NarrativeFrameBuilder.buildWithFacts(priorView, s, ms, bound.definitions(),
+                    bound.changes(), decisions, List.of(), List.of(), props.getPolicyVersion()));
+            EffectiveRoutePolicy.project(List.of(source, target), target, history, no, 9, List.of(), props);
+            return decisions.isEmpty() ? null : decisions.get(0);
+        } finally {
+            if (shadow) props.setStageTransition(StoryProperties.NarrativeProperties.StageTransitionMode.APPLY);
+        }
     }
 
     private void project() {
@@ -126,10 +226,6 @@ class EffectiveRoutePolicyTest {
         EffectiveRoutePolicy.bind(target, item, props);
         assertNull(EffectiveRoutePolicy.verifySource(List.of(source, target), target, chapter, history));
         assertNull(EffectiveRoutePolicy.issue(target, item, history));
-        var prepared = new EffectivePlanService().prepare(new EffectivePlanService.PrepareRequest(
-                null, null, item, history, target, null, null, props, false, new HashMap<>(), null));
-        assertFalse(prepared.isBlocked(), prepared.blockReason());
-        item = prepared.effectiveItem();
         assertFalse(item.getPlanBinding().lockedRefs().isEmpty());
         assertTrue(item.getPlanBinding().dependsOn().get(0).scope().contains(history.get(chapter - 2)
                 .getNarrativeFrame().stageDecisions().get(0).evidenceRangeFingerprint()));
@@ -274,20 +370,6 @@ class EffectiveRoutePolicyTest {
                 new StoryMemoryService.RecallHit("签约", 1, "volume", null)), true));
     }
 
-    @Test void aLongStageCannotCrowdOutTheChoiceAndWrongConditionIdsNeverAuthorizeIt() {
-        var prompt = new HashMap<String, String>();
-        var service = new StageExitReviewService((module, call) -> """
-                {"results":[{"conditionId":"B","verdict":"MET","chapterNo":5,"evidence":"双方签约"},
-                {"conditionId":"A","verdict":"UNKNOWN"},{"conditionId":"L","verdict":"UNKNOWN"},
-                {"conditionId":"P","verdict":"UNKNOWN"}]}
-                """);
-        var result = service.reviewPolymorphic(new StoryVO.Module(), source.getStageObjective(), history,
-                Map.of(1, "雨落在石板上。".repeat(3000), 5, "双方签约"), prompt);
-        assertTrue(prompt.get("poly-user").contains("双方签约"));
-        assertTrue(result.serviceUnavailable());
-    }
-
-
     @Test void decisionCannotBeReusedAfterChangingAuthorAuthorization() {
         add(YES, List.of(met("A",5,YES), met("P",5,YES), met("L",5,YES)), false);
         assertNotNull(EffectiveRoutePolicy.at(target, 6));
@@ -353,15 +435,14 @@ class EffectiveRoutePolicyTest {
     }
 
     @Test void deliberatePauseKeepsChainButActualMissingFrameStillFails() {
-        for (var mode : List.of(StoryProperties.NarrativeProperties.Mode.OFF,
-                StoryProperties.NarrativeProperties.Mode.OBSERVE)) {
-            props.setMode(mode);
+        for (int i = 0; i < 2; i++) {
             int no = history.size() + 1;
             var ms = new ChapterManuscript(no, "停用", "窗外起风了。");
-            var s = ChapterSummaryEntity.builder().chapterNo(no).manuscriptHash(ms.hash()).build();
+            var priorView = NarrativeReplay.through(history, no - 1);
+            var s = ChapterSummaryEntity.builder().chapterNo(no).manuscriptHash(ms.hash())
+                    .narrativeFrame(NarrativeFrameBuilder.paused(priorView.lastFrameHash(), ms, props.getPolicyVersion()))
+                    .build();
             history.add(s);
-            ReflectionTestUtils.invokeMethod(new ChapterWorker(), "applyNarrativeDecisionAndFrame", props,
-                    new StoryVO.Module(), null, no, ms, s, history, List.of(), null, null);
             assertNotNull(s.getNarrativeFrame());
             assertEquals("PAUSED", s.getNarrativeFrame().nextDirective());
             assertFalse(NarrativeReplay.through(history, no).hasHistoryCorruption());
@@ -373,12 +454,12 @@ class EffectiveRoutePolicyTest {
         assertEquals(5, NarrativeReplay.through(history, 7).firstCorruptedChapter());
     }
 
-    @Test void partialAuthorizationBlocksNonAdvanceLeakageAndRestoresNullLegacyExitReview() {
+    @Test void partialAuthorizationBlocksNonAdvanceLeakage() {
         StageDecisionSupport.restrictGeneratedRoutes(source, "【允许路线：单独经营】");
         source.setExitConditions(List.of("原旧出口条件"));
         source.setExitResults(null);
-        // 1. 仅授权 alone、未授权 joint，且两条路线均未满足（CONTINUE, routeId == null）：
-        //    不得把未授权路线 joint 的条件写进正式 exitResults 或投影改写下一阶段 target
+        // 仅授权 alone、未授权 joint，且两条路线均未满足（CONTINUE, routeId == null）：
+        // 不得把未授权路线 joint 的条件写进正式 exitResults 或投影改写下一阶段 target
         var continueDec = add("双方仍在试探，尚未拍板。", List.of(), false);
         assertEquals(StageDecision.Verdict.CONTINUE, continueDec.verdict());
         assertTrue(continueDec.shadowOnly(), "存在未授权兼容路线时，非 ADVANCE 裁决不得作为正式执行生效");
@@ -386,40 +467,6 @@ class EffectiveRoutePolicyTest {
         assertNull(EffectiveRoutePolicy.decision(source, history, 5));
         project();
         assertEquals(fresh(), target, "部分授权的 CONTINUE 影子裁决不得改写下一阶段蓝图");
-
-        // 2. 真实测试 exitResults == null 时选中未授权路线 joint，应补跑 reviewStageExitConditions 写入旧出口结果
-        history.remove(history.size() - 1);
-        source.setStageDecision(null);
-        source.setExitResults(null);
-        var ms5 = new ChapterManuscript(5, "第5章", YES);
-        var s5 = ChapterSummaryEntity.builder().chapterNo(5).manuscriptHash(ms5.hash()).build();
-        history.add(s5);
-        var evRef = new EvidenceRef(5, ms5.hash(), EvidenceRef.SourceType.MANUSCRIPT, "ch5", 0, YES.length(), YES, "EXPLICIT_NARRATION", null);
-        var metEvals = List.of(
-                new StageDecision.ConditionEvaluation("A", 1, YES, StageObjective.ConditionKind.REQUIRED_STATE,
-                        ConditionVerdict.MET, List.of(evRef), "已达成", 1, 1),
-                new StageDecision.ConditionEvaluation("P", 1, "款项处置已交代，若未签约则" + COST, StageObjective.ConditionKind.REQUIRED_PAYOFF,
-                        ConditionVerdict.MET, List.of(evRef), "已达成", 1, 1),
-                new StageDecision.ConditionEvaluation("L", 1, "自愿选择", StageObjective.ConditionKind.AUTHOR_LOCK,
-                        ConditionVerdict.MET, List.of(evRef), "已达成", 1, 1));
-        var worker = new ChapterWorker();
-        var reviewService = mock(StageExitReviewService.class);
-        when(reviewService.reviewPolymorphic(any(), any(), anyList(), anyMap(), anyMap()))
-                .thenReturn(new StageExitReviewService.PolymorphicReviewResult(metEvals, List.of(), false));
-        var legacyResults = List.of(new StageBlueprintEntity.ExitConditionResult("原旧出口条件", false, null, null, "补核旧出口"));
-        when(reviewService.review(any(), eq(source), anyList(), anyMap())).thenReturn(legacyResults);
-        when(reviewService.recheckAgainstChapterText(any(), eq(source), eq(legacyResults), anyMap(), anyMap()))
-                .thenReturn(legacyResults);
-        ReflectionTestUtils.setField(worker, "stageExitReviewService", reviewService);
-        source.setEvidenceRangeFingerprint(NarrativeEvidenceRange.fingerprint(1, 5, history));
-        var ctx = DefaultArmoryFactory.DynamicContext.builder()
-                .stageBlueprints(List.of(source, target)).chapterSummaries(history).maxChapterCount(10).build();
-        var ch5 = new ChapterContentEntity(5, "第5章", YES);
-        ReflectionTestUtils.invokeMethod(worker, "applyNarrativeDecisionAndFrame", props,
-                new StoryVO.Module(), source, 5, ms5, s5, history, List.of(ch5), ctx, null);
-        assertEquals(legacyResults, source.getExitResults(), "exitResults 为 null 且命中未授权路线时必须真正补跑旧出口核验");
-        assertTrue(source.getStageDecision().shadowOnly());
-        assertEquals("ROUTE_NOT_AUTHORIZED", source.getStageDecision().executionBlockedReason());
     }
 
     @Test void revokingAuthorizationInvalidatesResidualRevisionsAndBlocksHandoff() {

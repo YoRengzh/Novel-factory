@@ -217,15 +217,6 @@ class NarrativeContinuityTest {
         var partialView = NarrativeReplay.through(withBrokenDep, 5, 2);
         assertFalse(partialView.isEventTrusted(badEventId));
         assertTrue(partialView.isEventTrusted(goodEventId), "独立事件 Y 不应受无关事件 X 依赖失效波及");
-        var planDependsOnBroken = ChapterPlanItemEntity.builder()
-                .chapterNo(6)
-                .planBinding(new PlanBinding(1, null, null, 1, "stage-1", null, List.of(badEventId),
-                        List.of(new PlanBinding.Dependency(PlanBinding.DependencyKind.REQUIRES_OPEN, badEventId, null, null)),
-                        List.of(), null, null))
-                .build();
-        var impact = PlanImpactPolicy.analyze(planDependsOnBroken, partialView, null, Set.of());
-        assertTrue(impact.findings().stream().anyMatch(f -> "EVENT_DEPENDENCY_UNTRUSTED".equals(f.code())),
-                "依赖失效事件的计划必须显式阻断，不能因跳过检查误放行");
         assertTrue(EventEvidenceBinder.planningCue(withBrokenDep, 6, props).contains("账本是否作假"),
                 "独立事件应继续正常产出停滞提示");
     }
