@@ -24,6 +24,7 @@ import java.util.regex.Pattern;
  */
 public final class HistoryManuscriptLookupService {
 
+    private static final int MAX_WINDOW_CHARS = 900;
     private static final Pattern SPEECH = Pattern.compile("[“「\"]([^”」\"\\n]+)[”」\"]");
     private static final Pattern HAN_SEQUENCE = Pattern.compile("[\\p{IsHan}]{2,}");
     private static final Pattern CONDITION_OR_NUMBER = Pattern.compile(
@@ -53,9 +54,18 @@ public final class HistoryManuscriptLookupService {
             this(chapterNo, startOffset, endOffset, paragraphStart, paragraphEnd, text, score, chapterNo);
         }
 
+        /** 先比较章号，仅在同章内比较段号。 */
         public boolean covers(Passage other) {
-            return chapterNo == other.chapterNo && endChapterNo == other.endChapterNo
-                    && startOffset <= other.startOffset && endOffset >= other.endOffset;
+            return BY_START.compare(this, other) <= 0 && BY_END.compare(this, other) >= 0;
+        }
+
+        public boolean overlaps(Passage other) {
+            return !endsBefore(other) && !other.endsBefore(this);
+        }
+
+        private boolean endsBefore(Passage other) {
+            return endChapterNo < other.chapterNo
+                    || endChapterNo == other.chapterNo && paragraphEnd < other.paragraphStart;
         }
 
         public String sourceKey() {
@@ -216,14 +226,57 @@ public final class HistoryManuscriptLookupService {
         return List.copyOf(chosen);
     }
 
+    /** 同章按偏移合并，跨章使用首尾各自的局部段号重新取文。 */
+    public Passage mergeOverlapping(Passage a, Passage b) {
+        if (a == null || b == null || !a.overlaps(b)) return null;
+        if (a.covers(b)) return a;
+        if (b.covers(a)) return b;
+        Passage first = BY_START.compare(a, b) < 0 ? a : b;
+        Passage last = first == a ? b : a;
+        if (first.chapterNo() == last.endChapterNo()) return mergePassages(first, last);
+        Passage merged = passagesForRange(first.chapterNo(), last.endChapterNo(), first.paragraphStart(), last.paragraphEnd());
+        return merged != null && merged.text().length() <= MAX_WINDOW_CHARS ? merged : null;
+    }
+
+    private static final Comparator<Passage> BY_START = Comparator.comparingInt(Passage::chapterNo)
+            .thenComparingInt(Passage::paragraphStart);
+    private static final Comparator<Passage> BY_END = Comparator.comparingInt(Passage::endChapterNo)
+            .thenComparingInt(Passage::paragraphEnd);
+
+    /** 起点排序后只需和上一个窗口合并，覆盖与连续交叠共用同一路径。 */
+    public List<Passage> deduplicatePassages(List<Passage> passages) {
+        List<Passage> result = new ArrayList<>();
+        if (passages == null) return result;
+        for (Passage candidate : passages.stream().filter(java.util.Objects::nonNull).sorted(BY_START).toList()) {
+            // 旧来源可能横跨大半幕，不能让它覆盖同一位置更精确的问答和检索命中。
+            if (candidate.chapterNo() != candidate.endChapterNo() && candidate.text().length() > MAX_WINDOW_CHARS) continue;
+            int index = result.size() - 1;
+            if (index < 0 || !result.get(index).overlaps(candidate)) {
+                result.add(candidate);
+                continue;
+            }
+            Passage kept = result.get(index);
+            Passage merged = mergeOverlapping(kept, candidate);
+            if (merged != null) {
+                result.set(index, merged);
+            } else if (candidate.score() > kept.score()) {
+                result.set(index, candidate);
+            }
+        }
+        return result;
+    }
+
     private Passage mergePassages(Passage a, Passage b) {
+        if (a.chapterNo() != b.chapterNo() || a.chapterNo() != a.endChapterNo() || b.chapterNo() != b.endChapterNo()) {
+            return null;
+        }
         String content = chapters.get(a.chapterNo());
         if (content == null) {
             return null;
         }
         int start = Math.min(a.startOffset(), b.startOffset());
         int end = Math.max(a.endOffset(), b.endOffset());
-        if (end - start > 900) {
+        if (end - start > MAX_WINDOW_CHARS) {
             return null;
         }
         return new Passage(a.chapterNo(), start, end,
@@ -283,29 +336,61 @@ public final class HistoryManuscriptLookupService {
                 content.substring(start, end), 1.0);
     }
 
-    /** 跨章的首尾段号各自相对所在章节，保留中间所有章节的原文。 */
-    public Passage sourceWindow(int chapter, Integer endChapter, Integer start, Integer end, String evidence) {
-        if (endChapter == null || endChapter <= chapter) {
-            Passage direct = directByEvidence(chapter, evidence);
-            return direct != null || start == null || end == null ? direct : passagesForParagraphs(chapter, start, end);
+    /** 按跨章位置取原文；首尾段号分别相对所在章，中间章完整保留。 */
+    public Passage passagesForRange(int chapterNo, Integer endChapterNo, int paragraphStart, int paragraphEnd) {
+        return passagesForRange(chapterNo, endChapterNo, paragraphStart, paragraphEnd, Integer.MAX_VALUE);
+    }
+
+    private Passage passagesForRange(int chapterNo, Integer endChapterNo, int paragraphStart, int paragraphEnd,
+                                     int maxChars) {
+        int endNo = endChapterNo == null ? chapterNo : endChapterNo;
+        if (endNo <= chapterNo) {
+            Passage direct = passagesForParagraphs(chapterNo, paragraphStart, paragraphEnd);
+            if (direct == null || direct.text().length() > maxChars) {
+                return null;
+            }
+            return new Passage(chapterNo, direct.startOffset(), direct.endOffset(),
+                    direct.paragraphStart(), direct.paragraphEnd(), direct.text(), 5.0, chapterNo);
         }
-        if (start == null || end == null) return null;
         StringBuilder text = new StringBuilder();
-        int from = 0, to = 0;
-        for (int no = chapter; no <= endChapter; no++) {
+        int fromOffset = 0;
+        int toOffset = 0;
+        for (int no = chapterNo; no <= endNo; no++) {
             String content = chapters.get(no);
-            if (content == null) return null;
+            if (content == null) {
+                return null;
+            }
             var spans = MiniArcSplitter.paragraphs(content);
-            int first = no == chapter ? start : 1;
-            int last = no == endChapter ? end : spans.size();
-            if (first < 1 || last < first || last > spans.size()) return null;
+            int first = no == chapterNo ? paragraphStart : 1;
+            int last = no == endNo ? paragraphEnd : spans.size();
+            if (first < 1 || last < first || last > spans.size()) {
+                return null;
+            }
             int left = spans.get(first - 1).start();
-            if (no == chapter) from = left;
-            to = spans.get(last - 1).end();
-            if (!text.isEmpty()) text.append("\n\n");
-            text.append(content, left, to);
+            int right = spans.get(last - 1).end();
+            if (no == chapterNo) {
+                fromOffset = left;
+            }
+            toOffset = right;
+            if (!text.isEmpty()) {
+                text.append("\n\n");
+            }
+            if (right - left > maxChars - text.length()) return null;
+            text.append(content, left, right);
         }
-        return new Passage(chapter, from, to, start, end, text.toString(), 5.0, endChapter);
+        return new Passage(chapterNo, fromOffset, toOffset, paragraphStart, paragraphEnd,
+                text.toString(), 5.0, endNo);
+    }
+
+    /** 优先按位置取完整问答。过宽的范围只尝试短引文，其余交给原稿检索。 */
+    public Passage sourceWindow(int chapter, Integer endChapter, Integer start, Integer end, String evidence) {
+        if (start != null && end != null) {
+            Passage positioned = passagesForRange(chapter, endChapter, start, end, MAX_WINDOW_CHARS);
+            if (positioned != null) return positioned;
+        }
+        if (StringUtils.isBlank(evidence) || evidence.length() > MAX_WINDOW_CHARS) return null;
+        Passage direct = directByEvidence(chapter, evidence);
+        return direct != null && direct.text().length() <= MAX_WINDOW_CHARS ? direct : null;
     }
 
     /** 按正文逐字引文定位所在段并带出相邻问答上下文。 */

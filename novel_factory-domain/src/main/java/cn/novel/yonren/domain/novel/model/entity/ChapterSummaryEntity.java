@@ -260,6 +260,9 @@ public class ChapterSummaryEntity {
     /** 经正文核对的章末日期引文，供改稿后从新前文重算时钟。 */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     private String timePointEvidence;
+    /** 小幕时间原话在本章内的非空段号，从 1 起。旧书可空。 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer timeParagraph;
 
     /** 小幕模式：仅当本章写出的变化足以收束当前小幕时填写（必须附正文逐字依据）。 */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
@@ -286,6 +289,10 @@ public class ChapterSummaryEntity {
     public static class ArcReview {
         private Integer startChapter;
         private String brief;
+        /** 写完这一幕后已改变的处境或影响下一次重大选择的未决结果；空字符串表示无实质变化，旧记录为 null。 */
+        private String result;
+        /** 下一幕可紧接的原文位置，仅存位置不存转述；旧记录可为空。 */
+        private List<ArcNearSource> nearSources;
         private List<ArcProgress> progress;
         /** 本次作者底稿可见片段编号（按编号确定性回取作者原文，不存模型改写世界观）。 */
         private List<String> bibleUnitIds;
@@ -295,6 +302,23 @@ public class ChapterSummaryEntity {
         public List<ArcProgress> progressOrEmpty() {
             return progress == null ? List.of() : progress;
         }
+
+        public List<ArcNearSource> nearSourcesOrEmpty() {
+            return nearSources == null ? List.of() : nearSources;
+        }
+    }
+
+    /** 上一幕留下的原文段落位置；跨章时首尾段号分别相对所在章。 */
+    @Data
+    @Builder(toBuilder = true)
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ArcNearSource {
+        private Integer chapterNo;
+        private Integer endChapterNo;
+        private Integer paragraphStart;
+        private Integer paragraphEnd;
     }
 
     /** 与某段作者构思有关的一次重要实写结果及其出处定位。 */

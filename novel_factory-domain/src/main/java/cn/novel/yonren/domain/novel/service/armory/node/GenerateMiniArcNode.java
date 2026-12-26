@@ -26,7 +26,6 @@ import cn.novel.yonren.domain.novel.service.armory.AbstractArmorySupport;
 import cn.novel.yonren.domain.novel.service.armory.candidate.CandidateSampleService;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService;
-import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
 import cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible;
 import cn.novel.yonren.domain.novel.service.armory.miniarc.HistoryManuscriptLookupService;
 import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcClock;
@@ -93,9 +92,6 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
     @Autowired(required = false)
     private CandidateSampleService candidateSampleService;
 
-    @Autowired(required = false)
-    private StoryMemoryService storyMemoryService;
-
     @Resource
     private StoryProperties storyProperties;
 
@@ -153,7 +149,7 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
         HistoryManuscriptLookupService lookup = null;
         boolean lookupReady = false;
 
-        String prevTail = dynamicContext.getPrevChapterTail();
+        String prevTail = chapterTail(dynamicContext.getPrevChapterTail());
         String lastCompletion = null;
         while (true) {
             if (job != null && (job.isCancelRequested() || job.isBudgetExceeded())) {
@@ -187,7 +183,7 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
             MiniArcPlannerService.AuthorBible bible = miniArcPlannerService.prepareAuthorBible(
                     requestParameter, dynamicContext, summaries, startChapter, usedPrompts);
             String planPrompt = miniArcPlannerService.buildPlanPrompt(
-                    requestParameter, dynamicContext, summaries, startChapter, maxDeliverable, prevTail);
+                    requestParameter, dynamicContext, summaries, startChapter, maxDeliverable);
             String outlineHint = MiniArcPlannerService.currentOutlineSegmentText(story, summaries, startChapter);
             String outlineRefFallback = StringUtils.defaultIfBlank(
                     StringUtils.abbreviate(outlineHint, 80),
@@ -208,12 +204,12 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
                 }
             }
             MiniArcPlannerService.MaterialSelection selection = miniArcPlannerService.selectMaterials(
-                    requestParameter, dynamicContext, summaries, lookup, idea, startChapter, activeFacts, bible);
+                    requestParameter, dynamicContext, summaries, lookup, idea, startChapter, activeFacts, bible, prevTail);
 
             // 3. 整幕连写
             String writerPromptText = miniArcPlannerService.buildWriterPrompt(
                     requestParameter, dynamicContext, summaries, startChapter, maxDeliverable,
-                    bible, selection, prevTail);
+                    bible, selection, idea, prevTail);
             PromptContext writerCtx = PromptContext.builder()
                     .theme(story.getTheme()).style(story.getStyle())
                     .chapterNo(startChapter).totalChapters(story.getChapterCount())
@@ -227,13 +223,14 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
             dynamicContext.setRawResult(rawArcText);
 
             // 4. 幕末整理（失败在整理内部重用同一草稿重试，不追加日常续写调用）
-            String prevTimeLabel = MiniArcClock.latestTimeDisplay(summaries);
+            String prevTimeLabel = MiniArcClock.timeline(summaries, startChapter);
             MiniArcSummaryService.ArcReviewResult review = miniArcSummaryService.summarizeArc(
-                    requestParameter.getStoryVO(), rawArcText, startChapter, prevTimeLabel, selection.finalWhen(),
+                    requestParameter.getStoryVO(), rawArcText, startChapter, prevTimeLabel,
                     outlineHint, activeFacts, usedPrompts, List.of());
             checkWriting.run();
+            int minChapterChars = minChapterChars(requestParameter);
             List<MiniArcSplitter.ChapterSlice> slices = MiniArcSplitter.split(
-                    rawArcText, review.output().getChapters(), maxDeliverable, startChapter);
+                    rawArcText, review.output().getChapters(), maxDeliverable, startChapter, minChapterChars);
 
             List<ChapterContentEntity> chapters = toChapters(slices);
             List<ChapterPlanItemEntity> compatItems = toCompatItems(chapters, slices);
@@ -257,19 +254,19 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
                 rawArcText = fixedRaw;
                 saveDraftArtifact(runDir, startChapter, rawArcText);
                 review = miniArcSummaryService.summarizeArc(storyVO, rawArcText, startChapter,
-                        prevTimeLabel, selection.finalWhen(), outlineHint, activeFacts, usedPrompts,
+                        prevTimeLabel, outlineHint, activeFacts, usedPrompts,
                         MiniArcSplitter.chapterEnds(chapters));
                 slices = MiniArcSplitter.split(rawArcText, review.output().getChapters(), chapters.size(), startChapter);
                 compatItems = toCompatItems(chapters, slices);
             }
 
-            // 6. 构造本幕连号摘要：末章承载 arcReview / factChanges / 主线时钟，中间章只存本章实写概述
+            // 6. 按章追加时间节点，仅末章承载 arcReview / factChanges。
             StoryClock prevClock = MiniArcClock.latestWrittenClock(historyBeforeArc);
             StoryDate prevDate = MiniArcClock.latestExactDate(historyBeforeArc);
             MiniArcSummaryService.ArcDomainArtifacts artifacts = miniArcSummaryService.mapArtifacts(
                     review, rawArcText, slices, prevClock, prevDate, outlineRefFallback);
 
-            List<ChapterSummaryEntity> arcSummaries = new ArrayList<>();
+            List<ChapterSummaryEntity> candidateSummaries = new ArrayList<>(summaries);
             String genreCode = GenreType.match(story.getTheme(), story.getStyle()).getCode();
             ChapterTextMetrics metrics = new ChapterTextMetrics();
             for (int i = 0; i < slices.size(); i++) {
@@ -288,21 +285,15 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
                         .generationMode(cn.novel.yonren.domain.novel.model.valobj.contract.GenerationMode.FREE.getLabel())
                         .build();
                 if (i == slices.size() - 1) {
-                    summary.setArcReview(ChapterSummaryEntity.ArcReview.builder()
-                            .startChapter(startChapter)
-                            .brief(review.output().getBrief().trim())
-                            .progress(artifacts.progress())
-                            .bibleUnitIds(bible.visibleIds())
-                            .bibleSourceHash(bible.sourceHash())
-                            .build());
+                    summary.setArcReview(MiniArcSummaryService.buildArcReview(
+                            slices, artifacts, bible.visibleIds(), bible.sourceHash()));
                     summary.setFactChanges(artifacts.factChanges());
-                    MiniArcClock.bindArcEndClock(summary, artifacts.arcTime());
                 }
-                arcSummaries.add(summary);
+                MiniArcClock.bindChapterTime(summary, slice, review.output().getChapters(), candidateSummaries,
+                        i == slices.size() - 1 ? artifacts.arcTime() : null);
+                candidateSummaries.add(summary);
             }
 
-            List<ChapterSummaryEntity> candidateSummaries = new ArrayList<>(summaries);
-            candidateSummaries.addAll(arcSummaries);
             candidateSummaries.sort(Comparator.comparing(ChapterSummaryEntity::getChapterNo));
             ConsistencyIndexEntity consistencyIndex = consistencyIndexService != null
                     ? consistencyIndexService.rebuild(candidateSummaries, storyVO) : dynamicContext.getConsistencyIndex();
@@ -343,18 +334,8 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
 
             int endChapter = lastChapter.getChapterNo();
             if (lookup != null && storyDir != null) {
-                // 新章节已提交，仅增量追加这几章到原稿批内缓存
+                // 新章节已提交，仅增量追加这几章到原稿批内缓存；小幕模式依赖原稿缓存与动态设定，不再逐章写旧向量集合
                 lookup.appendCommitted(storyRepository, storyDir, startChapter, endChapter);
-            }
-            if (storyDir != null && storyMemoryService != null && storyVO != null) {
-                for (ChapterContentEntity ch : chapters) {
-                    try {
-                        storyMemoryService.indexChapter(storyVO.getModule(), storyDir, summaries,
-                                ch.getChapterNo(), story.getWorldId());
-                    } catch (Exception indexFailure) {
-                        log.warn("第 {} 章向量索引更新失败（不影响已提交正文）：{}", ch.getChapterNo(), indexFailure.getMessage());
-                    }
-                }
             }
 
             long duration = System.currentTimeMillis() - arcStartMs;
@@ -410,8 +391,8 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
                 lastCompletion = endSummary.getCompletionState();
                 dynamicContext.setChapterSummaries(new ArrayList<>(summaries));
             }
-            log.info("小幕整幕提交完成：第 {}-{} 章，共 {} 章，幕回顾 {}", startChapter, endChapter, chapters.size(),
-                    StringUtils.left(review.output().getBrief(), 80));
+            log.info("小幕整幕提交完成：第 {}-{} 章，共 {} 章，实际结果 {}", startChapter, endChapter, chapters.size(),
+                    StringUtils.left(artifacts.result(), 80));
             if (lastCompletion != null) {
                 if (job != null) {
                     job.setCompletionState(lastCompletion);
@@ -425,15 +406,19 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
             }
         }
 
-        // 批末机械体检（零 LLM 成本）：按已提交章节数
+        // 批末机械体检（零 LLM 成本）：按已提交章节数，同时落盘到 run 目录防重启丢失
         if (batchHealthService != null) {
             try {
+                List<String> qualityTrend = readQualityTrendSafe(storyDir);
                 BatchHealthReport health = batchHealthService.assessMiniArc(summaries, qualityDebts,
                         candidateSampleService != null ? candidateSampleService.readStats(storyDir) : null,
-                        story.getChapterGoal(), List.of());
-                if (job != null && health != null) {
-                    job.setLastHealthReport(health);
-                    persistJobStatus(storyDir, job);
+                        story.getChapterGoal(), qualityTrend);
+                if (health != null) {
+                    saveHealthReport(runDir, health);
+                    if (job != null) {
+                        job.setLastHealthReport(health);
+                        persistJobStatus(storyDir, job);
+                    }
                 }
             } catch (Exception healthFailure) {
                 log.warn("小幕批末体检失败（不影响已提交章节）：{}", healthFailure.getMessage());
@@ -460,6 +445,14 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
         } catch (Exception e) {
             log.debug("作业状态落盘失败（忽略）：{}", e.getMessage());
         }
+    }
+
+    /** 软性短章合并下限（约单章目标字数的 55%，防整理模型把整幕切出几百字豆腐块碎章）。 */
+    static int minChapterChars(ArmoryCommandEntity command) {
+        StoryVO storyVO = command == null ? null : command.getStoryVO();
+        Long perChapter = storyVO != null && storyVO.getDefaults() != null ? storyVO.getDefaults().getTotalCount() : null;
+        long base = perChapter != null && perChapter > 0 ? perChapter : 2000L;
+        return (int) Math.max(1L, Math.round(base * 0.55));
     }
 
     /** 每轮可交付上限：本批剩余、全书剩余、下一个作者条目生效章之前的章数（仅在确有新边界时生效）。 */
@@ -520,8 +513,10 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
         return items;
     }
 
+    /** 启动续写与批内续写统一口径：只保留最后 800 字；上游更短时原样使用，不补齐。 */
     private static String chapterTail(String content) {
         String text = StringUtils.defaultString(content).strip();
+        if (text.isEmpty()) return "";
         return text.length() <= 800 ? text : text.substring(text.length() - 800);
     }
 
@@ -540,8 +535,8 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
             record.put("startChapter", startChapter);
             record.put("endChapter", endChapter);
             record.put("idea", idea);
-            record.put("finalConception", selection.finalConception());
-            record.put("finalWhen", selection.finalWhen());
+            record.put("finalConception", idea.conception());
+            record.put("finalWhen", idea.when());
             record.put("selectedSources", selection.selectedPassages().stream()
                     .map(c -> c.sourceLabel()).collect(Collectors.toList()));
             Map<String, String> prompts = new java.util.TreeMap<>();
@@ -565,6 +560,30 @@ public class GenerateMiniArcNode extends AbstractArmorySupport {
                     com.alibaba.fastjson2.JSON.toJSONString(record), StandardCharsets.UTF_8);
         } catch (Exception e) {
             log.warn("小幕运行复盘记录写入失败（不影响已提交正文）：{}", e.getMessage());
+        }
+    }
+
+    private List<String> readQualityTrendSafe(Path storyDir) {
+        if (storyDir == null || storyRepository == null) return List.of();
+        try {
+            List<String> lines = storyRepository.readQualityTrend(storyDir);
+            return lines == null ? List.of() : lines;
+        } catch (Exception e) {
+            log.debug("读取质量评分趋势失败（忽略）：{}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private static void saveHealthReport(Path runDir, BatchHealthReport health) {
+        if (runDir == null || health == null) return;
+        try {
+            Files.createDirectories(runDir);
+            Files.writeString(runDir.resolve("health-report.json"),
+                    com.alibaba.fastjson2.JSON.toJSONString(health), StandardCharsets.UTF_8);
+            Files.writeString(runDir.resolve("health-report.txt"),
+                    health.render(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            log.warn("小幕批末体检报告落盘失败（不影响已提交正文）：{}", e.getMessage());
         }
     }
 

@@ -33,6 +33,13 @@ public final class MiniArcSplitter {
         private Integer end;
         private String title;
         private String summary;
+        /** 可选主线时间原话及整幕段号，定稿后换算成章内位置。 */
+        private String timePoint;
+        private Integer timeParagraph;
+
+        public CutItem(Integer end, String title, String summary) {
+            this(end, title, summary, null, null);
+        }
 
         public CutItem(Integer end) {
             this(end, null, null);
@@ -113,6 +120,16 @@ public final class MiniArcSplitter {
      */
     public static List<ChapterSlice> split(String raw, List<CutItem> suggestions,
                                            int maxDeliverable, int firstChapterNo) {
+        return split(raw, suggestions, maxDeliverable, firstChapterNo, 0);
+    }
+
+    /**
+     * 按切点建议切割整幕正文，并支持按 {@code minChapterChars} 自动合并过短碎章：
+     * 超出 {@code maxDeliverable} 时先合并最短相邻对；当 {@code minChapterChars > 0} 且存在
+     * 低于该下限的切片时，定向将该过短切片并入左右较短一侧相邻章，不裁正文、保证无损拼回。
+     */
+    public static List<ChapterSlice> split(String raw, List<CutItem> suggestions,
+                                           int maxDeliverable, int firstChapterNo, int minChapterChars) {
         List<ParagraphSpan> spans = paragraphs(raw);
         if (spans.isEmpty()) {
             throw new IllegalArgumentException("整幕正文为空，无法分章");
@@ -120,7 +137,16 @@ public final class MiniArcSplitter {
         int limit = Math.max(1, maxDeliverable);
         List<CutItem> cuts = normalizeCuts(suggestions, spans);
         while (cuts.size() > limit) {
-            cuts = mergeShortestPair(raw, spans, cuts);
+            cuts = mergeShortestPair(spans, cuts);
+        }
+        if (minChapterChars > 0) {
+            while (cuts.size() > 1) {
+                int shortIndex = shortestBelow(spans, cuts, minChapterChars);
+                if (shortIndex < 0) {
+                    break;
+                }
+                cuts = mergeIndexWithShorterNeighbor(spans, cuts, shortIndex);
+            }
         }
 
         List<ChapterSlice> slices = new ArrayList<>();
@@ -162,29 +188,67 @@ public final class MiniArcSplitter {
         return cuts;
     }
 
-    private static List<CutItem> mergeShortestPair(String raw, List<ParagraphSpan> spans, List<CutItem> cuts) {
-        List<CutItem> result = new ArrayList<>(cuts);
+    private static List<CutItem> mergeShortestPair(List<ParagraphSpan> spans, List<CutItem> cuts) {
         int bestIndex = 0;
         long bestLength = Long.MAX_VALUE;
         int fromPara = 1;
-        for (int i = 0; i < result.size() - 1; i++) {
-            int toPara = result.get(i).getEnd();
+        for (int i = 0; i < cuts.size() - 1; i++) {
+            int toPara = cuts.get(i + 1).getEnd();
             long len = (long) spans.get(toPara - 1).end() - spans.get(fromPara - 1).start();
             if (len < bestLength) {
                 bestLength = len;
                 bestIndex = i;
             }
-            fromPara = toPara + 1;
+            fromPara = cuts.get(i).getEnd() + 1;
         }
-        CutItem first = result.get(bestIndex);
-        CutItem second = result.get(bestIndex + 1);
+        return mergePairAt(cuts, bestIndex);
+    }
+
+    private static int shortestBelow(List<ParagraphSpan> spans, List<CutItem> cuts, int minChapterChars) {
+        int shortestIdx = -1;
+        long shortestLen = Long.MAX_VALUE;
+        int fromPara = 1;
+        for (int i = 0; i < cuts.size(); i++) {
+            long len = sliceLength(spans, fromPara, cuts.get(i).getEnd());
+            if (len < minChapterChars && len < shortestLen) {
+                shortestLen = len;
+                shortestIdx = i;
+            }
+            fromPara = cuts.get(i).getEnd() + 1;
+        }
+        return shortestIdx;
+    }
+
+    private static List<CutItem> mergeIndexWithShorterNeighbor(List<ParagraphSpan> spans,
+                                                               List<CutItem> cuts, int index) {
+        if (index <= 0) {
+            return mergePairAt(cuts, 0);
+        }
+        if (index >= cuts.size() - 1) {
+            return mergePairAt(cuts, cuts.size() - 2);
+        }
+        int leftFrom = index == 1 ? 1 : cuts.get(index - 2).getEnd() + 1;
+        long leftLen = sliceLength(spans, leftFrom, cuts.get(index - 1).getEnd());
+        int rightFrom = cuts.get(index).getEnd() + 1;
+        long rightLen = sliceLength(spans, rightFrom, cuts.get(index + 1).getEnd());
+        return mergePairAt(cuts, leftLen <= rightLen ? index - 1 : index);
+    }
+
+    private static long sliceLength(List<ParagraphSpan> spans, int fromPara, int toPara) {
+        return (long) spans.get(toPara - 1).end() - spans.get(fromPara - 1).start();
+    }
+
+    private static List<CutItem> mergePairAt(List<CutItem> cuts, int leftIndex) {
+        List<CutItem> result = new ArrayList<>(cuts);
+        CutItem first = result.get(leftIndex);
+        CutItem second = result.get(leftIndex + 1);
         String title = StringUtils.trimToNull(first.getTitle());
         if (title == null) {
             title = StringUtils.trimToNull(second.getTitle());
         }
         String summary = mergeSummary(first.getSummary(), second.getSummary());
-        result.set(bestIndex, new CutItem(second.getEnd(), title, summary));
-        result.remove(bestIndex + 1);
+        result.set(leftIndex, new CutItem(second.getEnd(), title, summary));
+        result.remove(leftIndex + 1);
         return result;
     }
 
@@ -194,7 +258,7 @@ public final class MiniArcSplitter {
         if (left.isEmpty()) return right;
         if (right.isEmpty() || left.equals(right) || left.contains(right)) return left;
         if (right.contains(left)) return right;
-        return left + "；" + right;
+        return left + ("。！？；".indexOf(left.charAt(left.length() - 1)) >= 0 ? "" : "；") + right;
     }
 
     /** 验证所有切片的正文都是原串精确子串，段落连续且拼回后与原稿完全一致。 */

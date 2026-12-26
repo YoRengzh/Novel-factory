@@ -5,6 +5,7 @@ import cn.novel.yonren.domain.novel.model.valobj.plan.ChapterContinuity;
 import cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock;
 import cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate;
 import cn.novel.yonren.domain.novel.service.armory.plan.ContinuityRhythmPolicy;
+import cn.novel.yonren.domain.novel.service.armory.plan.StoryPacing;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
@@ -238,10 +239,16 @@ public final class MiniArcClock {
         return days == null ? 0 : Math.max(0, days);
     }
 
-    // ==================== 新整幕流程：以实写正文为准的幕末主线时钟 ====================
+    // ==================== 整幕整理：逐章实写时间和旧幕末时钟 ====================
 
     private static final java.util.regex.Pattern NON_CURRENT = java.util.regex.Pattern.compile(
             "(?:回忆起?|想起|约好|约定|约在|定于|定在|订好|订在|预约|打算|计划|商定|说好|承诺|答应)\\D{0,4}$");
+    private static final java.util.regex.Pattern YEAR_PREFIX = java.util.regex.Pattern.compile("^(\\d{4})年");
+    private static final java.util.regex.Pattern ANY_YEAR = java.util.regex.Pattern.compile("(\\d{4})年");
+    private static final java.util.regex.Pattern ARABIC_MONTH = java.util.regex.Pattern.compile("(1[0-2]|0?[1-9])月");
+    private static final java.util.regex.Pattern CN_MONTH = java.util.regex.Pattern.compile("(十二|十一|十|九|八|七|六|五|四|三|二|一|正|腊)月");
+    private static final java.util.regex.Pattern NEW_YEAR_TRANSITION = java.util.regex.Pattern.compile(
+            "过年|春节|除夕|大年初一|正月|元旦|开春|来年|次年|新的一年|跨年");
 
     /** 整幕整理得出的主线时间结果：仅幕末章入账。 */
     public record ArcTime(StoryClock clock, String timePoint, String timePointEvidence, String timePointScope) {
@@ -267,6 +274,17 @@ public final class MiniArcClock {
             requested = StoryDate.advanceFromRelative(text, prevDate);
         }
         boolean supported = at >= 0 && text != null && !nonCurrent(manuscript, at, evidence, text);
+        // 模糊时间保留有依据的年份锚：正文直出、同年单调推进、或有跨年/回绕依据的 +1 年；无依据沿用旧年时剥除。
+        if (supported && requested == null && prevDate == null) {
+            var year = YEAR_PREFIX.matcher(text);
+            if (year.find() && !manuscript.contains(year.group())) {
+                int candidateYear = Integer.parseInt(year.group(1));
+                if (!yearSupportedByPreviousClock(prevClock, candidateYear, text, manuscript)) {
+                    text = StringUtils.trimToNull(text.substring(year.end()));
+                    supported = text != null;
+                }
+            }
+        }
         if (supported && requested != null) {
             supported = requested.equals(StoryDate.parseRangeEnd(evidence, prevDate))
                     && (prevDate == null || !requested.isBefore(prevDate));
@@ -291,6 +309,72 @@ public final class MiniArcClock {
         StoryClock clock = StoryClock.builder().elapsedDays(elapsed).dayPhase(phase)
                 .climateOrSeason(climate).displayTime(display).build();
         return new ArcTime(clock, display, evidence, requested == null ? "PENDING" : "CURRENT");
+    }
+
+    private static boolean yearSupportedByPreviousClock(StoryClock prevClock, int candidateYear,
+                                                        String text, String manuscript) {
+        if (prevClock == null || StringUtils.isBlank(prevClock.getDisplayTime())) {
+            return false;
+        }
+        String prevDisplay = prevClock.getDisplayTime();
+        var prevYearMatcher = ANY_YEAR.matcher(prevDisplay);
+        if (!prevYearMatcher.find()) {
+            return false;
+        }
+        int prevYear = Integer.parseInt(prevYearMatcher.group(1));
+        Integer prevMonth = roughMonth(prevDisplay);
+        Integer curMonth = roughMonth(text);
+        boolean prevYearEnd = StringUtils.containsAny(prevDisplay, "除夕", "岁末", "年底", "腊月");
+        boolean crossedNewYear = NEW_YEAR_TRANSITION.matcher(StringUtils.defaultString(manuscript)).find();
+
+        if (candidateYear == prevYear) {
+            if (prevYearEnd || crossedNewYear) {
+                return false;
+            }
+            return prevMonth != null && curMonth != null && curMonth >= prevMonth;
+        }
+        if (candidateYear == prevYear + 1) {
+            if (prevYearEnd || crossedNewYear) {
+                return true;
+            }
+            return prevMonth != null && curMonth != null && curMonth < prevMonth;
+        }
+        return false;
+    }
+
+    private static Integer roughMonth(String text) {
+        if (StringUtils.isBlank(text)) {
+            return null;
+        }
+        var arabic = ARABIC_MONTH.matcher(text);
+        if (arabic.find()) {
+            return Integer.parseInt(arabic.group(1));
+        }
+        var cn = CN_MONTH.matcher(text);
+        if (cn.find()) {
+            return switch (cn.group(1)) {
+                case "一", "正" -> 1;
+                case "二" -> 2;
+                case "三" -> 3;
+                case "四" -> 4;
+                case "五" -> 5;
+                case "六" -> 6;
+                case "七" -> 7;
+                case "八" -> 8;
+                case "九" -> 9;
+                case "十" -> 10;
+                case "十一" -> 11;
+                case "十二", "腊" -> 12;
+                default -> null;
+            };
+        }
+        if (StringUtils.containsAny(text, "除夕", "岁末", "年底")) return 12;
+        if (StringUtils.containsAny(text, "元旦", "年初", "春节")) return 1;
+        if (StringUtils.containsAny(text, "春", "清明")) return 3;
+        if (StringUtils.containsAny(text, "夏", "暑", "端午")) return 6;
+        if (StringUtils.containsAny(text, "秋", "中秋", "霜降")) return 9;
+        if (StringUtils.containsAny(text, "冬", "寒")) return 11;
+        return null;
     }
 
     private static boolean nonCurrent(String manuscript, int at, String evidence, String text) {
@@ -367,7 +451,77 @@ public final class MiniArcClock {
         return previousClock(history);
     }
 
-    /** 将幕末主线时间写入本幕最后一章摘要；中间章不复制。 */
+    /** 实写节点按章追加。分章合并后，以最终章界内最后一个有依据的节点为准。 */
+    public static void bindChapterTime(ChapterSummaryEntity summary, MiniArcSplitter.ChapterSlice slice,
+                                       List<MiniArcSplitter.CutItem> cuts, List<ChapterSummaryEntity> history,
+                                       ArcTime legacyEnd) {
+        var paragraphs = MiniArcSplitter.paragraphs(slice.content());
+        for (int i = cuts.size() - 1; i >= 0; i--) {
+            var cut = cuts.get(i);
+            String text = StringUtils.trimToNull(cut.getTimePoint());
+            Integer p = cut.getTimeParagraph();
+            if (text == null || p == null || p > cut.getEnd() || (i > 0 && p <= cuts.get(i - 1).getEnd())
+                    || p < slice.startParagraph() || p > slice.endParagraph()) continue;
+            int local = p - slice.startParagraph() + 1;
+            String source = paragraphs.get(local - 1).text();
+            if (!source.contains(text)) continue;
+            // 稀疏节点之间可能已过数日，不能拿上一个日期替相对短句补全年月日。
+            ArcTime time = resolveArcTime(latestWrittenClock(history), null, text, text, null, source);
+            if (time.timePointEvidence() == null || earlierThanHistory(time.timePoint(), history)) continue;
+            bindArcEndClock(summary, time);
+            summary.setTimeParagraph(local);
+            return;
+        }
+        // 兼容原来的整幕返回，不能把无新证据时沿用的旧时钟写成新节点。
+        if (legacyEnd != null && legacyEnd.timePointEvidence() != null
+                && !earlierThanHistory(legacyEnd.timePoint(), history)) {
+            bindArcEndClock(summary, legacyEnd);
+        }
+    }
+
+    private static boolean earlierThanHistory(String text, List<ChapterSummaryEntity> history) {
+        Integer year = StoryPacing.parseYear(text);
+        if (year == null) return false;
+        StoryDate date = StoryDate.parseAbsolute(text, null);
+        for (var s : history) {
+            String prior = timelinePoint(s);
+            Integer earlier = StoryPacing.parseYear(prior);
+            if (earlier == null) continue;
+            if (year < earlier) return true;
+            if (date != null && year.equals(earlier)) {
+                StoryDate floor = StoryDate.parseAbsolute(prior, null);
+                if (floor != null && date.isBefore(floor)) return true;
+            }
+        }
+        return false;
+    }
+
+    static String timelinePoint(ChapterSummaryEntity s) {
+        String text = s.getTimePoint();
+        if (!s.hasUnconfirmedTime()) return text;
+        if (!"PENDING".equalsIgnoreCase(s.getTimePointScope())) return null;
+        // 旧书 PENDING 只展示正文能支持的时间，尤其避免沿用整理时补出的括号年份。
+        String evidence = s.getTimePointEvidence();
+        return StringUtils.isNotBlank(evidence) && StringUtils.contains(evidence, text) ? text : null;
+    }
+
+    /** 只读已提交的有意义节点，保留章号，避免把很久以前的时间误当作今天。 */
+    public static String timeline(List<ChapterSummaryEntity> history, int beforeChapter) {
+        if (history == null || history.isEmpty()) return "";
+        var recent = new java.util.ArrayDeque<String>();
+        String last = null;
+        for (var s : history) {
+            if (s == null || s.getChapterNo() == null || s.getChapterNo() >= beforeChapter) continue;
+            String text = timelinePoint(s);
+            if (StringUtils.isBlank(text) || text.equals(last)) continue;
+            recent.addLast("第" + s.getChapterNo() + "章 " + StringUtils.abbreviate(text, 60));
+            if (recent.size() > 6) recent.removeFirst();
+            last = text;
+        }
+        return String.join(" → ", recent);
+    }
+
+    /** 写入当前章的主线时间，历史节点保持不变。 */
     public static void bindArcEndClock(ChapterSummaryEntity endSummary, ArcTime time) {
         if (endSummary == null || time == null) {
             return;

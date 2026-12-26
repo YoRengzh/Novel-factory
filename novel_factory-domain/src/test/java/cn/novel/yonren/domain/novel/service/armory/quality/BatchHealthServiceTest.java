@@ -917,4 +917,43 @@ class BatchHealthServiceTest {
         assertTrue(metricOrNone(onReport, "foreshadowSilentPayoff"));
         assertEquals(BatchHealthReport.Level.DEGRADED, metric(onReport, "foreshadowMissed").level());
     }
+
+    @Test
+    @DisplayName("小幕体检不因缺少旧章型/地点误判过渡章劣化，并监控单幕最大切章数")
+    void miniArcHealthSkipsLegacyPlaceAndTransitionAndChecksSplitBalance() {
+        List<ChapterSummaryEntity> healthyMiniArc = new ArrayList<>();
+        for (int ch = 1; ch <= 6; ch++) {
+            ChapterSummaryEntity.ChapterSummaryEntityBuilder b = ChapterSummaryEntity.builder()
+                    .chapterNo(ch)
+                    .validChars(2100)
+                    .dialogueUtterances(24)
+                    .generationMode("FREE");
+            if (ch == 3) {
+                b.arcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1).result("第一幕结束").build());
+            } else if (ch == 6) {
+                b.arcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(4).result("第二幕结束").build());
+            }
+            healthyMiniArc.add(b.build());
+        }
+
+        BatchHealthReport okReport = service.assessMiniArc(healthyMiniArc, List.of(), null, null, List.of());
+        assertFalse(metricOrNone(okReport, "transitionShare"), "小幕摘要无 chapterType，不得误报过渡章劣化");
+        assertFalse(metricOrNone(okReport, "maxTransitionRun"));
+        assertFalse(metricOrNone(okReport, "newPlaceRate"));
+        assertEquals(BatchHealthReport.Level.OK, metric(okReport, "miniArcMaxSplit").level());
+        assertEquals(BatchHealthReport.Level.OK, okReport.overall());
+
+        // 单幕切出 6 章触发 DEGRADED
+        List<ChapterSummaryEntity> fragmented = new ArrayList<>();
+        for (int ch = 1; ch <= 6; ch++) {
+            var builder = ChapterSummaryEntity.builder().chapterNo(ch).validChars(2000).generationMode("FREE");
+            if (ch == 6) {
+                builder.arcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1).result("一幕六章").build());
+            }
+            fragmented.add(builder.build());
+        }
+        BatchHealthReport fragReport = service.assessMiniArc(fragmented, List.of(), null, null, List.of());
+        assertEquals(BatchHealthReport.Level.DEGRADED, metric(fragReport, "miniArcMaxSplit").level());
+        assertTrue(fragReport.recommendations().stream().anyMatch(r -> r.contains("单幕切章偏密")));
+    }
 }

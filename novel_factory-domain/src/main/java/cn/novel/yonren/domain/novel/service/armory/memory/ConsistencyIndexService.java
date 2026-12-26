@@ -52,9 +52,11 @@ public class ConsistencyIndexService {
         for (ChapterSummaryEntity summary : summaries) {
             if (summary == null || summary.getChapterNo() == null) continue;
             Integer chapterNo = summary.getChapterNo();
-            if (!blank(summary.establishedTimePoint())) {
+            boolean miniArc = summary.getTimeParagraph() != null || summary.getArcReview() != null;
+            String point = miniArc ? summary.getTimePoint() : summary.establishedTimePoint();
+            if (!blank(point)) {
                 index.getTimeline().add(new ConsistencyIndexEntity.TimelineEntry(
-                        summary.getTitle(), chapterNo, summary.establishedTimePoint(), null));
+                        summary.getTitle(), chapterNo, point, miniArc ? summary.getTimePointEvidence() : null));
             }
             if (Boolean.TRUE.equals(summary.getCheatMechanismUsed()) && cheatRuleEnabled(storyVO)) {
                 String name = storyVO.getFeatures().getCheatMechanismName();
@@ -82,7 +84,36 @@ public class ConsistencyIndexService {
         }
         index.setInjuries(new ArrayList<>(injuries.values()));
         index.setMechanisms(new ArrayList<>(mechanisms.values()));
+        appendMiniArcFacts(index, summaries, maxChapter);
         return index;
+    }
+
+    private static final Pattern CONTAINS_DIGIT = Pattern.compile("[0-9一二三四五六七八九十百千万两]+");
+
+    /** 小幕动态设定按当前有效值投影。 */
+    private void appendMiniArcFacts(ConsistencyIndexEntity index, List<ChapterSummaryEntity> summaries, int maxChapter) {
+        boolean hasMiniArc = summaries.stream().anyMatch(s -> s != null
+                && (s.getArcReview() != null || (s.getFactChanges() != null && !s.getFactChanges().isEmpty())));
+        if (!hasMiniArc) {
+            return;
+        }
+        var activeFacts = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible
+                .replayFactMap(summaries, maxChapter + 1).values();
+        for (var fact : activeFacts) {
+            if (fact == null || blank(fact.getKey()) || blank(fact.getValue())) continue;
+            String cat = fact.getCategory() == null ? "OTHER" : fact.getCategory().trim().toUpperCase(Locale.ROOT);
+            Integer ch = fact.getChapterNo();
+            if ("RELATION".equals(cat)) {
+                index.getRelations().add(new ConsistencyIndexEntity.RelationEntry(
+                        fact.getKey(), fact.getValue(), ch, ch, fact.getEvidence()));
+            } else if ("ASSET".equals(cat) && CONTAINS_DIGIT.matcher(fact.getValue()).find()) {
+                index.getNumbers().add(new ConsistencyIndexEntity.NumberEntry(
+                        fact.getKey(), fact.getValue(), ch, "MINI_ARC"));
+            } else {
+                index.getTerms().add(new ConsistencyIndexEntity.TermEntry(
+                        fact.getKey() + "：" + fact.getValue(), List.of(cat), ch));
+            }
+        }
     }
 
     public boolean cheatRuleEnabled(StoryVO storyVO) { return storyVO != null && storyVO.getFeatures() != null && Boolean.TRUE.equals(storyVO.getFeatures().getHasCheatMechanism()); }

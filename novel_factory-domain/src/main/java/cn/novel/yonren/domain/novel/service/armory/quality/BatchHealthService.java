@@ -212,8 +212,8 @@ public class BatchHealthService {
     }
 
     /**
-     * 小幕书的批次体检：省略旧蓝图覆盖、悬念阶梯、阶段退出、旧账本完整度与伏笔滞留等不适用指标，
-     * 保留通用质量、费用、实际大纲偏差观测；不把缺数据展示成满分。
+     * 小幕书的批次体检：省略旧蓝图覆盖、悬念阶梯、阶段退出、旧账本完整度、地点轨迹、章型过渡章与伏笔滞留等
+     * 不适用指标，保留通用字数密度/对白/大纲节奏，并补充单幕切章分布观测；不把缺数据误判成劣化或满分。
      */
     public BatchHealthReport assessMiniArc(List<ChapterSummaryEntity> summaries,
                                            List<QualityDebtEntity> debts,
@@ -230,10 +230,8 @@ public class BatchHealthService {
             return new BatchHealthReport(chapters.size(), metrics, BatchHealthReport.Level.OK,
                     List.of("小幕模式样本不足 " + MIN_SAMPLE_CHAPTERS + " 章，体检结论不可信；" + THRESHOLD_NOTE));
         }
-        addNewPlaceRate(metrics, recommendations, chapters);
-        addTransitionShare(metrics, recommendations, chapters);
-        addTransitionRun(metrics, recommendations, chapters);
-        addLowDensityShare(metrics, recommendations, chapters);
+        addMiniArcSplitBalance(metrics, recommendations, chapters);
+        addMiniArcLowDensityShare(metrics, recommendations, chapters);
         addOversizedChapterShare(metrics, recommendations, chapters);
         addUnresolvedDebt(metrics, recommendations, debts);
         addDialogueMetrics(metrics, recommendations, chapters);
@@ -245,6 +243,71 @@ public class BatchHealthService {
                         .latestSnapshot(qualityTrendLines));
         BatchHealthReport.Level overall = overall(metrics);
         return new BatchHealthReport(chapters.size(), metrics, overall, recommendations);
+    }
+
+    /** 小幕切章分布观测：监控单幕是否被切出过多碎章（≤3 章 OK，4-5 章 WATCH，≥6 章 DEGRADED）。 */
+    private void addMiniArcSplitBalance(List<BatchHealthReport.Metric> metrics,
+                                        List<String> recommendations,
+                                        List<ChapterSummaryEntity> chapters) {
+        int arcs = 0;
+        int maxSpan = 0;
+        int totalSpan = 0;
+        for (ChapterSummaryEntity s : chapters) {
+            if (s.getArcReview() == null) {
+                continue;
+            }
+            int end = s.getChapterNo();
+            int start = s.getArcReview().getStartChapter() != null ? s.getArcReview().getStartChapter() : end;
+            int span = Math.max(1, end - start + 1);
+            arcs++;
+            totalSpan += span;
+            if (span > maxSpan) {
+                maxSpan = span;
+            }
+        }
+        if (arcs == 0) {
+            return;
+        }
+        BatchHealthReport.Level level = maxSpan <= 3 ? BatchHealthReport.Level.OK
+                : (maxSpan >= 6 ? BatchHealthReport.Level.DEGRADED : BatchHealthReport.Level.WATCH);
+        double avg = (double) totalSpan / arcs;
+        metrics.add(new BatchHealthReport.Metric("miniArcMaxSplit", "单幕最大切章数",
+                maxSpan, "章/幕", "≤3 章/幕（避免单幕跨度过大被切成多章快进过场）",
+                BatchHealthReport.Direction.LOWER_IS_BETTER, level,
+                "共 " + arcs + " 幕，均 " + BatchHealthReport.format(avg) + " 章/幕，峰值 " + maxSpan + " 章"));
+        if (level != BatchHealthReport.Level.OK) {
+            recommendations.add("单幕切章偏密：峰值单幕切出 " + maxSpan + " 章——"
+                    + "检查排戏参考篇幅是否过大，以及分章下限合并是否正常生效");
+        }
+    }
+
+    private void addMiniArcLowDensityShare(List<BatchHealthReport.Metric> metrics,
+                                           List<String> recommendations,
+                                           List<ChapterSummaryEntity> chapters) {
+        int counted = 0;
+        int low = 0;
+        for (ChapterSummaryEntity s : chapters) {
+            if (s.getValidChars() == null) {
+                continue;
+            }
+            counted++;
+            if (s.getValidChars() < LOW_DENSITY_CHARS) {
+                low++;
+            }
+        }
+        if (counted == 0) {
+            return;
+        }
+        double share = (double) low / counted;
+        BatchHealthReport.Level level = lowerIsBetter(share, LOW_DENSITY_OK, LOW_DENSITY_DEGRADED);
+        metrics.add(new BatchHealthReport.Metric("lowDensityShare", "低密度章占比",
+                share * 100, "%", "≤" + pct(LOW_DENSITY_OK) + "（有效字 <" + LOW_DENSITY_CHARS + " 的比例）",
+                BatchHealthReport.Direction.LOWER_IS_BETTER, level,
+                low + " / " + counted + " 章"));
+        if (level != BatchHealthReport.Level.OK) {
+            recommendations.add("短章偏多：" + low + " / " + counted + " 章有效字低于 " + LOW_DENSITY_CHARS
+                    + "——核对整幕连写实际输出长度与 MiniArcSplitter 短章合并阈值是否合理");
+        }
     }
 
     private BatchHealthReport assess(List<ChapterSummaryEntity> summaries,

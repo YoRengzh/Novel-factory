@@ -196,6 +196,8 @@ class MiniArcNodeFlowTest {
             }
             Map<String, Object> root = new LinkedHashMap<>();
             root.put("brief", spec.getOrDefault("brief", "本幕实写回顾"));
+            if (spec.containsKey("result")) root.put("result", spec.get("result"));
+            if (spec.containsKey("nearSources")) root.put("nearSources", spec.get("nearSources"));
             root.put("chapters", cuts);
             root.put("factUpdates", spec.getOrDefault("factUpdates", List.of()));
             root.put("progress", spec.getOrDefault("progress", List.of()));
@@ -343,8 +345,10 @@ class MiniArcNodeFlowTest {
 
     @Test
     void batchSpansMultipleArcsMergesExtraCutsAndResumesAcrossBatches() throws Exception {
-        fake.prose.add("2002年5月18日清晨，沈青推开粮行木门。\n林掌柜说：“留十块钱的货，最迟下周五回话。”\n沈青记下条件，没有掏出定金。\n"
-                + "午后她去码头问过船期。\n船工说最近涨水，货期要顺延两天。\n傍晚她回到铺里把两件事写进账册。");
+        String pad1 = "粮行门前人来人往，伙计把麻袋码齐，秤杆晃了几下才落稳，街角传来卖豆浆的吆喝声。".repeat(30);
+        String pad2 = "码头石阶湿漉漉的，纤夫拉着货绳靠岸，船老大在棚下翻看单据，风里带点江水味。".repeat(30);
+        fake.prose.add("2002年5月18日清晨，沈青推开粮行木门。\n林掌柜说：“留十块钱的货，最迟下周五回话。”\n沈青记下条件，没有掏出定金。" + pad1 + "\n"
+                + "午后她去码头问过船期。\n船工说最近涨水，货期要顺延两天。\n傍晚她回到铺里把两件事写进账册。" + pad2);
         fake.prose.add("2002年5月19日，沈青按账册核对存银。\n她决定先把现钱留给下周五的尾款，不去订新货。\n入夜后铺门早早合上。");
 
         Map<String, Object> arc1Fact = factUpdate(null, "留货约定", "十块钱的货最迟下周五回话", "SET", 2, 2, "留十块钱的货，最迟下周五回话");
@@ -353,11 +357,16 @@ class MiniArcNodeFlowTest {
         arc1Prog.put("outcome", "拿到留货承诺但未付定金");
         arc1Prog.put("paragraphStart", 2);
         arc1Prog.put("paragraphEnd", 2);
-        fake.reviewJson.add(reviewSpec("沈青问到留货条件，未付定金，傍晚记账", List.of(3, 6), "2002年5月18日",
-                List.of(arc1Fact), List.of(arc1Prog)));
+        Map<String, Object> arc1Spec = reviewSpec("沈青问到留货条件，未付定金，傍晚记账", List.of(3, 6), "2002年5月18日",
+                List.of(arc1Fact), List.of(arc1Prog));
+        arc1Spec.put("result", "留货十块已谈定，定金未付，下周五前回话");
+        arc1Spec.put("nearSources", List.of(Map.of("paragraphStart", 2, "paragraphEnd", 2)));
+        fake.reviewJson.add(arc1Spec);
         // 第二幕只剩 1 章可交付，模型却给了 2 个切点 → 合并为一章且不裁正文
-        fake.reviewJson.add(reviewSpec("沈青决定留钱等周五，不订新货", List.of(1, 2, 3), "2002年5月19日",
-                List.of(), List.of()));
+        Map<String, Object> arc2Spec = reviewSpec("沈青决定留钱等周五，不订新货", List.of(1, 2, 3), "2002年5月19日",
+                List.of(), List.of());
+        arc2Spec.put("result", "现钱留着等周五尾款");
+        fake.reviewJson.add(arc2Spec);
 
         var result1 = generateService.generate(command(3, null));
         Path storyDir = tempWorkspace.resolve(result1.getStoryDirName());
@@ -370,6 +379,10 @@ class MiniArcNodeFlowTest {
         assertNotNull(s1.get(1).getArcReview());
         assertEquals(1, s1.get(1).getArcReview().getStartChapter());
         assertEquals(1, s1.get(1).getArcReview().progressOrEmpty().size());
+        assertEquals("留货十块已谈定，定金未付，下周五前回话", s1.get(1).getArcReview().getResult());
+        assertEquals(1, s1.get(1).getArcReview().nearSourcesOrEmpty().size());
+        assertEquals(Integer.valueOf(1), s1.get(1).getArcReview().nearSourcesOrEmpty().get(0).getChapterNo());
+        assertEquals(Integer.valueOf(2), s1.get(1).getArcReview().nearSourcesOrEmpty().get(0).getParagraphStart());
         assertEquals("CURRENT", s1.get(1).getTimePointScope());
         assertTrue(s1.get(1).getTimePoint().contains("2002年5月18日") && s1.get(1).getTimePoint().contains("周六"),
                 s1.get(1).getTimePoint());
@@ -390,6 +403,8 @@ class MiniArcNodeFlowTest {
         String arc3Record = Files.readString(runDir.resolve("mini-arc-3-record.json"), StandardCharsets.UTF_8);
         assertTrue(arc1Record.contains("mini-arc-plan-第1章") && arc1Record.contains("mini-arc-write-第1章"));
         assertTrue(arc3Record.contains("mini-arc-write-第3章"));
+        assertTrue(Files.exists(runDir.resolve("health-report.json")), "批末体检 JSON 应落盘到 run 目录");
+        assertTrue(Files.exists(runDir.resolve("health-report.txt")), "批末体检可读文本应落盘到 run 目录");
         assertTrue(repo.readChapter(storyDir, 3).getContent().contains("入夜后铺门早早合上。"));
         assertTrue(repo.readStageBlueprints(storyDir).isEmpty());
         assertTrue(repo.readVolumes(storyDir).isEmpty());
@@ -408,7 +423,7 @@ class MiniArcNodeFlowTest {
 
         // 跨一次正常批次重新加载续写 2 章
         fake.prose.clear();
-        fake.prose.add("2002年5月20日一早，沈青又去了粮行。\n林掌柜把包好的货搬出来。\n她清点完数量记下欠账。\n随后雇车拉回铺里。");
+        fake.prose.add("2002年5月20日一早，沈青又去了粮行。" + pad1 + "\n林掌柜把包好的货搬出来。\n她清点完数量记下欠账。\n随后雇车拉回铺里。" + pad2);
         fake.planJson.clear();
         fake.planJson.add("{\"when\":\"次日清晨\",\"conception\":\"去粮行核提留货并记下新欠账\",\"queries\":[\"留货 下周五\"],\"outlineRef\":\"货款周转\"}");
         fake.reviewJson.clear();
@@ -426,12 +441,23 @@ class MiniArcNodeFlowTest {
         assertNotNull(s2.get(4).getArcReview());
         assertEquals(4, s2.get(4).getArcReview().getStartChapter());
         assertEquals("MINI_ARC", repo.readStoryMeta(storyDir).planningMode());
+        assertTrue(fake.planUserPrompts.get(1).contains("留货十块已谈定，定金未付，下周五前回话"),
+                "下一幕排戏看到紧邻上幕的 result");
+        assertTrue(fake.planUserPrompts.get(2).contains("现钱留着等周五尾款"),
+                "跨批续写的排戏看到紧邻上幕的 result");
+        assertTrue(fake.selectUserPrompts.get(1).contains("留十块钱的货"),
+                "选材带回紧邻上幕 nearSources 的原文");
+        assertFalse(fake.planUserPrompts.get(1).contains("留十块钱的货"),
+                "排戏不再注入上幕尾文或逐幕回顾原话");
 
         // 后续幕按 END 引用结束了约定，活动集不再显示为未结义务，但历史仍可检索
         var factsAfterEnd = DynamicBible.currentFacts(s2, 6, fake.currentStory);
         assertTrue(factsAfterEnd.stream().noneMatch(f -> "留货约定".equals(f.getKey())), "明确履行后约定退出活动集");
         assertFalse(fake.planUserPrompts.get(2).contains("未提交的未来构想"), "排戏只看已提交历史");
-        assertTrue(fake.planUserPrompts.get(2).contains("沈青决定留钱等周五"), "下一幕排戏能看到上一幕实写回顾");
+        assertTrue(fake.planUserPrompts.get(2).contains("现钱留着等周五尾款"), "下一幕排戏能看到上一幕实写结果");
+        assertFalse(fake.planUserPrompts.get(2).contains("沈青决定留钱等周五"),
+                "排戏不再注入上幕 brief");
+        verify(storyMemory, never()).indexChapter(any(), any(), anyList(), anyInt(), any());
     }
 
     @Test
@@ -445,6 +471,9 @@ class MiniArcNodeFlowTest {
         Path dir = tempWorkspace.resolve(result.getStoryDirName());
         assertEquals(List.of(1), repo.readChapterNumbers(dir), "上限只剩一章时整幕合并为一章，绝不超上限");
         assertTrue(repo.readChapter(dir, 1).getContent().contains("午后就散了。"));
+        var only = repo.readChapterSummaries(dir).get(0);
+        assertEquals("第1章：" + only.getSummary(), only.getArcReview().getBrief());
+        assertTrue(only.getSummary().contains("本章实写第4段"));
     }
 
     @Test
@@ -477,7 +506,8 @@ class MiniArcNodeFlowTest {
                 .thenReturn(GateResult.of(List.of(), 0, 0).withDeliveryReview(
                         new DeliveryReview(DeliveryReview.Status.ISSUE, true, DeliveryReview.Scope.EVENTS,
                                 null, null, List.of(), List.of("核验未过"))));
-        fake.prose.add("第一段写了谈价。\n第二段写付钱成交。");
+        fake.prose.add("第一段写了谈价。" + "双方在柜台前反复核对货单与成色，字据拟了两遍才定妥。".repeat(50)
+                + "\n第二段写付钱成交。" + "掌柜清点银钱入柜，伙计把货箱搬上推车送出巷口。".repeat(50));
         fake.reviewJson.add(reviewSpec("谈价成交", List.of(1, 2), null, List.of(), List.of()));
 
         var result = generateService.generate(command(4, null));
@@ -547,5 +577,25 @@ class MiniArcNodeFlowTest {
         assertTrue(active.stream().anyMatch(f -> "下月初五结清三十两".equals(f.getValue())));
         assertTrue(active.stream().anyMatch(f -> "八两".equals(f.getValue())));
         assertTrue(active.stream().anyMatch(f -> "宽限十日".equals(f.getValue())));
+    }
+
+    @Test
+    void shortChapterCutBelowThresholdIsMergedLosslesslyBeforeCommit() throws Exception {
+        String longPara = "清晨开铺后伙计忙着清点绸缎匹数并核对客商预留单据，柜台内外井井有条。".repeat(45);
+        String shortPara = "傍晚收摊前邻居顺路送来半碟桂花糕，两人寒暄两句便各自回屋。";
+        fake.prose.add(longPara + "\n\n" + shortPara);
+        // 剩余可交付章数充裕（5章），但模型把末尾几十字短过场切为独立第2章，程序须自动合入相邻章
+        fake.reviewJson.add(reviewSpec("开铺清点后邻居送桂花糕", List.of(1, 2), null, List.of(), List.of()));
+        fake.prose.add(longPara + "\n\n" + longPara);
+        fake.reviewJson.add(reviewSpec("次日继续经营", List.of(1, 2), null, List.of(), List.of()));
+
+        var result = generateService.generate(command(3, null));
+        Path dir = tempWorkspace.resolve(result.getStoryDirName());
+        assertEquals(List.of(1, 2, 3), repo.readChapterNumbers(dir));
+        String ch1 = repo.readChapter(dir, 1).getContent();
+        assertTrue(ch1.contains("桂花糕"), "过短碎章应无损并入第1章，不单独切出碎章");
+        assertTrue(ch1.length() > longPara.length());
+        assertEquals(Integer.valueOf(2), repo.readChapterSummaries(dir).get(2).getArcReview().getStartChapter(),
+                "第1幕合并后实际交付1章，第2幕从第2章衔接交付2章凑齐3章");
     }
 }

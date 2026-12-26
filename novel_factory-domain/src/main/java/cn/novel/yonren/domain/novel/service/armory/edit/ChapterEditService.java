@@ -482,11 +482,11 @@ public class ChapterEditService {
         }
         String groupRaw = groupChapters.stream().map(ChapterContentEntity::getContent)
                 .collect(java.util.stream.Collectors.joining("\n\n"));
-        String prevTimeLabel = MiniArcClock.latestTimeDisplay(rebuiltPrefix);
+        String prevTimeLabel = MiniArcClock.timeline(rebuiltPrefix, groupStart);
         String outlineHint = MiniArcPlannerService.currentOutlineSegmentText(editContext, rebuiltPrefix, groupStart);
         var activeFacts = DynamicBible.currentFacts(rebuiltPrefix, groupStart, editContext);
         var review = miniArcSummaryService.summarizeArc(storyVO, groupRaw, groupStart,
-                prevTimeLabel, null, outlineHint, activeFacts, new LinkedHashMap<>(), MiniArcSplitter.chapterEnds(groupChapters));
+                prevTimeLabel, outlineHint, activeFacts, new LinkedHashMap<>(), MiniArcSplitter.chapterEnds(groupChapters));
         var fixedSlices = MiniArcSplitter.split(groupRaw, review.output().getChapters(), groupChapters.size(), groupStart);
 
         StoryClock prevClock = MiniArcClock.latestWrittenClock(rebuiltPrefix);
@@ -511,16 +511,14 @@ public class ChapterEditService {
                     .validChars(metrics.effectiveChars(m.content()))
                     .build();
             if (i == groupChapters.size() - 1) {
-                summary.setArcReview(ChapterSummaryEntity.ArcReview.builder()
-                        .startChapter(groupStart)
-                        .brief(review.output().getBrief().trim())
-                        .progress(artifacts.progress())
-                        .bibleUnitIds(prevReview != null ? prevReview.getBibleUnitIds() : null)
-                        .bibleSourceHash(prevReview != null ? prevReview.getBibleSourceHash() : null)
-                        .build());
+                summary.setArcReview(MiniArcSummaryService.buildArcReview(
+                        fixedSlices, artifacts,
+                        prevReview != null ? prevReview.getBibleUnitIds() : null,
+                        prevReview != null ? prevReview.getBibleSourceHash() : null));
                 summary.setFactChanges(artifacts.factChanges());
-                MiniArcClock.bindArcEndClock(summary, artifacts.arcTime());
             }
+            MiniArcClock.bindChapterTime(summary, slice, review.output().getChapters(), rebuiltPrefix,
+                    i == groupChapters.size() - 1 ? artifacts.arcTime() : null);
             if (clearFinale) {
                 summary.setCompletionState(null);
                 summary.setFinaleAudit(null);
