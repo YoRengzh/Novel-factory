@@ -1397,4 +1397,32 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         m2.getEmbeddingApi().setModel("m1");
         assertEquals(service.worldCollectionOf(m2, "shared"), service.worldCollectionOf(m1, " shared "));
     }
+
+    @Test
+    void indexChapterFusesRepeatedAuthFailuresUntilKeyChanges(@TempDir Path tempDir) throws Exception {
+        Path storyDir = Files.createDirectories(tempDir.resolve("20261225-story-0001"));
+        Files.createDirectories(storyDir.resolve("memory"));
+        when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
+        when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
+        when(embeddingGateway.embed(any(), anyList()))
+                .thenThrow(new RuntimeException("401 - Incorrect API key provided (invalid_api_key)"));
+
+        var bad = module();
+        bad.getEmbeddingApi().setApiKey("sk-bad-key");
+        var summaries = threeChapters();
+        service.indexChapter(bad, storyDir, summaries, 1, null);
+        service.indexChapter(bad, storyDir, summaries, 2, null);
+        service.indexChapter(bad, storyDir, summaries, 3, null);
+        verify(embeddingGateway, times(1)).embed(any(), anyList());
+
+        // 更换密钥后自动解除熔断恢复索引
+        org.mockito.Mockito.doAnswer(inv -> {
+            List<String> texts = inv.getArgument(1);
+            return texts.stream().map(t -> new float[8]).toList();
+        }).when(embeddingGateway).embed(any(), anyList());
+        var good = module();
+        good.getEmbeddingApi().setApiKey("sk-good-key");
+        service.indexChapter(good, storyDir, summaries, 3, null);
+        verify(embeddingGateway, times(2)).embed(any(), anyList());
+    }
 }

@@ -362,14 +362,23 @@ public class StoryMemoryService {
      * 做差异补偿，只重嵌缺失或文本变化的点；bible 被作者改过（指纹不符）→ 本次补写设定点。
      * 故事集合及适用的世界集合全部补写成功后才清除脏标记，读取现状失败则保留脏标记待下次重试。
      */
+    /** 鉴权失败（401/403）熔断表：键为当前 embedding 端点+密钥哈希+模型签名，配置变更或手动重建时自动解除。 */
+    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> authBrokenSignatures =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     public void indexChapter(StoryVO.Module module, Path storyDir,
                              List<ChapterSummaryEntity> summaries, int chapterNo, String worldId) {
         if (!enabled(module, storyDir) || summaries == null || summaries.isEmpty()) {
             return;
         }
         String normalizedWorldId = normalizeWorldId(worldId);
+        StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        String authSig = embeddingAuthSignature(resolved);
+        if (authBrokenSignatures.containsKey(authSig)) {
+            markIndexDirtyKeepingSignature(storyDir);
+            return;
+        }
         try {
-            StoryVO.Module resolved = effectiveEmbeddingModule(module);
             String signature = resolvedIndexSignature(resolved);
             if (needsRebuild(signature, storyDir, summaries)) {
                 if (!rebuildResolved(resolved, signature, storyDir, summaries, normalizedWorldId)) {
@@ -422,6 +431,13 @@ public class StoryMemoryService {
             writeMetaRecord(storyDir, signature, false, worldCollection);
         } catch (Exception e) {
             markIndexDirtyKeepingSignature(storyDir);
+            if (isEmbeddingAuthFailure(e)) {
+                if (authBrokenSignatures.putIfAbsent(authSig, Boolean.TRUE) == null) {
+                    log.warn("Embedding 鉴权失败（401/403），已熔断当前配置的自动向量索引，修复密钥或手动重建后自动恢复：{}",
+                            e.getMessage());
+                }
+                return;
+            }
             log.warn("故事记忆索引失败，已跳过（不阻塞生成；已标记待补偿）：{}", e.getMessage());
         }
     }
@@ -432,6 +448,7 @@ public class StoryMemoryService {
             return;
         }
         StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        authBrokenSignatures.remove(embeddingAuthSignature(resolved));
         rebuildResolved(resolved, resolvedIndexSignature(resolved), storyDir, summaries, normalizeWorldId(worldId));
     }
 
@@ -479,9 +496,45 @@ public class StoryMemoryService {
                     texts.size(), collection);
             return true;
         } catch (Exception e) {
+            if (isEmbeddingAuthFailure(e)) {
+                String authSig = embeddingAuthSignature(resolved);
+                if (authBrokenSignatures.putIfAbsent(authSig, Boolean.TRUE) == null) {
+                    log.warn("Embedding 鉴权失败（401/403），已熔断当前配置的自动向量索引，修复密钥或手动重建后自动恢复：{}",
+                            e.getMessage());
+                }
+                return false;
+            }
             log.warn("故事记忆整集合重建未完成：{}", e.getMessage());
             return false;
         }
+    }
+
+    private static String embeddingAuthSignature(StoryVO.Module resolved) {
+        StoryVO.Module.EmbeddingApi api = resolved == null ? null : resolved.getEmbeddingApi();
+        String baseUrl = api == null ? "" : StringUtils.trimToEmpty(api.getBaseUrl());
+        String key = api == null ? "" : StringUtils.trimToEmpty(api.getApiKey());
+        String model = api == null ? "" : StringUtils.trimToEmpty(api.getModel());
+        return baseUrl + "|" + Integer.toHexString(key.hashCode()) + "|" + model;
+    }
+
+    static boolean isEmbeddingAuthFailure(Throwable error) {
+        Throwable cursor = error;
+        int depth = 0;
+        while (cursor != null && depth++ < 8) {
+            String msg = cursor.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("401") || lower.contains("403")
+                        || lower.contains("invalid_api_key")
+                        || lower.contains("incorrect api key")
+                        || lower.contains("unauthorized")
+                        || lower.contains("authentication")) {
+                    return true;
+                }
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     private boolean needsRebuild(String actual, Path storyDir, List<ChapterSummaryEntity> summaries) {
