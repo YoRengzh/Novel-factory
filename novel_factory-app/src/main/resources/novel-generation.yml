@@ -118,12 +118,6 @@ story:
         max-tokens: 4096
         temperature: 0.1
         enable-thinking: false
-      chapter-rebase:  # 观察式 Rebase 候选：读真实人物状态提计划差异，不直接写正文。
-                       # 规划类任务，可与正文模型分族；默认 story.rebase.mode=OFF 时不调用。
-        model: kimi-k3
-        max-tokens: 24000
-        temperature: 1.0
-        enable-thinking: true
 
     fallback-model:
       model: deepseek-v4.1-flash
@@ -163,12 +157,6 @@ story:
   # DIRECT 暂固定整章直通；分段预算预留，知识时序和场内工作态完成前不启用。
   # 整章直通不会自动隔离场景间的知识边界。
   writer-context-section-chars: 0
-
-  # 观察式 Rebase：根据真实人物状态生成“候选计划 + 差异报告”，默认关闭。
-  # PROPOSE_ONLY 只落候选，正文仍按原计划执行；不会自动采纳或重排整本书。
-  rebase:
-    mode: OFF
-    max-proposals: 1
 
   # 叙事证据抽取与动态调整（PR2 起步）：OFF 不变更摘要提示词；OBSERVE 仅旁路诊断；APPLY 写入正式摘要
   narrative:

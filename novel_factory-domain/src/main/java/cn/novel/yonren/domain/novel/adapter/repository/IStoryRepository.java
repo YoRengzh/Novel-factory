@@ -97,15 +97,6 @@ public interface IStoryRepository {
      */
     void writeChapterPlan(Path runDir, ChapterPlanAggregate chapterPlan) throws Exception;
 
-    /**
-     * 写观察式重基候选到 runDir/rebase/ 独立文件：不覆盖原计划、不参与正文生成。
-     * 每次调用生成唯一文件，便于保留多份候选与历史诊断。
-     *
-     * @return 实际写入路径
-     */
-    Path writeRebaseRecord(Path storyDir, Path runDir, String chapterNo, String status, String content)
-            throws Exception;
-
     /** 同一审核尝试的请求、原答及诊断分别持久化在既有 run 中；任何一份均不进入故事记忆。 */
     void recordPlanCausalityAttempt(Path storyDir, String jobId, String attemptId, String phase, String content)
             throws Exception;

@@ -9,14 +9,14 @@ public enum ModelScene {
     /** 阶段蓝图（滚动大纲，每跨阶段边界生成一版） */
     STAGE_BLUEPRINT("stage-blueprint", "阶段蓝图", false, Tier.REASONING, true),
 
-    /** 章节计划（写大纲） */
-    CHAPTER_PLAN("chapter-plan", "章节计划", false, Tier.STRUCTURED, false),
+    /** 作者资料初筛、小幕排戏与选材共用此路由 */
+    CHAPTER_PLAN("chapter-plan", "小幕排戏与选材", false, Tier.STRUCTURED, false),
 
     /** 人物决策设计（阶段新增明确人物时补卡，生成人物决策卡） */
     CHARACTER_DESIGN("character-design", "人物决策设计", false, Tier.STRUCTURED, false),
 
-    /** 正文（逐章生成） */
-    CHAPTER_CONTENT("chapter-content", "章节正文", false, Tier.WRITING, false),
+    /** 整幕连写正文 */
+    CHAPTER_CONTENT("chapter-content", "整幕写作", false, Tier.WRITING, false),
 
     /** 章节审校 */
     CHAPTER_AUDIT("audit", "章节审校", false, Tier.REASONING, false),
@@ -26,8 +26,8 @@ public enum ModelScene {
     /** 章节修订 */
     CHAPTER_REVISE("revise", "章节修订", false, Tier.WRITING, false),
 
-    /** 章节摘要（结构化记忆压缩） */
-    CHAPTER_SUMMARY("summary", "章节摘要", false, Tier.STRUCTURED, false),
+    /** 按定稿分章、生成摘要、更新事实与提取时间 */
+    CHAPTER_SUMMARY("summary", "幕末整理", false, Tier.STRUCTURED, false),
 
     /**
      * 账本挂起事实裁决（L1 兜底通道）：回读当章正文，判定机械分档放行后仍挂起的状态/一致性事实
@@ -55,10 +55,7 @@ public enum ModelScene {
     CHAPTER_REWRITE("chapter-rewrite", "候选重写", false, Tier.WRITING, false),
 
     /** 动态资料选择器 */
-    REFERENCE_SELECT("ref-select", "动态资料选择", false, Tier.STRUCTURED, false),
-
-    /** 章节重基候选（观察式 Rebase：只产生差异候选，不直接改写正文任务） */
-    CHAPTER_REBASE("chapter-rebase", "章节重基候选", false, Tier.STRUCTURED, false),
+    REFERENCE_SELECT("ref-select", "参考资料筛选", false, Tier.STRUCTURED, false),
 
     QUALITY_REVIEW("quality-review", "全书质量评分", false, Tier.REASONING, false);
 

@@ -80,9 +80,6 @@ public class StoryProperties {
 
     public enum WriterContextMode { LEGACY, DIRECT }
 
-    // 观察式 Rebase：根据真实人物状态生成章节计划差异候选，默认关闭。
-    private RebaseProperties rebase = new RebaseProperties();
-
     /** 只删不扩的去解释精修刀（后置刮油，默认 false 不改变既有单测行为） */
     private ProseScalpelProperties proseScalpel = new ProseScalpelProperties();
 
@@ -293,24 +290,6 @@ public class StoryProperties {
          * 未验证不等于内容缺陷，不能当作已通过或用候选绕过；严格模式要求 story.audit.enabled=true。
          */
         private Mode auditMode = Mode.OFF;
-    }
-
-    /**
-     * 观察式 Rebase 配置。
-     *
-     * <p>默认关闭：不发起任何额外模型调用，不改变章节计划或正文。
-     * 开启后也只生成“候选计划 + 差异报告”落盘，正文仍走原计划；
-     * 是否采纳必须由显式操作决定，服务不会自行切换。
-     */
-    @Data
-    public static class RebaseProperties {
-        public enum Mode { OFF, PROPOSE_ONLY }
-
-        /** 总开关；OFF 时不产生候选、不调用模型 */
-        private Mode mode = Mode.OFF;
-
-        /** 候选数量上限；>1 时保留多份候选供人工比较，均不自动采纳 */
-        private int maxProposals = 1;
     }
 
     /** 主编轻精修（刮油刀）：按信号门控剥离解释腔、上帝旁白与机械套路。 */
