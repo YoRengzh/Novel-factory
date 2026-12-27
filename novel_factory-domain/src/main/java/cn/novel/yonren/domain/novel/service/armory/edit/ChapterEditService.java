@@ -517,6 +517,7 @@ public class ChapterEditService {
                         prevReview != null ? prevReview.getBibleSourceHash() : null));
                 summary.setFactChanges(artifacts.factChanges());
             }
+            MiniArcSummaryService.bindMechanism(storyVO, summary, slice, review.output().getChapters());
             MiniArcClock.bindChapterTime(summary, slice, review.output().getChapters(), rebuiltPrefix,
                     i == groupChapters.size() - 1 ? artifacts.arcTime() : null);
             if (clearFinale) {

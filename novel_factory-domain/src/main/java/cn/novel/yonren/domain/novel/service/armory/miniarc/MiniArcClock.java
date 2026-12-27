@@ -505,6 +505,65 @@ public final class MiniArcClock {
         return StringUtils.isNotBlank(evidence) && StringUtils.contains(evidence, text) ? text : null;
     }
 
+    private static final java.util.regex.Pattern NON_SCHOOL_GRADE_CONTEXT = java.util.regex.Pattern.compile(
+            "竞赛|奥数|奥赛|题目|试题|试卷|习题|课本|教材|练习册|参考书|读物|组别|年级组");
+
+    /** 排戏专用历史时间精简展示：保留最近明确年份、最近明确学段、紧邻上幕区间最后一条，去重按原顺序展示。 */
+    public static String planTimeline(List<ChapterSummaryEntity> history, int beforeChapter,
+                                      Integer prevArcStartChapter) {
+        if (history == null || history.isEmpty()) return "";
+        record TimeNode(int chapterNo, String text) {
+        }
+        List<TimeNode> visible = new java.util.ArrayList<>();
+        for (var s : history) {
+            if (s == null || s.getChapterNo() == null || s.getChapterNo() >= beforeChapter) continue;
+            String text = timelinePoint(s);
+            // 跨幕同文仍是上幕的时间证据，先保留出处，选出各类末条后再合并。
+            if (StringUtils.isBlank(text)) continue;
+            visible.add(new TimeNode(s.getChapterNo(), text));
+        }
+        if (visible.isEmpty()) return "";
+
+        int latestYearIdx = -1;
+        int latestGradeIdx = -1;
+        int latestPrevArcIdx = -1;
+        boolean hasPrevBounds = prevArcStartChapter != null
+                && prevArcStartChapter >= 1 && prevArcStartChapter <= beforeChapter - 1;
+        for (int i = 0; i < visible.size(); i++) {
+            TimeNode node = visible.get(i);
+            if (StoryPacing.parseYear(node.text()) != null) {
+                latestYearIdx = i;
+            }
+            if (isExplicitSchoolGrade(node.text())) {
+                latestGradeIdx = i;
+            }
+            if (hasPrevBounds && node.chapterNo() >= prevArcStartChapter && node.chapterNo() <= beforeChapter - 1) {
+                latestPrevArcIdx = i;
+            }
+        }
+
+        java.util.TreeSet<Integer> picked = new java.util.TreeSet<>();
+        if (latestYearIdx >= 0) picked.add(latestYearIdx);
+        if (latestGradeIdx >= 0) picked.add(latestGradeIdx);
+        if (latestPrevArcIdx >= 0) picked.add(latestPrevArcIdx);
+        if (picked.isEmpty()) return "";
+
+        List<String> formatted = new java.util.ArrayList<>(picked.size());
+        for (int idx : picked) {
+            TimeNode node = visible.get(idx);
+            formatted.add("第" + node.chapterNo() + "章 " + StringUtils.abbreviate(node.text(), 60));
+        }
+        return String.join(" → ", formatted);
+    }
+
+    /** 首版复现“年级”线索，排除明显教材/竞赛/组别等非学籍语境。 */
+    static boolean isExplicitSchoolGrade(String text) {
+        if (StringUtils.isBlank(text) || !text.contains("年级")) {
+            return false;
+        }
+        return !NON_SCHOOL_GRADE_CONTEXT.matcher(text).find();
+    }
+
     /** 只读已提交的有意义节点，保留章号，避免把很久以前的时间误当作今天。 */
     public static String timeline(List<ChapterSummaryEntity> history, int beforeChapter) {
         if (history == null || history.isEmpty()) return "";

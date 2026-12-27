@@ -36,6 +36,11 @@ public final class MiniArcSplitter {
         /** 可选主线时间原话及整幕段号，定稿后换算成章内位置。 */
         private String timePoint;
         private Integer timeParagraph;
+        private String cheatMechanismEvidence;
+
+        public CutItem(Integer end, String title, String summary, String timePoint, Integer timeParagraph) {
+            this(end, title, summary, timePoint, timeParagraph, null);
+        }
 
         public CutItem(Integer end, String title, String summary) {
             this(end, title, summary, null, null);

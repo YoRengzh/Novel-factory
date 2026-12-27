@@ -27,6 +27,7 @@ public final class HistoryManuscriptLookupService {
     private static final int MAX_WINDOW_CHARS = 900;
     private static final Pattern SPEECH = Pattern.compile("[“「\"]([^”」\"\\n]+)[”」\"]");
     private static final Pattern HAN_SEQUENCE = Pattern.compile("[\\p{IsHan}]{2,}");
+    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])");
     private static final Pattern CONDITION_OR_NUMBER = Pattern.compile(
             "[0-9一二三四五六七八九十百千万两]+|不|没|未|已|只|最迟|期限|条件|按|退|结清|拒绝|答应|定金");
     private static final Set<String> STOP_TOKENS = Set.of(
@@ -114,6 +115,15 @@ public final class HistoryManuscriptLookupService {
         return chapters.keySet().stream().mapToInt(Integer::intValue).max().orElse(0);
     }
 
+    /** 读取已缓存章节的真实非空段落列表（与检索窗口使用同一份正文）。 */
+    public List<MiniArcSplitter.ParagraphSpan> chapterParagraphs(int chapterNo) {
+        String content = chapters.get(chapterNo);
+        if (StringUtils.isBlank(content)) {
+            return List.of();
+        }
+        return MiniArcSplitter.paragraphs(content);
+    }
+
     /**
      * 语义段落窗口检索：同一章允许不同段入选，保留连续问答、否定、数量与条件；
      * 相邻命中窗口合并，整段引用均为原串精确子串。
@@ -123,16 +133,50 @@ public final class HistoryManuscriptLookupService {
     }
 
     public List<Passage> search(String query, int maxWindows, int maxChars, Set<Integer> preferredChapters) {
-        if (StringUtils.isBlank(query) || maxWindows <= 0 || maxChars <= 0) {
+        return searchInScope(this.chapters, query, maxWindows, maxChars, preferredChapters);
+    }
+
+    /**
+     * 仅在指定闭区间 [fromChapterNo, toChapterNo] 内计算词频、权重与窗口排名，
+     * 供排戏前限量取证使用，不受区间外章节词频影响。
+     */
+    public List<Passage> searchInChapterRange(String query, int maxWindows, int maxChars,
+                                              int fromChapterNo, int toChapterNo) {
+        if (fromChapterNo > toChapterNo || StringUtils.isBlank(query) || maxWindows <= 0 || maxChars <= 0) {
             return List.of();
         }
-        var tokens = tokens(query);
+        Map<Integer, String> scoped = new LinkedHashMap<>();
+        for (var entry : chapters.entrySet()) {
+            int ch = entry.getKey();
+            if (ch >= fromChapterNo && ch <= toChapterNo) {
+                scoped.put(ch, entry.getValue());
+            }
+        }
+        if (scoped.isEmpty()) {
+            return List.of();
+        }
+        return searchInScope(scoped, query, maxWindows, maxChars, null);
+    }
+
+    private List<Passage> searchInScope(Map<Integer, String> scope, String query, int maxWindows, int maxChars,
+                                        Set<Integer> preferredChapters) {
+        if (scope == null || scope.isEmpty() || StringUtils.isBlank(query) || maxWindows <= 0 || maxChars <= 0) {
+            return List.of();
+        }
+        // 两字专名只有一个二元组，编号甚至没有汉字。仅对独立的短查询放宽，
+        // 长句仍须至少匹配两个不同词，不能靠偶然命中一个常用词召回整段。
+        String key = query.strip();
+        boolean identifier = IDENTIFIER.matcher(key).matches();
+        Pattern exactId = identifier
+                ? Pattern.compile("(?<![A-Za-z0-9._-])" + Pattern.quote(key) + "(?![A-Za-z0-9._-])") : null;
+        var tokens = identifier ? Set.of(key) : tokens(key);
+        boolean exact = identifier || (key.length() == 2 && tokens.contains(key));
         if (tokens.isEmpty()) {
             return List.of();
         }
         Map<String, Integer> frequency = new LinkedHashMap<>();
         for (String token : tokens) {
-            for (String content : chapters.values()) {
+            for (String content : scope.values()) {
                 if (content.contains(token)) {
                     frequency.merge(token, 1, Integer::sum);
                 }
@@ -140,17 +184,19 @@ public final class HistoryManuscriptLookupService {
         }
         Map<String, Double> weights = new LinkedHashMap<>();
         for (String token : tokens) {
-            weights.put(token, Math.log((chapters.size() + 1.0) / (frequency.getOrDefault(token, 0) + 1.0)) + 0.5);
+            weights.put(token, Math.log((scope.size() + 1.0) / (frequency.getOrDefault(token, 0) + 1.0)) + 0.5);
         }
 
         List<Passage> all = new ArrayList<>();
-        for (var entry : chapters.entrySet()) {
+        for (var entry : scope.entrySet()) {
             int chapterNo = entry.getKey();
             if (tokens.stream().noneMatch(entry.getValue()::contains)) {
                 continue;
             }
             List<MiniArcSplitter.ParagraphSpan> spans = MiniArcSplitter.paragraphs(entry.getValue());
             for (int i = 0; i < spans.size(); i++) {
+                if (exact && !(identifier ? exactId.matcher(spans.get(i).text()).find()
+                        : spans.get(i).text().contains(key))) continue;
                 // 以命中段为中心向两侧扩展邻接段，保留问答双方与条件上下文
                 for (int left = Math.max(0, i - 2); left <= i; left++) {
                     for (int right = i; right <= Math.min(spans.size() - 1, i + 2); right++) {
@@ -159,12 +205,12 @@ public final class HistoryManuscriptLookupService {
                         int start = spans.get(left).start();
                         int end = spans.get(right).end();
                         int len = end - start;
-                        if (len < 20 || len > 650) {
+                        if ((!exact && len < 20) || len > 650) {
                             continue;
                         }
                         // 避免重复枚举完全包含同一核心窗口的大窗口：要求核心段与边界段之一含查询词
                         String text = entry.getValue().substring(start, end);
-                        double score = windowScore(text, query, weights, spans, left, right, i);
+                        double score = windowScore(text, exact, weights, spans, left, right, i);
                         if (score <= 0) {
                             continue;
                         }
@@ -289,7 +335,7 @@ public final class HistoryManuscriptLookupService {
         return a.chapterNo() == b.chapterNo() && a.startOffset() < b.endOffset() && b.startOffset() < a.endOffset();
     }
 
-    private static double windowScore(String text, String query, Map<String, Double> weights,
+    private static double windowScore(String text, boolean exact, Map<String, Double> weights,
                                       List<MiniArcSplitter.ParagraphSpan> spans, int left, int right, int anchor) {
         String speech = SPEECH.matcher(text).results().map(m -> m.group(1))
                 .collect(java.util.stream.Collectors.joining("\n"));
@@ -303,7 +349,7 @@ public final class HistoryManuscriptLookupService {
             distinct++;
             score += entry.getValue() * (speech.contains(token) ? 1.8 : 1.0);
         }
-        if (distinct < 2) {
+        if (distinct < (exact ? 1 : 2)) {
             return 0;
         }
         // 条件、数量、否定与答复词帮助完整呈现交易/承诺条款；完整问答比孤立半句优先

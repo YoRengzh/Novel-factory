@@ -699,7 +699,7 @@ class MiniArcFlowTest {
         assertTrue(prompt.contains("期限从当时说话算起"));
         assertTrue(prompt.contains("明确兑现、结清或失效用 END"));
         assertTrue(prompt.contains("部分完成用 SET 留下余项"));
-        assertTrue(prompt.contains("ref 和 key 逐字复制，旧名过时也不改"));
+        assertTrue(prompt.contains("key 原样复制对应旧项 key：后的名称，旧名过时也不改"));
         assertTrue(prompt.contains("SET 保留仍有效的条件、数额和相对期限"));
         assertTrue(prompt.contains("保留有效数额和期限参照"));
         assertTrue(prompt.contains("下一步待办只放 nearSources"));
@@ -709,7 +709,7 @@ class MiniArcFlowTest {
     void fixedChapterReviewRequestsFirstPricesAndOnlyDirectlySupportedFinalFacts() {
         String prompt = new MiniArcSummaryService(null).buildArcReviewPrompt(
                 null, "", "", "[1] 新铺开张，茶水每碗三文。\n[2] 当晚改为两文。", List.of(1, 2));
-        assertTrue(prompt.contains("先查旧项。确实改变才提交，ref 和 key 逐字复制，旧名过时也不改"));
+        assertTrue(prompt.contains("先查旧项。确实改变才提交，更新或结束旧项时，ref 填方括号内编号，key 原样复制对应旧项 key：后的名称，旧名过时也不改"));
         assertTrue(prompt.contains("首次明确的常驻人物姓名、基础关系与年龄差，重要归属和常驻地点、经营定价、借还与持续规矩"));
         assertTrue(prompt.contains("数额和单位照录原文，不换算；借还写清方向，期限从当时说话算起"));
         assertTrue(prompt.contains("能分别改变就分条，身份单列 IDENTITY"));
@@ -1278,5 +1278,48 @@ class MiniArcFlowTest {
                 && prices.contains("小馄饨三毛") && prices.contains("鳝丝面两块二"));
         String loan = after.stream().filter(f -> "24-1".equals(f.getFactId())).findFirst().orElseThrow().getValue();
         assertTrue(loan.contains("陆家欠外婆三千元") && loan.contains("利息") && loan.contains("借款次年还"));
+    }
+
+    @Test
+    void summaryFormatsOldFactsAsMultilineOmitsMissingChapterAndStillRejectsKeyPrefixOrNote() {
+        var fWithCh = fact("25-1", "陆瑾瑜的错题本", "OTHER", "五毛钱横格本，左右分栏", 25);
+        var fNoCh = new BibleFact("家规约定", "AGREEMENT", "不对外声张", null, null, "AUTHOR", "0-1");
+        var fZeroCh = new BibleFact("初始住址", "HOME", "老弄堂", 0, null, "MODEL", "0-2");
+        String rendered = MiniArcSummaryService.renderOldFactBlock(List.of(
+                new MiniArcSummaryService.OldFactRef("B1", fWithCh),
+                new MiniArcSummaryService.OldFactRef("B2", fNoCh),
+                new MiniArcSummaryService.OldFactRef("B3", fZeroCh)));
+        assertTrue(rendered.contains("""
+                [B1]
+                key：陆瑾瑜的错题本
+                类别：OTHER
+                来源：第25章
+                现状：五毛钱横格本，左右分栏"""), rendered);
+        assertTrue(rendered.contains("[B2]\nkey：家规约定\n类别：AGREEMENT\n现状：不对外声张"), rendered);
+        assertTrue(rendered.contains("[B3]\nkey：初始住址\n类别：HOME\n现状：老弄堂"), rendered);
+        assertFalse(rendered.contains("来源：第0章") || rendered.contains("来源：第null章"));
+
+        // 完整经 summarizeArc 发出时使用分行展示，且 mapArtifacts 依然严格拒收多抄 key：前缀或展示注记的更新
+        var gateway = mock(LlmGateway.class);
+        String raw = "陆瑾瑜在错题本最后一页补了三道题。";
+        when(gateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"chapters":[{"end":1,"title":"补题","summary":"补了三道错题"}],
+                 "result":"补完错题",
+                 "factUpdates":[
+                   {"ref":"B1","key":"key：陆瑾瑜的错题本","category":"OTHER","value":"多抄了前缀","operation":"SET","paragraphStart":1,"paragraphEnd":1,"evidence":"补了三道题"},
+                   {"ref":"B1","key":"陆瑾瑜的错题本（OTHER，来源第25章）","category":"OTHER","value":"多抄了注记","operation":"SET","paragraphStart":1,"paragraphEnd":1,"evidence":"补了三道题"},
+                   {"ref":"B1","key":"陆瑾瑜的错题本","category":"OTHER","value":"五毛钱横格本，左右分栏并补了三道题","operation":"SET","paragraphStart":1,"paragraphEnd":1,"evidence":"补了三道题"}
+                 ]}""");
+        var service = new MiniArcSummaryService(gateway);
+        var review = service.summarizeArc(null, raw, 26, null, "", List.of(fWithCh), null, List.of());
+        var captor = ArgumentCaptor.forClass(LlmCall.class);
+        verify(gateway).complete(any(), captor.capture());
+        assertTrue(captor.getValue().getUserPrompt().contains("[B1]\nkey：陆瑾瑜的错题本\n类别：OTHER\n来源：第25章\n现状：五毛钱横格本，左右分栏"));
+
+        var slices = MiniArcSplitter.split(raw, review.output().getChapters(), 1, 26);
+        var changes = service.mapArtifacts(review, raw, slices, null, null, "").factChanges();
+        assertEquals(1, changes.size(), "带 key：前缀和带展示注记的改名都必须继续拒收");
+        assertEquals("陆瑾瑜的错题本", changes.get(0).getKey());
+        assertEquals("五毛钱横格本，左右分栏并补了三道题", changes.get(0).getValue());
     }
 }

@@ -9,6 +9,8 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.ArcProgres
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.BibleFact;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
+import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.model.valobj.plan.StoryClock;
 import cn.novel.yonren.domain.novel.model.valobj.plan.StoryDate;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
@@ -156,25 +158,23 @@ public class MiniArcSummaryService {
         }
         List<BibleFact> promptFacts = selectSummaryFacts(activeFacts, rawArcText, 6000);
         List<OldFactRef> refs = new ArrayList<>();
-        StringBuilder factBlock = new StringBuilder("【旧动态设定项（ref 只引用下列 B 编号）】\n");
         for (int i = 0; i < promptFacts.size(); i++) {
-            BibleFact f = promptFacts.get(i);
-            String ref = "B" + (i + 1);
-            refs.add(new OldFactRef(ref, f));
-            factBlock.append('[').append(ref).append("] ").append(f.getKey())
-                    .append("（").append(StringUtils.defaultIfBlank(f.getCategory(), "OTHER"));
-            if (f.getChapterNo() != null && f.getChapterNo() > 0) {
-                factBlock.append("，来源第").append(f.getChapterNo()).append("章");
-            }
-            factBlock.append("）：").append(f.getValue()).append('\n');
+            refs.add(new OldFactRef("B" + (i + 1), promptFacts.get(i)));
         }
+        String factBlock = renderOldFactBlock(refs);
 
         long targetChapterChars = storyVO != null && storyVO.getDefaults() != null
                 && storyVO.getDefaults().getTotalCount() != null && storyVO.getDefaults().getTotalCount() > 0
                 ? storyVO.getDefaults().getTotalCount() : 2000L;
         String numbered = numberParagraphs(spans);
-        String prompt = buildArcReviewPrompt(prevTimeLabel, outlineHint, factBlock.toString(), numbered, fixedEnds,
+        String prompt = buildArcReviewPrompt(prevTimeLabel, outlineHint, factBlock, numbered, fixedEnds,
                 targetChapterChars);
+        if (mechanismEnabled(storyVO)) {
+            prompt += "\n每个 chapters 元素另加 cheatMechanismEvidence。只有实际运用「"
+                    + StringUtils.defaultIfBlank(storyVO.getFeatures().getCheatMechanismName(), "主角的特殊能力")
+                    + "」并影响行动或结果时，填本章含使用动作的连续正文短引文（不含段号，最多"
+                    + MechanismUsageReview.MAX_EVIDENCE_CHARS + "字，逐字复制一个短句，不要用省略号拼接），仅提及、设想或未使用填 null。";
+        }
         String label = "mini-arc-summary-第" + startChapter + "章";
         if (usedPromptMap != null) {
             usedPromptMap.put(label + ":system", arcReviewSystemPrompt());
@@ -196,6 +196,13 @@ public class MiniArcSummaryService {
                 lastRaw = raw;
                 ArcReviewOutput out = JsonParseFallback.parseComplete(raw, MiniArcSummaryService::readArcReview);
                 if (completeReview(out, spans.size(), fixedEnds)) {
+                    if (attempt == 1 && mechanismEnabled(storyVO) && out.getChapters().stream()
+                            .map(MiniArcSplitter.CutItem::getCheatMechanismEvidence).filter(StringUtils::isNotBlank)
+                            .anyMatch(quote -> !rawArcText.contains(quote.strip()))) {
+                        prompt += "\n上次的机制引文无法逐字定位。请只复制原文中的连续短句，不得改写或拼接，找不到则填 null。";
+                        if (usedPromptMap != null) usedPromptMap.put(label + ":evidence-retry", prompt);
+                        continue;
+                    }
                     return new ArcReviewResult(out, refs);
                 }
                 log.warn("小幕整幕整理第 {}/2 次章界或章概述不完整，chapterNo={}", attempt, startChapter);
@@ -210,6 +217,61 @@ public class MiniArcSummaryService {
         throw new AppException(ResponseCode.UN_ERROR.getCode(),
                 "第 " + startChapter + " 章起整幕整理彻底失败（草稿已保留在 run 目录，未发布），本批终止可续写重试。"
                         + (StringUtils.isBlank(lastRaw) ? "" : " 原始输出：" + StringUtils.left(lastRaw, 200)));
+    }
+
+    private static boolean mechanismEnabled(StoryVO vo) {
+        return vo != null && vo.getFeatures() != null && Boolean.TRUE.equals(vo.getFeatures().getHasCheatMechanism());
+    }
+
+    /** 原始切点可能被合并，按最终分章界限与定稿原文核验，不能把后一章的使用计到前一章。 */
+    public static void bindMechanism(StoryVO vo, ChapterSummaryEntity summary, MiniArcSplitter.ChapterSlice slice,
+                                     List<MiniArcSplitter.CutItem> cuts) {
+        String quote = mechanismEvidence(vo, slice, cuts);
+        if (quote != null) {
+            summary.setCheatMechanismUsed(true);
+            summary.setCheatMechanismEvidence(quote);
+        }
+    }
+
+    private static String mechanismEvidence(StoryVO vo, MiniArcSplitter.ChapterSlice slice,
+                                            List<MiniArcSplitter.CutItem> cuts) {
+        if (!mechanismEnabled(vo)) return null;
+        for (var cut : cuts) {
+            if (cut.getEnd() < slice.startParagraph() || cut.getEnd() > slice.endParagraph()
+                    || StringUtils.isBlank(cut.getCheatMechanismEvidence())) continue;
+            String evidence = cut.getCheatMechanismEvidence().strip();
+            // 整段引文必须先逐字定位，不能截掉模型编造的后半段而误认命中。
+            if (!slice.content().contains(evidence)) continue;
+            int limit = MechanismUsageReview.MAX_EVIDENCE_CHARS;
+            if (evidence.codePointCount(0, evidence.length()) > limit) {
+                int end = evidence.offsetByCodePoints(0, limit);
+                int sentence = evidence.lastIndexOf('。', end - 1);
+                evidence = evidence.substring(0, sentence >= 8 ? sentence + 1 : end);
+            }
+            String quote = cn.novel.yonren.domain.novel.service.armory.memory.ConsistencyIndexService
+                    .locateMechanismUsageEvidence(evidence, slice.content(),
+                            StringUtils.defaultString(vo.getFeatures().getCheatMechanismName()));
+            if (quote != null) return quote;
+        }
+        return null;
+    }
+
+    /** 仅执行作者明确指定名称与频次的机制。按最终章界滚动核算，合并的小节共用一次使用证据。 */
+    public static String missingMechanism(StoryVO vo, List<ChapterSummaryEntity> history,
+                                          List<MiniArcSplitter.ChapterSlice> slices, List<MiniArcSplitter.CutItem> cuts) {
+        if (!mechanismEnabled(vo) || slices.isEmpty()) return "";
+        var name = StoryCommandAssembler.mechanismIdentifier(vo.getFeatures().getCheatMechanismName());
+        var interval = StoryCommandAssembler.explicitCheatUsageInterval(vo.getFeatures().getCheatUsageInterval());
+        if (name == null || interval == null) return "";
+        int last = history.stream().filter(s -> s.getChapterNo() != null && s.getChapterNo() < slices.get(0).chapterNo()
+                && Boolean.TRUE.equals(s.getCheatMechanismUsed())).mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0);
+        for (var slice : slices) {
+            if (mechanismEvidence(vo, slice, cuts) != null) last = slice.chapterNo();
+            if (slice.chapterNo() - last >= interval) {
+                return "截至第 " + slice.chapterNo() + " 章，未找到「" + name + "」在最近 " + interval + " 章实际使用的正文引文。";
+            }
+        }
+        return "";
     }
 
     private static boolean completeReview(ArcReviewOutput out, int last, List<Integer> fixedEnds) {
@@ -538,6 +600,29 @@ public class MiniArcSummaryService {
         return MiniArcPlannerService.selectRelevantFacts(activeFacts, context, maxChars);
     }
 
+    /** 分行展示整理旧项，分离 ref、key、类别、来源与现状；来源章缺失或小于 1 时整行省略。 */
+    static String renderOldFactBlock(List<OldFactRef> refs) {
+        StringBuilder factBlock = new StringBuilder("【旧动态设定项（ref 只引用下列 B 编号）】\n");
+        if (refs == null || refs.isEmpty()) {
+            return factBlock.toString();
+        }
+        for (int i = 0; i < refs.size(); i++) {
+            OldFactRef item = refs.get(i);
+            BibleFact f = item.fact();
+            if (i > 0) {
+                factBlock.append('\n');
+            }
+            factBlock.append('[').append(item.ref()).append("]\n")
+                    .append("key：").append(f.getKey()).append('\n')
+                    .append("类别：").append(StringUtils.defaultIfBlank(f.getCategory(), "OTHER")).append('\n');
+            if (f.getChapterNo() != null && f.getChapterNo() > 0) {
+                factBlock.append("来源：第").append(f.getChapterNo()).append("章\n");
+            }
+            factBlock.append("现状：").append(f.getValue()).append('\n');
+        }
+        return factBlock.toString();
+    }
+
     public static String numberParagraphs(List<MiniArcSplitter.ParagraphSpan> spans) {
         StringBuilder sb = new StringBuilder();
         for (MiniArcSplitter.ParagraphSpan span : spans) {
@@ -579,7 +664,7 @@ public class MiniArcSummaryService {
                 .append("     timePoint 只摘本章原文中最短的连续时间词组（如“三年级下学期”），去掉事件、账目和景物。timeParagraph 是该词组所在的整幕段号。日常早晚、星期、几天后、回忆和计划都跳过，不推算、不补年份。\n")
                 .append("2. result：一两句写下幕要承接的处境，沿用原文动作，核对行动者和承诺人，意向不写成行动，拿出或转借不写成已归还结清。progress 已交代的变化不重复，无补充填空字符串。\n")
                 .append("3. factUpdates 默认 []。只写幕末仍有效、后文写错会造成矛盾的变化。经历和赛果进 progress，眼前待办进 nearSources。当前年龄、临时安排、日常物件和一次性收支不新建。\n")
-                .append("   - 先查旧项。确实改变才提交，ref 和 key 逐字复制，旧名过时也不改。明确兑现、结清或失效用 END。部分完成用 SET 留下余项。更新用 SET 保留仍有效的条件、数额和相对期限。\n")
+                .append("   - 先查旧项。确实改变才提交，更新或结束旧项时，ref 填方括号内编号，key 原样复制对应旧项 key：后的名称，旧名过时也不改。明确兑现、结清或失效用 END。部分完成用 SET 留下余项。更新用 SET 保留仍有效的条件、数额和相对期限。\n")
                 .append("   - 再查是否漏了首次明确的常驻人物姓名、基础关系与年龄差，重要归属和常驻地点、经营定价、借还与持续规矩。新项 SET，ref 为 null。能分别改变就分条，身份单列 IDENTITY。新 key 写稳定主体和具体事项，value 只写现值。数额和单位照录原文，不换算；借还写清方向，期限从当时说话算起。\n")
                 .append("   - 标最小完整段落范围，evidence 连续摘录直接证明这次变化的原文短句（≤50字）。旧项和大纲不能作证。原文有冲突不补造过渡，无法确认的变更不提交。\n")
                 .append("4. nearSources：眼前小事和下一步待办只放 nearSources。只标需要紧接的原文段号，没有就填 []。\n")
