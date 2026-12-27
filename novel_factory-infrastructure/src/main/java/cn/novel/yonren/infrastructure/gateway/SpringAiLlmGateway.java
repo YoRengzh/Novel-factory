@@ -294,6 +294,11 @@ public class SpringAiLlmGateway implements LlmGateway {
                         || response.getResult().getMetadata() == null
                         ? "-" : String.valueOf(response.getResult().getMetadata().getFinishReason());
                 boolean expectJson = !Boolean.FALSE.equals(call.getJsonMode());
+                if ("content_filter".equalsIgnoreCase(finishReason) || "refusal".equalsIgnoreCase(finishReason)) {
+                    var refused = new ModelRefusalException();
+                    recordUsage(effective, selected, call, null, System.currentTimeMillis() - start, usage, refused);
+                    throw refused;
+                }
                 boolean reasonDominates = isReasoningDominant(reasoning, effectiveMaxTokens);
                 boolean burnedBudget = isBudgetBurned(
                         content, completionTokens, effectiveMaxTokens, reasoning, finishReason, expectJson);
@@ -322,7 +327,7 @@ public class SpringAiLlmGateway implements LlmGateway {
                             live.get(i + 1).getModel());
                     continue;
                 }
-                if (burnLike && failOnBudgetBurn && !dedicated) {
+                if (burnLike && (failOnBudgetBurn || explicitlyTruncated(finishReason)) && !dedicated) {
                     if (burnedBudget && job != null) {
                         job.recordBurnedModel(sceneKey, selected.getModel());
                     }
@@ -353,7 +358,7 @@ public class SpringAiLlmGateway implements LlmGateway {
                 recordUsage(effective, selected, call, content, System.currentTimeMillis() - start,
                         usage, null);
                 return content;
-            } catch (BudgetBurnException e) {
+            } catch (BudgetBurnException | ModelRefusalException e) {
                 throw e;
             } catch (Exception e) {
                 if (observeThinking) {
@@ -750,12 +755,23 @@ public class SpringAiLlmGateway implements LlmGateway {
                 && reasoning.tokens() * 10 >= effectiveMaxTokens * 8;
     }
 
+    private static final class ModelRefusalException extends IllegalStateException {
+        ModelRefusalException() { super("content_filter: 模型拒绝生成，未采纳返回内容"); }
+    }
+
     static boolean stoppedNormally(String finishReason) {
-        return "STOP".equalsIgnoreCase(finishReason) || "END_TURN".equalsIgnoreCase(finishReason);
+        return "STOP".equalsIgnoreCase(finishReason) || "END_TURN".equalsIgnoreCase(finishReason)
+                || "completed".equalsIgnoreCase(finishReason);
+    }
+
+    private static boolean explicitlyTruncated(String finishReason) {
+        return "LENGTH".equalsIgnoreCase(finishReason) || "MAX_TOKENS".equalsIgnoreCase(finishReason)
+                || "incomplete".equalsIgnoreCase(finishReason);
     }
 
     static boolean isBudgetBurned(String content, long completionTokens, Long effectiveMaxTokens,
                                   ReasoningCapture.Snapshot reasoning, String finishReason, boolean expectJson) {
+        if (explicitlyTruncated(finishReason)) return true;
         boolean nearCeiling = effectiveMaxTokens != null && effectiveMaxTokens > 0
                 && completionTokens * 10 >= effectiveMaxTokens * 9;
         boolean reasonDominates = isReasoningDominant(reasoning, effectiveMaxTokens);

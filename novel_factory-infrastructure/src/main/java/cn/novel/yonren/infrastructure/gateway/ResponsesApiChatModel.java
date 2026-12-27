@@ -313,22 +313,32 @@ public final class ResponsesApiChatModel implements ChatModel {
             throw new IllegalStateException("Responses API 返回非 JSON 响应："
                     + StringUtils.abbreviate(responseJson, 200), e);
         }
-        if (root.has("error")) {
+        if (root == null || !root.isObject()) {
+            throw new IllegalStateException("Responses API 响应缺少结果对象");
+        }
+        if (root.hasNonNull("error")) {
             // status=failed 时错误对象在顶层 error：直接抛给网关按普通失败记账/降级
             String message = root.path("error").path("message").asText(root.path("error").toString());
             throw new IllegalStateException("Responses API 返回失败状态："
                     + StringUtils.abbreviate(message, 500));
         }
+        String finishReason = root.path("status").asText(null);
+        if (finishReason != null && !"completed".equalsIgnoreCase(finishReason)
+                && !"incomplete".equalsIgnoreCase(finishReason)) {
+            throw new IllegalStateException("Responses API 未完成，status=" + finishReason);
+        }
+        boolean refused = "content_filter".equals(root.path("incomplete_details").path("reason").asText());
         StringBuilder content = new StringBuilder();
         long reasoningChars = 0;
         for (JsonNode item : root.path("output")) {
             String type = item.path("type").asText();
             if ("message".equals(type)) {
+                if ("incomplete".equals(item.path("status").asText())) finishReason = "incomplete";
                 for (JsonNode part : item.path("content")) {
                     if ("output_text".equals(part.path("type").asText())) {
                         content.append(part.path("text").asText(""));
                     } else if ("refusal".equals(part.path("type").asText())) {
-                        content.append(part.path("refusal").asText(""));
+                        refused = true;
                     }
                 }
             } else if ("reasoning".equals(type)) {
@@ -356,7 +366,9 @@ public final class ResponsesApiChatModel implements ChatModel {
         if (reasoningChars > 0 || reasoningTokens != null) {
             SpringAiLlmGateway.ReasoningCapture.set(reasoningChars, reasoningTokens);
         }
-        String finishReason = root.path("status").asText(null);
+        // 保留用量交给网关记账，明确截断或拒绝的片段不能变成正文。
+        if (refused) finishReason = "content_filter";
+        if (refused || "incomplete".equalsIgnoreCase(finishReason)) content.setLength(0);
         AssistantMessage assistant = new AssistantMessage(content.toString());
         Generation generation = new Generation(assistant, ChatGenerationMetadata.builder()
                 .finishReason(finishReason).build());

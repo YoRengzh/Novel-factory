@@ -13,6 +13,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 响应解析（正文拼接 / usage 映射 / 思考 token 喂 ReasoningCapture / failed 状态抛错）
  */
 class ResponsesApiChatModelTest {
+    @Test
+    void nullErrorAndExplicitEndStatesPreserveUsageWithoutPublishingFragments() {
+        String template = """
+                {"error":null,"status":"%s","output":[{"type":"message","content":[
+                {"type":"output_text","text":"正文"}%s]}],"usage":{"input_tokens":8,"output_tokens":5}}
+                """;
+        var ok = ResponsesApiChatModel.parseResponse(template.formatted("completed", ""), "m");
+        assertEquals("正文", ok.getResult().getOutput().getText());
+        org.junit.jupiter.api.Assertions.assertFalse(SpringAiLlmGateway.isBudgetBurned(
+                "正文", 950, 1000L, null, ok.getResult().getMetadata().getFinishReason(), false));
+        var partial = ResponsesApiChatModel.parseResponse(template.formatted("incomplete", ""), "m");
+        assertEquals("", partial.getResult().getOutput().getText());
+        for (String stop : new String[]{"incomplete", "length", "MAX_TOKENS"}) {
+            assertTrue(SpringAiLlmGateway.isBudgetBurned("未完", 0, null, null, stop, false));
+        }
+        var refused = ResponsesApiChatModel.parseResponse(template.formatted("completed",
+                ",{\"type\":\"refusal\",\"refusal\":\"拒绝\"}"), "m");
+        assertEquals("content_filter", refused.getResult().getMetadata().getFinishReason());
+        assertEquals("", refused.getResult().getOutput().getText());
+        assertEquals(13, refused.getMetadata().getUsage().getTotalTokens());
+        assertThrows(IllegalStateException.class, () ->
+                ResponsesApiChatModel.parseResponse(template.formatted("failed", ""), "m"));
+    }
 
     @Test
     void endpoint_adaptsToV1AndHonorsCompletionsPath() {
