@@ -11,11 +11,14 @@ import java.util.List;
 public record BatchHealthDTO(int chapterCount,
                              List<MetricDTO> metrics,
                              Level overall,
-                             List<String> recommendations) {
+                             List<String> recommendations, Integer sampleStart, Integer sampleEnd) {
+    public BatchHealthDTO(int chapterCount, List<MetricDTO> metrics, Level overall, List<String> recommendations) {
+        this(chapterCount, metrics, overall, recommendations, null, null);
+    }
 
     /** 总体分级（与领域枚举同名同序，序列化值不变） */
     public enum Level {
-        OK, WATCH, DEGRADED, CRITICAL
+        INSUFFICIENT, OK, WATCH, DEGRADED, CRITICAL
     }
 
     /** 指标方向（与领域枚举同名同序，序列化值不变） */

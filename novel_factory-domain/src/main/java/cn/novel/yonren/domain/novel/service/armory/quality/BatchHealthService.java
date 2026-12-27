@@ -200,7 +200,21 @@ public class BatchHealthService {
         return assess(summaries, debts, blueprints, candidates, settlements, chapterGoal, qualityTrendLines, summaries);
     }
 
-    /** 批次判停只评估本批质量，伏笔则从全历史重放至批末。 */
+    /** 按实际交付章数评估，小批次向前补足样本，未交付时不借历史章节伪造本批结果。 */
+    public static BatchWindow batchWindow(int offset, int end, List<ChapterSummaryEntity> summaries,
+                                          List<QualityDebtEntity> debts) {
+        if (end <= offset) return new BatchWindow(List.of(), List.of());
+        int start = Math.max(1, Math.min(offset + 1, end - MIN_SAMPLE_CHAPTERS + 1));
+        return new BatchWindow(
+                summaries == null ? List.of() : summaries.stream().filter(s -> s != null && s.getChapterNo() != null
+                        && s.getChapterNo() >= start && s.getChapterNo() <= end).toList(),
+                debts == null ? List.of() : debts.stream().filter(d -> d != null && (d.getChapterNo() == null
+                        || d.getChapterNo() >= start && d.getChapterNo() <= end)).toList());
+    }
+
+    public record BatchWindow(List<ChapterSummaryEntity> chapters, List<QualityDebtEntity> debts) {}
+
+    /** 批次判停只评估窗口内质量，伏笔则从全历史重放至批末。 */
     public BatchHealthReport assessWindow(List<ChapterSummaryEntity> summaries,
                                           List<QualityDebtEntity> debts,
                                           List<StageBlueprintEntity> blueprints,
@@ -227,8 +241,7 @@ public class BatchHealthService {
         List<BatchHealthReport.Metric> metrics = new ArrayList<>();
         List<String> recommendations = new ArrayList<>();
         if (chapters.size() < MIN_SAMPLE_CHAPTERS) {
-            return new BatchHealthReport(chapters.size(), metrics, BatchHealthReport.Level.OK,
-                    List.of("小幕模式样本不足 " + MIN_SAMPLE_CHAPTERS + " 章，体检结论不可信；" + THRESHOLD_NOTE));
+            return insufficient(chapters);
         }
         addMiniArcSplitBalance(metrics, recommendations, chapters);
         addMiniArcLowDensityShare(metrics, recommendations, chapters);
@@ -237,12 +250,21 @@ public class BatchHealthService {
         addDialogueMetrics(metrics, recommendations, chapters);
         addCandidateMetrics(metrics, recommendations, chapters.size(), candidates);
         addGenerationModeShare(metrics, recommendations, chapters);
+        addAuditVerifyDegradedShare(metrics, recommendations, chapters);
         addOutlinePacing(metrics, recommendations, chapters, chapterGoal);
         addQualityReview(metrics, recommendations,
                 cn.novel.yonren.domain.novel.service.armory.memory.QualityReviewService
                         .latestSnapshot(qualityTrendLines));
         BatchHealthReport.Level overall = overall(metrics);
-        return new BatchHealthReport(chapters.size(), metrics, overall, recommendations);
+        return new BatchHealthReport(chapters.size(), metrics, overall, recommendations,
+                chapters.get(0).getChapterNo(), chapters.get(chapters.size() - 1).getChapterNo());
+    }
+
+    private static BatchHealthReport insufficient(List<ChapterSummaryEntity> chapters) {
+        return new BatchHealthReport(chapters.size(), List.of(), BatchHealthReport.Level.INSUFFICIENT,
+                List.of("样本不足 " + MIN_SAMPLE_CHAPTERS + " 章，暂不作健康判定。" + THRESHOLD_NOTE),
+                chapters.isEmpty() ? null : chapters.get(0).getChapterNo(),
+                chapters.isEmpty() ? null : chapters.get(chapters.size() - 1).getChapterNo());
     }
 
     /** 小幕切章分布观测：监控单幕是否被切出过多碎章（≤3 章 OK，4-5 章 WATCH，≥6 章 DEGRADED）。 */
@@ -310,7 +332,7 @@ public class BatchHealthService {
         }
     }
 
-    private BatchHealthReport assess(List<ChapterSummaryEntity> summaries,
+    public BatchHealthReport assess(List<ChapterSummaryEntity> summaries,
                                      List<QualityDebtEntity> debts,
                                      List<StageBlueprintEntity> blueprints,
                                      CandidateSampleService.CandidateStats candidates,
@@ -327,8 +349,7 @@ public class BatchHealthService {
         List<String> recommendations = new ArrayList<>();
 
         if (chapters.size() < MIN_SAMPLE_CHAPTERS) {
-            return new BatchHealthReport(chapters.size(), metrics, BatchHealthReport.Level.OK,
-                    List.of("样本不足 " + MIN_SAMPLE_CHAPTERS + " 章，体检结论不可信；" + THRESHOLD_NOTE));
+            return insufficient(chapters);
         }
 
         addLedgerCompleteness(metrics, recommendations, chapters);
@@ -371,7 +392,8 @@ public class BatchHealthService {
                         .latestSnapshot(qualityTrendLines));
 
         BatchHealthReport.Level overall = overall(metrics);
-        return new BatchHealthReport(chapters.size(), metrics, overall, recommendations);
+        return new BatchHealthReport(chapters.size(), metrics, overall, recommendations,
+                chapters.get(0).getChapterNo(), chapters.get(chapters.size() - 1).getChapterNo());
     }
 
     private void addGenerationModeShare(List<BatchHealthReport.Metric> metrics,
@@ -492,10 +514,8 @@ public class BatchHealthService {
                 BatchHealthReport.Direction.LOWER_IS_BETTER, level,
                 "未验证 " + degraded + " / 有记录 " + recorded + " 章"));
         if (level != BatchHealthReport.Level.OK) {
-            recommendations.add("修订验证未跑成：本批有 " + degraded + " 章带着**未验证**的 BLOCKING 结案"
-                    + "（grep AUDIT_VERIFY_DEGRADED 看归因）。这些章**没有计入质量债**——"
-                    + "它们的问题状态是「未知」而非「未修复」，别把债数当作质量下降的信号；"
-                    + "应先查审计链路（网关/超时/输出解析）。");
+            recommendations.add("本批有 " + degraded + " 章的审校或修订验证未跑成，请检查网关、超时和输出解析。"
+                    + "未验证的结果没有计入质量债，不能据此判定已修复。");
         }
     }
 

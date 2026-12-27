@@ -6,11 +6,17 @@ import java.util.List;
 public record BatchHealthReport(int chapterCount,
                                 List<Metric> metrics,
                                 Level overall,
-                                List<String> recommendations) {
+                                List<String> recommendations,
+                                Integer sampleStart,
+                                Integer sampleEnd) {
+
+    public BatchHealthReport(int chapterCount, List<Metric> metrics, Level overall, List<String> recommendations) {
+        this(chapterCount, metrics, overall, recommendations, null, null);
+    }
 
     /** 总体分级：单项越线记录、多项劣化升级 */
     public enum Level {
-        OK, WATCH, DEGRADED, CRITICAL;
+        INSUFFICIENT, OK, WATCH, DEGRADED, CRITICAL;
 
         /** 取更差的一档 */
         public Level worse(Level other) {
@@ -53,7 +59,11 @@ public record BatchHealthReport(int chapterCount,
     /** 渲染整份报告（供日志与接口文本展示） */
     public String render() {
         StringBuilder sb = new StringBuilder();
-        sb.append("批末体检：").append(overall).append("（样本 ").append(chapterCount).append(" 章）");
+        sb.append("批末体检：").append(overall).append("（样本 ").append(chapterCount).append(" 章");
+        if (sampleStart != null && sampleEnd != null) {
+            sb.append("，第 ").append(sampleStart).append("-").append(sampleEnd).append(" 章");
+        }
+        sb.append("）");
         if (overall == Level.OK) {
             sb.append("——各指标均在健康线内");
         }

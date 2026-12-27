@@ -104,11 +104,24 @@ class BatchHealthServiceTest {
     }
 
     @Test
+    void rollingSmallBatchesUseLastFiveActualChapters() {
+        var history = healthyChapters(10);
+        history.subList(5, 10).forEach(s -> s.setValidChars(20));
+        var window = BatchHealthService.batchWindow(9, 10, history, List.of());
+        var report = service.assessMiniArc(window.chapters(), window.debts(), null, null, List.of());
+        assertEquals(6, report.sampleStart());
+        assertEquals(10, report.sampleEnd());
+        assertTrue(report.overall().ordinal() >= BatchHealthReport.Level.DEGRADED.ordinal());
+        assertTrue(BatchHealthService.batchWindow(10, 10, history, List.of()).chapters().isEmpty());
+    }
+
+    @Test
     @DisplayName("样本不足：不给出健康结论，明确提示样本数与阈值需校准")
     void insufficientSample() {
         BatchHealthReport report = service.assess(healthyChapters(3), List.of(), List.of());
 
         assertEquals(3, report.chapterCount());
+        assertEquals(BatchHealthReport.Level.INSUFFICIENT, report.overall());
         assertTrue(report.metrics().isEmpty(), "样本不足时不给指标，避免给出虚假的健康结论");
         assertTrue(report.recommendations().get(0).contains("样本不足"));
         assertTrue(report.recommendations().get(0).contains(BatchHealthService.THRESHOLD_NOTE));
