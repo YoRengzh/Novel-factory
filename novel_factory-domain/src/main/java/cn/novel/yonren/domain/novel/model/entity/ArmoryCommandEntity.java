@@ -27,8 +27,11 @@ public class ArmoryCommandEntity {
     // 全书总章数上限（可选，来自请求）：覆盖 yml 的 constraints.max-chapter-count，达到后视为完结、拒绝续写
     private Integer maxChapterCount;
 
-    /** 本批创作要点（导演通道）：自由文本，注入三个规划 prompt 顶部；自续批原样传递 */
+    /** 本批创作要点；自动续批默认不沿用。 */
     private String creativeNotes;
+
+    /** 仅在从第 1 章开书的小幕交接给排戏和写手。 */
+    private String openingNotes;
 
     /** 新书规划模式（可选请求覆盖）；已建书以 story-meta.json 固化模式为准。 */
     private String planningMode;

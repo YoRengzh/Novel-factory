@@ -189,9 +189,9 @@ public class StoryProperties {
 
     @Data
     public static class BudgetProperties {
-        /** 单作业 token 预警线（累计 prompt+completion，来自 usage 记账；null=不预警） */
+        /** 一次手动提交及其全部自动续批共享的 token 预警线，null=不预警。 */
         private Long warnTotalTokens;
-        /** 单作业 token 硬上限：达到后当前章完成即停（逐章检查点已落盘，可 resume 续写）；null=不熔断 */
+        /** 同一自动续批链共享的 token 硬上限，null=不熔断。 */
         private Long hardTotalTokens;
     }
 
@@ -246,12 +246,14 @@ public class StoryProperties {
     public static class RunPlanProperties {
         /** 是否开启自动续批 */
         private boolean enabled = false;
-        /** 目标总章数；null 时用 story.constraints.max-chapter-count，再空则用请求里的 chapterCount */
+        /** 目标总章数，未配置时可使用启用的全局上限。 */
         private Integer targetChapters;
         /** 单批章数（每个子作业生成多少章）；null 时沿用请求里的 chapterCount */
         private Integer batchSize;
-        /** 最多自动续批轮数；0 = 不限制（仍有预算熔断与总章数上限兜底） */
+        /** 总批数上限（含首批），0 表示必须另设章数目标。 */
         private int maxBatches = 0;
+        /** 明确开启后才将本批创作要点沿用到自动续批。 */
+        private boolean carryCreativeNotes = false;
         /** 批末体检分级达到该档即停止续批，交人工过问：WATCH / DEGRADED / CRITICAL，默认 CRITICAL */
         private String stopOnHealthLevel = "CRITICAL";
     }

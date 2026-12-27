@@ -96,16 +96,23 @@ public class GenerationJob {
 
     /** 本作业累计 token 用量（网关逐调用累加，观测用，随 job-status.json 落盘） */
     private volatile long tokensUsed;
+    /** 本次手动提交以来，已完成的前序自动批次总用量。 */
+    private long priorBatchTokens;
+    private volatile String autoContinueReason;
+
+    public long getPlanTokensUsed() {
+        return priorBatchTokens + Math.min(tokensUsed, Long.MAX_VALUE - priorBatchTokens);
+    }
     @Getter(lombok.AccessLevel.NONE)
     @Setter(lombok.AccessLevel.NONE)
     private transient boolean budgetWarningLogged;
 
     synchronized long addTokens(long count) {
         if (count <= 0 || isTerminal()) {
-            return tokensUsed;
+            return getPlanTokensUsed();
         }
         tokensUsed += Math.min(count, Long.MAX_VALUE - tokensUsed);
-        return tokensUsed;
+        return getPlanTokensUsed();
     }
 
     synchronized boolean markBudgetWarning() {

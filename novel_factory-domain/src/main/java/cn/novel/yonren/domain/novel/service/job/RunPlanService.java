@@ -43,17 +43,7 @@ public class RunPlanService {
         return plan != null && plan.isEnabled();
     }
 
-    /**
-     * 续批配置的**有限性校验**：开启自动续批时，至少要有一样东西能让它停下来。
-     *
-     * 为什么必须校验：三个独立配置的默认值叠加后形成"无人值守 + 无目标 + 无上限"——
-     * {@code targetChapters} 默认 null（且 constraints 未开时 {@link #targetChapters()} 也返回 null，
-     * "达标"判停消失）、{@code maxBatches} 默认 0（不限）、budget 两阈值默认 null（不熔断）。
-     * 此时唯一的停线是批末体检 CRITICAL，而体检本身是 fail-soft 的（读取失败即跳过判停）。
-     * 与项目在其它处的做法一致（无法识别的配置取最保守值，见 {@link #parseStopLevel}）。
-     *
-     * @return null = 配置可用；非 null = 人类可读的拒绝理由（调用方应拒绝启用并告警）
-     */
+    /** 部分模型不返回用量，预算熔断不能替代确定的章数或批数上限。 */
     public String validateBounded() {
         if (!enabled()) {
             return null;
@@ -61,16 +51,11 @@ public class RunPlanService {
         StoryProperties.RunPlanProperties plan = plan();
         boolean hasTarget = targetChapters() != null;
         boolean hasBatchLimit = plan != null && plan.getMaxBatches() > 0;
-        StoryProperties.BudgetProperties budget = storyProperties.getBudget();
-        boolean hasBudgetFuse = budget != null
-                && budget.getHardTotalTokens() != null && budget.getHardTotalTokens() > 0;
-        if (hasTarget || hasBatchLimit || hasBudgetFuse) {
+        if (hasTarget || hasBatchLimit) {
             return null;
         }
-        return "自动续批已开启（story.run-plan.enabled=true），但三个停机条件同时缺失："
-                + "未配置 target-chapters、max-batches 为 0（不限）、budget 未配任何阈值——"
-                + "此时只有批末体检能停（且体检读取失败会跳过判停），作业可能无界连续烧 token。"
-                + "请至少配置其中一项（推荐 budget.hard-total-tokens）。";
+        return "自动续批配置无界，请为 story.run-plan.target-chapters 或 max-batches 设置正数。"
+                + "模型可能不返回用量，单靠 token 预算无法保证停机。";
     }
 
     /**
@@ -92,7 +77,7 @@ public class RunPlanService {
         // 无界配置在续批入口也拦一道：启动校验之外的运行时兜底（配置可在前端热改）
         String unbounded = validateBounded();
         if (unbounded != null) {
-            return new Decision(false, "自动续批配置无界，已停止：" + unbounded);
+            return new Decision(false, unbounded);
         }
         Integer target = targetChapters();
         if (target != null && chaptersDone >= target) {
@@ -105,7 +90,7 @@ public class RunPlanService {
         BatchHealthReport.Level stopLevel = parseStopLevel(plan.getStopOnHealthLevel());
         if (health != null && health.overall().ordinal() >= stopLevel.ordinal()) {
             return new Decision(false, "批末体检 " + health.overall() + " 达到停线 " + stopLevel
-                    + "，停止自动续批交人工过问（详情见批末体检日志或 /health 端点）");
+                    + "，停止自动续批。请查看本批报告，/health 另提供全书趋势。");
         }
         String progress = target == null ? chaptersDone + " 章（未设目标）" : chaptersDone + "/" + target + " 章";
         return new Decision(true, "继续自动续批：已完成 " + progress + "，即将开始第 " + (batchesDone + 1) + " 批");
@@ -137,14 +122,15 @@ public class RunPlanService {
         next.setStoryVO(current.getStoryVO());
         next.setMaxChapterCount(current.getMaxChapterCount());
         next.setResumeStoryDir(storyDirName);
-        // 导演通道：创作要点随批传递（自续批保持同一创意方向）
-        next.setCreativeNotes(current.getCreativeNotes());
 
         StoryContextEntity context = new StoryContextEntity();
         if (current.getStoryContextEntity() != null) {
             BeanUtils.copyProperties(current.getStoryContextEntity(), context);
         }
         StoryProperties.RunPlanProperties plan = plan();
+        if (plan != null && plan.isCarryCreativeNotes()) {
+            next.setCreativeNotes(current.getCreativeNotes());
+        }
         int size = batchSize(current, plan);
         Integer target = targetChapters();
         if (target != null) {
@@ -174,7 +160,7 @@ public class RunPlanService {
             return BatchHealthReport.Level.CRITICAL;
         }
         for (BatchHealthReport.Level level : BatchHealthReport.Level.values()) {
-            if (level.name().equalsIgnoreCase(configured.trim())) {
+            if (level != BatchHealthReport.Level.INSUFFICIENT && level.name().equalsIgnoreCase(configured.trim())) {
                 return level;
             }
         }

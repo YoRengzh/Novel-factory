@@ -32,6 +32,16 @@ class LlmBudgetFuseTest {
     }
 
     @Test
+    void carryAcrossAutomaticBatchesWithoutChangingSingleJobTotals() {
+        storyProperties.getBudget().setHardTotalTokens(2500000L);
+        job.setPriorBatchTokens(2400000L);
+        fuse(job).record("job-1", 600000L);
+        assertEquals(3000000L, job.getPlanTokensUsed());
+        assertEquals(600000L, job.getTokensUsed());
+        assertTrue(job.isBudgetExceeded());
+    }
+
+    @Test
     void hardThreshold_tripsBudgetExceeded() {
         StoryProperties.BudgetProperties budget = new StoryProperties.BudgetProperties();
         budget.setWarnTotalTokens(1000L);

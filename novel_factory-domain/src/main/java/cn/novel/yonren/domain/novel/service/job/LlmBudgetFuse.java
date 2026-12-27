@@ -6,11 +6,9 @@ import org.springframework.stereotype.Service;
 
 /**
  * LLM 预算熔断（防失控 job 烧钱）：网关在每次 usage 记账时上报本调用 token 数，
- * 按作业（jobId，一次批次）累计；达到预警线打 WARN，达到硬上限置位 job 的预算熔断信号——
- * worker 在当前章完成后停止（与协作取消同一检查点通道，逐章检查点已落盘，可 resume 续写）。
+ * 流水按作业计数，触发熔断时计入同一次手动提交下所有前序自动批次。
  * 阈值来自 story.budget（warn/hard 任一为 null 即关闭对应档位；两者均 null 时整体禁用）。
- * 说明：usage 流水按 jobId 归因，跨作业的"故事级累计"由每次作业各自熔断叠加保障；
- * 进程内计数，重启后计数归零（usage 明细仍完整保留在 llm-usage.jsonl 供人工对账）
+ * 新的手动提交开启独立预算，usage 流水仍按 jobId 归因。
  */
 @Service
 @Slf4j
@@ -45,7 +43,7 @@ public class LlmBudgetFuse {
             }
             if (budget.getHardTotalTokens() != null && total >= budget.getHardTotalTokens()) {
                 if (job.requestBudgetExceeded()) {
-                    log.error("作业 {} 预算熔断：累计 token {} 达硬上限 {}，当前章完成后停止"
+                    log.error("作业 {} 预算熔断：含前序批次累计 token {} 达硬上限 {}，停止生成"
                             + "（已完成章节均已通过逐章检查点落盘，可 resume 续写）",
                             jobId, total, budget.getHardTotalTokens());
                 }

@@ -138,11 +138,13 @@ story:
   # **默认关闭**——开启后作业会自动连续花 token，请先确认 budget 熔断已配置。
   run-plan:
     enabled: false
-    # 目标总章数；留空则用 story.constraints.max-chapter-count（再空则用请求里的 chapterCount 作为单批上限）
+    # 必须有正数目标或最大批数。目标留空时可沿用已开启的全局章数上限。
     target-chapters:
+    # 仅显式打开时将本批创作要点传给后续自动批次。
+    carry-creative-notes: false
     # 单批章数（每个子作业生成的章数）；留空则用请求里的 chapterCount
     batch-size:
-    # 最多自动续批多少轮；0 = 不限制（仍有预算熔断与总章数上限兜底）
+    # 包含首批的最大批数，0 表示按目标章数停止。token 预算按同一续批链累计，手动新作业归零。
     max-batches: 0
     # 体检分级达到该档即停止自动续批，交人工过问：WATCH / DEGRADED / CRITICAL
     stop-on-health-level: CRITICAL

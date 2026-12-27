@@ -59,7 +59,11 @@ public class JobStatusResponseDTO {
     /** 是否已触发预算熔断停机 */
     private boolean budgetExceeded;
 
-    /** 累计消耗 token 总量 */
+    /** 本作业消耗的 token */
     private long tokensUsed;
+
+    /** 本次手动提交及其自动续批截至当前作业的总用量 */
+    private long planTokensUsed;
+    private String autoContinueReason;
 
 }

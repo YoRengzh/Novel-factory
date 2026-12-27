@@ -174,6 +174,45 @@ class StoryJobServiceTest {
     }
 
     @Test
+    void automaticBatchesShareBudgetAndStopOnTheFirstBatchReachingTheLimit() throws Exception {
+        String dir = "20260903-story-0001";
+        storyProperties.getBudget().setHardTotalTokens(100L);
+        when(runPlanService.enabled()).thenReturn(true);
+        when(runPlanService.decide(anyInt(), anyInt(), any())).thenReturn(new RunPlanService.Decision(true, "继续"));
+        when(runPlanService.nextBatchCommand(any(), anyString(), anyInt()))
+                .thenReturn(ArmoryCommandEntity.builder().resumeStoryDir(dir).build());
+        when(storyRepository.resolveStoryDirectory(dir)).thenReturn(Path.of(dir));
+        when(storyRepository.readChapterNumbers(any())).thenReturn(List.of(1), List.of(1, 2));
+        AtomicReference<GenerationJob> second = new AtomicReference<>();
+        when(storyGenerateService.generate(any(), any(), any())).thenAnswer(inv -> {
+            GenerationJob job = inv.getArgument(1);
+            job.addTokens(60);
+            if (job.getBatchRound() == 2) second.set(job);
+            return StoryGenerateResultAggregate.builder().storyDirName(dir).build();
+        });
+        storyJobService.submit(ArmoryCommandEntity.builder().build());
+        verify(storyGenerateService, timeout(5000).times(2)).generate(any(), any(), any());
+        executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        assertEquals(120L, second.get().getPlanTokensUsed());
+        assertEquals(60L, second.get().getTokensUsed());
+        assertTrue(second.get().getAutoContinueReason().contains("累计用量"));
+        verify(runPlanService, times(1)).decide(anyInt(), anyInt(), any());
+    }
+
+    @Test
+    void zeroProgressStopsBeforeRunPlanDecision() throws Exception {
+        when(runPlanService.enabled()).thenReturn(true);
+        when(storyRepository.resolveStoryDirectory(anyString())).thenReturn(Path.of("story"));
+        when(storyRepository.readChapterNumbers(any())).thenReturn(List.of());
+        when(storyGenerateService.generate(any(), any(), any()))
+                .thenReturn(StoryGenerateResultAggregate.builder().storyDirName("story").build());
+        var job = storyJobService.submit(ArmoryCommandEntity.builder().build());
+        awaitTerminal(job);
+        assertTrue(job.getAutoContinueReason().contains("未新增"));
+        verify(runPlanService, never()).decide(anyInt(), anyInt(), any());
+    }
+
+    @Test
     void planAdjustmentRequired_preservesReasonAndSkipsAutoContinue() throws Exception {
         String storyDir = "20260903-story-0001";
         when(runPlanService.enabled()).thenReturn(true);

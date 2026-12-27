@@ -6,7 +6,7 @@ import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
-import cn.novel.yonren.domain.novel.model.entity.QualityDebtEntity;
+import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory.DynamicContext;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.service.armory.StoryGenerateService;
 import cn.novel.yonren.domain.novel.service.armory.plan.ChapterPlanChecks;
@@ -76,8 +76,13 @@ public class StoryJobService {
      * 也让作业状态能读出"这是第几批"，日志与归因不必再去数批次区间。
      */
     public GenerationJob submit(ArmoryCommandEntity command, int batchRound) {
+        return submit(command, batchRound, 0L);
+    }
+
+    private GenerationJob submit(ArmoryCommandEntity command, int batchRound, long priorBatchTokens) {
         GenerationJob job = new GenerationJob("job-" + JOB_ID_WORKER.nextId());
         job.setBatchRound(Math.max(1, batchRound));
+        job.setPriorBatchTokens(priorBatchTokens);
         // 续写作业提交即知故事目录，先落内存保证崩溃可见性最好
         if (StringUtils.isNotBlank(command.getResumeStoryDir())) {
             job.setStoryDirName(command.getResumeStoryDir());
@@ -116,8 +121,7 @@ public class StoryJobService {
      */
     private void runJob(ArmoryCommandEntity command, GenerationJob job) {
         MDC.put("trace-id", job.getJobId());
-        cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory.DynamicContext dynamicContext =
-                storyGenerateService.newDynamicContext(job);
+        DynamicContext dynamicContext = storyGenerateService.newDynamicContext(job);
         boolean persistedInFinish = false;
         try {
             // 排队期已取消：registry 已置 CANCELLED（markRunning 对终态拒绝）或取消信号已置位——
@@ -128,7 +132,7 @@ public class StoryJobService {
             }
             persistJobStatusIfPossible(command, job);
             StoryGenerateResultAggregate result = storyGenerateService.generate(command, job, dynamicContext);
-            persistedInFinish = finishJob(command, job, result);
+            persistedInFinish = finishJob(command, job, result, dynamicContext);
         } catch (Throwable e) {
             boolean hasBudgetSignal = ExceptionUtils.indexOfType(
                     e, GenerationJob.BudgetExceededException.class) >= 0;
@@ -145,7 +149,7 @@ public class StoryJobService {
                 job.setCurrentStage("BUDGET_EXCEEDED");
                 job.markCompleted(storyDirName);
                 log.warn("作业 {} 因触发预算硬上限停止（已完成章节已落盘）：累计 token {}",
-                        job.getJobId(), job.getTokensUsed());
+                        job.getJobId(), job.getPlanTokensUsed());
             } else {
                 job.markFailed(extractMessage(e));
                 log.error("作业 {} 执行失败：{}", job.getJobId(), job.getErrorMessage(), e);
@@ -163,7 +167,7 @@ public class StoryJobService {
      * 正常路径收尾（终态 + 自动续批）。
      * 自动续批只在"正常完成"分支尝试：失败/取消/熔断都不续——失败续批只会把同一个错误再犯一遍，且更贵
      */
-    private boolean finishJob(ArmoryCommandEntity command, GenerationJob job, StoryGenerateResultAggregate result) {
+    private boolean finishJob(ArmoryCommandEntity command, GenerationJob job, StoryGenerateResultAggregate result, DynamicContext context) {
         if (GenerationJob.PLAN_ADJUSTMENT_REQUIRED.equals(job.getCurrentStage())) {
             job.markCompleted(result == null ? null : result.getStoryDirName());
             log.warn("作业 {} 等待调整计划：{}", job.getJobId(), job.getErrorMessage());
@@ -176,13 +180,21 @@ public class StoryJobService {
             job.setCurrentStage("BUDGET_EXCEEDED");
             job.markCompleted(result == null ? null : result.getStoryDirName());
             log.warn("作业 {} 因预算熔断停止：累计 token {}，已完成章节均已落盘，可携带 resumeStoryDir 续写补齐",
-                    job.getJobId(), job.getTokensUsed());
+                    job.getJobId(), job.getPlanTokensUsed());
             return false;
         } else {
+            ArmoryCommandEntity next = job.getCompletionState() == null
+                    ? prepareNextBatch(command, job, result, context) : null;
             job.markCompleted(result == null ? null : result.getStoryDirName());
             persistJobStatusIfPossible(command, job);
-            if (job.getCompletionState() == null && job.getStatus() == cn.novel.yonren.types.enums.JobStatus.COMPLETED) {
-                scheduleNextBatchIfNeeded(command, job, result);
+            if (next != null && !job.isCancelRequested() && job.getStatus() == cn.novel.yonren.types.enums.JobStatus.COMPLETED) {
+                try {
+                    GenerationJob child = submit(next, job.getBatchRound() + 1, job.getPlanTokensUsed());
+                    log.info("作业 {} 已提交子作业 {}（第 {} 批）", job.getJobId(), child.getJobId(), child.getBatchRound());
+                } catch (Exception e) {
+                    job.setAutoContinueReason("投递下一批失败，已停止自动续批。");
+                    log.warn("作业 {} 自动续批投递失败", job.getJobId(), e);
+                }
             }
             return true;
         }
@@ -198,107 +210,90 @@ public class StoryJobService {
      * fail-soft：读盘/体检/投递的任何异常都只告警。续批是增强件，
      * 绝不能反噬已完成批次的终态（与预算熔断、检查点落盘同一原则）。
      */
-    private void scheduleNextBatchIfNeeded(ArmoryCommandEntity command, GenerationJob job,
-                                           StoryGenerateResultAggregate result) {
+    private ArmoryCommandEntity prepareNextBatch(ArmoryCommandEntity command, GenerationJob job,
+                                           StoryGenerateResultAggregate result, DynamicContext context) {
         if (runPlanService == null || !runPlanService.enabled()) {
-            return;
+            return null;
         }
         try {
+            if (result != null && StringUtils.isNotBlank(result.getPendingChapterReason())) {
+                return stopContinuation(job, result.getPendingChapterReason());
+            }
             String storyDirName = result == null ? null : result.getStoryDirName();
             if (StringUtils.isBlank(storyDirName)) {
                 storyDirName = job.getStoryDirName();
             }
             if (StringUtils.isBlank(storyDirName)) {
-                log.warn("作业 {} 自动续批跳过：故事目录未知，无法定位进度", job.getJobId());
-                return;
+                return stopContinuation(job, "故事目录未知，无法定位进度");
             }
-            int chaptersDone = countChapters(storyDirName);
-            // 体检口径取**本批窗口**：判停答的是"这一批写得健不健康"，
-            // 此前吃全书历史——早期几批的坏账会把 overall 永久压在 CRITICAL（续批永久停机），
-            // 而旧债后来全清也无法恢复；反过来"这批突然劣化"会被历史好数据稀释而漏判。
-            // 窗口 = 本批区间 [batchStart, batchEnd]（含已完成章）；全书口径仍保留给 /health 观测端点。
-            int batchEnd = chaptersDone;
-            int batchSize = command.getStoryContextEntity() == null
-                    || command.getStoryContextEntity().getChapterCount() == null
-                    ? 0 : command.getStoryContextEntity().getChapterCount();
-            int batchStart = Math.max(1, batchEnd - Math.max(0, batchSize) + 1);
             Path dir = storyRepository.resolveStoryDirectory(storyDirName);
+            List<Integer> numbers = storyRepository.readChapterNumbers(dir);
+            int chaptersDone = numbers == null ? 0 : numbers.size();
+            int offset = context.getChapterOffset();
+            if (chaptersDone <= offset) {
+                return stopContinuation(job, "未新增正式章节，停止自动续批");
+            }
+            if (context.getMaxChapterCount() != null && chaptersDone >= context.getMaxChapterCount()) {
+                return stopContinuation(job, "已达本书上限 " + context.getMaxChapterCount() + " 章");
+            }
+            var budget = storyProperties == null ? null : storyProperties.getBudget();
+            if (budget != null && budget.getHardTotalTokens() != null
+                    && job.getPlanTokensUsed() >= budget.getHardTotalTokens()) {
+                return stopContinuation(job, "自动续批累计用量已达上限，停止投递");
+            }
             var meta = storyRepository.readStoryMeta(dir);
             boolean miniArc = meta != null && cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode.isMiniArc(meta.planningMode());
             var history = storyRepository.readChapterSummaries(dir);
-            BatchHealthReport health = assessHealth(dir, history, miniArc, batchStart, batchEnd);
+            // 优先使用生成端实际展示和落盘的同一份报告，保留候选统计和质量趋势。
+            BatchHealthReport health = job.getLastHealthReport();
+            if (health == null) {
+                health = assessHealth(dir, history, miniArc, offset, chaptersDone);
+                job.setLastHealthReport(health);
+            }
             String completion = miniArc ? ChapterSummaryEntity.completionOf(history)
                     : cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity.completionOf(storyRepository.readStageBlueprints(dir));
             RunPlanService.Decision decision = completion == null
                     ? runPlanService.decide(chaptersDone, job.getBatchRound(), health)
                     : runPlanService.decide(chaptersDone, job.getBatchRound(), health, completion);
             if (!decision.continueNext()) {
-                log.info("作业 {} 停止自动续批：{}", job.getJobId(), decision.reason());
-                return;
+                return stopContinuation(job, decision.reason());
             }
             ArmoryCommandEntity next = runPlanService.nextBatchCommand(command, storyDirName, chaptersDone);
             if (next == null) {
-                log.warn("作业 {} 自动续批跳过：无法构造下一批命令", job.getJobId());
-                return;
+                return stopContinuation(job, "无法构造下一批命令");
             }
-            GenerationJob child = submit(next, job.getBatchRound() + 1);
-            log.info("作业 {} 自动续批：{}；已提交子作业 {}（第 {} 批，本批 {} 章）",
-                    job.getJobId(), decision.reason(), child.getJobId(), child.getBatchRound(),
-                    next.getStoryContextEntity() == null ? null : next.getStoryContextEntity().getChapterCount());
+            job.setAutoContinueReason(decision.reason());
+            return next;
         } catch (Exception e) {
             log.warn("作业 {} 自动续批异常，已跳过（fail-soft，不影响本批已完成的结果）", job.getJobId(), e);
+            return stopContinuation(job, "无法确认续批条件，已停止自动续批");
         }
     }
 
-    /** 已完成章数（读盘）：续批的"达标"判定以实际落盘为准，不信内存计数 */
-    private int countChapters(String storyDirName) throws Exception {
-        Path storyDir = storyRepository.resolveStoryDirectory(storyDirName);
-        List<Integer> numbers = storyRepository.readChapterNumbers(storyDir);
-        return numbers == null ? 0 : numbers.size();
+    private ArmoryCommandEntity stopContinuation(GenerationJob job, String reason) {
+        job.setAutoContinueReason(reason);
+        log.info("作业 {} 停止自动续批：{}", job.getJobId(), reason);
+        return null;
     }
 
     private BatchHealthReport assessHealth(Path storyDir, List<ChapterSummaryEntity> summaries, boolean miniArc,
-                                           int batchStart, int batchEnd) {
+                                           int offset, int batchEnd) {
         try {
-            List<QualityDebtEntity> debts = storyRepository.readQualityDebts(storyDir);
-            List<ChapterSummaryEntity> foreshadowHistory = summaries;
-            if (batchStart > 0 && batchEnd >= batchStart) {
-                foreshadowHistory = filterByChapterWindow(summaries, ChapterSummaryEntity::getChapterNo, 1, batchEnd);
-                summaries = filterByChapterWindow(summaries,
-                        ChapterSummaryEntity::getChapterNo, batchStart, batchEnd);
-                debts = filterByChapterWindow(debts, QualityDebtEntity::getChapterNo, batchStart, batchEnd);
-                log.info("批末体检窗口：第 {}-{} 章（摘要 {} 条 / 质量债 {} 条）",
-                        batchStart, batchEnd, summaries.size(), debts.size());
-            }
+            var window = BatchHealthService.batchWindow(offset, batchEnd, summaries, storyRepository.readQualityDebts(storyDir));
             if (miniArc) {
                 String goal = cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringContext
                         .chapterGoal(storyRepository, storyDir);
-                return batchHealthService.assessMiniArc(summaries, debts, null, goal, List.of());
+                return batchHealthService.assessMiniArc(window.chapters(), window.debts(), null, goal, List.of());
             }
             var settlements = storyRepository.readForeshadowSettlements(storyDir);
-            cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(foreshadowHistory,
+            cn.novel.yonren.domain.novel.service.armory.quality.ForeshadowReplay.restoreClosures(summaries,
                     storyRepository.readForeshadowSchedule(storyDir), settlements);
-            return batchHealthService.assessWindow(summaries, debts, storyRepository.readStageBlueprints(storyDir),
-                    null, settlements, foreshadowHistory);
+            return batchHealthService.assessWindow(window.chapters(), window.debts(), storyRepository.readStageBlueprints(storyDir),
+                    null, settlements, summaries);
         } catch (Exception e) {
             log.warn("作业批末体检读取失败，跳过健康判停：{}", storyDir, e);
             return null;
         }
-    }
-
-    /** 按章号窗口过滤（null/空输入原样返回；章号为 null 的条目保留——无从判定归属，宁可多算） */
-    private static <T> List<T> filterByChapterWindow(List<T> items,
-                                                     java.util.function.Function<T, Integer> chapterNoOf,
-                                                     int start, int end) {
-        if (items == null || items.isEmpty()) {
-            return items;
-        }
-        return items.stream()
-                .filter(item -> {
-                    Integer no = chapterNoOf.apply(item);
-                    return no == null || (no >= start && no <= end);
-                })
-                .collect(java.util.stream.Collectors.toCollection(java.util.ArrayList::new));
     }
 
     /**
@@ -383,6 +378,7 @@ public class StoryJobService {
             dto.setHealthReport(job.getLastHealthReport());
             dto.setBudgetExceeded(job.isBudgetExceeded());
             dto.setTokensUsed(job.getTokensUsed());
+            dto.setPlanTokensUsed(job.getPlanTokensUsed());
             dto.setCompletionState(job.getCompletionState());
             dto.setFinaleNote(job.getFinaleNote());
         }

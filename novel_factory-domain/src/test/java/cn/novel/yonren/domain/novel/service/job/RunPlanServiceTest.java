@@ -173,8 +173,12 @@ class RunPlanServiceTest {
     void nextBatchCommandClonesAndPointsToStoryDir() {
         enablePlan(100, 8, 0, "CRITICAL");
         ArmoryCommandEntity current = command(12, 180);
+        current.setCreativeNotes("这批暂缓揭晓");
 
         ArmoryCommandEntity next = service.nextBatchCommand(current, "20260913-story-0001", 40);
+        assertNull(next.getCreativeNotes());
+        props.getRunPlan().setCarryCreativeNotes(true);
+        assertEquals(current.getCreativeNotes(), service.nextBatchCommand(current, "sample", 40).getCreativeNotes());
 
         assertEquals("20260913-story-0001", next.getResumeStoryDir());
         assertEquals(8, next.getStoryContextEntity().getChapterCount(), "批大小取 run-plan.batch-size");
@@ -216,7 +220,7 @@ class RunPlanServiceTest {
     }
 
     @Test
-    @DisplayName("有限性校验：仅配置 warnTotalTokens 不算有效停机熔断，必须配置 hardTotalTokens 等真实停机条件")
+    @DisplayName("有限性校验：预警与硬预算均不能替代章数或批数停线")
     void validateBounded_warnTokensAloneIsNotBounded() {
         enablePlan(null, 12, 0, "CRITICAL");
         StoryProperties.BudgetProperties budget = new StoryProperties.BudgetProperties();
@@ -228,7 +232,9 @@ class RunPlanServiceTest {
                 "仅配 warnTotalTokens 不得误判为有熔断：" + rejectReason);
 
         budget.setHardTotalTokens(2_500_000L);
-        assertNull(service.validateBounded(), "配置 hardTotalTokens 后应通过有限性校验");
+        assertTrue(service.validateBounded().contains("无界"), "用量可能缺失，硬预算不能单独充当停线");
+        props.getRunPlan().setMaxBatches(3);
+        assertNull(service.validateBounded());
     }
 
     @Test
