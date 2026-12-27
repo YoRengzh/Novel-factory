@@ -824,6 +824,23 @@
             miniArcPanelLines(miniArc, planningMode).forEach(line => {
                 box.appendChild(node('p', line, line.startsWith('- ') ? 'book-long-text' : 'settings-hint'));
             });
+            if (miniArc.finaleRetryAvailable) {
+                const result = node('p', '', 'settings-hint');
+                const retry = button('补做末幕终审（调用模型）', async () => {
+                    const epoch = state.epoch, story = state.storyDir;
+                    retry.disabled = true;
+                    result.textContent = '正在核对已提交的末幕，不新增章节…';
+                    try {
+                        const data = await request(url('/finale/retry'), {method: 'POST'});
+                        if (epoch === state.epoch && story === state.storyDir) updateWorkbench(data);
+                    } catch (err) {
+                        result.textContent = err.message || '补审失败，可重试。';
+                        retry.disabled = false;
+                    }
+                });
+                box.appendChild(retry);
+                box.appendChild(result);
+            }
             (miniArc.facts || []).forEach(fact => {
                 const row = node('article', null, 'book-record');
                 row.appendChild(node('h4', text(fact.key)));

@@ -83,6 +83,9 @@ public class StoryManageService {
     private StoryProperties storyProperties;
 
     @Resource
+    private cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker chapterWorker;
+
+    @Resource
     private ChapterMemoryService chapterMemoryService;
 
     /** 删除故事时清该故事独占的记忆向量集合（共享世界观集合不动） */
@@ -493,6 +496,7 @@ public class StoryManageService {
                 }
                 var last = summaries.get(summaries.size() - 1);
                 arcDto.setCompletionState(last.getCompletionState());
+                arcDto.setFinaleRetryAvailable(canRetryFinale(meta, last));
                 if (last.getFinaleAudit() != null) arcDto.setFinaleNote(last.getFinaleAudit().getNote());
                 for (var fact : activeFacts) {
                     if (fact != null && fact.getKey() != null) {
@@ -812,7 +816,8 @@ public class StoryManageService {
                     BatchHealthDTO.Level.valueOf(m.level().name()), m.detail()));
         }
         return new BatchHealthDTO(report.chapterCount(), metrics,
-                BatchHealthDTO.Level.valueOf(report.overall().name()), report.recommendations());
+                BatchHealthDTO.Level.valueOf(report.overall().name()), report.recommendations(),
+                report.sampleStart(), report.sampleEnd());
     }
 
     // ------------------------------------------------检查点
@@ -1134,7 +1139,72 @@ public class StoryManageService {
         }
     }
 
-    /** repo 的 void 版本（写盘/删除类调用） */
+    private boolean canRetryFinale(IStoryRepository.StoryMeta meta, ChapterSummaryEntity last) {
+        if (meta == null || !"MINI_ARC".equalsIgnoreCase(meta.planningMode()) || last.getArcReview() == null) return false;
+        if ("PENDING_FINALE_AUDIT".equals(last.getCompletionState())) return true;
+        // 老快照可能在写入终审状态前就已落盘。只有明确启用终审且达上限才补审。
+        return last.getCompletionState() == null && last.getFinaleAudit() == null
+                && meta.maxChapterCount() > 0 && last.getChapterNo() == meta.maxChapterCount()
+                && storyProperties != null && storyProperties.getAudit() != null && storyProperties.getAudit().isEnabled();
+    }
+
+    public StoryWorkbenchDTO retryFinale(String storyDirName) {
+        if (!jobRegistry.tryBeginStoryOperation(storyDirName)) {
+            throw new AppException(ResponseCode.ACTIVE_JOB_CONFLICT.getCode(), "该故事有作业或维护操作正在进行");
+        }
+        try {
+            Path dir = resolveStoryDir(storyDirName);
+            repo(() -> retryFinaleLocked(dir));
+            return workbench(storyDirName);
+        } finally {
+            jobRegistry.endStoryOperation(storyDirName);
+        }
+    }
+
+    void retryFinaleLocked(Path dir) throws Exception {
+        storyRepository.recoverChapterCommit(dir);
+        storyRepository.recoverStoryAuthoringCommit(dir);
+        String basis = storyRepository.chapterWorkBasis(dir);
+        var meta = storyRepository.readStoryMeta(dir);
+        var history = storyRepository.readChapterSummaries(dir);
+        if (history.isEmpty() || storyRepository.readPendingChapterEdit(dir) != null) {
+            throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "请先完成正文与摘要回流");
+        }
+        var last = history.get(history.size() - 1);
+        if (last.getFinaleAudit() != null && ("STORY_COMPLETED".equals(last.getCompletionState())
+                || "STORY_FORCE_CLOSED".equals(last.getCompletionState()))) return;
+        if (!canRetryFinale(meta, last)) {
+            throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "该书没有待补审的末幕");
+        }
+        if (!storyRepository.readChapterNumbers(dir).equals(history.stream().map(ChapterSummaryEntity::getChapterNo).toList())) {
+            throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "正文与摘要章号不一致，请先重建记忆");
+        }
+        int first = last.getArcReview().getStartChapter() == null ? last.getChapterNo() : last.getArcReview().getStartChapter();
+        List<ChapterContentEntity> chapters = new ArrayList<>();
+        for (var row : history) {
+            if (row.getChapterNo() < first) continue;
+            var chapter = storyRepository.readChapter(dir, row.getChapterNo());
+            if (chapter == null || !ChapterManuscript.of(chapter).hash().equals(row.getManuscriptHash())) {
+                throw new AppException(ResponseCode.ILLEGAL_PARAMETER.getCode(), "末幕正文已变更或缺少版本，请先重建记忆");
+            }
+            chapters.add(chapter);
+        }
+        var settings = StoryBibleParser.parse(storyRepository.readStoryBible(dir));
+        var story = StoryContextEntity.builder().chapterGoal(settings.chapterGoal()).outline(settings.outline()).build();
+        StoryAuthoringContext.prepare(story, storyRepository, dir, null);
+        var ctx = new cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory.DynamicContext();
+        ctx.setStoryDir(dir);
+        var audit = chapterWorker.reviewMiniArcFinale(storyProperties.toStoryVO().getModule(), story, ctx, history, chapters);
+        if (audit == null) throw new AppException(ResponseCode.UN_ERROR.getCode(), "未取得完整终审结论，原稿和待核状态保留");
+        last.applyFinale(audit);
+        storyRepository.commitFinale(dir, basis, history);
+        try {
+            storyRepository.snapshotCheckpoint(dir, cn.novel.yonren.types.enums.CheckpointType.AUTO, null);
+        } catch (Exception e) {
+            log.warn("补审已保存，检查点创建失败：{}", e.getMessage());
+        }
+    }
+
     private void repo(RepoRun call) {
         try {
             call.run();

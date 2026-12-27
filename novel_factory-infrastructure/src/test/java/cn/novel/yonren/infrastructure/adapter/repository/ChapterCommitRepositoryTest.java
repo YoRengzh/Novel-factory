@@ -1040,6 +1040,25 @@ class ChapterCommitRepositoryTest {
     }
 
     @Test
+    void externalEditWithUnchangedLengthInvalidatesArcAndFinale() throws Exception {
+        Path dir = storyDir("20261223-story-0229");
+        var first = summary(1, "旧稿");
+        repository.commitChapter(dir, chapter(1, "前章", "原正文"), List.of(first), null);
+        String basis = repository.chapterWorkBasis(dir);
+        Path file = dir.resolve("chapters/chapter-0001.txt");
+        Files.writeString(file, Files.readString(file).replace("原正文", "新正文"));
+        var second = chapter(2, "续章", "旧稿续写");
+        var next = summary(2, "旧稿续写");
+        next.setArcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(2).brief("幕回顾").build());
+        assertNotEquals(basis, repository.chapterWorkBasis(dir));
+        assertThrows(IllegalStateException.class, () -> repository.commitArc(dir, List.of(second),
+                arcState(List.of(first, next)), List.of(arcArchive(2, second, next.getSummary())), basis));
+        assertThrows(IllegalStateException.class, () -> repository.commitFinale(dir, basis, List.of(first)));
+        assertEquals(List.of(1), repository.readChapterNumbers(dir));
+        assertEquals("新正文", repository.readChapter(dir, 1).getContent());
+    }
+
+    @Test
     void arcCommitRefusesBasisDriftAndExternalEditDuringRecovery() throws Exception {
         Path dir = storyDir("20261223-story-0200");
         repository.commitChapter(dir, chapter(1, "前章", "原正文"), List.of(summary(1, "前章摘要")), null);

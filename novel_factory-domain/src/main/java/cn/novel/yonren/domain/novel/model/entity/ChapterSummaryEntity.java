@@ -253,6 +253,12 @@ public class ChapterSummaryEntity {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private FinaleAuditEntity finaleAudit;
 
+    public void applyFinale(FinaleAuditEntity audit) {
+        audit.setForcedClose(!audit.isOverallPass());
+        setFinaleAudit(audit);
+        setCompletionState(audit.isOverallPass() ? "STORY_COMPLETED" : "STORY_FORCE_CLOSED");
+    }
+
     public static String completionOf(List<ChapterSummaryEntity> summaries) {
         return summaries == null || summaries.isEmpty() ? null : summaries.get(summaries.size() - 1).getCompletionState();
     }

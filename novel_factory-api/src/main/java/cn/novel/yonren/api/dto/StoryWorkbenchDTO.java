@@ -88,6 +88,7 @@ public class StoryWorkbenchDTO {
         private Integer outcomeChapter;
         private String completionState;
         private String finaleNote;
+        private boolean finaleRetryAvailable;
         private List<MiniArcFactDTO> facts = new ArrayList<>();
     }
 

@@ -133,6 +133,15 @@ public class StoryManageController {
         }
     }
 
+    @PostMapping("/{storyDirName}/finale/retry")
+    public StoryWorkbenchDTO retryFinale(@PathVariable("storyDirName") String storyDirName) {
+        try {
+            return storyManageService.retryFinale(storyDirName);
+        } catch (AppException e) {
+            throw new ResponseStatusException(statusOf(e), e.getInfo());
+        }
+    }
+
     @GetMapping("/{storyDirName}/checkpoints")
     public List<CheckpointDTO> listCheckpoints(@PathVariable("storyDirName") String storyDirName) {
         try {

@@ -546,6 +546,19 @@ public class StoryRepository implements IStoryRepository {
     }
 
     @Override
+    public void commitFinale(Path storyDir, String expectedBasis, List<ChapterSummaryEntity> summaries) throws IOException {
+        withStoryLock(storyDir, () -> {
+            recoverChapterCommitLocked(storyDir);
+            var numbers = readChapterNumbers(storyDir);
+            if (expectedBasis == null || !expectedBasis.equals(chapterWorkBasisLocked(storyDir, numbers))
+                    || summaries.isEmpty() || !numbers.equals(summaries.stream().map(ChapterSummaryEntity::getChapterNo).toList())) {
+                throw new IllegalStateException("终审期间正文或记忆已改变，未写入旧版本结论，请重新核对。");
+            }
+            writeChapterSummaries(storyDir, summaries);
+        });
+    }
+
+    @Override
     public void commitChapter(Path storyDir, ChapterContentEntity chapter, List<ChapterSummaryEntity> summaries,
                               List<StageBlueprintEntity> updatedBlueprints) throws IOException {
         ChapterCommit commit = new ChapterCommit(chapter, summaries, updatedBlueprints, null, null, null, null);
@@ -1135,7 +1148,12 @@ public class StoryRepository implements IStoryRepository {
             input.append(Files.notExists(path) ? "-"
                     : ChapterManuscript.digest(Files.readString(path, StandardCharsets.UTF_8))).append('\n');
         }
-        input.append(formalNumbers);
+        // 外部编辑器不写编辑纪元。同章号、同长度的正文替换也必须使旧稿失效。
+        for (Integer no : formalNumbers) {
+            Path file = storyDir.resolve(StorageKeys.CHAPTER_DIR)
+                    .resolve(String.format("%s%04d%s", StorageKeys.CHAPTER_FILE_PREFIX, no, StorageKeys.CHAPTER_FILE_SUFFIX));
+            input.append(no).append(':').append(reflowFileHash(file)).append('\n');
+        }
         Path characters = workFile(storyDir, StorageKeys.CHARACTER_EXECUTION_FILE);
         if (Files.exists(characters)) input.append("\ncharacter-execution:").append(
                 ChapterManuscript.digest(Files.readString(characters, StandardCharsets.UTF_8)));

@@ -13,6 +13,10 @@ import cn.novel.yonren.api.dto.StorySummaryDTO;
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.FinaleAuditEntity;
+import cn.novel.yonren.domain.novel.config.StoryProperties;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
+import cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker;
 import cn.novel.yonren.domain.novel.model.valobj.BookExport;
 import cn.novel.yonren.domain.novel.model.valobj.BookFormat;
 import cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot;
@@ -74,6 +78,8 @@ class StoryManageServiceTest {
     private BookExportService bookExportService;
     @Mock
     private StoryMemoryService storyMemoryService;
+    @Mock
+    private ChapterWorker chapterWorker;
 
     @InjectMocks
     private StoryManageService service;
@@ -81,6 +87,34 @@ class StoryManageServiceTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+    }
+
+    @Test
+    void retryFinaleValidatesDraftAndCommitsOnceWithoutAppending() throws Exception {
+        var chapter = new ChapterContentEntity(1, "归途", "忽见故人。");
+        var last = ChapterSummaryEntity.builder().chapterNo(1).completionState("PENDING_FINALE_AUDIT")
+                .arcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1).build())
+                .manuscriptHash("已失效").build();
+        var history = List.of(last);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "storyProperties", new StoryProperties());
+        when(storyRepository.chapterWorkBasis(STORY_DIR)).thenReturn("version");
+        when(storyRepository.readStoryMeta(STORY_DIR)).thenReturn(new IStoryRepository.StoryMeta(1, "MINI_ARC"));
+        when(storyRepository.readChapterSummaries(STORY_DIR)).thenReturn(history);
+        when(storyRepository.readChapterNumbers(STORY_DIR)).thenReturn(List.of(1));
+        when(storyRepository.readChapter(STORY_DIR, 1)).thenReturn(chapter);
+        when(storyRepository.readStoryBible(STORY_DIR)).thenReturn("归途");
+        assertThrows(AppException.class, () -> service.retryFinaleLocked(STORY_DIR));
+        verify(chapterWorker, never()).reviewMiniArcFinale(any(), any(), any(), any(), any());
+        last.setManuscriptHash(ChapterManuscript.of(chapter).hash());
+        var audit = new FinaleAuditEntity();
+        audit.setOverallPass(true);
+        when(chapterWorker.reviewMiniArcFinale(any(), any(), any(), any(), any())).thenReturn(audit);
+        service.retryFinaleLocked(STORY_DIR);
+        service.retryFinaleLocked(STORY_DIR);
+        verify(chapterWorker).reviewMiniArcFinale(any(), any(), any(), eq(history), eq(List.of(chapter)));
+        verify(storyRepository).commitFinale(STORY_DIR, "version", history);
+        verify(storyRepository, never()).writeChapters(any(), any());
+        assertEquals("STORY_COMPLETED", last.getCompletionState());
     }
 
     @Test

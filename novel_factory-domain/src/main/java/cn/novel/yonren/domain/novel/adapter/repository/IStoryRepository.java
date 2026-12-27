@@ -111,6 +111,9 @@ public interface IStoryRepository {
      */
     void writeChapterSummaries(Path storyDir, List<ChapterSummaryEntity> summaries) throws Exception;
 
+    /** 终审只对审核时的已提交正文与记忆生效。 */
+    void commitFinale(Path storyDir, String expectedBasis, List<ChapterSummaryEntity> summaries) throws Exception;
+
     /**
      * 原子提交一章正文与记忆：先落恢复日志，再按日志写入正文、摘要与派生状态，最后删除日志。
      *
