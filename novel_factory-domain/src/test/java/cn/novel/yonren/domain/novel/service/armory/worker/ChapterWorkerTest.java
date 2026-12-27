@@ -72,6 +72,7 @@ import cn.novel.yonren.domain.novel.service.armory.candidate.CandidateSampleServ
 import cn.novel.yonren.domain.novel.model.valobj.quality.BatchHealthReport;
 import cn.novel.yonren.domain.novel.service.armory.quality.BatchHealthService;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
+import cn.novel.yonren.domain.novel.service.armory.quality.GeneratedProseGuard;
 import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
 import cn.novel.yonren.domain.novel.service.armory.candidate.ChapterCandidateService;
 import cn.novel.yonren.domain.novel.service.job.GenerationJob;
@@ -111,7 +112,7 @@ import static org.mockito.Mockito.when;
  */
 class ChapterWorkerTest {
 
-    private static final String RAW_CHAPTER = "{\"chapterNo\":1,\"title\":\"第一章\",\"content\":\"正文内容\"}";
+    private static final String RAW_CHAPTER = "{\"chapterNo\":1,\"title\":\"第一章\",\"content\":\"雪落满城\"}";
     private static final Path STORY_DIR = Paths.get("docs/workspace/stories/20260903-story-0001");
 
     @Mock
@@ -208,12 +209,12 @@ class ChapterWorkerTest {
         when(storyRepository.createStoryDirectory()).thenReturn(STORY_DIR);
         // 批末体检：只报不动作，测试里固定返回"健康"结论（其自身逻辑由 BatchHealthServiceTest 覆盖）。
         // 用 any() 而非 anyList()：ctx.getStageBlueprints() 可能为 null，anyList() 不匹配 null
-        // 注意：ChapterWorker 调的是 **7 参重载**（候选统计 + 结算台账 + 章目标 + 质量趋势），桩必须同元数，
+        // 注意：ChapterWorker 调的是 **8 参重载**（另含伏笔回放全历史），桩必须同元数，
         // 否则静默不匹配返回 null → 调用点 NPE。**改 assess 的元数时必须同步改这里。**
         // 排期打标：默认无排期表 ⇒ 无状态变化（与未启用排期时行为一致）
         when(foreshadowScheduleService.stamp(any(), any()))
                 .thenReturn(ForeshadowScheduleService.StampResult.EMPTY);
-        when(batchHealthService.assess(any(), any(), any(), any(), any(), any(), any()))
+        when(batchHealthService.assess(any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(new BatchHealthReport(0, List.of(), BatchHealthReport.Level.OK, List.of()));
         // 候选统计：默认无样本（stats.triggered=0 → 体检不产生候选指标）
         when(candidateSampleService.readStats(any()))
@@ -521,7 +522,7 @@ class ChapterWorkerTest {
                     var manuscript = ChapterManuscript.of(inv.getArgument(2));
                     var reviewed = manuscript.chapterNo() == 1 ? manuscript
                             : new ChapterManuscript(2, manuscript.title(), "已经被替换的旧稿");
-                    String evidence = manuscript.chapterNo() == 1 ? "正文内容" : "已经被替换的旧稿";
+                    String evidence = manuscript.chapterNo() == 1 ? "雪落满城" : "已经被替换的旧稿";
                     return GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
                             MechanismUsageReview.bind(reviewed, MechanismUsageReview.Status.USED, evidence));
                 });
@@ -535,7 +536,7 @@ class ChapterWorkerTest {
         chapterWorker.generateAll(command(), ctx);
 
         assertEquals(Boolean.TRUE, ctx.getChapterSummaries().get(0).getCheatMechanismUsed());
-        assertEquals("正文内容", ctx.getChapterSummaries().get(0).getCheatMechanismEvidence());
+        assertEquals("雪落满城", ctx.getChapterSummaries().get(0).getCheatMechanismEvidence());
         assertNull(ctx.getChapterSummaries().get(1).getCheatMechanismUsed());
         assertNull(ctx.getChapterSummaries().get(1).getCheatMechanismEvidence());
     }
@@ -572,7 +573,7 @@ class ChapterWorkerTest {
         var selected = ArgumentCaptor.forClass(ChapterManuscript.class);
         verify(writerSampleService, org.mockito.Mockito.atLeastOnce()).recordCandidateChange(
                 any(), any(), prior.capture(), selected.capture());
-        assertEquals("正文内容", prior.getAllValues().get(0).content());
+        assertEquals("雪落满城", prior.getAllValues().get(0).content());
         assertEquals(candidate, selected.getAllValues().get(0).content());
         verify(chapterMemoryService).renderSummaryLedgerPrompt(anyList(), any(), eq(candidate),
                 org.mockito.ArgumentMatchers.same(firstLedger));
@@ -1016,6 +1017,22 @@ class ChapterWorkerTest {
                 .build();
     }
 
+
+    @Test
+    void refusalAndPlaceholderDoNotQualifyAsGeneratedChapters() {
+        for (String body : List.of("抱歉，我无法继续创作。", "正文内容", "【待补充】", "Sorry, I cannot write this.")) {
+            var rejected = assertThrows(GeneratedProseGuard.Rejected.class, () -> GeneratedProseGuard.requireProse(body, 1));
+            assertEquals(body, rejected.draft());
+        }
+        GeneratedProseGuard.requireProse("“抱歉，我无法继续创作。”他摔下笔。", 1);
+        GeneratedProseGuard.requireProse("雪停了。", 1);
+    }
+
+    @Test
+    void degradedAuditCannotReportCleanPass() {
+        assertEquals(GateResult.PassGrade.UNVERIFIED,
+                GateResult.of(List.of(), 0, List.of(), 0, List.of(), true).grade());
+    }
 
     @Test
     void blankAuditCommitsChapterAndStopsPending() throws Exception {

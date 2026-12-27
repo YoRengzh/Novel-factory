@@ -167,7 +167,7 @@ public class StoryGenerateService {
 
         boolean firstGeneration = dynamicContext.getStoryDir() == null;
         if (firstGeneration) {
-            // 首发：目录由树内创建，此处仅内存生效，落盘转交 PersistChapterPlanNode（幂等不覆盖）
+            // 首发：目录由树内创建，正文生成前的检查点固化上限与小幕模式。
             return requestedMax != null ? requestedMax : configuredMax;
         }
 
@@ -177,8 +177,7 @@ public class StoryGenerateService {
             // 0/负数 = 未固化（手工改过的 story-meta、旧格式或半截写入）：不能当成真实上限，
             // 否则 enforceChapterLimit 会以“已达总章数上限 0 章，已完结”永久拒写续写
             if (cap <= 0) {
-                log.warn("story-meta 的完结上限为 {}（非法/未设置），本次按请求值或 yml 兜底，不按已完结处理",
-                        cap);
+                log.debug("story-meta 未固化完结上限（{}），按请求值或 yml 兜底", cap);
                 Integer established = requestedMax != null ? requestedMax : configuredMax;
                 if (established != null) {
                     storyRepository.writeStoryMeta(dynamicContext.getStoryDir(),
@@ -219,10 +218,6 @@ public class StoryGenerateService {
         // 目录不存在直接硬失败：绝不在错误目录上重起炉灶
         Path storyDir = storyRepository.resolveStoryDirectory(resumeStoryDir);
         dynamicContext.setStoryDir(storyDir);
-        var persistedMeta = storyRepository.readStoryMeta(storyDir);
-        PlanningMode persistedMode = PlanningMode.normalize(persistedMeta == null ? null : persistedMeta.planningMode());
-        dynamicContext.setPlanningMode(persistedMode.name());
-        boolean miniArc = persistedMode == PlanningMode.MINI_ARC;
         String bible = storyRepository.readStoryBible(storyDir);
         // 生成入口也必须拒绝歧义，不能把重复字段当作老数据缺失后继续生成。
         StoryBibleParser.ParseResult parsed = StoryBibleParser.parseDiagnostic(bible);
@@ -239,6 +234,20 @@ public class StoryGenerateService {
         StoryAuthoringContext.prepare(command.getStoryContextEntity(), storyRepository, storyDir, null);
         List<ChapterSummaryEntity> history = storyRepository.readChapterSummaries(storyDir);
         validateResumeLockStep(resumeStoryDir, history, storyRepository.readChapterNumbers(storyDir));
+        // 早期无上限小幕书首批中断后可能仅有已提交幕末记录。只修复缺模式且有明确落盘证据的书。
+        var persistedMeta = storyRepository.readStoryMeta(storyDir);
+        String storedMode = persistedMeta == null ? null : persistedMeta.planningMode();
+        if (StringUtils.isBlank(storedMode) && history.stream()
+                .anyMatch(ch -> ch.getChapterNo() != null && ch.getArcReview() != null && ch.getArcReview().getStartChapter() != null
+                        && ch.getArcReview().getStartChapter() > 0 && ch.getArcReview().getStartChapter() <= ch.getChapterNo())) {
+            storedMode = PlanningMode.MINI_ARC.name();
+            storyRepository.writeStoryMeta(storyDir, new IStoryRepository.StoryMeta(
+                    persistedMeta == null ? 0 : persistedMeta.maxChapterCount(), storedMode));
+            log.info("从已提交小幕记录恢复书籍规划模式：{}", resumeStoryDir);
+        }
+        PlanningMode persistedMode = PlanningMode.normalize(storedMode);
+        dynamicContext.setPlanningMode(persistedMode.name());
+        boolean miniArc = persistedMode == PlanningMode.MINI_ARC;
         var pending = storyRepository.readPendingChapterEdit(storyDir);
         if (pending != null) {
             String worldId = command.getStoryContextEntity() == null

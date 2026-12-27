@@ -17,6 +17,8 @@ import cn.novel.yonren.domain.novel.config.StoryProperties.CausalityProperties.M
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.quality.DeliveryReviewPolicy;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.ArcDeliveryContract;
+import cn.novel.yonren.domain.novel.service.armory.quality.GeneratedProseGuard;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
@@ -472,6 +474,7 @@ public class ChapterWorker {
                 // 单轨精简默认跳过自动审校/修订/候选重生成，改为作者按需手动触发。
                 gateResult = GateResult.of(List.of(), 0, 0);
             }
+            GeneratedProseGuard.requireProse(chapterContent.getContent(), globalNo);
             ChapterManuscript manuscript = ChapterManuscript.of(chapterContent);
             if (deliveryMode != Mode.OFF) {
                 // 候选会原地换稿；必须对最终稿/当前计划重新核对身份，旧报告绝不能授权新正文。
@@ -501,7 +504,7 @@ public class ChapterWorker {
             lastBreathTimings = textMetrics.narrative(lastProse).breathTimings().size();
             // 采纳样本保留写手输入与最终稿，首稿另查同一次运行的 draft-reviews。
             // OBSERVE 的 ISSUE/UNKNOWN 独立留交付诊断，不得冒充合格范文。
-            if (writerSampleService != null && deliveryPassed && !sectioned) {
+            if (writerSampleService != null && deliveryPassed && !sectioned && !gateResult.auditVerifyDegraded()) {
                 Map<String, String> usedPrompts = dynamicContext.getUsedPromptMap();
                 writerSampleService.record(storyDir, dynamicContext.getRunDir(), manuscript,
                         usedPrompts != null ? usedPrompts.get("chapter-" + globalNo + ":user") : null,
@@ -517,7 +520,7 @@ public class ChapterWorker {
                         globalNo, gateResult.planAdjustmentReason());
             }
             // 验证式自动核销：以本章审校结论验证旧债，须在记入本章新债之前
-            if (qualityGate.auditEnabled() && !deliveryUnknown) {
+            if (qualityGate.auditEnabled() && !deliveryUnknown && !gateResult.auditVerifyDegraded()) {
                 qualityDebtService.settle(qualityDebts, unresolvedIssues);
             }
             // 记债：未修复 BLOCKING + 降档的机械文风 MINOR。
@@ -843,13 +846,14 @@ public class ChapterWorker {
         // 横着看一遍，让"这批写下来系统是变健康还是变糟了"变成一条可读结论。
         // 只报不动作——停机/降级属执行器层（阶段六），观测层擅自动作会让"为什么停"不可归因
         awaitQualityReviews(pendingQualityReviews, false);
+        var window = BatchHealthService.batchWindow(offset, offset + chapterContents.size(), summaries, qualityDebts);
         BatchHealthReport health = batchHealthService.assess(
-                summaries, qualityDebts, dynamicContext.getStageBlueprints(),
+                window.chapters(), window.debts(), dynamicContext.getStageBlueprints(),
                 candidateSampleService == null ? null : candidateSampleService.readStats(storyDir),
                 dynamicContext.getForeshadowSettlements(),
                 requestParameter.getStoryContextEntity() == null
                         ? null : requestParameter.getStoryContextEntity().getChapterGoal(),
-                readQualityTrendSafely(storyDir));
+                readQualityTrendSafely(storyDir), summaries);
         if (job != null) {
             job.setLastHealthReport(health);
         }
@@ -1278,11 +1282,14 @@ public class ChapterWorker {
                     if (StringUtils.isNotBlank(text) && !JSON_OBJECT_OR_ARRAY_PREFIX.matcher(text).lookingAt()) {
                         String body = ParagraphStructurePolicy.stripStarMarkup(text);
                         if (StringUtils.isNotBlank(body)) {
+                            GeneratedProseGuard.requireProse(body, ctx.getChapterNo());
                             return new ArcProseDraft(body, ctx, prompt, completion);
                         }
                     }
                 }
                 log.warn("整幕正文第 {}/2 次输出为空或格式异常，chapterNo={}", attempt, ctx.getChapterNo());
+            } catch (GeneratedProseGuard.Rejected rejected) {
+                throw rejected;
             } catch (Exception e) {
                 LlmErrorClassifier.rethrowControlSignal(e);
                 log.warn("整幕正文第 {}/2 次生成异常，chapterNo={}", attempt, ctx.getChapterNo(), e);
@@ -1297,7 +1304,11 @@ public class ChapterWorker {
                         + (StringUtils.isBlank(lastRaw) ? "" : " 原始返回片段：" + StringUtils.left(lastRaw, 120)));
     }
 
-    public record ArcDeliveryResult(boolean blocked, boolean changed, String reason, List<GateResult> gateResults) {
+    public record ArcDeliveryResult(boolean blocked, boolean changed, String reason, List<GateResult> gateResults,
+                                    DeliveryReview arcReview) {
+        public ArcDeliveryResult(boolean blocked, boolean changed, String reason, List<GateResult> gateResults) {
+            this(blocked, changed, reason, gateResults, DeliveryReview.notChecked());
+        }
     }
 
     /**
@@ -1314,6 +1325,20 @@ public class ChapterWorker {
                                              List<QualityDebtEntity> qualityDebts,
                                              List<String> styleFingerprints,
                                              ArcProseDraft draft) {
+        return auditArcChapters(request, dynamicContext, chapters, compatItems, historyBeforeArc, styleStat,
+                qualityDebts, styleFingerprints, draft, null);
+    }
+
+    public ArcDeliveryResult auditArcChapters(ArmoryCommandEntity request,
+                                             DefaultArmoryFactory.DynamicContext dynamicContext,
+                                             List<ChapterContentEntity> chapters,
+                                             List<ChapterPlanItemEntity> compatItems,
+                                             List<ChapterSummaryEntity> historyBeforeArc,
+                                             StyleStatEntity styleStat,
+                                             List<QualityDebtEntity> qualityDebts,
+                                             List<String> styleFingerprints,
+                                             ArcProseDraft draft,
+                                             ArcDeliveryContract frozen) {
         boolean auditOn = qualityGate != null && qualityGate.auditEnabled();
         Mode deliveryMode = DeliveryReviewPolicy.mode(storyProperties);
         if (!auditOn && deliveryMode == Mode.OFF) {
@@ -1351,7 +1376,10 @@ public class ChapterWorker {
                         ledger, new ChapterTextMetrics());
                 changed |= !java.util.Objects.equals(beforeContent, chapter.getContent());
             }
-            if (deliveryMode != Mode.OFF) {
+            // 小幕兼容条目不携带逐章交付要求。只有真正的逐章契约或已有报告才按章校验版本。
+            boolean chapterDelivery = deliveryMode != Mode.OFF && (!DeliveryReviewPolicy.notApplicable(item)
+                    || gateResult.deliveryReview().status() != DeliveryReview.Status.NOT_CHECKED);
+            if (chapterDelivery) {
                 gateResult = bindDeliveryReview(gateResult, item, chapter, deliveryMode == Mode.ENFORCE);
             }
             if (deliveryMode != Mode.OFF && gateResult.deliveryReview() != null
@@ -1365,11 +1393,9 @@ public class ChapterWorker {
                 return new ArcDeliveryResult(true, changed,
                         dynamicContext.getPendingChapterReason(), results);
             }
-            if (deliveryMode != Mode.OFF) {
+            if (chapterDelivery) {
                 recordDeliveryReview(dynamicContext, item, chapter, gateResult);
             }
-            boolean deliveryUnknown = deliveryMode != Mode.OFF && gateResult.deliveryReview() != null
-                    && gateResult.deliveryReview().unknown();
             if (narrativeProps != null && narrativeProps.getMode() == StoryProperties.NarrativeProperties.Mode.APPLY
                     && gateResult.unresolvedBlocking() != null
                     && gateResult.unresolvedBlocking().stream().anyMatch(issue -> issue != null
@@ -1379,8 +1405,44 @@ public class ChapterWorker {
                         totalChapters, GenerationJob.FACT_CONFLICT_UNRESOLVED, globalNo, "仍有经双引文核验的事实冲突未修复");
                 return new ArcDeliveryResult(true, changed, dynamicContext.getPendingChapterReason(), results);
             }
-            if (auditOn && !deliveryUnknown) {
-                if (qualityDebtService != null) {
+            GeneratedProseGuard.requireProse(chapter.getContent(), globalNo);
+            if (styleStatService != null && styleStat != null) {
+                styleStatService.merge(styleStat, globalNo, ChapterManuscript.of(chapter).hash(),
+                        chapter.getContent(), genreCode);
+            }
+            QualityGate.observeDialogueOverload(globalNo, chapter.getContent(), genreCode, new ChapterTextMetrics());
+            results.add(gateResult);
+        }
+
+        DeliveryReview whole = DeliveryReview.notChecked();
+        if (deliveryMode != Mode.OFF && frozen != null && !frozen.requirements().isEmpty()) {
+            checkWriting.run();
+            var plan = frozen.plan();
+            var manuscript = frozen.manuscript(chapters);
+            boolean enforced = deliveryMode == Mode.ENFORCE;
+            var reviewRequest = new DeliveryReviewPolicy.Request(DeliveryReviewPolicy.contract(plan), manuscript,
+                    enforced, checkWriting);
+            DeliveryReview reviewed = auditOn ? qualityGate.reviewArcDelivery(request.getStoryVO(), plan, reviewRequest)
+                    : DeliveryReviewPolicy.unavailable(reviewRequest, "DELIVERY_AUDIT_DISABLED: 审校已关闭，整幕交付未核验");
+            whole = DeliveryReviewPolicy.ensureBound(reviewed, frozen.plan(), frozen.manuscript(chapters), enforced);
+            recordDeliveryReview(dynamicContext, plan, manuscript.toChapter(),
+                    GateResult.of(List.of(), 0, 0).withDeliveryReview(whole));
+            if (whole.blocksCommit()) {
+                String stage = whole.unknown()
+                        ? GenerationJob.DELIVERY_REVIEW_UNAVAILABLE : GenerationJob.DELIVERY_REVIEW_FAILED;
+                preserveUncommittedArc(dynamicContext, chapters, compatItems, results, totalChapters, stage,
+                        frozen.startChapter(), deliveryDiagnostics(whole));
+                return new ArcDeliveryResult(true, changed, dynamicContext.getPendingChapterReason(), results, whole);
+            }
+        }
+
+        // 核验降级时冻结旧债连续通过次数，保留可单独确认的机械问题。
+        for (int i = 0; i < chapters.size(); i++) {
+            ChapterContentEntity chapter = chapters.get(i);
+            int globalNo = chapter.getChapterNo();
+            GateResult gateResult = results.get(i);
+            if (auditOn && !gateResult.deliveryReview().unknown() && !whole.unknown()) {
+                if (qualityDebtService != null && !gateResult.auditVerifyDegraded()) {
                     qualityDebtService.settle(qualityDebts, gateResult.unresolvedBlocking());
                 }
                 List<ChapterIssueEntity> debtIssues = new ArrayList<>();
@@ -1395,7 +1457,9 @@ public class ChapterWorker {
                             .issues(debtIssues).resolved(false).build());
                 }
             }
-            if (deliveryMode == Mode.OFF || gateResult.deliveryReview() == null || gateResult.deliveryReview().passed()) {
+            if ((whole.status() == DeliveryReview.Status.NOT_CHECKED || whole.passed())
+                    && (gateResult.deliveryReview().status() == DeliveryReview.Status.NOT_CHECKED
+                    || gateResult.deliveryReview().passed())) {
                 if (styleStatService != null && gateResult.grade() == GateResult.PassGrade.CLEAN_PASS
                         && styleFingerprints != null && chapter.getContent() != null) {
                     List<String> additions = styleStatService.extractFingerprints(chapter.getContent());
@@ -1404,14 +1468,8 @@ public class ChapterWorker {
                     }
                 }
             }
-            if (styleStatService != null && styleStat != null && chapter.getContent() != null) {
-                styleStatService.merge(styleStat, globalNo, ChapterManuscript.of(chapter).hash(),
-                        chapter.getContent(), genreCode);
-            }
-            QualityGate.observeDialogueOverload(globalNo, chapter.getContent(), genreCode, new ChapterTextMetrics());
-            results.add(gateResult);
         }
-        return new ArcDeliveryResult(false, changed, null, results);
+        return new ArcDeliveryResult(false, changed, null, results, whole);
     }
 
     private void preserveUncommittedArc(DefaultArmoryFactory.DynamicContext dynamicContext,
@@ -2003,6 +2061,7 @@ public class ChapterWorker {
                 if (chapter != null) {
                     String body = ParagraphStructurePolicy.stripStarMarkup(chapter.getContent());
                     if (StringUtils.isNotBlank(body)) {
+                        GeneratedProseGuard.requireProse(body, globalNo);
                         // 文件名及续写用全局章节号。
                         chapter.setChapterNo(globalNo);
                         chapter.setContent(body);
@@ -2010,6 +2069,8 @@ public class ChapterWorker {
                     }
                 }
                 log.warn("第 {} 章正文第 {}/2 次输出无法解析", globalNo, attempt);
+            } catch (GeneratedProseGuard.Rejected rejected) {
+                throw rejected;
             } catch (Exception e) {
                 LlmErrorClassifier.rethrowControlSignal(e);
                 log.warn("第 {} 章正文第 {}/2 次生成异常", globalNo, attempt, e);

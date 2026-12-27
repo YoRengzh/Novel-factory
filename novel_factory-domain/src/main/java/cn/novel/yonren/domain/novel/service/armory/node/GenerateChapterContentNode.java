@@ -10,6 +10,7 @@ import cn.novel.yonren.types.exception.AppException;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
+import cn.novel.yonren.domain.novel.model.valobj.work.PlanningMode;
 import cn.novel.yonren.domain.novel.service.armory.AbstractArmorySupport;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.worker.ChapterWorker;
@@ -58,16 +59,18 @@ public class GenerateChapterContentNode extends AbstractArmorySupport {
      * 计划检查点（包级可见供单测）：计划校验通过后、正文循环开始前落盘 chapter-plan。
      * storyId 兜底分配、故事目录/run 目录一次性创建并存入 DynamicContext——树尾持久化复用，
      * 不再重复创建（run 目录创建非幂等：作业路径冲突即抛，同步路径为序号递增）。
-     * OFF/OBSERVE 仍是 fail-soft 的计划增强件；ENFORCE 必须先保全恢复所需 bible/meta，
+     * 小幕及严格交付必须先保全恢复所需 bible/meta，无上限的小幕也必须在首幕落盘前写入模式，
      * 检查点失败即抛异常，正文尚未生成且不会进入树尾的正式持久化。
      */
     void preparePlanCheckpoint(ArmoryCommandEntity requestParameter, DefaultArmoryFactory.DynamicContext dynamicContext) {
         DeliveryReviewPolicy.assertConfiguration(storyProperties);
         boolean enforced = DeliveryReviewPolicy.mode(storyProperties) == Mode.ENFORCE;
+        boolean miniArc = PlanningMode.isMiniArc(dynamicContext.getPlanningMode());
+        boolean requireCheckpoint = enforced || miniArc;
         ChapterPlanAggregate chapterPlanAggregate = dynamicContext.getChapterPlanAggregate();
         if (chapterPlanAggregate == null) {
-            if (enforced) {
-                throw new AppException(ResponseCode.UN_ERROR.getCode(), "严格交付模式缺少章节计划，正文生成前终止");
+            if (requireCheckpoint) {
+                throw new AppException(ResponseCode.UN_ERROR.getCode(), "生成检查点缺少章节计划，正文生成前终止");
             }
             return;
         }
@@ -96,8 +99,8 @@ public class GenerateChapterContentNode extends AbstractArmorySupport {
             var meta = new IStoryRepository.StoryMeta(
                     dynamicContext.getMaxChapterCount() == null ? 0 : dynamicContext.getMaxChapterCount(),
                     dynamicContext.getPlanningMode());
-            boolean persistMeta = dynamicContext.getMaxChapterCount() != null;
-            if (enforced) {
+            boolean persistMeta = miniArc || dynamicContext.getMaxChapterCount() != null;
+            if (requireCheckpoint) {
                 storyRepository.ensureGenerationCheckpoint(storyDir, runDir, requestParameter,
                         persistMeta ? meta : null);
             } else {
@@ -111,10 +114,10 @@ public class GenerateChapterContentNode extends AbstractArmorySupport {
             storyRepository.writeChapterPlan(runDir, chapterPlanAggregate);
             log.info("章节计划检查点已落盘: {}", runDir.toAbsolutePath());
         } catch (Exception e) {
-            if (enforced) {
+            if (requireCheckpoint) {
                 String cause = e instanceof AppException app ? app.getInfo() : e.getMessage();
                 throw new AppException(ResponseCode.UN_ERROR.getCode(),
-                        "严格交付模式的生成前保全检查点失败，正文未生成；story=" + dynamicContext.getStoryDir()
+                        (miniArc ? "小幕" : "严格交付") + "模式的生成前保全检查点失败，正文未生成；story=" + dynamicContext.getStoryDir()
                                 + "，run=" + dynamicContext.getRunDir() + "；" + cause, e);
             }
             // 非严格模式保留历史容错：计划提前落盘失败不阻塞生成，树尾持久化兜底。

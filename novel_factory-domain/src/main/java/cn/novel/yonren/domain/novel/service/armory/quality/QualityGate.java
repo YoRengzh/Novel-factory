@@ -81,6 +81,19 @@ public class QualityGate {
         return storyProperties != null && storyProperties.getAudit().isEnabled();
     }
 
+    /** 小幕在逐章修订结束后，以整幕最终稿和作者写前要求做一次交付验收。 */
+    public DeliveryReview reviewArcDelivery(StoryVO story, ChapterPlanItemEntity plan,
+                                            DeliveryReviewPolicy.Request request) {
+        if (!auditEnabled()) {
+            return DeliveryReviewPolicy.unavailable(request, "DELIVERY_AUDIT_DISABLED: 审校已关闭，整幕交付未核验");
+        }
+        ChapterManuscript draft = request.manuscript();
+        var audit = chapterAuditService.audit(story, plan, draft.content(), "", "", null, draft.chapterNo(),
+                "本次验收覆盖连续的整幕定稿，跨章完成一次即可。对禁止项核对全文，遵守时引用相关场景并说明未违反，"
+                        + "违反时指出原句，记为 ISSUE/MISSING_DELIVERY。不得要求正文专门复述禁令。", request);
+        return audit == null ? null : audit.getDeliveryReview();
+    }
+
     /** 只观察最终采纳稿，不改变 GateResult、修订决策或质量债。 */
     public static void observeDialogueOverload(int chapterNo, String content, String genreCode,
                                                ChapterTextMetrics metrics) {

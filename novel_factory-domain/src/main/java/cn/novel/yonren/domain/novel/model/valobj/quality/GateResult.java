@@ -18,7 +18,8 @@ public record GateResult(List<ChapterIssueEntity> unresolvedBlocking, PassGrade 
 
     public GateResult {
         deliveryReview = deliveryReview == null ? DeliveryReview.notChecked() : deliveryReview;
-        if (deliveryReview.unknown()) grade = PassGrade.UNVERIFIED;
+        if (deliveryReview.unknown() || auditVerifyDegraded && !deliveryReview.blocksCommit()
+                && (unresolvedBlocking == null || unresolvedBlocking.isEmpty())) grade = PassGrade.UNVERIFIED;
         else if (deliveryReview.blocksCommit()) grade = PassGrade.DEBT;
     }
 
@@ -84,7 +85,7 @@ public record GateResult(List<ChapterIssueEntity> unresolvedBlocking, PassGrade 
         REVISED_PASS,
         /** 修订耗尽仍有未修复 BLOCKING（质量债） */
         DEBT,
-        /** 已启用的交付验收没有完成；不是内容缺陷，不驱动改稿或候选挑战。 */
+        /** 已启用的审校或交付验收没有完成，缺少可信通过信号。 */
         UNVERIFIED
     }
 

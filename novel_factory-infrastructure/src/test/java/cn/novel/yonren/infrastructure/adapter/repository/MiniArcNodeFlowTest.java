@@ -158,7 +158,7 @@ class MiniArcNodeFlowTest {
             if (label.startsWith("mini-arc-select")) {
                 selectUserPrompts.add(call.getUserPrompt());
                 if (!selectJson.isEmpty()) return selectJson.poll();
-                return "{\"evidenceIds\":[\"C1\"],\"factRefs\":[\"B1\"]}";
+                return "{\"ids\":[\"C1\",\"B1\"]}";
             }
             // 排戏
             planUserPrompts.add(call.getUserPrompt());
@@ -190,6 +190,7 @@ class MiniArcNodeFlowTest {
             for (int i = 0; i < cutEnds.size(); i++) {
                 Map<String, Object> c = new LinkedHashMap<>();
                 c.put("end", cutEnds.get(i));
+                c.put("cheatMechanismEvidence", spec.get("cheatMechanismEvidence"));
                 c.put("title", titles != null && i < titles.size() ? titles.get(i) : "第" + (i + 1) + "节题");
                 c.put("summary", summaries != null && i < summaries.size() ? summaries.get(i) : "本章实写第" + (i + 1) + "段");
                 cuts.add(c);
@@ -447,8 +448,10 @@ class MiniArcNodeFlowTest {
                 "跨批续写的排戏看到紧邻上幕的 result");
         assertTrue(fake.selectUserPrompts.get(1).contains("留十块钱的货"),
                 "选材带回紧邻上幕 nearSources 的原文");
-        assertFalse(fake.planUserPrompts.get(1).contains("留十块钱的货"),
-                "排戏不再注入上幕尾文或逐幕回顾原话");
+        assertTrue(fake.planUserPrompts.get(1).contains("【上一幕正文节选，按原章段顺序】"),
+                "排戏前限量取证带回紧邻上幕的关键原句");
+        assertFalse(fake.planUserPrompts.get(1).contains("【上一章实际结尾"),
+                "排戏不注入上章完整尾文");
 
         // 后续幕按 END 引用结束了约定，活动集不再显示为未结义务，但历史仍可检索
         var factsAfterEnd = DynamicBible.currentFacts(s2, 6, fake.currentStory);
@@ -495,6 +498,65 @@ class MiniArcNodeFlowTest {
         assertEquals(original, repo.readChapter(dir, 1).getContent());
         assertEquals(1, repo.readChapterSummaries(dir).size());
         assertTrue(Files.notExists(dir.resolve(".chapter-commit.json")), "提交日志已清除");
+    }
+
+    @Test
+    void refusalStopsBeforeSummaryAndUncappedBookCanResumeFromFirstCheckpoint() throws Exception {
+        fake.prose.add("抱歉，我无法继续创作。");
+        var dc = generateService.newDynamicContext(null);
+        assertThrows(cn.novel.yonren.domain.novel.service.armory.quality.GeneratedProseGuard.Rejected.class,
+                () -> generateService.generate(command(1, null), null, dc));
+        Path dir = dc.getStoryDir();
+        assertEquals("MINI_ARC", repo.readStoryMeta(dir).planningMode());
+        assertEquals(0, repo.readStoryMeta(dir).maxChapterCount());
+        assertTrue(repo.readChapterNumbers(dir).isEmpty());
+        assertTrue(repo.readChapterSummaries(dir).isEmpty());
+        assertTrue(fake.allCalls.stream().noneMatch(c -> c.getScene() == ModelScene.CHAPTER_SUMMARY));
+        assertEquals("抱歉，我无法继续创作。", Files.readString(dc.getRunDir().resolve("mini-arc-1-draft.txt")));
+        var next = command(1, null);
+        next.setResumeStoryDir(dir.getFileName().toString());
+        next.setPlanningMode("LEGACY");
+        generateService.generate(next);
+        assertEquals(List.of(1), repo.readChapterNumbers(dir));
+        assertNotNull(repo.readChapterSummaries(dir).get(0).getArcReview());
+    }
+
+    private ArmoryCommandEntity withMechanism() {
+        var cmd = command(1, null);
+        var features = new StoryVO.StoryFeatures();
+        features.setHasCheatMechanism(true);
+        features.setCheatMechanismName("照谎银针");
+        features.setCheatUsageInterval(1);
+        cmd.getStoryVO().setFeatures(features);
+        return cmd;
+    }
+
+    @Test
+    void rewritesMissingMechanismOnceAndPublishesOnlyVerifiedDraft() throws Exception {
+        String quote = "沈青用照谎银针验出掌柜在说谎。";
+        fake.prose.add("沈青收了钱。");
+        fake.prose.add(quote);
+        var spec = reviewSpec("验谎", List.of(1), null, List.of(), List.of());
+        spec.put("cheatMechanismEvidence", quote);
+        fake.reviewJson.add(reviewSpec("收钱", List.of(1), null, List.of(), List.of()));
+        var inaccurate = reviewSpec("验谎", List.of(1), null, List.of(), List.of());
+        inaccurate.put("cheatMechanismEvidence", "沈青用……银针");
+        fake.reviewJson.add(inaccurate);
+        fake.reviewJson.add(spec);
+        var r = generateService.generate(withMechanism());
+        var dir = repo.resolveStoryDirectory(r.getStoryDirName());
+        assertEquals(2, fake.writerUserPrompts.size());
+        assertEquals(quote, repo.readChapter(dir, 1).getContent());
+        assertEquals(quote, repo.readChapterSummaries(dir).get(0).getCheatMechanismEvidence());
+    }
+
+    @Test
+    void repeatedMissingMechanismDoesNotLoopOrCommit() throws Exception {
+        var dc = generateService.newDynamicContext(null);
+        assertThrows(IllegalStateException.class, () -> generateService.generate(withMechanism(), null, dc));
+        assertEquals(2, fake.writerUserPrompts.size());
+        assertTrue(repo.readChapterNumbers(dc.getStoryDir()).isEmpty());
+        assertTrue(Files.exists(dc.getRunDir().resolve("mini-arc-1-before-mechanism-retry.txt")));
     }
 
     @Test
@@ -597,5 +659,44 @@ class MiniArcNodeFlowTest {
         assertTrue(ch1.length() > longPara.length());
         assertEquals(Integer.valueOf(2), repo.readChapterSummaries(dir).get(2).getArcReview().getStartChapter(),
                 "第1幕合并后实际交付1章，第2幕从第2章衔接交付2章凑齐3章");
+    }
+
+    @Test
+    void selectionEvidenceReachesWriterWithoutChangingIdeaOrTimeInRecord() throws Exception {
+        String longTail = "放学后她去街口粮行核对留货单，与伙计一起清点麻袋、过秤记账，一直忙到夕阳西下才收拾妥当。".repeat(25);
+        fake.prose.add("2002年秋，沈青已经直接插班进了二年级，班主任安排她坐在前排。\n" + longTail);
+        fake.reviewJson.add(reviewSpec("插班二年级并去粮行核对留货", List.of(2), "2002年秋", List.of(), List.of()));
+
+        // 第 2 幕：排戏虚设“大班”，选材选入含“直接插班进了二年级”的 C1 并给出局部修正
+        fake.planJson.add("{\"when\":\"次日\",\"conception\":\"沈青去粮行核对留货。\",\"queries\":[],\"outlineRef\":\"留货\"}");
+        fake.planJson.add("{\"when\":\"幼儿园开学头一周\",\"conception\":\"林掌柜笑她“你才上幼儿园大班”。随后两人核对粮行留货单并商议货期。\",\"queries\":[\"二年级 班主任\"],\"outlineRef\":\"留货\"}");
+        fake.selectJson.add("""
+                {"ids":["C1"],
+                 "corrections":[
+                   {"field":"conception","original":"“你才上幼儿园大班”","replacement":"","sourceId":"C1","quote":"直接插班进了二年级"},
+                   {"field":"when","original":"幼儿园开学头一周","replacement":"开学头一周","sourceId":"C1","quote":"直接插班进了二年级"}
+                 ]}""");
+        fake.prose.add("开学头一周，林掌柜把留货单递给沈青。\n两人核对完货期后各自忙去。");
+        fake.reviewJson.add(reviewSpec("核对留货单", List.of(2), null, List.of(), List.of()));
+
+        var result = generateService.generate(command(2, null));
+        Path storyDir = tempWorkspace.resolve(result.getStoryDirName());
+
+        String writer2 = fake.writerUserPrompts.get(1);
+        assertTrue(writer2.contains("林掌柜笑她“你才上幼儿园大班”。随后两人核对粮行留货单"), writer2);
+        assertTrue(writer2.contains("【大致时间意图】幼儿园开学头一周"), writer2);
+        assertTrue(writer2.contains("直接插班进了二年级"), "绑定反证原段须送达写手");
+
+        Path runDir;
+        try (var runs = Files.list(storyDir.resolve("generation-records"))) {
+            runDir = runs.filter(Files::isDirectory).findFirst().orElseThrow();
+        }
+        JSONObject record2 = JSON.parseObject(Files.readString(runDir.resolve("mini-arc-2-record.json"), StandardCharsets.UTF_8));
+        assertTrue(record2.getJSONObject("idea").getString("conception").contains("幼儿园大班"), "原始 idea 必须保留");
+        assertEquals(record2.getJSONObject("idea").getString("conception"), record2.getString("finalConception"));
+        assertEquals("幼儿园开学头一周", record2.getString("finalWhen"));
+        assertEquals(2, record2.getJSONObject("corrections").getJSONArray("evidence").size());
+        assertTrue(record2.getJSONObject("corrections").getJSONArray("applied").isEmpty());
+        assertFalse(record2.getJSONObject("corrections").getBooleanValue("reverted"));
     }
 }
