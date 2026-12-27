@@ -255,8 +255,10 @@
                 }
             }
         });
-        if (data.resumeStoryDir) delete data.characterDepthMode;
-        else if (!data.characterDepthMode) data.characterDepthMode = 'OFF';
+        if (data.resumeStoryDir) {
+            delete data.characterDepthMode;
+            delete data.openingNotes;
+        } else if (!data.characterDepthMode) data.characterDepthMode = 'OFF';
         // 未勾选金手指时，隐藏字段里的残留值不得发出——否则会写出“未声明却有名字”的脏组合
         if (!hasCheatMechanismInput || !hasCheatMechanismInput.checked) {
             delete data.cheatMechanismName;
@@ -417,7 +419,9 @@
         if (completion) lines.push(row('全书状态', esc(completion)));
         if (job.finaleNote) lines.push(row('终审说明', esc(job.finaleNote)));
         if (job.tokensUsed != null) lines.push(row('用量', esc(String(job.tokensUsed)) + ' tokens'));
+        if (job.planTokensUsed > job.tokensUsed) lines.push(row('含前批累计', esc(String(job.planTokensUsed)) + ' tokens'));
         if (job.budgetExceeded) lines.push(row('预算', '达到上限，已停止生成'));
+        if (job.autoContinueReason) lines.push(row('自动续批', esc(job.autoContinueReason)));
         if (job.currentStage) lines.push(row('阶段', esc(job.currentStage)));
         if (job.errorMessage) {
             const paused = job.status === 'PLAN_ADJUSTMENT_REQUIRED';
@@ -3242,14 +3246,12 @@
     }
 
     // ===== 功能开关（质量/速度档：运行时覆盖 yml 的 enabled 开关）=====
-    // 思考模型建议：这些场景每批/每章必调、对延迟敏感，强制思考模型（glm-5.3/kimi-k3 一类无法关思考）
-    // 会因思考失控占满输出预算而无法产出正文。
-    const THINKING_SENSITIVE_SCENES = {
-        'chapter-plan': '⚑ 建议非思考模型（思考失控会烧穿 32k 预算）',
-        'chapter-content': '⚑ 长篇输出，建议非思考模型',
+    const SCENE_HINTS = {
+        'chapter-plan': '作者资料初筛、排戏和选材共用此模型',
+        'chapter-content': '一次写完整幕正文，建议预留足够的输出额度',
         'chapter-rewrite': '⚑ 整章重写，思考模型单次可达 20 分钟',
-        'summary': '⚑ 压缩任务，建议非思考模型',
-        'ref-select': '⚑ 小输出选择任务，建议非思考模型'
+        'summary': '根据定稿分章、生成摘要、更新事实并提取时间',
+        'ref-select': '用于筛选参考资料，小幕选材使用排戏模型'
     };
 
     const featureTogglesDiv = document.getElementById('feature-toggles');
@@ -3509,17 +3511,17 @@
                 + (s.sceneConfigured ? '' : '<span class="scene-badge">回落统一</span>')
                 + (s.overridden ? '<span class="scene-badge scene-badge-on">已覆盖</span>' : '');
             const disabledAttr = apiOn ? '' : ' disabled';
-            const thinkingHint = THINKING_SENSITIVE_SCENES[s.key] || '';
+            const sceneHint = SCENE_HINTS[s.key] || '';
             return '<div class="scene-row" data-scene-key="' + esc(s.key) + '">'
                 + '<div class="scene-name"><b>' + esc(s.label || s.key) + '</b>'
                 + '<span class="scene-key">' + esc(s.key) + '</span>' + badges
-                + (thinkingHint ? '<span class="scene-hint">' + esc(thinkingHint) + '</span>' : '')
+                + (sceneHint ? '<span class="scene-hint">' + esc(sceneHint) + '</span>' : '')
                 + '</div>'
                 + '<div class="scene-static"><span class="mono" title="程序内置默认值，不代表保存后的实际模型或中转站">'
                 + esc(staticText) + '</span>'
                 + '<span class="scene-static-meta">' + esc(staticMeta.join(' · ')) + '</span></div>'
                 + '<input type="text" class="scene-input" data-field="model" placeholder="留空 = 跟随全局" autocomplete="off"'
-                + (thinkingHint ? ' title="' + esc(thinkingHint) + '"' : '') + '>'
+                + (sceneHint ? ' title="' + esc(sceneHint) + '"' : '') + '>'
                 + (s.key === 'chapter-content' ? '<div>' : '')
                 + '<input type="number" class="scene-input" data-field="maxTokens" min="1" placeholder="留空回退" autocomplete="off">'
                 + (s.key === 'chapter-content'
@@ -4467,13 +4469,17 @@
             box.innerHTML = '';
             return;
         }
-        const lvColor = { OK: '#34d399', WATCH: '#fbbf24', DEGRADED: '#fb923c', CRITICAL: '#f87171' };
-        const lvName = { OK: '健康', WATCH: '观察', DEGRADED: '劣化', CRITICAL: '危急' };
+        const lvColor = { INSUFFICIENT: '#a3adc2', OK: '#34d399', WATCH: '#fbbf24', DEGRADED: '#fb923c', CRITICAL: '#f87171' };
+        const lvName = { INSUFFICIENT: '样本不足', OK: '健康', WATCH: '观察', DEGRADED: '劣化', CRITICAL: '危急' };
         const color = lvColor[report.overall] || '#8b93a7';
         let html = '<div class="list-header"><h3 class="status-title">批末体检'
             + '<span class="health-badge" style="color:' + color + '">' + esc(lvName[report.overall] || report.overall)
             + ' · ' + esc(report.overall) + '</span>'
             + '<span class="scene-key">样本 ' + (report.chapterCount != null ? report.chapterCount : '?') + ' 章</span></h3></div>';
+        if (report.sampleStart != null && report.sampleEnd != null) {
+            html += '<p class="settings-hint">续批判断依据为第 ' + esc(String(report.sampleStart)) + ' 至 '
+                + esc(String(report.sampleEnd)) + ' 章。小批次向前补足 5 章，全书趋势另见全书体检。</p>';
+        }
         html += '<div class="health-metrics">';
         (report.metrics || []).forEach(function (mt) {
             const c = lvColor[mt.level] || '#8b93a7';

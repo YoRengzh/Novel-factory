@@ -157,18 +157,23 @@
                             </div>
                             <!-- 高级（可选）：导演通道 + 金手指机制门禁。不填 = 与历史行为完全一致 -->
                             <details class="form-group full-width advanced-options" id="advanced-options">
-                                <summary>高级（可选）：创作要点 / 金手指</summary>
+                                <summary>高级（可选）：开篇设定 / 创作要点 / 金手指</summary>
                                 <div class="advanced-body">
+                                    <div>
+                                        <label for="openingNotes">开篇设定（仅首幕）</label>
+                                        <textarea id="openingNotes" name="openingNotes" rows="2"
+                                            placeholder="可选。写下开篇时已公开的年份、年龄、地点或人物关系。只提供给第一幕的排戏和写手。"></textarea>
+                                    </div>
                                     <div>
                                         <label for="creativeNotes">本批创作要点（导演通道）</label>
                                         <textarea id="creativeNotes" name="creativeNotes" rows="3" maxlength="2000"
-                                                  placeholder="可选。本批要重点写什么、避开什么；会注入卷/阶段/章节计划三个规划 prompt 的最顶部（与既有约束冲突时以它为准）。留空 = 不注入，最多 2000 字"></textarea>
+                                            placeholder="本批要重点写什么、避开什么。小幕模式用于排戏和正文，默认不传给下一批。最多 2000 字"></textarea>
                                     </div>
                                     <label class="cheat-toggle" for="hasCheatMechanism">
                                         <input type="checkbox" id="hasCheatMechanism" name="hasCheatMechanism" class="toggle-input">
                                         <span>
                                             <b>故事存在金手指 / 系统</b>
-                                            <span class="toggle-desc">启用「超期未使用」「原理重复描述」两道机械门禁。不勾选 = 未声明，规则不生效。新建时写入 story-bible 固化；续写时以 bible 为准（此处只读），要改请编辑故事目录下的 story-bible.txt</span>
+                                            <span class="toggle-desc">小幕模式会把机制及使用间隔提供给排戏与写手，并根据正文引文记录实际使用。自动审校另行配置。续写沿用建书时保存的设定。</span>
                                         </span>
                                     </label>
                                     <div id="cheat-fields" class="cheat-fields hidden">
@@ -840,7 +845,7 @@
                     <div class="section-label">MY REFERENCES</div>
                     <h2 class="section-title">我的参考资料</h2>
                     <p class="settings-hint">
-                        把你自己的写作范例、题材知识喂给产线：新资料与内置 58 份同等待遇——进向量索引、被按需检索注入对应场景，<b>保存后下一批作业即生效</b>。
+                        保存后可在支持动态资料的场景按需检索。小幕模式的排戏与正文只用本书材料，不会自动注入外部范例。
                         <br>格式要求：<b>首行写「# 标题」</b>，随后一段一句话简介（这两行决定资料在目录里怎么被选中）；正文随意，纯 Markdown，建议不超过 3 万字。
                         <br>命名规则：小写字母/数字/连字符（如 <span class="mono">my-battle-exemplar</span>）。
                         名字前缀决定资料被哪些场景检索到：<span class="mono">plot-structure-</span> 开头归「结构模板」（计划/蓝图场景），<span class="mono">seed-</span> 开头归「题材设定」（设定集场景），其余归「写作技法」（正文/审校场景）。
@@ -980,7 +985,7 @@
             <section class="help-section">
                 <h3 id="help-assets" tabindex="-1">4. 使用自己的资料和模型</h3>
                 <p><strong>04 资料配置</strong> 可以导入本机的 <code>.md</code> 或 <code>.txt</code> 文件，也可以手动编写参考资料和编辑题材文风。适合放写作范例、题材笔记或你希望模型参考的表达方式。系统会按场景挑选相关资料。</p>
-                <p><strong>05 项目模型设置</strong> 可以为章节计划、正文、审校等环节指定模型和参数，也可以配置兜底模型。初次使用可以先用默认设置，等跑完一小批，再按需要调整。</p>
+                <p>在 <strong>05 项目模型设置</strong> 中，可以分别为「小幕排戏与选材」「整幕写作」「幕末整理」指定模型和参数，也可以配置兜底模型。初次使用可以先用默认设置，等跑完一小批，再按需要调整。</p>
                 <p><strong>03 索引管理</strong> 用于查看参考资料、小说私有记忆和世界记忆的向量集合。换了 Embedding 模型或维度，需要重新生成这些向量时，可在这里先预览重建范围和影响，再确认操作。</p>
             </section>
 

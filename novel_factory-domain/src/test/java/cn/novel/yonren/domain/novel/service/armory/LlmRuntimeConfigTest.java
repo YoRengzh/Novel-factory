@@ -32,6 +32,19 @@ class LlmRuntimeConfigTest {
     Path tmp;
 
     @Test
+    void sceneMatrixShowsMiniArcNamesUnderExistingConfigKeys() {
+        StoryProperties props = new StoryProperties();
+        props.setModule(staticModule());
+        var rows = new LlmRuntimeConfig(tmp.resolve("scenes.json")).view(props).getScenes();
+        Map<String, String> labels = new LinkedHashMap<>();
+        rows.forEach(row -> labels.put(row.getKey(), row.getLabel()));
+        assertEquals("小幕排戏与选材", labels.get("chapter-plan"));
+        assertEquals("整幕写作", labels.get("chapter-content"));
+        assertEquals("幕末整理", labels.get("summary"));
+        assertEquals("参考资料筛选", labels.get("ref-select"));
+    }
+
+    @Test
     void chapterReadTimeoutRoundTripsAndInheritsWithoutChangingModelRouting() {
         Path file = tmp.resolve("override-timeout.json");
         LlmRuntimeConfig config = new LlmRuntimeConfig(file);
