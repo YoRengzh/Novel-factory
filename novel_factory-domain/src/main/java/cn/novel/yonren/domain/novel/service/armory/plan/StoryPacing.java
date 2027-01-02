@@ -130,7 +130,8 @@ public final class StoryPacing {
                         "公历年份轴：实写已推进至 " + actualYear + " 年，超前于当前段末 " + chapterSegment.yearEnd() + " 年",
                         snapshot);
             }
-            return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+            return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0,
+                    "公历年份轴：实写 " + actualYear + " 年在目标段内", snapshot);
         }
 
         // 2. 通用自定义纪年轴（古风年号、自定义历法、星历等）
@@ -159,7 +160,8 @@ public final class StoryPacing {
                                     + prefix + chapterSegment.eraYearEnd() + " 年",
                             snapshot);
                 }
-                return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+                return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0,
+                        "自定义纪年轴：实写 " + prefix + actualEraYear + " 年在目标段内", snapshot);
             }
         }
 
@@ -185,7 +187,8 @@ public final class StoryPacing {
                         "年龄轴：实写年龄 " + actualAge + " 岁，超前于当前段末 " + chapterSegment.ageEnd() + " 岁",
                         snapshot);
             }
-            return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0, "", snapshot);
+            return new OutlineAlignment(AlignmentStatus.ALIGNED, chapterSegment, chapterSegment, defaultNext, 0,
+                    "年龄轴：实写 " + actualAge + " 岁在目标段内", snapshot);
         }
 
         // 4. 无历法/纯阶段标签互斥词元交叉比对（零词表硬编码，适配玄幻/星际/权谋等）

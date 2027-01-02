@@ -1,6 +1,7 @@
 package cn.novel.yonren.domain.novel.service.armory.miniarc;
 
 import cn.novel.yonren.domain.novel.config.PromptBudgetProperties;
+import cn.novel.yonren.domain.novel.config.StoryMemoryProperties;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
@@ -18,6 +19,7 @@ import cn.novel.yonren.domain.novel.service.armory.CreativeNotes;
 import cn.novel.yonren.domain.novel.service.armory.StoryCommandAssembler;
 import cn.novel.yonren.domain.novel.service.armory.authoring.StoryAuthoringService;
 import cn.novel.yonren.domain.novel.service.armory.character.CharacterContextAssembler;
+import cn.novel.yonren.domain.novel.service.armory.character.CharacterProfilePlanningService;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.LlmRuntimeConfig;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmErrorClassifier;
@@ -34,8 +36,13 @@ import cn.novel.yonren.types.utils.JsonParseFallback;
 import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonMerge;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import jakarta.annotation.Resource;
 import lombok.Data;
@@ -44,6 +51,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -101,6 +109,9 @@ public class MiniArcPlannerService {
     private StoryMemoryService storyMemoryService;
 
     @Autowired(required = false)
+    private StoryMemoryProperties storyMemoryProperties;
+
+    @Autowired(required = false)
     private StoryProperties storyProperties;
 
     @Autowired(required = false)
@@ -126,15 +137,44 @@ public class MiniArcPlannerService {
     public static class ArcIdeaOutput {
         private String when;
         private String conception;
+        @JsonDeserialize(contentUsing = QueryTextDeserializer.class)
         private List<String> queries;
-        private String outlineRef;
     }
 
-    public record ArcIdea(String when, String conception, List<String> queries, String outlineRef) {
+    // 兼容两种实际出现过的对象写法。无法还原时让整份排戏按原逻辑重试。
+    private static final class QueryTextDeserializer extends JsonDeserializer<String> {
+        @Override
+        public String deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            if (!parser.isExpectedStartObjectToken()) {
+                return context.readValue(parser, String.class);
+            }
+            JsonNode item = context.readTree(parser);
+            if (item.size() == 1 && !item.has("character") && !item.has("item") && !item.has("purpose")) {
+                String subject = item.fieldNames().next();
+                String question = item.get(subject).textValue();
+                if (StringUtils.isNoneBlank(subject, question)) return subject + " " + question;
+            } else if (item.size() == 3) {
+                String subject = item.path("character").textValue();
+                String question = item.path("item").textValue();
+                String purpose = item.path("purpose").textValue();
+                if (StringUtils.isNoneBlank(subject, question, purpose)) {
+                    return String.join(" ", subject, question, purpose);
+                }
+            }
+            return context.reportInputMismatch(String.class, "无法还原排戏查询项");
+        }
+    }
+
+    public record ArcIdea(String when, String conception, List<String> queries) {
     }
 
     public record Candidate(String id, String kind, Integer chapterNo, String sourceLabel,
-                            String text, double score, HistoryManuscriptLookupService.Passage passage) {
+                            String text, double score, HistoryManuscriptLookupService.Passage passage,
+                            @com.fasterxml.jackson.annotation.JsonIgnore boolean vectorOnly) {
+        public Candidate(String id, String kind, Integer chapterNo, String sourceLabel,
+                         String text, double score, HistoryManuscriptLookupService.Passage passage) {
+            this(id, kind, chapterNo, sourceLabel, text, score, passage, false);
+        }
     }
 
     public record CorrectionItem(String field, String original, String replacement, String sourceId, String quote) {
@@ -199,10 +239,34 @@ public class MiniArcPlannerService {
         }
     }
 
-    private record ReviewEntry(int start, int end, String brief, long words, String time) {
+    private record ReviewEntry(int start, String line) {
     }
 
-    private record PrevArcBounds(int startChapter, int endChapter, String result) {
+    private static final String RECENT_LENGTH = "近期各幕篇幅与章名";
+    private static final int RECENT_ARCS_TO_SHOW = 3;
+    private record RecentReviews(String full, String latest, List<String> newestFirst) {
+        static final RecentReviews EMPTY = new RecentReviews("", "", List.of());
+        static final String HEADER = "【" + RECENT_LENGTH + "】\n";
+
+        String display(int room, boolean latestOnly) {
+            List<String> lines = new ArrayList<>();
+            int used = HEADER.length();
+            for (String line : newestFirst) {
+                if (used + line.length() > room) break;
+                lines.add(line);
+                if (latestOnly) break;
+                used += line.length() + 1;
+            }
+            Collections.reverse(lines);
+            return lines.isEmpty() ? "" : HEADER + String.join("\n", lines);
+        }
+    }
+    private enum PlanHistory { OPENING, WITH_LENGTH, WITHOUT_LENGTH }
+
+    record PrevArcBounds(int startChapter, int endChapter, String result, List<ArcFactChange> changes) {
+        boolean hasResult() {
+            return StringUtils.isNotBlank(result);
+        }
     }
 
     private record ParaKey(int chapterNo, int paragraphNo) implements Comparable<ParaKey> {
@@ -214,6 +278,18 @@ public class MiniArcPlannerService {
     }
 
     private record PackResult(List<BlockSpec> present, Map<String, String> admitted, int renderedLength) {
+        PackResult(List<BlockSpec> present, Map<String, String> admitted) {
+            this(present, admitted, admitted.values().stream().mapToInt(String::length).sum()
+                    + 2 * Math.max(0, admitted.size() - 1));
+        }
+
+        // 仅用原样交付的实写材料判重。章名、作者设定或后段目标同句，均不能证明已经发生。
+        java.util.stream.Stream<String> planEvidence() {
+            return admitted.entrySet().stream().filter(e -> switch (e.getKey()) {
+                case "上一幕实际结果", "已经写过的重要经历", "相关历史正文线索", "当前人物与成长现状", "历史学校出处" -> true;
+                default -> e.getKey().startsWith("相关既有事实与约定");
+            }).map(Map.Entry::getValue);
+        }
     }
 
     // ==================== 作者底稿 ====================
@@ -309,28 +385,192 @@ public class MiniArcPlannerService {
         return ChapterManuscript.digest(sb.toString());
     }
 
-    // 时间线是稀疏历史。当前没有年份时，不让更早的年份替本章决定所处阶段。
-    private static StoryPacing.OutlineAlignment alignment(OutlineSegmentParser.Outline outline, int startChapter,
-                                                         List<ChapterSummaryEntity> history) {
+    /** 近期年份锚有效窗口（章）：防止近百章无时间记录的孤立开篇年份永久锁死远期大纲，同时覆盖正常数幕内的无年份区间。 */
+    private static final int RECENT_YEAR_ANCHOR_WINDOW = 25;
+    /** 实写学段有效窗口（章）：当年份长久未重申但近期仍有明确在读学段时，按成长阶段识别大纲滞后。 */
+    private static final int RECENT_GRADE_ANCHOR_WINDOW = 35;
+
+    /**
+     * 按实际剧情进度对齐大纲段：
+     * 1. 优先采信近期（{@code <=25} 章内）经正文支持的最新年份锚；
+     * 2. 年份锚缺失或久未重申时，以人物实写成长阶段（在读学段等级）比对目标大纲段要求，防止人物仍在小学低年级却按章号硬套未来年份剧情；
+     * 3. 远古孤立年份（断更超窗口且无学段支撑）不锁死大纲。
+     */
+    static StoryPacing.OutlineAlignment alignment(OutlineSegmentParser.Outline outline, int startChapter,
+                                                  List<ChapterSummaryEntity> history) {
+        return alignment(outline, startChapter, history, null, null);
+    }
+
+    static StoryPacing.OutlineAlignment alignment(OutlineSegmentParser.Outline outline, int startChapter,
+                                                  List<ChapterSummaryEntity> history,
+                                                  List<BibleFact> activeFacts, String protagonistName) {
+        return alignStage(outline, startChapter, history, MiniArcClock.resolveWorldTimeState(
+                history, activeFacts, protagonistName, startChapter, null));
+    }
+
+    private static StoryPacing.OutlineAlignment alignStage(OutlineSegmentParser.Outline outline, int startChapter,
+                                                            List<ChapterSummaryEntity> history, MiniArcClock.WorldTimeState timeState) {
+        if (outline == null || outline.isEmpty()) return null;
         var target = outline.segmentFor(startChapter);
-        if (target != null && target.yearStart() != null && history != null && !history.isEmpty()) {
-            var latest = history.get(history.size() - 1);
-            if (!Objects.equals(latest.getChapterNo(), startChapter - 1)
-                    || StoryPacing.parseYear(MiniArcClock.timelinePoint(latest)) == null) return null;
-            return StoryPacing.align(outline, startChapter, List.of(latest));
+        if (target == null || history == null || history.isEmpty()) return StoryPacing.align(outline, startChapter, history);
+        if (target.yearStart() != null) {
+            // 1. 近期可信年份锚存在：以该可信年份构造有效锚点做确定性年份对齐（不要求紧邻 startChapter-1 必含年份）
+            if (timeState.trustedYear() != null && timeState.trustedYearChapter() != null
+                    && (startChapter - 1) - timeState.trustedYearChapter() <= RECENT_YEAR_ANCHOR_WINDOW) {
+                ChapterSummaryEntity syntheticAnchor = ChapterSummaryEntity.builder()
+                        .chapterNo(timeState.trustedYearChapter())
+                        .timePoint(timeState.trustedYear() + "年")
+                        .timePointScope("CURRENT")
+                        .build();
+                StoryPacing.OutlineAlignment yearAligned = StoryPacing.align(outline, startChapter, List.of(syntheticAnchor));
+                // 保留原有选段顺序。旧年份可用于比较，不能据此断言当前仍停在当年。
+                if (yearAligned != null && yearAligned.isBehind()) {
+                    return new StoryPacing.OutlineAlignment(yearAligned.status(), yearAligned.chapterSegment(),
+                            yearAligned.activeSegment(), yearAligned.nextSegment(), yearAligned.overdueChapters(),
+                            "公历年份轴：最后明确年份 " + timeState.trustedYear() + " 年早于目标段起始 "
+                                    + target.yearStart() + " 年", yearAligned.actualSnapshot());
+                }
+                StoryPacing.OutlineAlignment gradeCheck = alignByGrowthGrade(outline, target, startChapter, timeState);
+                return gradeCheck != null ? gradeCheck : yearAligned;
+            }
+            // 2. 年份锚已超出近期窗口或缺失：检查近期人物成长状态（在读学段）是否明显落后于目标大纲段
+            StoryPacing.OutlineAlignment gradeAligned = alignByGrowthGrade(outline, target, startChapter, timeState);
+            if (gradeAligned != null) {
+                return gradeAligned;
+            }
+            return null;
         }
         return StoryPacing.align(outline, startChapter, history);
     }
 
-    static String outlineSegmentKey(StoryContextEntity story, List<ChapterSummaryEntity> history, int startChapter) {
-        if (story == null || StringUtils.isBlank(story.getChapterGoal())) {
-            return "";
+    private static StoryPacing.OutlineAlignment alignByGrowthGrade(OutlineSegmentParser.Outline outline,
+                                                                   OutlineSegmentParser.OutlineSegment target,
+                                                                   int startChapter,
+                                                                   MiniArcClock.WorldTimeState timeState) {
+        if (timeState.growthGradeLevel() == null || timeState.growthEffectiveChapter() == null
+                || (startChapter - 1) - timeState.growthEffectiveChapter() > RECENT_GRADE_ANCHOR_WINDOW) {
+            return null;
         }
-        var parsed = OutlineSegmentParser.parse(story.getChapterGoal());
-        var alignment = alignment(parsed, startChapter, history);
-        var segment = alignment != null && alignment.activeSegment() != null
-                ? alignment.activeSegment() : parsed.segmentFor(startChapter);
-        return segment == null ? "" : segment.startChapter() + "-" + segment.endChapter();
+        Integer targetMinGrade = inferSegmentMinGradeLevel(target);
+        if (targetMinGrade == null || timeState.growthGradeLevel() >= targetMinGrade) {
+            return null;
+        }
+        List<OutlineSegmentParser.OutlineSegment> segments = outline.segments();
+        int targetIdx = -1;
+        for (int i = 0; i < segments.size(); i++) {
+            if (segments.get(i).startChapter() == target.startChapter()
+                    && segments.get(i).endChapter() == target.endChapter()) {
+                targetIdx = i;
+                break;
+            }
+        }
+        if (targetIdx <= 0) {
+            return null;
+        }
+        OutlineSegmentParser.OutlineSegment active = segments.get(targetIdx - 1);
+        for (int i = targetIdx - 1; i >= 0; i--) {
+            Integer segMin = inferSegmentMinGradeLevel(segments.get(i));
+            if (segMin == null || timeState.growthGradeLevel() >= segMin) {
+                active = segments.get(i);
+                break;
+            }
+        }
+        OutlineSegmentParser.OutlineSegment next = null;
+        for (int i = 0; i < segments.size() - 1; i++) {
+            if (segments.get(i).startChapter() == active.startChapter()
+                    && segments.get(i).endChapter() == active.endChapter()) {
+                next = segments.get(i + 1);
+                break;
+            }
+        }
+        int overdue = Math.max(0, startChapter - active.endChapter());
+        String basis = "最近确认的学段尚未达到第"
+                + target.startChapter() + "-" + target.endChapter() + "章段起点（"
+                + StringUtils.defaultIfBlank(target.stageTag(), target.timeLabel()) + "）";
+        return new StoryPacing.OutlineAlignment(StoryPacing.AlignmentStatus.BEHIND, target, active, next,
+                overdue, basis, StringUtils.defaultString(timeState.growthState()));
+    }
+
+    /** 从大纲段标签推断进入该阶段的最低学段等级（无学段语义时返回 null，绝不误判非校园题材）。 */
+    static Integer inferSegmentMinGradeLevel(OutlineSegmentParser.OutlineSegment seg) {
+        if (seg == null) return null;
+        String tag = (StringUtils.defaultString(seg.stageTag()) + "｜" + StringUtils.defaultString(seg.timeLabel())).strip();
+        if (tag.isEmpty()) return null;
+        // 先按竖线/斜杠/逗号拆开年份与阶段子标签，再取每段左端（“至/到/—/-”之前）作为进入门槛，防止年份破折号截断后方的学段词
+        for (String part : tag.split("[｜|/,，；;]+")) {
+            String trimmed = part.strip();
+            if (trimmed.isEmpty()) continue;
+            String head = trimmed.split("[至到—\\-~～]")[0].strip();
+            Integer level = matchStageGradeLevel(head);
+            if (level != null) return level;
+        }
+        if (seg.ageStart() != null) {
+            if (seg.ageStart() <= 5) return 0;
+            if (seg.ageStart() >= 18) return 13;
+            if (seg.ageStart() >= 15) return 10;
+            if (seg.ageStart() >= 12) return 7;
+        }
+        return null;
+    }
+
+    private static Integer matchStageGradeLevel(String head) {
+        if (StringUtils.isBlank(head)) return null;
+        Integer explicit = MiniArcClock.parseSchoolGradeLevel(head);
+        if (explicit != null) return explicit;
+        if (head.contains("博士") || head.contains("研究生") || head.contains("硕士")) return 17;
+        if (head.contains("大学") || head.contains("本科") || head.contains("大一")) return 13;
+        if (head.contains("高中") || head.contains("高一")) return 10;
+        if (head.contains("初中") || head.contains("中学") || head.contains("初一")) return 7;
+        if (head.contains("小学高年级")) return 5;
+        if (head.contains("小学中期") || head.contains("小学中年级")) return 3;
+        if (head.contains("小学")) return 1;
+        return null;
+    }
+
+    /** 同一幕只有一个历史截止点。阶段、可见底稿与整理目标均从此处取得。 */
+    public record ArcContext(List<BibleFact> activeFacts, List<BibleFact> effectiveFacts,
+                             MiniArcClock.WorldTimeState clock, MiniArcClock.CharacterStatusSnapshot characters,
+                             StoryPacing.OutlineAlignment alignment, StageProgressTracker.StageSnapshot stage,
+                             List<StageProgressTracker.IndexedGoal> pendingGoals, String stageKey, String outlineHint,
+                             String schoolHistory, boolean outlineReferenceOnly) {}
+
+    public static ArcContext arcContext(StoryContextEntity story, List<ChapterSummaryEntity> history, int start) {
+        return arcContext(story, history, start, null);
+    }
+
+    static ArcContext arcContext(StoryContextEntity story, List<ChapterSummaryEntity> history, int start, List<BibleFact> facts) {
+        var ledger = DynamicBible.replayLifecycle(history, start);
+        if (facts == null) facts = DynamicBible.withAuthoring(List.copyOf(ledger.active().values()), story, start);
+        String name = protagonistCanonicalName(story);
+        PrevArcBounds prev = immediatePrevArc(history, start);
+        var clock = MiniArcClock.resolveWorldTimeState(history, facts, name, start, prev == null ? null : prev.startChapter());
+        var effective = filterSupersededGrowthFacts(facts, name, clock.growthEffectiveChapter());
+        var characters = MiniArcClock.characterStatus(history, effective, ledger.pendingReview(),
+                name, start, clock);
+        var outline = OutlineSegmentParser.parse(story == null ? null : story.getChapterGoal());
+        var align = alignStage(outline, start, history, clock);
+        var segment = align != null && align.activeSegment() != null ? align.activeSegment() : outline.segmentFor(start);
+        var stage = StageProgressTracker.evaluate(outline, align, history, start);
+        boolean outlineReferenceOnly = !StageProgressTracker.hasExplicitAlignmentBasis(align);
+        return new ArcContext(facts, effective, clock, characters, align, stage,
+                StageProgressTracker.pendingGoals(outline, align, stage, start), StageProgressTracker.stageKeyOf(segment),
+                segmentText(story, segment), characters.school() == null && clock.growthEffectiveChapter() == null
+                        && characters.growthBasis().classSource() == null
+                        ? schoolHistory(history, start, name) : "", outlineReferenceOnly);
+    }
+
+    // 旧稿可能只在幕结果中留下就读线索。仅引用当时的原句，不写回当前学籍或用来判断阶段。
+    private static String schoolHistory(List<ChapterSummaryEntity> history, int start, String name) {
+        if (StringUtils.isBlank(name) || history == null) return "";
+        var school = Pattern.compile(Pattern.quote(name)
+                + "(?:已|现|正在)?(?:在|就读于?|转入|升入|进入)[\\p{IsHan}]{1,10}?(?:小学|中学|初中|高中|大学)(?!生|期)");
+        for (int i = history.size() - 1; i >= 0; i--) {
+            var ch = history.get(i);
+            if (ch == null || ch.getChapterNo() == null || ch.getChapterNo() >= start || ch.getArcReview() == null) continue;
+            var hit = school.matcher(StringUtils.defaultString(ch.getArcReview().getResult()));
+            if (hit.find()) return "【第" + ch.getChapterNo() + "章幕末记录，仅供回查当时学校】" + hit.group();
+        }
+        return "";
     }
 
     /**
@@ -340,11 +580,18 @@ public class MiniArcPlannerService {
     public AuthorBible prepareAuthorBible(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
                                           List<ChapterSummaryEntity> history, int startChapter,
                                           Map<String, String> usedPromptMap) {
+        return prepareAuthorBible(command, dynamicContext, history, startChapter, usedPromptMap,
+                arcContext(command.getStoryContextEntity(), history, startChapter));
+    }
+
+    public AuthorBible prepareAuthorBible(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
+                                          List<ChapterSummaryEntity> history, int startChapter,
+                                          Map<String, String> usedPromptMap, ArcContext arc) {
         StoryContextEntity story = command.getStoryContextEntity();
         List<BibleUnit> all = bibleUnits(story);
-        String stageOutline = StringUtils.defaultIfBlank(currentOutlineSegmentText(story, history, startChapter),
+        String stageOutline = StringUtils.defaultIfBlank(arc.outlineHint(),
                 StringUtils.defaultIfBlank(story.getChapterGoal(), StringUtils.defaultString(story.getOutline())));
-        String stageKey = outlineSegmentKey(story, history, startChapter) + "\n" + stageOutline;
+        String stageKey = arc.stageKey() + "\n" + stageOutline;
         String hash = bibleSourceHash(all, stageKey);
         ArcReview latestWithBible = null;
         if (history != null) {
@@ -365,12 +612,13 @@ public class MiniArcPlannerService {
         StoryVO storyVO = command.getStoryVO() != null ? command.getStoryVO()
                 : (storyProperties != null ? storyProperties.toStoryVO() : null);
         List<String> selectedIds = filterVisibleUnits(storyVO, story, all, startChapter,
-                previousArcResult(history, startChapter), stageOutline, usedPromptMap);
+                previousArcResult(history, startChapter), stageOutline, usedPromptMap, arc.outlineReferenceOnly());
         return new AuthorBible(all, selectedIds, hash);
     }
 
     private List<String> filterVisibleUnits(StoryVO storyVO, StoryContextEntity story, List<BibleUnit> all, int startChapter,
-                                            String lastResult, String stageOutline, Map<String, String> usedPromptMap) {
+                                            String lastResult, String stageOutline, Map<String, String> usedPromptMap,
+                                            boolean outlineReferenceOnly) {
         if (all.isEmpty()) {
             return List.of();
         }
@@ -381,7 +629,10 @@ public class MiniArcPlannerService {
                     .append(" 章及当前阶段读者与写手已经可见、应当遵守的片段编号；保留当前阶段会登场人物的姓名和基础关系，未到阶段的人物、未揭晓的身份和远期结局不要选入。")
                     .append("同一人物可能有多条，须同时保留其当前已生效的代词、行为禁忌和承诺，不要只选姓名。")
                     .append("只按编号选择，不要改写原文。只输出 JSON：{\"visibleIds\":[\"U1\",\"U2\"]}\n\n");
-            if (StringUtils.isNotBlank(stageOutline)) sb.append("当前大纲阶段：").append(stageOutline).append("\n\n");
+            if (StringUtils.isNotBlank(stageOutline)) {
+                sb.append(outlineReferenceOnly ? "作者大纲参考段：" : "当前大纲阶段：")
+                        .append(stageOutline).append("\n\n");
+            }
             if (StringUtils.isNotBlank(lastResult)) sb.append("上幕实际结果：").append(lastResult).append("\n\n");
             for (BibleUnit u : all) {
                 String kindLabel = switch (u.kind()) {
@@ -470,30 +721,137 @@ public class MiniArcPlannerService {
                                   List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
                                   AuthorBible bible, List<BibleFact> activeFacts,
                                   HistoryManuscriptLookupService lookup) {
-        int budget = planInputBudget();
-        String origTimeRef = MiniArcClock.timeline(history, startChapter);
-        String promptPrefix = "mini-arc-plan-第" + startChapter + "章:";
-        PrevArcBounds prevArc = (lookup != null && memoryEnabled()) ? immediatePrevArc(history, startChapter) : null;
-        Map<ParaKey, String> excerptCandidates = prevArc == null ? Map.of() : collectPrevArcExcerptCandidates(lookup, prevArc);
-        // 沿用原时间线下的准入结果。节省的空间只给节选，避免长经历重新入选后挤掉身份。
-        List<BlockSpec> blocks = buildPlanBlocks(command, dynamicContext, history, startChapter, maxDeliverable,
-                bible, activeFacts, origTimeRef);
-        BlockSpec compact = excerptCandidates.isEmpty() ? null : planTimeBlock(command, dynamicContext,
-                startChapter, maxDeliverable, MiniArcClock.planTimeline(history, startChapter, prevArc.startChapter()));
-        PackResult packed = packBlockSpecs(budget, blocks, "小幕排戏输入", compact);
-        int allowance = Math.min(PREV_ARC_EXCERPT_MAX_CHARS, Math.max(0, budget - packed.renderedLength() - 2));
-        String excerpt = renderPrevArcExcerpt(excerptCandidates, startChapter - 1, allowance);
-        return renderPackedBlocks(packed, budget, "小幕排戏输入", startChapter,
-                dynamicContext.getUsedPromptMap(), promptPrefix,
-                StringUtils.isBlank(excerpt) ? openingBlock(command, startChapter, packed, budget)
-                        : new BlockSpec("上一幕正文节选", 5, excerpt, false),
-                "排戏任务");
+        return planForArc(command, dynamicContext, history, startChapter, maxDeliverable, bible,
+                arcContext(command.getStoryContextEntity(), history, startChapter, activeFacts), lookup);
     }
 
-    private List<BlockSpec> buildPlanBlocks(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
+    public String planForArc(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
+                                  List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
+                                  AuthorBible bible, ArcContext arc,
+                                  HistoryManuscriptLookupService lookup) {
+        int budget = planInputBudget();
+        PrevArcBounds prevArc = immediatePrevArc(history, startChapter);
+        String origTimeRef = MiniArcClock.timeline(history, startChapter);
+        String promptPrefix = "mini-arc-plan-第" + startChapter + "章:";
+        // 原文节选仍只在上幕有交接结果时启用，保持原检索范围与预算边界。
+        PrevArcBounds excerptBounds = (lookup != null && memoryEnabled() && prevArc != null && prevArc.hasResult())
+                ? prevArc : null;
+        Map<ParaKey, String> excerptCandidates = excerptBounds == null ? Map.of()
+                : collectPrevArcExcerptCandidates(lookup, excerptBounds);
+        // 沿用原时间线下的准入结果。节省的空间只给节选，避免长经历重新入选后挤掉身份。
+        RecentReviews recent = recentReviews(history, startChapter, 900);
+        PlanBlocks plan = buildPlanBlocks(command, dynamicContext, history, startChapter, maxDeliverable,
+                bible, arc, origTimeRef, recent.full(),
+                prevArc != null && prevArc.hasResult() ? prevArc.startChapter() : null, lookup);
+        BlockSpec compact = excerptCandidates.isEmpty() ? null : planTimeBlock(command, dynamicContext,
+                startChapter, maxDeliverable, MiniArcClock.planTimeline(history, startChapter, excerptBounds.startChapter()),
+                arc);
+        PackResult packed = packPlanBlocks(budget, plan.blocks(), compact, recent);
+        BlockSpec growth = startChapter > 1 ? growthReference(arc, packed, budget, true) : null;
+        int spare = budget - packed.renderedLength() - (growth == null ? 0 : growth.content().length() + 2);
+        int allowance = Math.min(PREV_ARC_EXCERPT_MAX_CHARS, Math.max(0, spare - 2));
+        String excerpt = renderPrevArcExcerpt(excerptCandidates, startChapter - 1, allowance);
+        BlockSpec extra = StringUtils.isBlank(excerpt) ? openingBlock(command, startChapter, packed, budget)
+                : new BlockSpec("上一幕正文节选", 5, excerpt, false);
+        int remaining = spare - (extra == null ? 0 : extra.content().length() + 2);
+        BlockSpec agreement = agreementContext(history, prevArc, arc.effectiveFacts(), packed, remaining,
+                protagonistCanonicalName(command.getStoryContextEntity()));
+        int unspent = remaining - (agreement == null ? 0 : agreement.content().length() + 2);
+        return renderPackedBlocks(plan.forDisplay(packed, recent, unspent), budget, "小幕排戏输入", startChapter,
+                dynamicContext.getUsedPromptMap(), promptPrefix, "排戏任务", growth, agreement, extra);
+    }
+
+    // 上幕可能只写了后果。回看再前一幕，给旧约定补一条实际结果，词面相关不能判定履约。
+    private static BlockSpec agreementContext(List<ChapterSummaryEntity> history, PrevArcBounds prev,
+                                              List<BibleFact> facts, PackResult packed, int remaining, String protagonist) {
+        if (prev == null || !prev.hasResult() || remaining <= 2) return null;
+        PrevArcBounds earlier = immediatePrevArc(history, prev.startChapter());
+        if (earlier == null || !earlier.hasResult()) return null;
+        List<String> keys = new ArrayList<>();
+        for (ArcFactChange change : earlier.changes()) {
+            if (change != null && "END".equalsIgnoreCase(change.getOperation())
+                    && "AGREEMENT".equalsIgnoreCase(change.getCategory())) keys.add(change.getKey());
+        }
+        for (BibleFact f : facts) {
+            if (!"AGREEMENT".equalsIgnoreCase(f.getCategory()) || f.getChapterNo() == null
+                    || f.getChapterNo() >= earlier.startChapter()) continue;
+            String line = factLine(f);
+            if (packed.planEvidence().anyMatch(s -> s.endsWith(line))) keys.add(f.getKey());
+        }
+        String best = null;
+        int bestHits = 2; // 三个不同双字词，避免只命中一个三字人名
+        for (String sentence : splitAuthorUnits(earlier.result())) {
+            if (packed.planEvidence().anyMatch(s -> s.contains(sentence))) continue;
+            for (String key : keys) {
+                int hits = lexicalTokenHits(StringUtils.remove(key, protagonist), sentence);
+                if (hits > bestHits) {
+                    best = sentence;
+                    bestHits = hits;
+                }
+            }
+        }
+        if (best == null) return null;
+        String text = "【第" + earlier.endChapter() + "章幕末结果，核对旧约定是否已办结】\n" + best;
+        return text.length() + 2 <= remaining ? new BlockSpec("旧约定后续", 6, text, false) : null;
+    }
+
+    /** 仅重排已取得的材料。优先留最近一幕的完整记录，再不够就一并去掉篇幅问题。 */
+    private static PackResult packPlanBlocks(int budget, List<BlockSpec> blocks, BlockSpec compact, RecentReviews recent) {
+        PlanHistory mode = recent.full().isEmpty() ? PlanHistory.OPENING : PlanHistory.WITH_LENGTH;
+        blocks.add(new BlockSpec("排戏任务", 1, planTaskInstruction(mode), true));
+        PackResult packed = packBlockSpecs(budget, blocks, "小幕排戏输入", compact);
+        if (mode == PlanHistory.OPENING || packed.admitted().containsKey(RECENT_LENGTH)) return packed;
+        if (!recent.latest().equals(recent.full())) {
+            blocks.replaceAll(b -> RECENT_LENGTH.equals(b.label())
+                    ? new BlockSpec(RECENT_LENGTH, b.priority(), recent.latest(), false) : b);
+            packed = packBlockSpecs(budget, blocks, "小幕排戏输入", compact);
+            if (packed.admitted().containsKey(RECENT_LENGTH)) return packed;
+        }
+        blocks.removeIf(b -> RECENT_LENGTH.equals(b.label()) || "排戏任务".equals(b.label()));
+        blocks.add(new BlockSpec("排戏任务", 1, planTaskInstruction(PlanHistory.WITHOUT_LENGTH), true));
+        return packBlockSpecs(budget, blocks, "小幕排戏输入", compact);
+    }
+
+    /** 人物、事实、原文及收官材料全部按原输入准入后，才合并模型可见的方向区。 */
+    private record PlanBlocks(List<BlockSpec> blocks, String outline, String style) {
+        PackResult forDisplay(PackResult packed, RecentReviews recent, int unspent) {
+            Map<String, String> admitted = new HashMap<>(packed.admitted());
+            String reserved = admitted.get(RECENT_LENGTH);
+            if (reserved != null) {
+                // 旧档真实分幕可能比计费分组长。先保住其余材料，再从最近一幕开始整条放入。
+                String display = recent.display(reserved.length() + unspent, !reserved.equals(recent.full()));
+                if (display.isEmpty()) {
+                    admitted.remove(RECENT_LENGTH);
+                    admitted.put("排戏任务", planTaskInstruction(PlanHistory.WITHOUT_LENGTH));
+                } else {
+                    admitted.put(RECENT_LENGTH, display);
+                }
+            }
+            String direction = java.util.stream.Stream.of(admitted.remove("时间与篇幅参照"),
+                            admitted.remove("全书篇幅安排"), outline, style)
+                    .filter(StringUtils::isNotBlank).collect(java.util.stream.Collectors.joining("\n"));
+            admitted.remove("相关大纲原文");
+            admitted.remove("风格世界与主角");
+            admitted.put("排戏方向", direction);
+            List<BlockSpec> present = new ArrayList<>();
+            for (BlockSpec b : packed.present()) {
+                switch (b.label()) {
+                    case "时间与篇幅参照" -> present.add(new BlockSpec("排戏方向", 2, direction, true));
+                    case "全书篇幅安排", "相关大纲原文", "风格世界与主角" -> { }
+                    default -> present.add(b);
+                }
+            }
+            return new PackResult(present, admitted);
+        }
+    }
+
+    private PlanBlocks buildPlanBlocks(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
                                             List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
-                                            AuthorBible bible, List<BibleFact> activeFacts, String timeRef) {
+                                            AuthorBible bible, ArcContext arc, String timeRef, String recent, Integer prevArcStart,
+                                            HistoryManuscriptLookupService lookup) {
         StoryContextEntity story = command.getStoryContextEntity();
+        String protagonistName = protagonistCanonicalName(story);
+        List<BibleFact> activeFacts = arc.effectiveFacts();
         List<BlockSpec> blocks = new ArrayList<>();
 
         String guidance = authorRequirements(command, history, startChapter)
@@ -501,29 +859,50 @@ public class MiniArcPlannerService {
                 + StoryAuthoringService.renderGuidance(story, startChapter, startChapter, true);
         blocks.add(new BlockSpec("作者当前要求", 1, guidance, true));
 
-        String outlineWindow = outlineWindowText(story, history, startChapter);
-        String outlineHint = currentOutlineSegmentText(story, history, startChapter);
-        blocks.add(planTimeBlock(command, dynamicContext, startChapter, maxDeliverable, timeRef));
+        String outlineWindow = outlineWindowText(story, history, startChapter, arc.alignment());
+        String outlineHint = arc.outlineHint();
+        blocks.add(planTimeBlock(command, dynamicContext, startChapter, maxDeliverable, timeRef, arc));
 
-        StringBuilder outlineBlock = new StringBuilder();
-        if (StringUtils.isNotBlank(outlineWindow)) {
-            outlineBlock.append("【相关大纲原文】\n").append(outlineWindow).append("\n");
-        } else if (StringUtils.isNotBlank(story.getChapterGoal())) {
-            outlineBlock.append("【作者章节目标原文】\n").append(story.getChapterGoal().strip()).append("\n");
+        var charStatus = arc.characters();
+        Set<String> topCoveredFactKeys = charStatus.coveredFactKeys();
+        blocks.add(new BlockSpec("当前人物与成长现状", 4, charStatus.renderForPlan(), false));
+
+        if (!arc.schoolHistory().isEmpty()) {
+            blocks.add(new BlockSpec("历史学校出处", 4, arc.schoolHistory(), false));
         }
+        String chapterGoal = story == null ? "" : StringUtils.stripToEmpty(story.getChapterGoal());
+        String heading = arc.outlineReferenceOnly() ? "【作者大纲参考段原文】\n"
+                : outlineWindow.isBlank() ? "【作者章节目标原文】\n" : "【相关大纲原文】\n";
+        String window = StringUtils.defaultIfBlank(outlineWindow, chapterGoal);
+        String hint = "";
         if (StringUtils.isNotBlank(outlineHint) && !outlineWindow.contains(outlineHint)) {
-            outlineBlock.append("【相关大纲段原文】\n").append(outlineHint).append("\n");
+            hint = (arc.outlineReferenceOnly() ? "【作者大纲参考段原文】\n" : "【相关大纲段原文】\n")
+                    + outlineHint + "\n";
         }
-        blocks.add(new BlockSpec("相关大纲原文", 1, outlineBlock.toString().strip(), true));
-        if (StringUtils.isNotBlank(story.getOutline()) && outlineBlock.isEmpty()) {
+        String stageStatus = StageProgressTracker.renderForPlanPrompt(arc.stage(), startChapter, outlineHint);
+        String status = StringUtils.isBlank(stageStatus) ? "" : stageStatus + "\n";
+        String outlineBlock = (window.isBlank() ? "" : heading + window + "\n") + hint + status;
+        blocks.add(new BlockSpec("相关大纲原文", 1, outlineBlock.strip(), true));
+        // 单独按预算准入，不将远段混进人物、事实检索的焦点或写手的当前大纲。
+        var finale = MiniArcFinalePlan.forPlanning(story == null ? null : story.getChapterGoal(),
+                dynamicContext.getMaxChapterCount(), startChapter, arc.stage(), outlineBlock);
+        if (!finale.guidance().isBlank()) {
+            blocks.add(new BlockSpec("全书篇幅安排", 1, finale.guidance(), false));
+        }
+        if (!finale.source().isBlank()) {
+            blocks.add(new BlockSpec("收官参考", 1, "【作者收官原文，仅供排戏对照】\n" + finale.source(), false));
+        }
+        if (story != null && StringUtils.isNotBlank(story.getOutline()) && outlineBlock.isEmpty()) {
             // 整书故事概述只在缺少有效大纲时作为方向来源，不再每幕自动重复加入
             blocks.add(new BlockSpec("故事概述", 4, "【作者故事概述原文】\n" + story.getOutline().strip(), true));
         }
 
-        StringBuilder base = new StringBuilder("类型：").append(StringUtils.defaultString(story.getTheme()))
-                .append("。格调：").append(StringUtils.defaultString(story.getStyle()))
-                .append("。语气：").append(StringUtils.defaultString(story.getTone())).append("。\n");
-        if (StringUtils.isNotBlank(story.getPerspective())) {
+        String theme = story == null ? "" : StringUtils.defaultString(story.getTheme());
+        String style = story == null ? "" : StringUtils.defaultString(story.getStyle());
+        String tone = story == null ? "" : StringUtils.defaultString(story.getTone());
+        String originalStyle = "类型：" + theme + "。格调：" + style + "。语气：" + tone + "。\n";
+        StringBuilder base = new StringBuilder();
+        if (story != null && StringUtils.isNotBlank(story.getPerspective())) {
             base.append("视角：").append(story.getPerspective().strip()).append("\n");
         }
         List<BibleUnit> visible = bible == null ? bibleUnits(story) : bible.visibleUnits();
@@ -534,44 +913,120 @@ public class MiniArcPlannerService {
                     .append(text).append('\n');
         }
         String lastResult = previousArcResult(history, startChapter);
-        blocks.add(new BlockSpec("风格世界与主角", 2, base.toString().strip(), true));
+        blocks.add(new BlockSpec("风格世界与主角", 2, (originalStyle + base).strip(), true));
         String focus = guidance + "\n" + outlineBlock + "\n" + lastResult;
         addRelevantCast(blocks, visible, focus, true);
 
         String progressText = renderProgressProjection(history, lastResult,
                 StringUtils.defaultString(outlineWindow) + "\n" + StringUtils.defaultString(outlineHint)
-                        + "\n" + StringUtils.defaultString(story.getOutline()), 4200);
+                        + "\n" + (story == null ? "" : StringUtils.defaultString(story.getOutline())), 3200);
         blocks.add(new BlockSpec("已经写过的重要经历", 3, progressText, false));
 
-        String recent = recentReviewBlock(history, startChapter, 3600);
-        blocks.add(new BlockSpec("近期各幕篇幅与章名", 2, recent, false));
+        blocks.add(new BlockSpec(RECENT_LENGTH, 2, recent, false));
 
         if (!lastResult.isBlank()) {
             blocks.add(new BlockSpec("上一幕实际结果", 2, "【上一幕实际结果】\n" + lastResult, true));
         }
 
-        addFactBlocks(blocks, List.of(), activeFacts, focus, 4);
-        blocks.add(new BlockSpec("排戏任务", 1, planTaskInstruction(story), true));
-        return blocks;
+        // 预算去重：剔除已在顶部【当前人物与成长现状】完整呈现的住址与职业事实，避免同条状态重复占用排戏预算
+        List<BibleFact> planSelectedFacts = selectFactsForPlanning(story, activeFacts, focus,
+                protagonistName, startChapter, 1200, topCoveredFactKeys);
+        addFactBlocks(blocks, planSelectedFacts, activeFacts, focus, 4, topCoveredFactKeys);
+
+        // 排戏前轻量远期语义召回（仅在 NVTB 向量通道可用且有远期高置信正文命中时加入，priority=5 不挤占任何核心块）
+        if (memoryEnabled() && lookup != null && dynamicContext.getStoryDir() != null) {
+            HybridMemoryRetriever.VectorPassageSearcher vecSearcher = vectorSearcherFor(command, dynamicContext);
+            if (vecSearcher != null) {
+                String remoteQuery = StringUtils.defaultString(lastResult) + "\n" + StringUtils.defaultString(outlineHint);
+                String remoteEvidence = HybridMemoryRetriever.recallRemoteEvidenceForPlanning(
+                        history, lookup, remoteQuery, startChapter, prevArcStart, vecSearcher, 420);
+                if (StringUtils.isNotBlank(remoteEvidence)) {
+                    blocks.add(new BlockSpec("相关历史正文线索", 5, remoteEvidence, false));
+                }
+            }
+        }
+        // 同一行可能同时含阶段事件和跨段要求，窗口内的段落整段保留。
+        // 同一作者段在窗口中可能已去掉段间分号。只消除完整重复，不改参与检索的原文。
+        if (!hint.isEmpty() && window.contains(StringUtils.stripEnd(outlineHint, "；;"))) hint = "";
+        String displayOutline = (window.isBlank() ? "" : heading + window + "\n") + hint + status;
+        return new PlanBlocks(blocks, displayOutline.strip(),
+                styleDisplay(theme.strip(), style.strip(), tone.strip(), base.toString().strip()));
+    }
+
+    private static String styleDisplay(String theme, String style, String tone, String base) {
+        List<String> fields = new ArrayList<>();
+        if (!theme.isEmpty()) fields.add("类型：" + theme);
+        if (!style.isEmpty()) fields.add((style.equals(tone) ? "格调与语气：" : "格调：") + style);
+        if (!tone.isEmpty() && !tone.equals(style)) fields.add("语气：" + tone);
+        // 视角和放行的世界、主角原文完整保留。
+        if (!base.isEmpty()) fields.add(base);
+        return String.join("\n", fields);
     }
 
     private BlockSpec planTimeBlock(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
-                                    int startChapter, int maxDeliverable, String timeRef) {
+                                    int startChapter, int maxDeliverable, String timeRef,
+                                    ArcContext arc) {
+        var clockState = arc.clock();
         StringBuilder timeBlock = new StringBuilder();
         timeBlock.append("当前故事进度：下一章从第 ").append(startChapter).append(" 章写起");
-        if (dynamicContext.getMaxChapterCount() != null) {
-            timeBlock.append("，全书章数上限 ").append(dynamicContext.getMaxChapterCount()).append(" 章");
+        Integer cap = dynamicContext.getMaxChapterCount();
+        int remaining = cap == null ? 0 : cap - startChapter + 1;
+        if (remaining > 0) {
+            timeBlock.append("，全书上限 ").append(cap).append(" 章，含本章还可写 ").append(remaining).append(" 章");
         }
-        timeBlock.append("（章号只是交付计数，到达某章号不代表大纲某段剧情已完成）。\n");
-        timeBlock.append("本幕参考篇幅约 ").append(softArcWordCount(command, maxDeliverable)).append(" 字，按此取舍重点，重复过程可以跳过。");
+        timeBlock.append("（章号只计交付，不代表剧情已完成）。\n");
+        long softWords = softArcWordCount(command, maxDeliverable);
+        timeBlock.append("本幕参考篇幅约 ").append(softWords).append(" 字，");
+        if (remaining == 1) {
+            timeBlock.append("本章到达全书上限，安排自然收笔，避免罗列补账。");
+        } else if (mayReachBookEnd(command, remaining, maxDeliverable, softWords)) {
+            timeBlock.append("本幕可能到达全书上限，优先收束已有冲突与关系，若关键后果已落定就自然收笔。");
+        } else if (remaining > 1 && remaining <= MAX_CHAPTERS_PER_ARC) {
+            timeBlock.append("接近全书上限，集中收束已有冲突与关系。");
+        } else {
+            timeBlock.append("按此取舍重点，重复过程可以跳过。");
+        }
         if (StringUtils.isNotBlank(timeRef)) {
             timeBlock.append("\n【已写时间线】").append(timeRef);
+        }
+        if (clockState != null && clockState.hasAnySignal()) {
+            StringBuilder panel = new StringBuilder();
+            if (StringUtils.isNotBlank(clockState.trustedAnchor())) {
+                panel.append("可信时间锚：").append(clockState.trustedAnchor()).append("；");
+            }
+            if (StringUtils.isNotBlank(clockState.currentSceneTime())) {
+                panel.append("当前场景时间：").append(clockState.currentSceneTime()).append("；");
+            }
+            if (StringUtils.isNotBlank(clockState.elapsedTime())) {
+                panel.append("累计经过：").append(clockState.elapsedTime()).append("；");
+            }
+            var status = arc.characters();
+            if (StringUtils.isNotBlank(status.growthStage())) {
+                panel.append("成长阶段：").append(status.growthStage()).append("；");
+                if (status.ageCaveat() != null) panel.append(status.ageCaveat()).append("；");
+            }
+            if (!panel.isEmpty()) {
+                timeBlock.append("\n【当前时间与成长状态】").append(StringUtils.removeEnd(panel.toString(), "；"));
+            }
         }
         return new BlockSpec("时间与篇幅参照", 2, timeBlock.toString().strip(), true);
     }
 
-    /** 仅接受历史末章号恰为 startChapter - 1、有合法 arcReview 边界且 result 非空的紧邻上幕。 */
-    private static PrevArcBounds immediatePrevArc(List<ChapterSummaryEntity> history, int startChapter) {
+    /**
+     * 紧邻上幕的起止章只取决于已提交的幕末记录与合法范围，不依赖交接文字是否为空。
+     * 末章缺失、起章非法或历史缺口处直接返回空，不跨缺口借用更早一幕。
+     */
+    static PrevArcBounds immediatePrevArc(List<ChapterSummaryEntity> history, int startChapter) {
+        ChapterSummaryEntity end = adjacentArcEnd(history, startChapter);
+        if (end == null || end.getArcReview() == null) return null;
+        ArcReview review = end.getArcReview();
+        return new PrevArcBounds(review.getStartChapter(), end.getChapterNo(),
+                StringUtils.trimToEmpty(review.getResult()),
+                end.getFactChanges() == null ? List.of() : end.getFactChanges());
+    }
+
+    /** 时钟与交接文字共用同一段连续历史。旧式单章没有幕记录，仍允许读取紧邻章摘要。 */
+    private static ChapterSummaryEntity adjacentArcEnd(List<ChapterSummaryEntity> history, int startChapter) {
         if (startChapter <= 1 || history == null || history.isEmpty()) {
             return null;
         }
@@ -582,18 +1037,19 @@ public class MiniArcPlannerService {
                 end = s;
             }
         }
-        if (end == null || end.getArcReview() == null) {
-            return null;
-        }
+        if (end == null || end.getArcReview() == null) return end;
         Integer arcStart = end.getArcReview().getStartChapter();
         if (arcStart == null || arcStart < 1 || arcStart > expectedEnd) {
             return null;
         }
-        String directResult = StringUtils.trimToEmpty(end.getArcReview().getResult());
-        if (directResult.isEmpty()) {
-            return null;
+        if (arcStart == expectedEnd) return end;
+        // 允许历史乱序，重复章号不能填补缺失章。
+        Set<Integer> covered = new HashSet<>();
+        for (ChapterSummaryEntity s : history) {
+            Integer chapter = s == null ? null : s.getChapterNo();
+            if (chapter != null && chapter >= arcStart && chapter <= expectedEnd) covered.add(chapter);
         }
-        return new PrevArcBounds(arcStart, expectedEnd, directResult);
+        return covered.size() == startChapter - arcStart ? end : null;
     }
 
     /** 复现第 23、24 项上幕限量取证：限定上幕区间检索，本地按分数稳定重排，取真实非空叙述段。 */
@@ -721,10 +1177,7 @@ public class MiniArcPlannerService {
 
     /** 上一幕交接结果：只取紧邻的已提交上幕；result 缺失时退回 progress.outcome、brief 或末章摘要，空字符串不回填。 */
     static String previousArcResult(List<ChapterSummaryEntity> history, int startChapter) {
-        if (history == null || history.isEmpty()) return "";
-        ChapterSummaryEntity end = history.stream()
-                .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < startChapter)
-                .max(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo)).orElse(null);
+        ChapterSummaryEntity end = adjacentArcEnd(history, startChapter);
         if (end == null) return "";
         ArcReview review = end.getArcReview();
         if (review == null) return StringUtils.stripToEmpty(end.getSummary());
@@ -751,46 +1204,34 @@ public class MiniArcPlannerService {
         String name = StringUtils.defaultIfBlank(
                 StoryCommandAssembler.mechanismIdentifier(features.getCheatMechanismName()), "未命名金手指");
         sb.append("核心机制「").append(name).append("」：");
-        Integer interval = StoryCommandAssembler.explicitCheatUsageInterval(features.getCheatUsageInterval());
-        if (interval == null) {
-            sb.append("按剧情需要自然体现");
-        } else if (interval == 1) {
-            sb.append("每章至少有一次有意义的使用");
-        } else {
-            int last = history == null ? 0 : history.stream()
-                    .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < startChapter
-                            && Boolean.TRUE.equals(s.getCheatMechanismUsed()))
-                    .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0);
-            sb.append("连续 ").append(interval).append(" 章内至少有一次有意义的使用。")
-                    .append(last == 0 ? "尚无确认使用记录" : "上次确认在第 " + last + " 章")
-                    .append(last + interval <= startChapter ? "，本幕开篇即须体现"
-                            : "，最迟第 " + (last + interval) + " 章再次体现");
-        }
-        return sb.append("。普通提及不计，避免反复介绍原理。\n").toString();
+        sb.append(StoryCommandAssembler.mechanismUsageHint(features.getCheatUsageInterval()));
+        int last = history == null ? 0 : history.stream()
+                .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < startChapter
+                        && Boolean.TRUE.equals(s.getCheatMechanismUsed()))
+                .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0);
+        if (last > 0) sb.append("。上次确认在第 ").append(last).append(" 章");
+        return sb.append("。结合剧情让能力影响判断、选择或结果，避免刻意展示和反复解释原理。\n").toString();
     }
 
-    private static String planTaskInstruction(StoryContextEntity story) {
-        return """
-                翻看大纲和已经写过的故事，想想接下来一段经历里，哪些变化值得读者亲历，哪些过程可以顺带交代。选出眼下最值得写的一幕，告诉写手大致从何时写起和你想写出什么，具体写法留给他。
+    private static String planTaskInstruction(PlanHistory mode) {
+        String opening = mode == PlanHistory.OPENING
+                ? "翻看大纲和已经写过的故事，想想接下来一段经历里，哪些变化值得读者亲历，哪些过程可以顺带交代。选出眼下最值得写的一幕，告诉写手大致从何时写起和你想写出什么，具体写法留给他。"
+                : (mode == PlanHistory.WITH_LENGTH ? "前几幕花了多少篇幅，" : "") + "人物的处境有了什么不同？若把眼前的事一句带过，读者会错过什么？对照大纲，选最值得亲历的一幕，告诉写手从何时写起、想写出什么，具体写法留给他。";
+        return opening + "\n" + """
                 要求：
                 - 不排逐章戏，不预写场景清单、胜负或章节数；一幕是一段连贯经历。
                 - 大纲只用于把握方向，给写手的构想不得夹带未揭晓的身份、暗号、远期结局。严格遵守已给人物的称谓和行为禁忌，不能用破例制造戏剧转折。
                 - 优先承接已经写过的重要结果与当前相关的大纲方向，不重复已经亲历过的关键第一次。
-                - 结合时间线、大纲跨度和已用篇幅安排进展。已充分表现的过程可以跨过，章号和大纲年份只作参照。
+                - 结合时间线、大纲跨度%s安排进展。已充分表现的过程可以跨过，章号和大纲年份只作参照。
                 - 确实拿不准、需要核实的关键往事，可在 queries 写少量短查询（具体人物+具体条件或原话主题）；不需要核实就留空。
                 只输出 JSON：
-                {"when":"大致从何时写起与大致时间跨度意图","conception":"给写手的眼前构想（一段完整叙述）","queries":[],"outlineRef":"关联的大纲原文短句或段引用"}
-                """;
+                {"when":"大致从何时写起与大致时间跨度意图","conception":"给写手的眼前构想（一段完整叙述）","queries":[]}
+                """.formatted(mode == PlanHistory.WITHOUT_LENGTH ? "" : "和已用篇幅");
     }
 
     /** 执行排戏调用（CHAPTER_PLAN 路由），失败重试一次，不做 deterministicArc 兜底。 */
     public ArcIdea planArc(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
-                           String prompt, int startChapter, String outlineRefHint) {
-        return planArc(command, dynamicContext, prompt, startChapter, outlineRefHint, null);
-    }
-
-    public ArcIdea planArc(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
-                           String prompt, int startChapter, String outlineRefHint, AuthorBible bible) {
+                           String prompt, int startChapter, AuthorBible bible) {
         StoryContextEntity story = command.getStoryContextEntity();
         StoryVO storyVO = command.getStoryVO() != null ? command.getStoryVO()
                 : (storyProperties != null ? storyProperties.toStoryVO() : null);
@@ -828,10 +1269,8 @@ public class MiniArcPlannerService {
                             }
                         }
                     }
-                    String ref = StringUtils.isNotBlank(out.getOutlineRef())
-                            ? StringUtils.left(out.getOutlineRef().strip(), 200) : outlineRefHint;
                     ArcIdea idea = new ArcIdea(StringUtils.trimToEmpty(out.getWhen()),
-                            out.getConception().strip(), List.copyOf(queries), ref);
+                            out.getConception().strip(), List.copyOf(queries));
                     String violation = bible == null ? ""
                             : ArcConstraintGuard.check(llmInvokeService, command, dynamicContext, bible, idea, startChapter);
                     if (StringUtils.isNotBlank(violation)) {
@@ -896,18 +1335,40 @@ public class MiniArcPlannerService {
                                              ArcIdea idea, int startChapter,
                                              List<BibleFact> activeFacts, AuthorBible bible,
                                              String prevTail) {
+        return selectForArc(command, dynamicContext, history, lookup, idea, startChapter,
+                arcContext(command.getStoryContextEntity(), history, startChapter, activeFacts), bible, prevTail);
+    }
+
+    public MaterialSelection selectForArc(ArmoryCommandEntity command,
+                                             DefaultArmoryFactory.DynamicContext dynamicContext,
+                                             List<ChapterSummaryEntity> history,
+                                             HistoryManuscriptLookupService lookup,
+                                             ArcIdea idea, int startChapter,
+                                             ArcContext arc, AuthorBible bible,
+                                             String prevTail) {
+        List<BibleFact> effectiveFacts = arc.effectiveFacts();
         String contextText = StringUtils.defaultString(idea.conception()) + "\n" + String.join("\n", idea.queries());
         List<Candidate> candidates = new ArrayList<>();
+        List<BibleFact> factPool;
         List<String> tail = StringUtils.isNotBlank(prevTail) ? tailParagraphs(prevTail) : List.of();
         if (memoryEnabled() && lookup != null && dynamicContext.getStoryDir() != null) {
-            candidates = collectCandidates(history, lookup, idea, contextText, startChapter, activeFacts);
+            HybridMemoryRetriever.VectorPassageSearcher vecSearcher = vectorSearcherFor(command, dynamicContext);
+            HybridMemoryRetriever.HybridSelectionPool hybrid = HybridMemoryRetriever.collectForSelection(
+                    history, lookup, idea, contextText, startChapter, effectiveFacts, vecSearcher);
+            candidates = new ArrayList<>(hybrid.candidates());
+            factPool = hybrid.structuredFacts();
+            if (dynamicContext.getUsedPromptMap() != null) {
+                dynamicContext.getUsedPromptMap().put(
+                        "mini-arc-select-第" + startChapter + "章:hybrid-stats", hybrid.stats().summary());
+            }
             if (!tail.isEmpty()) {
                 // 尾文已在选材提示中。整段覆盖直接移除；部分覆盖在渲染阶段仅对大段重复折叠，短问答保留完整。
                 candidates.removeIf(c -> c.passage() != null && c.passage().endChapterNo() == startChapter - 1
                         && withoutTailOverlap(c.text(), tail).isEmpty());
             }
+        } else {
+            factPool = HybridMemoryRetriever.selectStructuredFacts(effectiveFacts, contextText, 6000);
         }
-        List<BibleFact> factPool = selectRelevantFacts(activeFacts, contextText, 6000);
         // 未放行的句子不能仅因构想中提及同一角色就进入候选。只有已写明的内容可供选材复核。
         if (bible != null && history != null && !history.isEmpty()) {
             String disclosed = previousArcResult(history, startChapter) + "\n" + StringUtils.defaultString(prevTail);
@@ -958,7 +1419,7 @@ public class MiniArcPlannerService {
                     Candidate c = candidates.get(candidateIndex++);
                     if (isDuplicateCandidate(c, admittedCandidates)) continue;
                     Candidate numbered = new Candidate("C" + (admittedCandidates.size() + 1),
-                            c.kind(), c.chapterNo(), c.sourceLabel(), c.text(), c.score(), c.passage());
+                            c.kind(), c.chapterNo(), c.sourceLabel(), c.text(), c.score(), c.passage(), c.vectorOnly());
                     CandidateDisplay display = selectionCandidateDisplay(numbered, startChapter, tail);
                     String line = display.renderedLine();
                     if (used + line.length() > remaining) continue;
@@ -979,19 +1440,26 @@ public class MiniArcPlannerService {
             factByRef.put("B" + (i + 1), admittedFacts.get(i));
         }
         if (llmInvokeService == null || storyVO == null) {
-            // 无模型路径只能从已准入材料中按相关度选择，不能直接放行未公开作者原文
+            // 无模型路径只能从已准入材料中按相关度或已核实向量语义选择，不能直接放行未公开作者原文
             List<Candidate> direct = admittedCandidates.stream()
                     .filter(c -> !"AUTHOR".equals(c.kind())
-                            && lexicalOverlap(c.text(), contextText) > 0)
+                            && (lexicalOverlap(c.text(), contextText) > 0
+                            || c.vectorOnly()))
                     .toList();
             return new MaterialSelection(direct,
-                    selectRelevantFacts(admittedFacts, contextText, 1200), false);
+                    HybridMemoryRetriever.selectStructuredFacts(admittedFacts, contextText, 1200), false);
         }
         StringBuilder materials = new StringBuilder();
         for (var entry : factByRef.entrySet()) {
             materials.append(factLine(entry.getKey(), entry.getValue()));
         }
-        for (Candidate c : admittedCandidates) materials.append(displayLines.getOrDefault(c.id(), candidateLine(c)));
+        // 只移动最终请求里的完整 C 块。编号随原文移动，解析、纠偏与程序降级仍使用原始准入集合。
+        List<Candidate> displayOrder = admittedCandidates;
+        if (storyMemoryProperties != null && storyMemoryProperties.isMiniArcBm25Rerank()
+                && lookup != null && memoryEnabled() && admittedCandidates.size() > 1) {
+            displayOrder = lookup.bm25().order(contextText, admittedCandidates, visibilities);
+        }
+        for (Candidate c : displayOrder) materials.append(displayLines.get(c.id()));
         String prompt = prefix + materials;
         PromptContext ctx = PromptContext.builder()
                 .theme(command.getStoryContextEntity().getTheme())
@@ -1086,12 +1554,31 @@ public class MiniArcPlannerService {
         }
     }
 
+    private HybridMemoryRetriever.VectorPassageSearcher vectorSearcherFor(ArmoryCommandEntity command,
+                                                                          DefaultArmoryFactory.DynamicContext dynamicContext) {
+        if (storyMemoryService == null || storyMemoryService.isDisabled()
+                || dynamicContext == null || dynamicContext.getStoryDir() == null) {
+            return null;
+        }
+        StoryVO storyVO = command != null && command.getStoryVO() != null ? command.getStoryVO()
+                : (storyProperties != null ? storyProperties.toStoryVO() : null);
+        StoryVO.Module module = storyVO == null ? null : storyVO.getModule();
+        if (module == null) {
+            return null;
+        }
+        java.nio.file.Path dir = dynamicContext.getStoryDir();
+        return (query, beforeChapter, limit) ->
+                storyMemoryService.searchMiniArcPassages(module, dir, query, beforeChapter, limit);
+    }
+
     private MaterialSelection programSelection(List<Candidate> candidates, List<BibleFact> factPool, ArcIdea idea) {
         List<Candidate> direct = candidates.stream()
                 .filter(c -> !"AUTHOR".equals(c.kind()))
-                .filter(c -> c.passage() != null && lexicalOverlap(c.text(), idea.conception()) > 0)
+                .filter(c -> c.passage() != null
+                        && (lexicalOverlap(c.text(), idea.conception()) > 0
+                        || c.vectorOnly()))
                 .toList();
-        return new MaterialSelection(direct, selectRelevantFacts(factPool, idea.conception(), 1200), false);
+        return new MaterialSelection(direct, HybridMemoryRetriever.selectStructuredFacts(factPool, idea.conception(), 1200), false);
     }
 
     private static int candidatePriorityTier(String kind) {
@@ -1106,7 +1593,7 @@ public class MiniArcPlannerService {
             int overlapChars = c.text().length() - prefixOnly.length();
             if (!prefixOnly.isEmpty() && overlapChars > SELECTION_TAIL_FOLD_THRESHOLD) {
                 String rendered = "[" + c.id() + "]（" + c.sourceLabel() + "）\n"
-                        + prefixOnly + "\n（后续 " + overlapChars + " 字已见下方上章结尾）\n\n";
+                        + prefixOnly + "\n（后续 " + overlapChars + " 字已见上方上章结尾）\n\n";
                 return new CandidateDisplay(rendered, prefixOnly, c.text().substring(prefixOnly.length()));
             }
         }
@@ -1183,166 +1670,6 @@ public class MiniArcPlannerService {
         return result;
     }
 
-    private List<Candidate> collectCandidates(List<ChapterSummaryEntity> history,
-                                              HistoryManuscriptLookupService lookup,
-                                              ArcIdea idea, String contextText, int startChapter,
-                                              List<BibleFact> activeFacts) {
-        List<Candidate> raw = new ArrayList<>();
-        Map<String, HistoryManuscriptLookupService.Passage> passageDedup = new LinkedHashMap<>();
-        Map<String, BibleFact> activeByIdentity = new LinkedHashMap<>();
-        if (activeFacts != null) {
-            for (BibleFact f : activeFacts) {
-                if (f != null) activeByIdentity.put(DynamicBible.identityKey(f), f);
-            }
-        }
-
-        // 上幕问答单独合并，优先进入选材，避免检索扩窗截掉答复。入选时统一去重。
-        List<HistoryManuscriptLookupService.Passage> recent = new ArrayList<>();
-        if (history != null) {
-            ChapterSummaryEntity prev = null;
-            for (ChapterSummaryEntity s : history) {
-                if (s != null && Integer.valueOf(startChapter - 1).equals(s.getChapterNo())
-                        && s.getArcReview() != null) {
-                    prev = s;
-                }
-            }
-            if (prev != null) {
-                for (var near : prev.getArcReview().nearSourcesOrEmpty()) {
-                    if (near == null || near.getChapterNo() == null || near.getParagraphStart() == null
-                            || near.getParagraphEnd() == null) continue;
-                    var pass = lookup.passagesForRange(near.getChapterNo(), near.getEndChapterNo(),
-                            near.getParagraphStart(), near.getParagraphEnd());
-                    if (pass != null) {
-                        recent.add(pass);
-                    }
-                }
-            }
-        }
-
-        // 1. 已知实写进展出处直取（不按上幕进展补写近期原文，避免多处重复）
-        if (history != null) {
-            for (int i = history.size() - 1; i >= 0; i--) {
-                ArcReview review = history.get(i).getArcReview();
-                if (review == null) continue;
-                for (ArcProgress p : review.progressOrEmpty()) {
-                    if (p.getChapterNo() == null || StringUtils.isBlank(p.getEvidence())) continue;
-                    double relevance = lexicalOverlap(p.getOutcome() + " " + p.getOutlineRef(), contextText);
-                    if (relevance <= 0) continue;
-                    var pass = lookup.sourceWindow(p.getChapterNo(), p.getEndChapterNo(),
-                            p.getParagraphStart(), p.getParagraphEnd(), p.getEvidence());
-                    if (pass != null) {
-                        passageDedup.putIfAbsent(pass.sourceKey(), pass);
-                    }
-                }
-            }
-
-            // 2. 历史变更（含 SET 与 END）分组找同一事项最新结果与出处
-            Map<String, List<ChapterSummaryEntity.ArcFactChange>> byFact = new LinkedHashMap<>();
-            for (ChapterSummaryEntity s : history) {
-                if (s == null || s.getFactChanges() == null) continue;
-                for (ArcFactChange ch : s.getFactChanges()) {
-                    if (ch == null || StringUtils.isBlank(ch.getKey())) continue;
-                    String groupKey = StringUtils.isNotBlank(ch.getFactId())
-                            ? "F:" + ch.getFactId() : "K:" + DynamicBible.factKey(ch.getKey(), ch.getCategory());
-                    byFact.computeIfAbsent(groupKey, k -> new ArrayList<>()).add(ch);
-                }
-            }
-            for (var entry : byFact.entrySet()) {
-                var changes = entry.getValue();
-                ArcFactChange first = changes.get(0);
-                ArcFactChange last = changes.get(changes.size() - 1);
-                BibleFact current = activeByIdentity.get(entry.getKey());
-                boolean ended = "END".equalsIgnoreCase(last.getOperation());
-                boolean stillActive = !ended && current != null && StringUtils.isNotBlank(current.getValue());
-                String value = stillActive ? current.getValue() : StringUtils.defaultIfBlank(last.getValue(), first.getValue());
-                double rel = lexicalOverlap(first.getKey() + " " + StringUtils.defaultString(value), contextText);
-                if (rel <= 0) continue;
-                // 活动事项已有 B 项。无论是否结束，首末出处都可以仅凭位置回取。
-                if (!stillActive) {
-                    String result = ended ? "已结束" : "当时记为「" + last.getValue() + "」";
-                    raw.add(new Candidate("", "FACT_HISTORY", last.getChapterNo(),
-                            "事项演变及最新结果（注意区分已结清与仍有效）",
-                            "历史事项「" + first.getKey() + "」最新记录：" + result + "。", 4.0 + rel * 3, null));
-                }
-                for (ArcFactChange change : first == last ? List.of(first) : List.of(first, last)) {
-                    if (change.getChapterNo() == null) continue;
-                    var pass = lookup.sourceWindow(change.getChapterNo(), change.getEndChapterNo(),
-                            change.getParagraphStart(), change.getParagraphEnd(), change.getEvidence());
-                    if (pass != null) passageDedup.putIfAbsent(pass.sourceKey(), pass);
-                }
-            }
-        }
-
-        // 3. 排戏显式 queries 专查保底：按单条 query 自身匹配分录取不同章 Top-2，不与泛构想长段落混排竞争
-        Set<Integer> preferredChapters = new LinkedHashSet<>();
-        for (Candidate c : raw) {
-            if (c.chapterNo() != null) preferredChapters.add(c.chapterNo());
-        }
-        List<HistoryManuscriptLookupService.Passage> queryPassages = new ArrayList<>();
-        for (String q : idea.queries()) {
-            if (StringUtils.isBlank(q)) continue;
-            var found = lookup.search(q, 8, 4000, preferredChapters.isEmpty() ? null : preferredChapters);
-            List<HistoryManuscriptLookupService.Passage> sorted = new ArrayList<>(found);
-            sorted.sort(Comparator.comparingDouble(HistoryManuscriptLookupService.Passage::score).reversed()
-                    .thenComparingInt(HistoryManuscriptLookupService.Passage::chapterNo));
-            Set<Integer> seenChaptersForQuery = new LinkedHashSet<>();
-            int picked = 0;
-            for (var pass : sorted) {
-                if (seenChaptersForQuery.add(pass.chapterNo()) && picked < 2) {
-                    queryPassages.add(pass);
-                    picked++;
-                }
-            }
-            for (var pass : found) {
-                if (lexicalOverlap(pass.text(), contextText) < 1) continue;
-                passageDedup.putIfAbsent(pass.sourceKey(), pass);
-            }
-        }
-
-        // 4. 按构想子句做原稿窗口检索（同一章不同段均可入选）
-        List<String> conceptionQueries = new ArrayList<>();
-        for (String clause : idea.conception().split("[，,；;。\\n]")) {
-            if (clause.strip().length() >= 6 && conceptionQueries.size() < 12) {
-                conceptionQueries.add(clause.strip());
-            }
-        }
-        if (conceptionQueries.isEmpty() && idea.queries().isEmpty()) {
-            conceptionQueries.add(idea.conception());
-        }
-        for (String q : conceptionQueries) {
-            var found = lookup.search(q, 24, 9000, preferredChapters.isEmpty() ? null : preferredChapters);
-            for (var pass : found) {
-                // 仅筛查询命中，避免合并改变来源范围后误删直取的上幕原话。
-                if (lexicalOverlap(pass.text(), contextText) < 1) continue;
-                passageDedup.putIfAbsent(pass.sourceKey(), pass);
-            }
-        }
-        for (var pass : lookup.deduplicatePassages(recent)) {
-            raw.add(originalCandidate("NEAR", pass, contextText));
-        }
-        for (var pass : lookup.deduplicatePassages(queryPassages)) {
-            raw.add(queryHitCandidate(pass));
-        }
-        for (var pass : lookup.deduplicatePassages(new ArrayList<>(passageDedup.values()))) {
-            raw.add(originalCandidate("ORIGINAL", pass, contextText));
-        }
-        return raw;
-    }
-
-    private static Candidate queryHitCandidate(HistoryManuscriptLookupService.Passage pass) {
-        String range = pass.chapterNo() == pass.endChapterNo() ? String.valueOf(pass.chapterNo())
-                : pass.chapterNo() + "至" + pass.endChapterNo();
-        return new Candidate("", "QUERY_HIT", pass.chapterNo(), "此前正文原文 · 第" + range + "章",
-                pass.text(), pass.score(), pass);
-    }
-
-    private static Candidate originalCandidate(String kind, HistoryManuscriptLookupService.Passage pass, String contextText) {
-        String range = pass.chapterNo() == pass.endChapterNo() ? String.valueOf(pass.chapterNo())
-                : pass.chapterNo() + "至" + pass.endChapterNo();
-        return new Candidate("", kind, pass.chapterNo(), "此前正文原文 · 第" + range + "章",
-                pass.text(), pass.score() + lexicalOverlap(pass.text(), contextText), pass);
-    }
-
     private static boolean isDuplicateCandidate(Candidate c, List<Candidate> admitted) {
         if (c.passage() == null) {
             String norm = c.text().strip().replaceAll("\\s+", "");
@@ -1354,7 +1681,14 @@ public class MiniArcPlannerService {
 
     // ==================== 正文材料装配 ====================
 
-    /** 篇幅仅作软参考：按单幕自然章数上限（最多 3 章）与单章目标估算，受正文输出上限约束。 */
+    // 分章在写完后进行。向上取整给实际篇幅留出不足一章的浮动，批次和作者修订边界仍优先。
+    private static boolean mayReachBookEnd(ArmoryCommandEntity command, int remaining, int maxDeliverable,
+                                           long softWords) {
+        return remaining > 1 && remaining <= maxDeliverable
+                && (long) (remaining - 1) * MiniArcSplitter.minChapterChars(command) < softWords;
+    }
+
+    /** 最多用 3 章估算参考篇幅，不限制实际分章数。 */
     public long softArcWordCount(ArmoryCommandEntity command, int maxDeliverable) {
         StoryVO storyVO = command.getStoryVO() != null ? command.getStoryVO()
                 : (storyProperties != null ? storyProperties.toStoryVO() : null);
@@ -1390,11 +1724,19 @@ public class MiniArcPlannerService {
                                     List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
                                     AuthorBible bible, MaterialSelection selection, ArcIdea idea, String prevTail,
                                     List<BibleFact> activeFacts) {
+        return writerForArc(command, dynamicContext, history, startChapter, maxDeliverable, bible, selection, idea,
+                prevTail, arcContext(command.getStoryContextEntity(), history, startChapter, activeFacts));
+    }
+
+    private String writerForArc(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext dynamicContext,
+                                    List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
+                                    AuthorBible bible, MaterialSelection selection, ArcIdea idea, String prevTail,
+                                    ArcContext arc) {
         int budget = writerInputBudget();
         WriterAssembly assembly = assembleWriterBlocks(command, dynamicContext, history, startChapter, maxDeliverable,
-                bible, selection, idea, prevTail, activeFacts, Set.of());
+                bible, selection, idea, prevTail, arc, Set.of());
         PackResult packed = packBlockSpecs(budget, assembly.blocks(), "小幕正文材料");
-        return renderWriterPrompt(command, dynamicContext, startChapter, packed, budget);
+        return renderWriterPrompt(command, dynamicContext, startChapter, assembly, packed, budget, arc);
     }
 
     private static BlockSpec openingBlock(ArmoryCommandEntity command, int startChapter, PackResult packed, int budget) {
@@ -1408,9 +1750,39 @@ public class MiniArcPlannerService {
     }
 
     private static String renderWriterPrompt(ArmoryCommandEntity command, DefaultArmoryFactory.DynamicContext ctx,
-                                             int startChapter, PackResult packed, int budget) {
-        return renderPackedBlocks(packed, budget, "小幕正文材料", startChapter, ctx.getUsedPromptMap(),
-                "mini-arc-write-第" + startChapter + "章:", openingBlock(command, startChapter, packed, budget), "眼前构想");
+                                             int startChapter, WriterAssembly assembly, PackResult packed, int budget, ArcContext arc) {
+        return renderPackedBlocks(assembly.forDisplay(packed), budget, "小幕正文材料", startChapter, ctx.getUsedPromptMap(),
+                "mini-arc-write-第" + startChapter + "章:", "眼前构想", openingBlock(command, startChapter, packed, budget),
+                startChapter > 1 ? growthReference(arc, packed, budget, false) : null);
+    }
+
+    // 只按实际装入的材料去重。补短出处不挤占身份、作者约束和尾文，也不影响旧卡的判断。
+    private static BlockSpec growthReference(ArcContext arc, PackResult packed, int budget, boolean planning) {
+        var status = arc.characters();
+        var historical = status.growthBasis().classSource();
+        boolean missingPanel = !packed.admitted().containsKey("当前人物与成长现状");
+        String source = "";
+        if (historical != null) {
+            String line = factLine(historical.fact());
+            var evidence = planning ? packed.planEvidence() : packed.admitted().values().stream();
+            if (evidence.noneMatch(t -> t.contains(historical.quote()) || t.contains(line))) {
+                source = "【第" + historical.fact().getChapterNo() + "章班级原文，仅供回查】" + historical.quote();
+            }
+        } else if (!planning && missingPanel && StringUtils.isNotBlank(status.growthStage())
+                && packed.admitted().values().stream().noneMatch(t -> t.contains(status.growthStage()))) {
+            source = "【成长阶段】" + status.growthStage();
+        }
+        String age = missingPanel || status.ageWithClassSource()
+                ? StringUtils.defaultString(status.ageAfterTimeBlock(planning)) : "";
+        String text = (source + "\n" + age).strip();
+        if (text.isEmpty()) return null;
+        int room = Math.max(0, budget - packed.renderedLength() - 2);
+        if (text.length() > room) {
+            log.info("小幕成长出处未能完整装入，剩余{}字，需{}字", room, text.length());
+            if (source.isEmpty() || source.length() > room) return null;
+            text = source;
+        }
+        return new BlockSpec("成长出处", 2, text, false);
     }
 
     /** 选材建议只影响反证原文的优先顺序，写手始终接收排戏原构想和时间意图。 */
@@ -1419,16 +1791,25 @@ public class MiniArcPlannerService {
                                                 List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
                                                 AuthorBible bible, MaterialSelection selection, ArcIdea rawIdea,
                                                 String prevTail, List<BibleFact> activeFacts) {
+        return handoverForArc(command, dynamicContext, history, startChapter, maxDeliverable, bible, selection, rawIdea,
+                prevTail, arcContext(command.getStoryContextEntity(), history, startChapter, activeFacts));
+    }
+
+    public WriterHandover handoverForArc(ArmoryCommandEntity command,
+                                                DefaultArmoryFactory.DynamicContext dynamicContext,
+                                                List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
+                                                AuthorBible bible, MaterialSelection selection, ArcIdea rawIdea,
+                                                String prevTail, ArcContext arc) {
         CorrectionDecision decision = evaluateCorrections(rawIdea, selection, prevTail, startChapter);
         if (!decision.evidence().isEmpty()) {
             Set<String> priorityIds = decision.evidence().stream().map(CorrectionEvidence::sourceId)
                     .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
             int budget = writerInputBudget();
             WriterAssembly assembly = assembleWriterBlocks(command, dynamicContext, history, startChapter, maxDeliverable,
-                    bible, selection, rawIdea, prevTail, activeFacts, priorityIds);
+                    bible, selection, rawIdea, prevTail, arc, priorityIds);
             PackResult packed = packBlockSpecs(budget, assembly.blocks(), "小幕正文材料");
             if (allCorrectionEvidenceDelivered(decision.evidence(), assembly, packed)) {
-                return new WriterHandover(renderWriterPrompt(command, dynamicContext, startChapter, packed, budget), decision);
+                return new WriterHandover(renderWriterPrompt(command, dynamicContext, startChapter, assembly, packed, budget, arc), decision);
             }
             List<RejectedCorrection> rejected = new ArrayList<>(decision.rejected());
             for (CorrectionEvidence item : decision.evidence()) {
@@ -1437,8 +1818,8 @@ public class MiniArcPlannerService {
             }
             decision = new CorrectionDecision(rawIdea, List.of(), List.copyOf(rejected));
         }
-        String prompt = buildWriterPrompt(command, dynamicContext, history, startChapter, maxDeliverable,
-                bible, selection, rawIdea, prevTail, activeFacts);
+        String prompt = writerForArc(command, dynamicContext, history, startChapter, maxDeliverable,
+                bible, selection, rawIdea, prevTail, arc);
         return new WriterHandover(prompt, decision);
     }
 
@@ -1645,14 +2026,40 @@ public class MiniArcPlannerService {
     }
 
     private record WriterAssembly(List<BlockSpec> blocks, Map<Integer, String> candidateIdByBlockIndex,
-                                  Map<String, String> foldedTailByCandidateId, String tail) {
+                                  Map<String, String> foldedTailByCandidateId, String tail,
+                                  String authorDisplay, String cardDisplay) {
+        // 原块顺序和预算用于纠偏证据、开篇与成长出处。只在交付时合并，底色不能借现状的优先级入选。
+        PackResult forDisplay(PackResult packed) {
+            Map<String, String> admitted = new HashMap<>(packed.admitted());
+            admitted.remove("风格视角与作者生效要求");
+            admitted.remove("世界与主角原文");
+            List<BlockSpec> present = new ArrayList<>();
+            if (!authorDisplay.isBlank()) {
+                admitted.put("叙述与设定", authorDisplay);
+                present.add(new BlockSpec("叙述与设定", 1, authorDisplay, true));
+            }
+            admitted.replace("出场人物底色", cardDisplay);
+            boolean together = admitted.containsKey("出场人物底色") && admitted.containsKey("当前人物与成长现状");
+            for (BlockSpec b : packed.present()) {
+                if ("风格视角与作者生效要求".equals(b.label()) || "世界与主角原文".equals(b.label())) continue;
+                if (together && "出场人物底色".equals(b.label())) continue;
+                if (together && "当前人物与成长现状".equals(b.label())) {
+                    String people = admitted.remove(b.label()) + "\n" + admitted.remove("出场人物底色");
+                    admitted.put("人物现状与底色", people);
+                    present.add(new BlockSpec("人物现状与底色", b.priority(), people, false));
+                } else {
+                    present.add(b);
+                }
+            }
+            return new PackResult(present, admitted);
+        }
     }
 
     private WriterAssembly assembleWriterBlocks(ArmoryCommandEntity command,
                                                 DefaultArmoryFactory.DynamicContext dynamicContext,
                                                 List<ChapterSummaryEntity> history, int startChapter, int maxDeliverable,
                                                 AuthorBible bible, MaterialSelection selection, ArcIdea idea,
-                                                String prevTail, List<BibleFact> activeFacts,
+                                                String prevTail, ArcContext arc,
                                                 Set<String> priorityCandidateIds) {
         StoryContextEntity story = command.getStoryContextEntity();
         List<BlockSpec> blocks = new ArrayList<>();
@@ -1660,22 +2067,23 @@ public class MiniArcPlannerService {
             throw new AppException(ResponseCode.UN_ERROR.getCode(), "构想含未放行作者资料，已阻止交给写手。");
         }
 
-        StringBuilder style = new StringBuilder("类型：").append(StringUtils.defaultString(story.getTheme()))
-                .append("。格调：").append(StringUtils.defaultString(story.getStyle()))
-                .append("。语气：").append(StringUtils.defaultString(story.getTone())).append("。");
-        if (StringUtils.isNotBlank(story.getPerspective())) {
-            style.append(" 叙述视角：").append(story.getPerspective().strip()).append("。");
-        }
+        String theme = StringUtils.defaultString(story.getTheme());
+        String style = StringUtils.defaultString(story.getStyle());
+        String tone = StringUtils.defaultString(story.getTone());
+        String perspective = StringUtils.isBlank(story.getPerspective()) ? "" : "叙述视角：" + story.getPerspective().strip();
+        String originalStyle = "类型：" + theme + "。格调：" + style + "。语气：" + tone + "。"
+                + (perspective.isEmpty() ? "" : " " + perspective + "。");
+        StringBuilder notes = new StringBuilder();
         String requirements = authorRequirements(command, history, startChapter);
-        if (!requirements.isBlank()) style.append('\n').append(requirements.strip());
+        if (!requirements.isBlank()) notes.append('\n').append(requirements.strip());
         if (StringUtils.isNotBlank(dynamicContext.getCreativeNotes())) {
-            style.append("\n").append(CreativeNotes.block(dynamicContext.getCreativeNotes()).strip());
+            notes.append("\n").append(CreativeNotes.block(dynamicContext.getCreativeNotes()).strip());
         }
         String guidance = StoryAuthoringService.renderGuidance(story, startChapter, startChapter, false).strip();
         if (StringUtils.isNotBlank(guidance)) {
-            style.append("\n").append(guidance);
+            notes.append("\n").append(guidance);
         }
-        blocks.add(new BlockSpec("风格视角与作者生效要求", 1, style.toString().strip(), true));
+        blocks.add(new BlockSpec("风格视角与作者生效要求", 1, (originalStyle + notes).strip(), true));
 
         // 构想与已选当前人物状态触发角色档案与设计卡；旧文里偶然提及的第三人不再自动带出整套档案
         StringBuilder focusText = new StringBuilder(StringUtils.defaultString(idea.conception()));
@@ -1691,6 +2099,9 @@ public class MiniArcPlannerService {
             }
         }
         blocks.add(new BlockSpec("世界与主角原文", 1, base.toString().strip(), true));
+        String setting = java.util.stream.Stream.of(perspective, notes.toString().strip(), base.toString().strip())
+                .filter(StringUtils::isNotBlank).collect(java.util.stream.Collectors.joining("\n"));
+        String authorDisplay = styleDisplay(theme.strip(), style.strip(), tone.strip(), setting);
         String focus = focusText.toString();
         Set<String> relevantNames = addRelevantCast(blocks, visible, focus, false);
         if (story.getCharacterDecisionProfiles() != null && story.getCharacterDecisionProfiles().profiles() != null) {
@@ -1701,11 +2112,16 @@ public class MiniArcPlannerService {
                 }
             }
         }
+        String cardDisplay = "";
         if (CharacterDepthSettings.applies(story) && !relevantNames.isEmpty()) {
-            String cards = new CharacterContextAssembler().assembleCompactForWriter(
-                    story, relevantNames, startChapter, history).text();
-            if (StringUtils.isNotBlank(cards) && !disclosesHidden(bible, cards)) {
-                blocks.add(new BlockSpec("出场人物底色", 4, cards.strip(), false));
+            String protagonist = protagonistCanonicalName(story);
+            var cards = new CharacterContextAssembler().assembleCompactForWriter(
+                    story, relevantNames, startChapter, history, (profile, from) ->
+                            !protagonist.isBlank() && protagonist.equals(CharacterProfilePlanningService.stripProtagonistPrefix(profile.displayName()))
+                                    && arc.characters().growthBasis().outdatedVoice(profile.expressionBoundary(), from));
+            if (StringUtils.isNotBlank(cards.text()) && !disclosesHidden(bible, cards.text())) {
+                blocks.add(new BlockSpec("出场人物底色", 4, cards.text().strip(), false));
+                cardDisplay = cards.miniArcText().strip();
             }
         }
 
@@ -1715,8 +2131,16 @@ public class MiniArcPlannerService {
                     .append("（这是排戏的时间方向，正文可随情节自然伸缩；未写到的时刻不算已经发生）");
         }
         long softWords = softArcWordCount(command, maxDeliverable);
-        ideaBlock.append("\n参考篇幅约 ").append(softWords)
-                .append(" 字左右（软参考，顺着情节详略自然展开与收笔，不必凑字）。");
+        Integer cap = dynamicContext.getMaxChapterCount();
+        int remaining = cap == null ? 0 : cap - startChapter + 1;
+        ideaBlock.append("\n参考篇幅约 ").append(softWords);
+        if (remaining == 1) {
+            ideaBlock.append(" 字左右。本章是全书最后一章，顺着已写结果自然收笔，不必凑字。");
+        } else if (mayReachBookEnd(command, remaining, maxDeliverable, softWords)) {
+            ideaBlock.append(" 字左右。本幕可能到达全书上限，若关键后果已落定就自然收笔，不必凑字或强行补账。");
+        } else {
+            ideaBlock.append(" 字左右（软参考，顺着情节详略自然展开与收笔，不必凑字）。");
+        }
         blocks.add(new BlockSpec("眼前构想", 1, ideaBlock.toString(), true));
 
         String tail = startChapter > 1 ? StringUtils.stripToEmpty(prevTail) : "";
@@ -1766,7 +2190,18 @@ public class MiniArcPlannerService {
         }
         blocks.add(new BlockSpec("当前实际时间与上幕结尾", 2, state.toString().strip(), true));
 
-        addFactBlocks(blocks, selection.selectedFacts(), activeFacts, idea.conception(), 1);
+        var effectiveSelectedFacts = filterSupersededGrowthFacts(selection.selectedFacts(),
+                protagonistCanonicalName(story), arc.clock().growthEffectiveChapter());
+        addFactBlocks(blocks, effectiveSelectedFacts, arc.effectiveFacts(), idea.conception(), 1);
+        String status = arc.characters().render(false);
+        if (!status.isBlank()) blocks.add(new BlockSpec("当前人物与成长现状", 2, status, false));
+
+        if (!arc.schoolHistory().isEmpty()) {
+            blocks.add(new BlockSpec("历史学校出处", 2, arc.schoolHistory(), false));
+        }
+        // 旧稿常只在重要经历中保留家人的名字。仅补一条历史记录，不从同姓或同场推断关系。
+        String family = familyReference(history, startChapter, protagonistCanonicalName(story), idea.conception());
+        if (!family.isBlank()) blocks.add(new BlockSpec("称谓出处", 3, family, false));
 
         blocks.add(new BlockSpec("写作任务", 1, """
                 结合眼前处境和构想写出一段连贯的小说，场景、台词、详略与收笔由你决定。
@@ -1774,31 +2209,65 @@ public class MiniArcPlannerService {
                 叙述用语贴合本书的时代、题材与视角，人物措辞与内心取自其经历与已知信息；对白使用中文引号。
                 直接输出连续小说正文（纯文本，自然段之间换行），不要写标题、章号或结构标签，不要用 Markdown，不要输出 JSON 或解释说明。
                 """, true));
-        return new WriterAssembly(blocks, candidateIdByBlockIndex, foldedTailByCandidateId, tail);
+        return new WriterAssembly(blocks, candidateIdByBlockIndex, foldedTailByCandidateId, tail, authorDisplay, cardDisplay);
     }
 
-    /** 只按本次输入中的人物补身份，不从补入的事实或旧文继续扩展。 */
+    /** 称谓只回引一条既有经历，不据此推断亲属身份。 */
+    private static String familyReference(List<ChapterSummaryEntity> history, int start, String name, String focus) {
+        if (history == null || StringUtils.isBlank(name)) return "";
+        for (String role : List.of("父亲", "母亲")) {
+            if (!StringUtils.contains(focus, role)) continue;
+            for (var chapter : history) {
+                if (chapter == null || chapter.getChapterNo() == null ||
+                        chapter.getChapterNo() >= start || chapter.getArcReview() == null) continue;
+                for (var progress : chapter.getArcReview().progressOrEmpty()) {
+                    if (progress == null) continue;
+                    String text = progress.getOutcome();
+                    if (StringUtils.contains(text, role) && text.contains(name) && text.length() <= 150) {
+                        return "【称谓参考·第" + (progress.getChapterNo() == null ? chapter.getChapterNo() : progress.getChapterNo()) + "章当时的经历】" + text;
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    /** 只按本次输入中的人物补身份，不从补入的事实或旧文继续扩展；支持跳过已在顶部现状面板完整展示的条目。 */
     private static void addFactBlocks(List<BlockSpec> blocks, List<BibleFact> selected, List<BibleFact> active,
                                       String focus, int priority) {
+        addFactBlocks(blocks, selected, active, focus, priority, Set.of());
+    }
+
+    private static void addFactBlocks(List<BlockSpec> blocks, List<BibleFact> selected, List<BibleFact> active,
+                                      String focus, int priority, Set<String> excludeIdentityKeys) {
+        Set<String> excluded = excludeIdentityKeys == null ? Set.of() : excludeIdentityKeys;
         Map<String, BibleFact> facts = new LinkedHashMap<>();
         for (BibleFact fact : nonInitialFacts(selected)) {
-            facts.put(DynamicBible.identityKey(fact), fact);
+            if (!fact.isActive()) continue;
+            String idKey = DynamicBible.identityKey(fact);
+            if (!excluded.contains(idKey)) {
+                facts.put(idKey, fact);
+            }
         }
         for (BibleFact fact : nonInitialFacts(active)) {
+            if (!fact.isActive()) continue;
             if (!"IDENTITY".equalsIgnoreCase(fact.getCategory()) || !fact.getKey().endsWith("身份")) continue;
             // 兼容“姓名身份”和“姓名的…身份”。班级、年龄差等旧键仍由选材决定。
             String name = StringUtils.substringBefore(StringUtils.removeEnd(fact.getKey(), "身份"), "的").strip();
-            if (!name.isEmpty() && StringUtils.contains(focus, name)) {
-                facts.putIfAbsent(DynamicBible.identityKey(fact), fact);
+            String idKey = DynamicBible.identityKey(fact);
+            if (!name.isEmpty() && StringUtils.contains(focus, name) && !excluded.contains(idKey)) {
+                facts.putIfAbsent(idKey, fact);
             }
         }
         for (BibleFact fact : facts.values()) {
-            blocks.add(new BlockSpec("相关既有事实与约定", priority,
-                    "- " + fact.getKey() + "：" + fact.getValue()
-                            + (fact.getChapterNo() != null && fact.getChapterNo() > 0
-                            ? "（第" + fact.getChapterNo() + "章）" : ""), false,
+            blocks.add(new BlockSpec("相关既有事实与约定", priority, factLine(fact), false,
                     "【相关既有事实与约定】年龄和年级属于来源章当时，相对期限从当时约定算起。后续有变以较新的实际结果为准。\n"));
         }
+    }
+
+    private static String factLine(BibleFact fact) {
+        return "- " + fact.getKey() + "：" + fact.getValue()
+                + (fact.getChapterNo() != null && fact.getChapterNo() > 0 ? "（第" + fact.getChapterNo() + "章）" : "");
     }
 
     private static List<String> tailParagraphs(String tail) {
@@ -1937,122 +2406,111 @@ public class MiniArcPlannerService {
         return sb.toString();
     }
 
-    /** 近期只展现章名与篇幅，按预算从近到远收取后按时间顺序呈现。 */
+    /** 只展示最近至多三幕的完整篇幅与章名，按时间顺序呈现。 */
     static String recentReviewBlock(List<ChapterSummaryEntity> history, int startChapter, int maxChars) {
+        return recentReviews(history, startChapter, maxChars).display(Integer.MAX_VALUE, false);
+    }
+
+    private static RecentReviews recentReviews(List<ChapterSummaryEntity> history, int startChapter, int maxChars) {
         if (history == null || history.isEmpty()) {
-            return "";
+            return RecentReviews.EMPTY;
         }
         List<ChapterSummaryEntity> ordered = history.stream()
                 .filter(s -> s != null && s.getChapterNo() != null && s.getChapterNo() < startChapter)
                 .sorted(Comparator.comparingInt(ChapterSummaryEntity::getChapterNo)).toList();
+        if (ordered.isEmpty()) return RecentReviews.EMPTY;
         List<ReviewEntry> reviews = new ArrayList<>();
         for (ChapterSummaryEntity s : ordered) {
             if (s.getArcReview() != null) {
                 int start = s.getArcReview().getStartChapter() != null ? s.getArcReview().getStartChapter() : s.getChapterNo();
-                long words = wordCountInRange(ordered, start, s.getChapterNo());
-                String title = arcTitle(ordered, start, s.getChapterNo());
-                reviews.add(new ReviewEntry(start, s.getChapterNo(), title, words, null));
+                reviews.add(reviewEntry(ordered, start, s.getChapterNo(), null));
             }
         }
-        // 新式记录之前的旧摘要：按旧 ArcStart 段或近章拼回近幕篇幅与章名
-        if (!reviews.isEmpty()) {
-            int firstNewStart = reviews.stream().mapToInt(ReviewEntry::start).min().orElse(startChapter);
-            int legacyFrom = firstNewStart - 1;
-            int groupEnd = legacyFrom;
-            while (groupEnd >= 1) {
-                int groupStart = Math.max(1, groupEnd - 3);
-                final int groupEndNo = groupEnd;
-                List<ChapterSummaryEntity> slice = ordered.stream()
-                        .filter(s -> s.getChapterNo() >= groupStart && s.getChapterNo() <= groupEndNo).toList();
-                if (!slice.isEmpty() && slice.get(slice.size() - 1).getArcReview() == null) {
-                    long words = wordCountInRange(ordered, groupStart, groupEnd);
-                    String title = arcTitle(ordered, groupStart, groupEnd);
-                    reviews.add(new ReviewEntry(groupStart, groupEnd, title, words, null));
-                }
-                groupEnd = groupStart - 1;
-            }
-        } else {
-            // 纯旧格式小幕书：按 ArcStart 分段，否则按自然近章组
-            int end = startChapter - 1;
-            while (end >= 1) {
-                ChapterSummaryEntity startSummary = null;
-                int startNo = end;
-                for (ChapterSummaryEntity s : ordered) {
-                    if (s.getChapterNo() <= end && s.getArcStart() != null) {
-                        startSummary = s;
-                        startNo = s.getChapterNo();
-                        break;
-                    }
-                }
-                if (startSummary == null) {
-                    startNo = Math.max(1, end - 3);
-                }
-                int finalStart = startNo;
-                final int endNo = end;
-                List<ChapterSummaryEntity> slice = ordered.stream()
-                        .filter(s -> s.getChapterNo() >= finalStart && s.getChapterNo() <= endNo).toList();
-                long words = wordCountInRange(ordered, startNo, end);
-                String title = arcTitle(ordered, startNo, end);
-                if (title.isBlank() && startSummary != null && StringUtils.isNotBlank(startSummary.getArcStart().getGoal())) {
-                    title = "目标「" + StringUtils.left(startSummary.getArcStart().getGoal(), 40) + "」";
-                }
-                reviews.add(new ReviewEntry(startNo, end, title, words, null));
-                end = startNo - 1;
-            }
-        }
-
-        // 从近到远按预算收取完整条目，最后按时间顺序呈现
         reviews.sort(Comparator.comparingInt(ReviewEntry::start).reversed());
-        List<ReviewEntry> picked = new ArrayList<>();
-        int used = 0;
-        for (ReviewEntry r : reviews) {
-            String line = formatReviewLine(r);
-            if (used + line.length() > maxChars && !picked.isEmpty()) {
-                continue;
+        boolean oldOnly = reviews.isEmpty();
+        int legacyEnd = (oldOnly ? startChapter : reviews.get(reviews.size() - 1).start()) - 1;
+        // 准入沿用缩短展示前的成本。纯旧档从首个幕首计一组，混合档的旧部分按四章计。
+        List<ReviewEntry> charged = new ArrayList<>(reviews);
+        int end = legacyEnd;
+        if (oldOnly) {
+            for (var s : ordered) {
+                if (s.getArcStart() == null) continue;
+                charged.add(reviewEntry(ordered, s.getChapterNo(), end, s.getArcStart().getGoal()));
+                end = s.getChapterNo() - 1;
+                break;
             }
-            picked.add(r);
+        }
+        addFourChapterGroups(charged, ordered, end, oldOnly, Integer.MAX_VALUE);
+
+        // 展示按真实幕首倒推，空档不虚构条目。
+        for (int i = ordered.size() - 1; i >= 0 && legacyEnd > 0 && reviews.size() < RECENT_ARCS_TO_SHOW; i--) {
+            ChapterSummaryEntity s = ordered.get(i);
+            if (s.getChapterNo() > legacyEnd || s.getArcStart() == null) continue;
+            reviews.add(reviewEntry(ordered, s.getChapterNo(), legacyEnd, s.getArcStart().getGoal()));
+            legacyEnd = s.getChapterNo() - 1;
+        }
+        addFourChapterGroups(reviews, ordered, legacyEnd, false, RECENT_ARCS_TO_SHOW);
+        List<String> picked = new ArrayList<>();
+        int used = 0;
+        for (ReviewEntry entry : charged) {
+            String line = entry.line();
+            if (used + line.length() > maxChars && !picked.isEmpty()) continue;
+            picked.add(line);
             used += line.length();
         }
-        if (picked.isEmpty()) return "";
-        picked.sort(Comparator.comparingInt(ReviewEntry::start));
-        StringBuilder sb = new StringBuilder("【近期各幕篇幅与章名】\n");
-        for (ReviewEntry r : picked) {
-            sb.append(formatReviewLine(r)).append('\n');
+        if (picked.isEmpty()) return RecentReviews.EMPTY;
+        String latest = RecentReviews.HEADER + picked.get(0);
+        Collections.reverse(picked);
+        String full = RecentReviews.HEADER + String.join("\n", picked);
+        List<String> visible = new ArrayList<>();
+        int left = maxChars;
+        for (ReviewEntry entry : reviews) {
+            if (visible.size() == RECENT_ARCS_TO_SHOW || (!visible.isEmpty() && entry.line().length() > left)) break;
+            visible.add(entry.line());
+            left -= entry.line().length();
         }
-        return sb.toString().strip();
+        return new RecentReviews(full, latest, visible);
     }
 
-    private static String arcTitle(List<ChapterSummaryEntity> ordered, int start, int end) {
+    private static void addFourChapterGroups(List<ReviewEntry> entries, List<ChapterSummaryEntity> ordered,
+                                              int end, boolean chargeGaps, int limit) {
+        for (; end >= 1 && entries.size() < limit; end -= 4) {
+            int start = Math.max(1, end - 3);
+            int groupEnd = end;
+            if (chargeGaps || ordered.stream().anyMatch(s -> s.getChapterNo() >= start && s.getChapterNo() <= groupEnd)) {
+                entries.add(reviewEntry(ordered, start, end, null));
+            }
+        }
+    }
+
+    private static ReviewEntry reviewEntry(List<ChapterSummaryEntity> ordered, int start, int end, String legacyGoal) {
         List<String> titles = new ArrayList<>();
+        long valid = 0, raw = 0;
+        int validCount = 0, rawCount = 0;
         for (ChapterSummaryEntity s : ordered) {
-            if (s.getChapterNo() >= start && s.getChapterNo() <= end
-                    && StringUtils.isNotBlank(s.getTitle()) && !titles.contains(s.getTitle().strip())) {
+            if (s.getChapterNo() < start || s.getChapterNo() > end) continue;
+            if (s.getValidChars() != null) {
+                valid += s.getValidChars();
+                validCount++;
+            }
+            if (s.getContentLength() != null) {
+                raw += s.getContentLength();
+                rawCount++;
+            }
+            if (StringUtils.isNotBlank(s.getTitle()) && !titles.contains(s.getTitle().strip())) {
                 titles.add(s.getTitle().strip());
             }
         }
-        return String.join("／", titles);
-    }
-
-    private static String formatReviewLine(ReviewEntry r) {
-        String range = r.start() == r.end() ? "第" + r.start() + "章" : "第" + r.start() + "-" + r.end() + "章";
-        StringBuilder line = new StringBuilder("- ").append(range)
-                .append("（实际约 ").append(r.words()).append(" 字");
-        if (StringUtils.isNotBlank(r.brief())) {
-            line.append("，").append(r.brief());
+        if (titles.isEmpty() && StringUtils.isNotBlank(legacyGoal)) {
+            titles.add("目标「" + StringUtils.left(legacyGoal, 40) + "」");
         }
-        line.append("）");
-        return line.toString();
-    }
-
-    private static long wordCountInRange(List<ChapterSummaryEntity> ordered, int start, int end) {
-        long total = 0;
-        for (ChapterSummaryEntity s : ordered) {
-            if (s.getChapterNo() >= start && s.getChapterNo() <= end) {
-                if (s.getContentLength() != null) total += s.getContentLength();
-                else if (s.getValidChars() != null) total += s.getValidChars();
-            }
-        }
-        return total;
+        // 旧档只能按整幕回退到正文长度，不能混加两种口径或把缺章当成零字。
+        int chapters = end - start + 1;
+        String length = validCount == chapters ? "共 " + valid + " 有效字"
+                : rawCount == chapters ? "正文 " + raw + " 字符" : "篇幅未知";
+        String range = start == end ? "第" + start + "章" : "第" + start + "-" + end + "章";
+        String title = titles.isEmpty() ? "" : "，" + String.join("／", titles);
+        return new ReviewEntry(start, "- " + range + "（" + length + title + "）");
     }
 
     static List<BibleFact> selectRelevantFacts(List<BibleFact> facts, String context, int maxChars) {
@@ -2102,7 +2560,7 @@ public class MiniArcPlannerService {
                 .toList();
     }
 
-    private static double lexicalOverlap(String a, String b) {
+    static double lexicalOverlap(String a, String b) {
         Set<String> tokensA = HistoryManuscriptLookupService.tokens(a);
         if (tokensA.isEmpty() || StringUtils.isBlank(b)) return 0;
         double hit = 0;
@@ -2112,18 +2570,182 @@ public class MiniArcPlannerService {
         return hit;
     }
 
+    /** 提取设定集中的主角标准姓名（未配置时返回空串）。 */
+    public static String protagonistCanonicalName(StoryContextEntity story) {
+        if (story == null || StringUtils.isBlank(story.getProtagonist())) {
+            return "";
+        }
+        String name = characterNameOf(story.getProtagonist());
+        return name.length() >= 2 && name.length() <= 10 ? name : "";
+    }
+
+    /** 当时间线或后续事实已确立更高章号的主角在读学段时，自动屏蔽更早章号的旧学段事实，防止旧年级回流。 */
+    static List<BibleFact> filterSupersededGrowthFacts(List<BibleFact> facts, String protagonistName,
+                                                       Integer effectiveGrowthChapter) {
+        if (facts == null || facts.isEmpty() || effectiveGrowthChapter == null) {
+            return facts == null ? List.of() : facts;
+        }
+        List<BibleFact> kept = new ArrayList<>(facts.size());
+        for (BibleFact f : facts) {
+            if (f == null) continue;
+            if (MiniArcClock.isProtagonistGrowthFact(f, protagonistName)
+                    && f.getChapterNo() != null && f.getChapterNo() < effectiveGrowthChapter) {
+                continue;
+            }
+            kept.add(f);
+        }
+        return List.copyOf(kept);
+    }
+
+    private static final int PLAN_FACTS_MAX_ITEMS = 12;
+
+    /**
+     * 排戏前相关动态事实分层准入（控制在 maxChars 与 {@value #PLAN_FACTS_MAX_ITEMS} 条内，抑制中后期低噪旧规矩堆积）：
+     * 1. 固定提供：主角本人及家庭核心现状（当前在读阶段/身份/学校/职业、最近 2 条常驻地点 HOME）；
+     * 2. 按重要性与相关性提供：尚未兑现的重要承诺（AGREEMENT 优先，含近两幕新立未结承诺）与当前焦点强相关的人物关系、资产现状（非约定类要求净命中 >= 2 词或命中完整 key，防单泛词刷屏）。
+     */
+    static List<BibleFact> selectFactsForPlanning(StoryContextEntity story, List<BibleFact> activeFacts,
+                                                  String focus, String protagonistName,
+                                                  int startChapter, int maxChars) {
+        return selectFactsForPlanning(story, activeFacts, focus, protagonistName, startChapter, maxChars, Set.of());
+    }
+
+    static List<BibleFact> selectFactsForPlanning(StoryContextEntity story, List<BibleFact> activeFacts,
+                                                  String focus, String protagonistName,
+                                                  int startChapter, int maxChars,
+                                                  Set<String> excludeIdentityKeys) {
+        List<BibleFact> pool = nonInitialFacts(activeFacts);
+        if (pool.isEmpty() || maxChars <= 0) {
+            return List.of();
+        }
+        Set<String> excluded = excludeIdentityKeys == null ? Set.of() : excludeIdentityKeys;
+        Map<String, BibleFact> fixed = new LinkedHashMap<>();
+        List<BibleFact> homeFacts = new ArrayList<>();
+        for (BibleFact f : pool) {
+            if (!f.isActive()) continue;
+            String idKey = DynamicBible.identityKey(f);
+            if (excluded.contains(idKey)) continue;
+            String cat = StringUtils.defaultIfBlank(f.getCategory(), "OTHER").trim().toUpperCase(Locale.ROOT);
+            String key = f.getKey().trim();
+            if ("HOME".equals(cat) && StringUtils.isNotBlank(protagonistName)) {
+                homeFacts.add(f);
+                continue;
+            }
+            if ("IDENTITY".equals(cat) && StringUtils.isNotBlank(protagonistName)
+                    && isCoreProtagonistOrHouseholdStatus(key, protagonistName)) {
+                fixed.put(idKey, f);
+            }
+        }
+        homeFacts.sort(Comparator.comparing(BibleFact::getChapterNo, Comparator.nullsLast(Comparator.reverseOrder())));
+        for (int i = 0; i < Math.min(2, homeFacts.size()); i++) {
+            BibleFact h = homeFacts.get(i);
+            fixed.putIfAbsent(DynamicBible.identityKey(h), h);
+        }
+
+        // 剥离高频主角名后计算与当前排戏焦点（大纲段 + 上幕结果 + 作者要求）的净事项相关性，防止仅因主角名刷屏而全量涌入
+        String netFocus = StringUtils.isNotBlank(protagonistName)
+                ? StringUtils.defaultString(focus).replace(protagonistName, " ")
+                : StringUtils.defaultString(focus);
+
+        record ScoredFact(BibleFact fact, int tier, int score) {
+        }
+        List<ScoredFact> candidates = new ArrayList<>();
+        for (BibleFact f : pool) {
+            if (!f.isActive()) continue;
+            String idKey = DynamicBible.identityKey(f);
+            if (fixed.containsKey(idKey) || excluded.contains(idKey)) continue;
+            String cat = StringUtils.defaultIfBlank(f.getCategory(), "OTHER").trim().toUpperCase(Locale.ROOT);
+            // OTHER 与未命中身份规则的配角班级键不走泛词排戏注入，防止推测语或过期配角班级混入前提
+            if ("OTHER".equals(cat)) continue;
+            if ("IDENTITY".equals(cat) && keyLooksLikeNonProtagonistClass(f.getKey(), protagonistName)) continue;
+
+            String factNetText = (f.getKey() + " " + f.getValue());
+            if (StringUtils.isNotBlank(protagonistName)) {
+                factNetText = factNetText.replace(protagonistName, " ");
+            }
+            int netScore = lexicalTokenHits(factNetText, netFocus);
+            boolean exactKeyHit = netFocus.contains(f.getKey().trim());
+            if (exactKeyHit) {
+                netScore += 6;
+            }
+            boolean recentAgreement = "AGREEMENT".equals(cat) && f.getChapterNo() != null
+                    && f.getChapterNo() > 0 && (startChapter - f.getChapterNo()) <= 6
+                    && StringUtils.isNotBlank(protagonistName);
+            boolean isAgreement = "AGREEMENT".equals(cat);
+            // 非约定类事实要求更强净相关（>=2 命中或精确键命中），过滤早期陈旧低噪经营琐事
+            int minRequiredScore = isAgreement ? 1 : 2;
+            if (netScore < minRequiredScore && !recentAgreement) {
+                continue;
+            }
+            int tier = isAgreement ? 1 : ("IDENTITY".equals(cat) || "HOME".equals(cat) ? 2 : 3);
+            int recencyBonus = (f.getChapterNo() != null && startChapter - f.getChapterNo() <= 10) ? 2 : 0;
+            int totalScore = netScore + (isAgreement ? 4 : 0) + (recentAgreement ? 2 : 0) + recencyBonus;
+            candidates.add(new ScoredFact(f, tier, totalScore));
+        }
+
+        candidates.sort((a, b) -> {
+            if (a.tier() != b.tier()) return Integer.compare(a.tier(), b.tier());
+            if (a.score() != b.score()) return Integer.compare(b.score(), a.score());
+            return Comparator.comparing((ScoredFact s) -> s.fact().getChapterNo(),
+                    Comparator.nullsLast(Comparator.reverseOrder())).compare(a, b);
+        });
+
+        List<BibleFact> result = new ArrayList<>();
+        int used = 0;
+        for (BibleFact f : fixed.values()) {
+            if (result.size() >= PLAN_FACTS_MAX_ITEMS) break;
+            int len = f.getKey().length() + f.getValue().length() + 18;
+            if (used + len > maxChars) continue;
+            result.add(f.copy());
+            used += len;
+        }
+        for (ScoredFact sf : candidates) {
+            if (result.size() >= PLAN_FACTS_MAX_ITEMS) break;
+            BibleFact f = sf.fact();
+            int len = f.getKey().length() + f.getValue().length() + 18;
+            if (used + len > maxChars) continue;
+            result.add(f.copy());
+            used += len;
+        }
+        return result;
+    }
+
+    private static boolean isCoreProtagonistOrHouseholdStatus(String key, String protagonistName) {
+        if (StringUtils.isBlank(key)) return false;
+        if (StringUtils.isNotBlank(protagonistName) && key.contains(protagonistName)) {
+            return true;
+        }
+        if (key.contains("主角") || key.contains("主人公")) {
+            return true;
+        }
+        return StringUtils.containsAny(key, "就业状态", "职业", "家庭", "一家")
+                && (StringUtils.isBlank(protagonistName) || key.startsWith(protagonistName.substring(0, 1)));
+    }
+
+    private static boolean keyLooksLikeNonProtagonistClass(String key, String protagonistName) {
+        if (StringUtils.isBlank(key) || !key.contains("班级")) return false;
+        return StringUtils.isBlank(protagonistName) || !key.contains(protagonistName);
+    }
+
+    private static int lexicalTokenHits(String text, String context) {
+        if (StringUtils.isBlank(text) || StringUtils.isBlank(context)) return 0;
+        int hits = 0;
+        for (String token : HistoryManuscriptLookupService.tokens(text)) {
+            if (context.contains(token)) hits++;
+        }
+        return hits;
+    }
+
     public static String currentOutlineSegmentText(StoryContextEntity story, List<ChapterSummaryEntity> history, int startChapter) {
-        if (story == null || StringUtils.isBlank(story.getChapterGoal())) return "";
-        var parsed = OutlineSegmentParser.parse(story.getChapterGoal());
-        var alignment = alignment(parsed, startChapter, history);
-        var segment = alignment != null && alignment.activeSegment() != null
-                ? alignment.activeSegment() : parsed.segmentFor(startChapter);
+        return arcContext(story, history, startChapter).outlineHint();
+    }
+
+    private static String segmentText(StoryContextEntity story, OutlineSegmentParser.OutlineSegment segment) {
+        if (story == null || segment == null) return "";
         var spans = OutlineSegmentParser.parseRawSpans(story.getChapterGoal());
-        if (segment != null) {
-            for (var raw : spans.segments()) {
-                if (raw.startChapter() == segment.startChapter() && raw.endChapter() == segment.endChapter()) {
-                    return story.getChapterGoal().substring(raw.startPos(), raw.endPos()).strip();
-                }
+        for (var raw : spans.segments()) {
+            if (raw.startChapter() == segment.startChapter() && raw.endChapter() == segment.endChapter()) {
+                return story.getChapterGoal().substring(raw.startPos(), raw.endPos()).strip();
             }
         }
         return "";
@@ -2131,9 +2753,14 @@ public class MiniArcPlannerService {
 
     static String outlineWindowText(StoryContextEntity story, List<ChapterSummaryEntity> history, int startChapter) {
         if (story == null || StringUtils.isBlank(story.getChapterGoal())) return "";
+        return outlineWindowText(story, history, startChapter, arcContext(story, history, startChapter).alignment());
+    }
+
+    private static String outlineWindowText(StoryContextEntity story, List<ChapterSummaryEntity> history,
+                                            int startChapter, StoryPacing.OutlineAlignment alignment) {
+        if (story == null || StringUtils.isBlank(story.getChapterGoal())) return "";
         // 批次剩余章数可能远超这一幕，只取当前目标，窗口自身会带相邻段。
         var parsed = OutlineSegmentParser.parse(story.getChapterGoal());
-        var alignment = alignment(parsed, startChapter, history);
         int from = startChapter;
         if (alignment == null) {
             var target = parsed.segmentFor(startChapter);
@@ -2235,13 +2862,15 @@ public class MiniArcPlannerService {
 
     private static String renderPackedBlocks(PackResult packed, int budget, String scene, int scopeNo,
                                              Map<String, String> usedPromptMap, String promptMapPrefix,
-                                             BlockSpec extraBlock, String insertBeforeLabel) {
+                                             String insertBeforeLabel, BlockSpec... extras) {
         StringBuilder sb = new StringBuilder();
         StringBuilder stats = new StringBuilder();
         boolean extraInserted = false;
         for (BlockSpec b : packed.present()) {
-            if (extraBlock != null && !extraInserted && b.label().equals(insertBeforeLabel)) {
-                appendRenderedBlock(sb, stats, extraBlock.label(), extraBlock.content());
+            if (!extraInserted && b.label().equals(insertBeforeLabel)) {
+                for (BlockSpec extra : extras) {
+                    if (extra != null) appendRenderedBlock(sb, stats, extra.label(), extra.content());
+                }
                 extraInserted = true;
             }
             String content = packed.admitted().get(b.label());
@@ -2249,9 +2878,6 @@ public class MiniArcPlannerService {
             if (content == null) continue;
             if (!sb.isEmpty()) sb.append("\n\n");
             sb.append(content);
-        }
-        if (extraBlock != null && !extraInserted) {
-            appendRenderedBlock(sb, stats, extraBlock.label(), extraBlock.content());
         }
         log.info("{} 第{}章各块字符：{} 合计={}/{}", scene, scopeNo, stats.toString().strip(), sb.length(), budget);
         if (usedPromptMap != null) {

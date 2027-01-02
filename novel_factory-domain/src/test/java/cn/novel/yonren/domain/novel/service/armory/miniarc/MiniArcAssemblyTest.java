@@ -5,12 +5,17 @@ import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.ArcFactChange;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.ArcProgress;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.ArcReview;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.BibleFact;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LlmCall;
 import cn.novel.yonren.domain.novel.model.valobj.StoryVO;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDecisionProfile;
+import cn.novel.yonren.domain.novel.model.valobj.character.CharacterDepthSettings;
+import cn.novel.yonren.domain.novel.service.armory.character.CharacterContextAssembler;
+import cn.novel.yonren.domain.novel.service.armory.character.CharacterDecisionProfileService;
 import cn.novel.yonren.domain.novel.service.armory.factory.DefaultArmoryFactory;
 import cn.novel.yonren.domain.novel.service.armory.llm.LlmInvokeService;
 import cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService;
@@ -39,6 +44,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.times;
@@ -146,11 +152,12 @@ class MiniArcAssemblyTest {
 
         var bible = planner.prepareAuthorBible(command, ctx, history, 2, ctx.getUsedPromptMap());
         String planPrompt = planner.buildPlanPrompt(command, ctx, history, 2, 4);
+        assertFalse(planPrompt.contains("\"outlineRef\""));
         assertTrue(planPrompt.contains(OUTLINE_SENTENCE), "排戏必须看到作者大纲原文短句");
         assertTrue(planPrompt.contains("大纲跨度和已用篇幅"));
         assertTrue(planPrompt.contains("本幕参考篇幅约 6000 字"));
         assertTrue(planPrompt.contains("拒绝了当场付定金，改为先留十块钱的货"), "早期重要结果进入排戏");
-        var idea = planner.planArc(command, ctx, planPrompt, 2, "盘铺周转");
+        var idea = planner.planArc(command, ctx, planPrompt, 2, null);
         var selection = planner.selectMaterials(command, ctx, history, null, idea, 2, List.of(), bible);
         // selectMaterials 的 lookup 参数传 null 时不检索原稿；这里用真实 lookup 再跑一遍以验证选材证据
         var lookup = HistoryManuscriptLookupService.load(repo, dir, 2, null);
@@ -203,6 +210,292 @@ class MiniArcAssemblyTest {
     }
 
     @Test
+    void onlyContinuationWeighsSceneValueAgainstPriorCostAndOutcome() {
+        var planner = new MiniArcPlannerService();
+        var story = StoryContextEntity.builder().chapterGoal("1-20章：开店；接手经营；搬家。").build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().build();
+        String opening = planner.buildPlanPrompt(cmd, ctx, List.of(), 1, 3);
+        assertTrue(opening.contains("翻看大纲和已经写过的故事"));
+        assertFalse(opening.contains("前几幕花了多少篇幅"));
+
+        var first = ChapterSummaryEntity.builder().chapterNo(1).title("对账")
+                .validChars(1200).contentLength(1500).build();
+        var last = ChapterSummaryEntity.builder().chapterNo(2).title("交账")
+                .validChars(1600).contentLength(1900)
+                .arcReview(ArcReview.builder().startChapter(1).result("父亲把小账交给了孩子").build()).build();
+        String next = planner.buildPlanPrompt(cmd, ctx, List.of(first, last), 3, 3);
+        assertTrue(next.contains("第1-2章（共 2800 有效字，对账／交账）"), next);
+        assertTrue(next.contains("父亲把小账交给了孩子"));
+        assertTrue(next.contains("人物的处境有了什么不同"));
+        assertTrue(next.contains("若把眼前的事一句带过，读者会错过什么"));
+        assertEquals(opening.substring(opening.lastIndexOf("只输出 JSON")), next.substring(next.lastIndexOf("只输出 JSON")));
+    }
+
+    @Test
+    void planGroupsDirectionWithoutReducingTheSourceUsedForHistoryOrCast() {
+        String future = "盐商贺舟抵港，暗中买下整支船队并改换旗号。";
+        String outline = "卷首要求保留家书。\n1-40章（2000年）：试航，遇风立即返航。；"
+                + "41-70章（2001年｜外海）：" + future + "；71-90章（2002年）：回港。；"
+                + "91-120章（2003年）：交船，全书收尾。";
+        var story = StoryContextEntity.builder().chapterGoal(outline).theme("航海").style("克制").tone("克制")
+                .perspective("船长视角，不得写对岸内心").worldSetting("风暴期间封港。")
+                .protagonist("林风，船长。").characterProfiles("贺舟：外港盐商，怕水。").build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().maxChapterCount(120)
+                .usedPromptMap(new java.util.HashMap<>()).build();
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(9).timePoint("2000年春")
+                .timePointEvidence("2000年春").timePointScope("PENDING")
+                .arcReview(ArcReview.builder().startChapter(9).result("船队刚到码头").build()).build());
+        String source = MiniArcPlannerService.outlineWindowText(story, history, 10);
+        assertTrue(source.contains(future));
+        String plan = new MiniArcPlannerService().buildPlanPrompt(cmd, ctx, history, 10, 3);
+        assertTrue(plan.contains("卷首要求保留家书。") && plan.contains("试航，遇风立即返航。"), plan);
+        assertEquals(plan.indexOf("试航，遇风立即返航。"), plan.lastIndexOf("试航，遇风立即返航。"));
+        assertShownOnce(plan, "41-70章（2001年｜外海）：" + future);
+        assertTrue(plan.contains("外港盐商，怕水"), plan);
+        assertTrue(plan.contains("船长视角，不得写对岸内心") && plan.contains("风暴期间封港。"), plan);
+        assertEquals(plan.indexOf("克制"), plan.lastIndexOf("克制"));
+        assertTrue(plan.contains("克制") && plan.contains("船队刚到码头"));
+        int from = plan.indexOf("当前故事进度");
+        String direction = plan.substring(from, plan.indexOf("\n\n", from));
+        assertTrue(direction.contains("当前对照段参考余量") && direction.contains("【相关大纲原文】")
+                && direction.contains("2000年春") && direction.contains("【主角原文】"), direction);
+        assertTrue(ctx.getUsedPromptMap().get("mini-arc-plan-第10章:blocks-chars")
+                .contains("排戏方向=" + direction.length() + " "));
+    }
+
+    @Test
+    void previewStaysWholeAtBoundariesOrWithoutReliableAlignment() {
+        String future = "联络南岸，抵港前须先点灯。";
+        String goal = "1-40章（2000年）：试航。；41-80章（2001年）：" + future;
+        var story = StoryContextEntity.builder().chapterGoal(goal).build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().maxChapterCount(80).build();
+        var planner = new MiniArcPlannerService();
+        var dated = ChapterSummaryEntity.builder().chapterNo(8).timePoint("2000年春")
+                .timePointEvidence("2000年春").timePointScope("PENDING").build();
+        assertShownOnce(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 9, 3), future);
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(), 1, 3).contains(future));
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(ChapterSummaryEntity.builder()
+                .chapterNo(8).title("风平").build()), 9, 3).contains(future));
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 35, 3).contains(future));
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 41, 3).contains(future));
+        ctx.setMaxChapterCount(10);
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 9, 3).contains(future));
+        ctx.setMaxChapterCount(80);
+        story.setChapterGoal(goal + "全书收尾。");
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 9, 3).contains(future));
+        story.setChapterGoal(goal + "\n全卷要求：潮汐不可逆转。");
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 9, 3).contains("潮汐不可逆转"));
+        story.setChapterGoal("无章带，雾起时不得离港。");
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(dated), 9, 3).contains("无章带，雾起时不得离港。"));
+    }
+
+    @Test
+    void alignedWindowKeepsSeparateStageLabelsAndInlineAuthorRules() {
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(9).timePoint("2000年春")
+                .timePointEvidence("2000年春").timePointScope("PENDING").build());
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().maxChapterCount(120).build();
+        for (String next : List.of("41-70章2001年（外海禁航期）：接船。",
+                "41-70章（2001年｜外海）：接船。全卷要求：严禁使用无线电。")) {
+            String goal = "1-40章（2000年）：试航。；" + next + "；71-90章（2002年）：回港。；91-120章（2003年）：交船，全书收尾。";
+            var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().chapterGoal(goal).build()).build();
+            assertShownOnce(new MiniArcPlannerService().buildPlanPrompt(cmd, ctx, history, 10, 3), next);
+        }
+    }
+
+    private static final String REFUND = "港务处已退还全部押金。";
+    private static final String REFUND_SOURCE = "【第8章幕末结果，核对旧约定是否已办结】\n" + REFUND;
+
+    private static String portPlan(int firstModern, int budget, String firstTitle, String nextEvent, boolean inProgress) {
+        var history = new ArrayList<ChapterSummaryEntity>();
+        for (int i = 1; i <= 9; i++) {
+            var ch = ChapterSummaryEntity.builder().chapterNo(i).title(i == 1 ? firstTitle : "泊位" + i).validChars(1300);
+            if (i == 9) ch.timePoint("2000年春").timePointEvidence("2000年春").timePointScope("PENDING");
+            if (i < firstModern) {
+                if (i % 2 == 1) ch.arcStart(ChapterSummaryEntity.ArcStart.builder().goal("目标" + i).build());
+            } else {
+                var review = ArcReview.builder().startChapter(i).result(i == 8 ? REFUND : "试航第" + i + "日。");
+                if (i == 8) {
+                    ch.factChanges(List.of(new ArcFactChange("港务处退还押金约定", "AGREEMENT", REFUND, "END",
+                            REFUND, 8, "2-1", null, 1, 1)));
+                    if (inProgress) review.progress(List.of(ArcProgress.builder().chapterNo(i).outcome(REFUND).build()));
+                }
+                ch.arcReview(review.build());
+            }
+            history.add(ch.build());
+        }
+        String goal = "1-40章（2000年）：试航。；41-70章（2001年｜外海禁航期）：" + nextEvent
+                + "；71-90章（2002年）：回港。；91-120章（2003年）：交船，全书收尾。";
+        var story = StoryContextEntity.builder().chapterGoal(goal).theme("远航").style("克制").tone("克制").build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().maxChapterCount(120).build();
+        var props = new PromptBudgetProperties();
+        props.setPlanPrefixChars(budget);
+        var planner = new MiniArcPlannerService();
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", props);
+        String prompt = planner.buildPlanPrompt(cmd, ctx, history, 10, 3);
+        assertTrue(prompt.length() <= budget, prompt);
+        return prompt;
+    }
+
+    @Test
+    void agreementNeedsHistoricalEvidenceEvenIfTitleOrOutlineMatches() {
+        String title = portPlan(1, 1900, REFUND, "接船。", false);
+        assertShownOnce(title, REFUND);
+        assertTrue(title.contains(REFUND_SOURCE), title);
+        String future = portPlan(1, 1900, "泊位1", REFUND, false);
+        assertTrue(future.contains("外海禁航期）：" + REFUND), future);
+        assertShownOnce(future, REFUND_SOURCE);
+        String progress = portPlan(1, 1900, "泊位1", "接船。", true);
+        assertShownOnce(progress, REFUND);
+        assertTrue(progress.contains("实际结果：" + REFUND), progress);
+    }
+
+    @Test
+    void mixedLegacyBudgetKeepsOriginalAdmissionAndDisplaysRealBoundaries() {
+        // 第109项逐字符扫描的两处反向变化。分幕校正不得占用已分给旧约后续的空间，也不补选。
+        String tight = portPlan(8, 935, "泊位1", "接船。", false);
+        assertFalse(tight.contains(REFUND_SOURCE), tight);
+        String wider = portPlan(8, 975, "泊位1", "接船。", false);
+        assertShownOnce(wider, REFUND_SOURCE);
+        assertTrue(wider.contains("第7章（共 1300 有效字，泊位7）"), wider);
+        assertFalse(wider.contains("第4-7章"), wider);
+    }
+
+    @Test
+    void oldOnlyKeepsOriginalNoLengthFallbackAndCorrectsDisplayWhenThereIsRoom() {
+        String tight = portPlan(10, 850, "泊位1", "接船。", false);
+        assertFalse(tight.contains("近期各幕篇幅") || tight.contains("前几幕花了多少篇幅"), tight);
+        String ample = portPlan(10, 1900, "泊位1", "接船。", false);
+        assertTrue(ample.contains("第5-6章") && ample.contains("第7-8章") && ample.contains("第9章"), ample);
+        assertFalse(ample.contains("第1-9章"), ample);
+    }
+
+    @Test
+    void onlyEqualStyleAndToneFoldAndAuthorLineBreaksStayIntact() {
+        var story = StoryContextEntity.builder().style("克制").tone("克制。\n雨夜禁止用旁白。")
+                .perspective("第一人称").worldSetting("没有魔法。\n例外仅限梦境。").build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().build();
+        String plan = new MiniArcPlannerService().buildPlanPrompt(cmd, ctx, List.of(), 1, 3);
+        assertTrue(plan.contains("格调：克制\n语气：克制。\n雨夜禁止用旁白。"), plan);
+        assertTrue(plan.contains("视角：第一人称") && plan.contains("例外仅限梦境。"));
+        assertFalse(plan.contains("类型："));
+        assertFalse(plan.contains("当前对照段参考余量"));
+    }
+
+    @Test
+    void planShowsOnlyThreeWholeArcsButKeepsEarlierProgressAndReportsSentLength() {
+        var first = ChapterSummaryEntity.builder().chapterNo(1).title("早期章名").validChars(600)
+                .arcReview(ArcReview.builder().startChapter(1).progress(List.of(ArcProgress.builder()
+                        .chapterNo(1).outcome("渡口已移至东岸").build())).build()).build();
+        var second = ChapterSummaryEntity.builder().chapterNo(2).title("来信").validChars(1200)
+                .arcReview(ArcReview.builder().startChapter(2).build()).build();
+        var thirdStart = ChapterSummaryEntity.builder().chapterNo(3).title("出发").validChars(800).build();
+        var thirdEnd = ChapterSummaryEntity.builder().chapterNo(4).title("过河").validChars(900)
+                .arcReview(ArcReview.builder().startChapter(3).build()).build();
+        var last = ChapterSummaryEntity.builder().chapterNo(5).title("靠岸").validChars(700)
+                .arcReview(ArcReview.builder().startChapter(5).result("货已送到").build()).build();
+        var history = List.of(last, first, thirdEnd, second, thirdStart);
+        String expected = """
+                【近期各幕篇幅与章名】
+                - 第2章（共 1200 有效字，来信）
+                - 第3-4章（共 1700 有效字，出发／过河）
+                - 第5章（共 700 有效字，靠岸）""";
+        assertEquals(expected, MiniArcPlannerService.recentReviewBlock(history, 6, 900));
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().build()).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().usedPromptMap(new java.util.HashMap<>()).build();
+        String plan = new MiniArcPlannerService().buildPlanPrompt(cmd, ctx, history, 6, 3);
+        assertTrue(plan.contains(expected), plan);
+        assertFalse(plan.contains("早期章名"));
+        assertTrue(plan.contains("渡口已移至东岸") && plan.contains("货已送到"));
+        assertTrue(ctx.getUsedPromptMap().get("mini-arc-plan-第6章:blocks-chars")
+                .contains("近期各幕篇幅与章名=" + expected.length() + " "));
+    }
+
+    @Test
+    void shorterDisplayDoesNotAdmitAnExtraProgressBlockUnderTheSameBudget() {
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().build()).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().build();
+        String oldTitle = "长篇旧题".repeat(50);
+        var history = java.util.stream.IntStream.rangeClosed(1, 4).mapToObj(i ->
+                ChapterSummaryEntity.builder().chapterNo(i).title(i == 1 ? oldTitle : "新卷" + i)
+                        .arcReview(ArcReview.builder().startChapter(i).result("上幕交接").build()).build()).toList();
+        String base = planner.buildPlanPrompt(cmd, ctx, history, 5, 3);
+        assertFalse(base.contains(oldTitle));
+        history.get(0).getArcReview().setProgress(List.of(ArcProgress.builder().outcome("迁往新港").build()));
+        assertTrue(planner.buildPlanPrompt(cmd, ctx, history, 5, 3).contains("迁往新港"));
+        // 原预算刚好容纳全部篇幅记录，缩短显示后也不应把原来放不下的进展补进来。
+        int beforeMerge = base.length() + "\n\n类型：。格调：。语气：。".length();
+        budget.setPlanPrefixChars(beforeMerge + ("- 第1章（篇幅未知，" + oldTitle + "）\n").length());
+        assertEquals(base, planner.buildPlanPrompt(cmd, ctx, history, 5, 3));
+    }
+
+    @Test
+    void legacyArcStartsDefineBoundariesEvenBeforeModernReviews() {
+        var history = new ArrayList<ChapterSummaryEntity>();
+        for (int chapter = 1; chapter <= 8; chapter++) {
+            var item = ChapterSummaryEntity.builder().chapterNo(chapter).validChars(300);
+            if (List.of(1, 2, 5, 7).contains(chapter)) {
+                item.arcStart(ChapterSummaryEntity.ArcStart.builder().goal("旧幕" + chapter).build());
+            }
+            history.add(item.build());
+        }
+        String old = MiniArcPlannerService.recentReviewBlock(history, 9, 900);
+        assertFalse(old.contains("旧幕1"), old);
+        assertTrue(old.contains("第2-4章（共 900 有效字，目标「旧幕2」）"), old);
+        assertTrue(old.contains("第5-6章") && old.contains("第7-8章"), old);
+        history.add(ChapterSummaryEntity.builder().chapterNo(9).title("新幕")
+                .arcReview(ArcReview.builder().startChapter(9).build()).build());
+        String mixed = MiniArcPlannerService.recentReviewBlock(history, 10, 900);
+        assertFalse(mixed.contains("旧幕2"), mixed);
+        assertTrue(mixed.contains("第5-6章") && mixed.contains("第7-8章") && mixed.contains("第9章"), mixed);
+    }
+
+    @Test
+    void summariesWithoutArcMarkersKeepOnlyTheLastThreeFallbackGroups() {
+        var history = java.util.stream.IntStream.rangeClosed(1, 16).mapToObj(i ->
+                ChapterSummaryEntity.builder().chapterNo(i).contentLength(200).build()).toList();
+        String recent = MiniArcPlannerService.recentReviewBlock(history, 17, 900);
+        assertEquals("""
+                【近期各幕篇幅与章名】
+                - 第5-8章（正文 800 字符）
+                - 第9-12章（正文 800 字符）
+                - 第13-16章（正文 800 字符）""", recent);
+    }
+
+    @Test
+    void oversizedRecentEntryDoesNotPullInAnOlderArc() {
+        var history = java.util.stream.IntStream.rangeClosed(1, 4).mapToObj(i ->
+                ChapterSummaryEntity.builder().chapterNo(i).title(i == 2 ? "题".repeat(100) : "卷" + i)
+                        .arcReview(ArcReview.builder().startChapter(i).build()).build()).toList();
+        String recent = MiniArcPlannerService.recentReviewBlock(history, 5, 80);
+        assertEquals("【近期各幕篇幅与章名】\n- 第3章（篇幅未知，卷3）\n- 第4章（篇幅未知，卷4）", recent);
+    }
+
+    @Test
+    void recentLengthFallsBackForWholeArcWithoutMixingCountsOrInventingMissingWords() {
+        var old = ChapterSummaryEntity.builder().chapterNo(1).title("旧店").contentLength(1000).build();
+        var modern = ChapterSummaryEntity.builder().chapterNo(2).title("新铺")
+                .validChars(800).contentLength(1100).build();
+        var validOnly = ChapterSummaryEntity.builder().chapterNo(3).title("接手").validChars(900)
+                .arcReview(ArcReview.builder().startChapter(3).build()).build();
+        var future = ChapterSummaryEntity.builder().chapterNo(4).title("未来").validChars(9999).build();
+        String mixed = MiniArcPlannerService.recentReviewBlock(List.of(future, modern, old, validOnly), 4, 900);
+        assertTrue(mixed.contains("第1-2章（正文 2100 字符，旧店／新铺）"), mixed);
+        assertTrue(mixed.contains("第3章（共 900 有效字，接手）"), mixed);
+        assertFalse(mixed.contains("未来"));
+        assertTrue(MiniArcPlannerService.recentReviewBlock(List.of(old), 2, 900).contains("正文 1000 字符"));
+        assertTrue(MiniArcPlannerService.recentReviewBlock(List.of(modern), 3, 900).contains("篇幅未知，新铺"));
+        assertTrue(MiniArcPlannerService.recentReviewBlock(List.of(future), 4, 900).isBlank());
+    }
+
+    @Test
     void twoDifferentDecisionsOnSameOutlineCoexistAndIrrelevantHistoryDoesNotInflatePrompts() {
         MiniArcPlannerService planner = new MiniArcPlannerService();
         StoryContextEntity story = StoryContextEntity.builder()
@@ -252,7 +545,7 @@ class MiniArcAssemblyTest {
         var ctx = new DefaultArmoryFactory.DynamicContext();
         var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).summary("在外度假")
                 .factChanges(List.of(new ChapterSummaryEntity.ArcFactChange("旧账", "ASSET", null, "END", "已还款", 1))).build());
-        var idea = new MiniArcPlannerService.ArcIdea("", "火箭发射前检查燃料", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("", "火箭发射前检查燃料", List.of());
         var fact = new ChapterSummaryEntity.BibleFact("诊所欠款", "AGREEMENT", "尾款未付", 1, null, "MODEL");
         assertTrue(planner.selectMaterials(cmd, ctx, history, null, idea, 2, List.of(fact), null).selectedFacts().isEmpty());
         String plan = planner.buildPlanPrompt(cmd, ctx, history, 2, 1);
@@ -304,7 +597,7 @@ class MiniArcAssemblyTest {
         String tail = "尾文".repeat(400);
         String prompt = planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), List.of(), 2, 1,
                 new MiniArcPlannerService.AuthorBible(List.of(), List.of(), ""), selection,
-                new MiniArcPlannerService.ArcIdea("当日", "回家", List.of(), ""), tail);
+                new MiniArcPlannerService.ArcIdea("当日", "回家", List.of()), tail);
         assertTrue(prompt.length() <= 1600);
         assertTrue(prompt.contains("历史事项整理") && prompt.contains("欠款已结清"));
         assertTrue(prompt.contains(tail) && prompt.contains("直接输出连续小说正文"));
@@ -320,10 +613,10 @@ class MiniArcAssemblyTest {
         var units = MiniArcPlannerService.bibleUnits(story);
         String hash = MiniArcPlannerService.bibleSourceHash(units);
         var history = List.of(ChapterSummaryEntity.builder().chapterNo(2).arcReview(ArcReview.builder()
-                .brief("守塔人已经承认自己是前任领航员").bibleUnitIds(List.of("U1")).bibleSourceHash(hash).build()).build());
+                .startChapter(2).brief("守塔人已经承认自己是前任领航员").bibleUnitIds(List.of("U1")).bibleSourceHash(hash).build()).build());
         var ctx = DefaultArmoryFactory.DynamicContext.builder().usedPromptMap(new java.util.HashMap<>()).build();
         var bible = planner.prepareAuthorBible(cmd, ctx, history, 3, ctx.getUsedPromptMap());
-        var idea = new MiniArcPlannerService.ArcIdea("当晚", "请守塔人带路", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("当晚", "请守塔人带路", List.of());
         when(gateway.complete(any(), any())).thenReturn("{\"ids\":[]}", "{\"ids\":[\"C1\"]}");
         for (boolean chosen : List.of(false, true)) {
             var selection = planner.selectMaterials(cmd, ctx, history, null, idea, 3, List.of(), bible);
@@ -413,7 +706,7 @@ class MiniArcAssemblyTest {
         planner.selectMaterials(ArmoryCommandEntity.builder().storyVO(new StoryVO())
                         .storyContextEntity(StoryContextEntity.builder().build()).build(),
                 DefaultArmoryFactory.DynamicContext.builder().storyDir(Path.of("no-read")).build(),
-                List.of(), null, new MiniArcPlannerService.ArcIdea("当日", "去取回以前寄放的铜箱", List.of("铜箱"), null), 2, List.of(), null);
+                List.of(), null, new MiniArcPlannerService.ArcIdea("当日", "去取回以前寄放的铜箱", List.of("铜箱")), 2, List.of(), null);
         verify(repo, never()).readChapter(any(), anyInt());
     }
 
@@ -422,7 +715,8 @@ class MiniArcAssemblyTest {
         MiniArcPlannerService planner = new MiniArcPlannerService();
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder()
                 .theme("都市").chapterGoal("1-20章：盘铺周转").build()).build();
-        var history = List.of(ChapterSummaryEntity.builder().chapterNo(2).title("旧章")
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).build(),
+                ChapterSummaryEntity.builder().chapterNo(2).title("旧章")
                 .summary("旧摘要")
                 .arcReview(ArcReview.builder().startChapter(1).brief("RESULT_BRIEF_MARK")
                         .result("RESULT_MARK 未付款")
@@ -442,7 +736,7 @@ class MiniArcAssemblyTest {
 
         var fact = new BibleFact("留货约定", "AGREEMENT", "留十块钱的货", 1, "EVIDENCE_MARK", "MODEL", "1-1");
         var unrelated = new BibleFact("无关住处", "HOME", "城南旧巷", 1, null, "MODEL", "1-2");
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "去核对留货", List.of(), "盘铺周转");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "去核对留货", List.of());
         var sel = planner.selectMaterials(cmd, ctx, history, null, idea, 3, List.of(fact, unrelated), null);
         assertTrue(sel.selectedPassages().isEmpty(), "无模型时无原稿检索不会直通候选");
         assertTrue(sel.selectedFacts().stream().anyMatch(f -> "留货约定".equals(f.getKey())));
@@ -491,7 +785,7 @@ class MiniArcAssemblyTest {
     void selectionUsesOnlyPreviousResultAndRespectsExplicitEmpty() {
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().build())
                 .storyVO(new StoryVO()).build();
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "核对留货约定", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "核对留货约定", List.of());
         var fact = new BibleFact("留货约定", "AGREEMENT", "保留十件", 1, null, "MODEL", "1-1");
         for (String result : List.of("已谈妥", "")) {
             var gateway = mock(LlmGateway.class);
@@ -531,7 +825,7 @@ class MiniArcAssemblyTest {
                         covered.text(), 1, covered)), List.of(), true);
         String prompt = planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), List.of(), 2, 1,
                 new MiniArcPlannerService.AuthorBible(List.of(), List.of(), ""), selection,
-                new MiniArcPlannerService.ArcIdea("次日", "核对留货", List.of(), ""), tail);
+                new MiniArcPlannerService.ArcIdea("次日", "核对留货", List.of()), tail);
         assertEquals(1, prompt.split("【此前正文原文", -1).length - 1,
                 "重叠窗口只保留一个代表，不重复提供同一段");
         assertTrue(prompt.contains("阿青问：“定金要付吗？”"), "保留理解条件所需的问题上下文");
@@ -543,7 +837,7 @@ class MiniArcAssemblyTest {
 
         String different = planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), List.of(), 2, 1,
                 new MiniArcPlannerService.AuthorBible(List.of(), List.of(), ""), selection,
-                new MiniArcPlannerService.ArcIdea("次日", "核对留货", List.of(), ""), "记事本上写着：" + tail);
+                new MiniArcPlannerService.ArcIdea("次日", "核对留货", List.of()), "记事本上写着：" + tail);
         assertTrue(different.contains(questionAnswer.text()), "答复仅为另一段的子串时不应删除");
     }
 
@@ -557,7 +851,7 @@ class MiniArcAssemblyTest {
         var planner = new MiniArcPlannerService();
         var prompt = planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), List.of(), 1, 3,
                 bible, new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false),
-                new MiniArcPlannerService.ArcIdea("清晨", "父亲来接孩子", List.of(), ""), "");
+                new MiniArcPlannerService.ArcIdea("清晨", "父亲来接孩子", List.of()), "");
         assertTrue(prompt.contains("林仲：小林的父亲。"));
         assertFalse(prompt.contains("林琦"));
         assertFalse(prompt.contains("张云"));
@@ -585,7 +879,8 @@ class MiniArcAssemblyTest {
         assertTrue(plan.contains("宋知渔身份：实验小学学生（第1章）"));
         assertFalse(plan.contains("旧班级") || plan.contains("路人猜测"));
         assertTrue(base.contains("两校联合训练"));
-        budget.setPlanPrefixChars(base.length());
+        // 按准入时的分块计量，含空风格块及时间与大纲之间多出的一个换行。
+        budget.setPlanPrefixChars(base.length() + "\n\n类型：。格调：。语气：。".length() + 1);
         assertEquals(base, planner.buildPlanPrompt(cmd, ctx, history, 2, 1, null, facts));
     }
 
@@ -595,7 +890,7 @@ class MiniArcAssemblyTest {
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().build()).build();
         var ctx = new DefaultArmoryFactory.DynamicContext();
         var bible = new MiniArcPlannerService.AuthorBible(List.of(), List.of(), "");
-        var idea = new MiniArcPlannerService.ArcIdea("开学", "陈佩兰通知宋知渔参赛", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("开学", "陈佩兰通知宋知渔参赛", List.of());
         var pupil = new BibleFact("宋知渔身份", "IDENTITY", "实验小学学生", 1, null, "MODEL", "1-1");
         var facts = List.of(pupil,
                 new BibleFact("陈佩兰的班主任身份", "IDENTITY", "陆瑾瑜的语文老师", 1, null, "MODEL", "1-2"),
@@ -623,7 +918,7 @@ class MiniArcAssemblyTest {
                 List.of(new MiniArcPlannerService.Candidate("C1", "AUTHOR", null, "", "旧材料".repeat(40), 1, null)),
                 List.of(new BibleFact("现价", "ASSET", "每份五毛", 1, null, "MODEL", "1-1")), true);
         var bible = new MiniArcPlannerService.AuthorBible(List.of(), List.of(), "");
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "开门迎客", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "开门迎客", List.of());
         String prompt = planner.buildWriterPrompt(cmd, ctx, List.of(), 2, 3, bible, selection, idea, "上章尾文");
         assertTrue(prompt.contains("参考篇幅约 6000 字"));
         assertTrue(planner.buildPlanPrompt(cmd, ctx, List.of(), 2, 3).contains("参考篇幅约 6000 字"));
@@ -646,7 +941,7 @@ class MiniArcAssemblyTest {
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().build()).build();
         var ctx = new DefaultArmoryFactory.DynamicContext();
         var bible = new MiniArcPlannerService.AuthorBible(List.of(), List.of(), "");
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "开门迎客", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "开门迎客", List.of());
         var facts = List.of(new BibleFact("旧铺陈设", "HOME", "桌椅".repeat(100), 1, null, "MODEL", "1-1"),
                 new BibleFact("茶水单价", "ASSET", "每碗三文", 2, null, "MODEL", "2-1"));
         var selection = new MiniArcPlannerService.MaterialSelection(List.of(), facts, true);
@@ -677,7 +972,7 @@ class MiniArcAssemblyTest {
         var selection = new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), true);
         String prompt = planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), List.of(), 2, 1,
                 new MiniArcPlannerService.AuthorBible(List.of(), List.of(), ""), selection,
-                new MiniArcPlannerService.ArcIdea("次日", "核对留货", List.of(), ""), "短尾文");
+                new MiniArcPlannerService.ArcIdea("次日", "核对留货", List.of()), "短尾文");
         assertTrue(prompt.contains("短尾文"), "上游已给更短尾文时原样使用不补齐");
         assertFalse(prompt.contains("【相关既有事实与约定】"));
     }
@@ -699,7 +994,7 @@ class MiniArcAssemblyTest {
         var cmd = ArmoryCommandEntity.builder().storyVO(new StoryVO())
                 .storyContextEntity(StoryContextEntity.builder().theme("都市").build()).build();
         var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(dir).build();
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "去集市", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "去集市", List.of());
         var covered = planner.selectMaterials(cmd, ctx, history, lookup, idea, 2, List.of(), null,
                 "他停下脚步。\n\n" + exchange.replace("\n", "\n\n"));
         assertTrue(covered.selectedPassages().isEmpty());
@@ -731,7 +1026,7 @@ class MiniArcAssemblyTest {
                 ArmoryCommandEntity.builder().storyVO(new StoryVO())
                         .storyContextEntity(StoryContextEntity.builder().theme("都市").build()).build(),
                 DefaultArmoryFactory.DynamicContext.builder().storyDir(dir).build(), history, lookup,
-                new MiniArcPlannerService.ArcIdea("次日", "核对市场摊位月租和押金", List.of("市场摊位月租"), ""),
+                new MiniArcPlannerService.ArcIdea("次日", "核对市场摊位月租和押金", List.of("市场摊位月租")),
                 2, List.of(), null);
         assertEquals(List.of(exchange), selection.selectedPassages().stream()
                 .map(MiniArcPlannerService.Candidate::text).toList());
@@ -762,7 +1057,7 @@ class MiniArcAssemblyTest {
                             paragraph == 1 ? "SET" : "END", null, 2, "1-1", null, paragraph, paragraph))).build();
             var history = List.of(first, latest);
             planner.selectMaterials(cmd, DefaultArmoryFactory.DynamicContext.builder().storyDir(dir).build(),
-                    history, lookup, new MiniArcPlannerService.ArcIdea("", "核对留货约定", List.of(), ""),
+                    history, lookup, new MiniArcPlannerService.ArcIdea("", "核对留货约定", List.of()),
                     3, DynamicBible.currentFacts(history, 3, null), null);
         }
         assertEquals(2, prompts.size());
@@ -783,7 +1078,7 @@ class MiniArcAssemblyTest {
         var cmd = ArmoryCommandEntity.builder().storyVO(new StoryVO())
                 .storyContextEntity(StoryContextEntity.builder().theme("都市").build()).build();
         var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(dir).build();
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "核对留货约定", List.of("留十块钱的货"), "");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "核对留货约定", List.of("留十块钱的货"));
         var fact = new BibleFact("留货约定", "AGREEMENT", "留十块钱的货", 1, null, "MODEL", "1-1");
         for (String response : List.of(
                 "{\"ids\":[\"B1\",\"C1\",\"C999\",\"B999\",\" c1 \",\"B1\"]}",
@@ -810,7 +1105,7 @@ class MiniArcAssemblyTest {
         var story = StoryContextEntity.builder().theme("都市").build();
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
         var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(Path.of("fixture-select")).build();
-        var idea = new MiniArcPlannerService.ArcIdea("次日", "核对留货约定", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("次日", "核对留货约定", List.of());
         var sel = planner.selectMaterials(cmd, ctx, List.of(), null, idea, 2, List.of(fact, unrelated), null);
         assertTrue(sel.selectedFacts().stream().noneMatch(f -> "无关住处".equals(f.getKey())),
                 "无模型且未走准入时不把整池事实透传");
@@ -906,13 +1201,15 @@ class MiniArcAssemblyTest {
         var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(dir).build();
         var idea = new MiniArcPlannerService.ArcIdea("9月开学",
                 "陆瑾瑜入读西街小学一年级，早点摊生意忙碌，陈秀芝和陆建民商量账目，同时看看沈清欢是否同校。",
-                List.of("沈清欢 陆瑾瑜 幼儿园"), "");
+                List.of("沈清欢 陆瑾瑜 幼儿园"));
         planner.selectMaterials(cmd, ctx, history, lookup, idea, 11, List.of(), null, ch10Tail);
 
         assertEquals(1, captured.size());
         String prompt = captured.get(0);
         assertTrue(prompt.contains("比陆瑾瑜小半岁"), "排戏显式 query 命中的关键短章应保底进入选材");
-        assertTrue(prompt.contains("已见下方上章结尾"), "大段尾文重叠在选材展示侧应折叠以节省预算");
+        assertTrue(prompt.contains("\"quote\""));
+        assertTrue(prompt.contains(ch10Tail) && prompt.indexOf(ch10Tail) < prompt.indexOf("已见上方上章结尾"));
+        assertTrue(prompt.contains("已见上方上章结尾"), "大段尾文重叠在选材展示侧应折叠以节省预算");
         assertEquals(10, prompt.split("梧桐树影洒在门口", -1).length - 1,
                 "尾文重复内容只应在【上一章实际结尾】出现，不再在候选中重复占用预算");
         assertTrue(prompt.contains(ch10Head), "未覆盖的前半段正文仍完整保留在选材候选中");
@@ -933,7 +1230,7 @@ class MiniArcAssemblyTest {
             String plan = planner.buildPlanPrompt(cmd, ctx, List.of(), 1, 1, bible);
             String writer = planner.buildWriterPrompt(cmd, ctx, List.of(), 1, 1, bible,
                     new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false),
-                    new MiniArcPlannerService.ArcIdea("", "师兄出席酒宴", List.of(), ""), "");
+                    new MiniArcPlannerService.ArcIdea("", "师兄出席酒宴", List.of()), "");
             for (String text : List.of(plan, writer, MiniArcPlannerService.characterConstraints(bible, "林舟来访"))) {
                 assertTrue(text.contains("林舟：绝不饮酒"), text);
                 assertTrue(text.contains("林舟：沈青的师兄"));
@@ -960,7 +1257,7 @@ class MiniArcAssemblyTest {
         assertEquals(List.of("U1"), filtered.visibleIds());
         assertEquals(List.of(), MiniArcPlannerService.parseVisibleIds("{\"visibleIds\":[]}", filtered.allUnits()));
         assertFalse(planner.buildPlanPrompt(cmd, ctx, hist, 6, 1, filtered).contains("顾砚"));
-        var intro = new MiniArcPlannerService.ArcIdea("", "寻找幕后黑手。", List.of(), "");
+        var intro = new MiniArcPlannerService.ArcIdea("", "寻找幕后黑手。", List.of());
         assertTrue(planner.selectMaterials(cmd, ctx, hist, null, intro, 6, List.of(), filtered).selectedPassages().isEmpty());
         verify(gateway, times(3)).complete(any(), any());
     }
@@ -976,12 +1273,12 @@ class MiniArcAssemblyTest {
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
         var ctx = new DefaultArmoryFactory.DynamicContext();
         var bible = new MiniArcPlannerService.AuthorBible(MiniArcPlannerService.bibleUnits(story), List.of("U1"), "");
-        assertEquals("去码头取账簿。", planner.planArc(cmd, ctx, "排戏", 1, "", bible).conception());
+        assertEquals("去码头取账簿。", planner.planArc(cmd, ctx, "排戏", 1, bible).conception());
         assertFalse(planner.checkProse(cmd, ctx, bible, "门房轻声道：“白鹭衔珠。”", 1).isBlank());
         verify(gateway, times(2)).complete(any(), any());
         assertThrows(AppException.class, () -> planner.buildWriterPrompt(cmd, ctx, List.of(), 1, 1, bible,
                 new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false),
-                new MiniArcPlannerService.ArcIdea("", "沈青发现顾砚是幕后黑手。", List.of(), ""), ""));
+                new MiniArcPlannerService.ArcIdea("", "沈青发现顾砚是幕后黑手。", List.of()), ""));
     }
 
     @Test
@@ -1010,7 +1307,7 @@ class MiniArcAssemblyTest {
         var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
         var ctx = new DefaultArmoryFactory.DynamicContext();
         var bible = new MiniArcPlannerService.AuthorBible(MiniArcPlannerService.bibleUnits(story), List.of("U1"), "");
-        assertEquals("林舟推开酒杯。", planner.planArc(cmd, ctx, "排戏", 1, "", bible).conception());
+        assertEquals("林舟推开酒杯。", planner.planArc(cmd, ctx, "排戏", 1, bible).conception());
         assertTrue(planner.checkProse(cmd, ctx, bible, "林舟喝光了酒。", 1).contains("绝不饮酒"));
         assertTrue(planner.checkProse(cmd, ctx, bible, "沈青喝光了酒。", 1).isEmpty());
         verify(gateway, times(5)).complete(any(), any());
@@ -1040,9 +1337,14 @@ class MiniArcAssemblyTest {
         var longSlice = MiniArcSplitter.split(longQuote, List.of(first), 1, 1);
         features.setCheatUsageInterval(1);
         first.setCheatMechanismEvidence(longQuote + "并不存在的原文");
-        assertFalse(MiniArcSummaryService.missingMechanism(vo, List.of(), longSlice, List.of(first)).isEmpty());
+        var verified = ChapterSummaryEntity.builder().chapterNo(1).build();
+        MiniArcSummaryService.bindMechanism(vo, verified, longSlice.get(0), List.of(first));
+        assertNull(verified.getCheatMechanismUsed());
+        assertNull(verified.getCheatMechanismEvidence());
         first.setCheatMechanismEvidence(longQuote);
-        assertTrue(MiniArcSummaryService.missingMechanism(vo, List.of(), longSlice, List.of(first)).isEmpty());
+        MiniArcSummaryService.bindMechanism(vo, verified, longSlice.get(0), List.of(first));
+        assertEquals(Boolean.TRUE, verified.getCheatMechanismUsed());
+        assertTrue(longQuote.startsWith(verified.getCheatMechanismEvidence()));
     }
 
     @Test
@@ -1064,12 +1366,14 @@ class MiniArcAssemblyTest {
             String plan = planner.buildPlanPrompt(cmd, ctx, history, 7, 2, bible);
             String writer = planner.buildWriterPrompt(cmd, ctx, history, 7, 2, bible,
                     new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false),
-                    new MiniArcPlannerService.ArcIdea("", "掌柜查货", List.of(), ""), "");
+                    new MiniArcPlannerService.ArcIdea("", "掌柜查货", List.of()), "");
             for (String text : List.of(plan, writer)) {
                 assertTrue(text.contains("喜欢考据的成年行业读者"));
                 assertEquals(interval >= 0, text.contains("照谎银针"));
-                assertEquals(interval == 1, text.contains("每章至少有一次"));
-                assertEquals(interval == 3, text.contains("最迟第 8 章"));
+                assertEquals(interval == 1, text.contains("建议每章自然体现"));
+                assertEquals(interval == 3, text.contains("建议每 3 章左右自然体现一次"));
+                assertEquals(interval >= 0, text.contains("上次确认在第 5 章"));
+                assertFalse(text.contains("最迟第") || text.contains("本幕开篇即须体现") || text.contains("每章至少"));
                 assertEquals(interval == 0, text.contains("按剧情需要自然体现"));
             }
         }
@@ -1096,7 +1400,7 @@ class MiniArcAssemblyTest {
         var command = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder().build())
                 .storyVO(new StoryVO()).build();
         var ctx = DefaultArmoryFactory.DynamicContext.builder().storyDir(dir).build();
-        var idea = new MiniArcPlannerService.ArcIdea("", "辨认墨印的真伪", List.of("墨印"), "");
+        var idea = new MiniArcPlannerService.ArcIdea("", "辨认墨印的真伪", List.of("墨印"));
         var result = planner.selectMaterials(command, ctx, List.of(), lookup, idea, 3, List.of(), null);
         assertEquals(1, result.selectedPassages().size());
         assertTrue(result.selectedPassages().get(0).text().contains("三道鱼尾纹"));
@@ -1132,7 +1436,9 @@ class MiniArcAssemblyTest {
         var captor = ArgumentCaptor.forClass(LlmCall.class);
         verify(gateway, times(2)).complete(any(), captor.capture());
         assertTrue(captor.getAllValues().get(1).getUserPrompt().contains("结识苏星河"),
-                "重筛应携带当前大纲阶段原文供模型判断可见范围");
+                "重筛应携带作者大纲参考段原文供模型判断可见范围");
+        assertTrue(captor.getAllValues().get(1).getUserPrompt().contains("作者大纲参考段："),
+                "仅按章号选段时底稿筛选改称作者大纲参考段");
     }
 
     @Test
@@ -1191,6 +1497,15 @@ class MiniArcAssemblyTest {
         assertTrue(compact.contains("实验小学学生"));
         assertFalse(compact.contains("六月第1天放学后"));
         assertTrue(compact.length() <= budget.getPlanPrefixChars());
+
+        history.get(3).setTimePoint("小学三年级");
+        budget.setPlanPrefixChars(8000);
+        for (String prompt : List.of(planner.buildPlanPrompt(cmd, ctx, history, 7, 2, null, facts),
+                planner.buildPlanPrompt(cmd, ctx, history, 7, 2, null, facts, lookup))) {
+            assertShownOnce(prompt, "小学三年级（第4章确立）");
+            assertShownOnce(prompt, "当前精确周岁未定");
+            assertTrue(prompt.contains("实验小学学生"), prompt);
+        }
     }
 
     @Test
@@ -1204,8 +1519,8 @@ class MiniArcAssemblyTest {
     }
 
     @Test
-    void correctionCannotInsertPlotAtWhitespace() {
-        var raw = new MiniArcPlannerService.ArcIdea("今天", "放学后 父亲带着孩子逛街买鞋。", List.of(), "");
+    void correctionRequiresNonBlankAnchor() {
+        var raw = new MiniArcPlannerService.ArcIdea("今天", "放学后 父亲带着孩子逛街买鞋。", List.of());
         String quote = "期中考试只剩两天";
         var passage = new HistoryManuscriptLookupService.Passage(1, 0, quote.length(), 1, 1, quote, 1);
         var source = new MiniArcPlannerService.Candidate("C1", "ORIGINAL", 1, "第1章", quote, 1, passage);
@@ -1278,14 +1593,15 @@ class MiniArcAssemblyTest {
         assertTrue(fullPlan.contains("这是末段第二句，在额度充足时应保留全文。"), "末段放得下时保留全文");
         assertTrue(fullPlan.indexOf("2.2 ") < fullPlan.indexOf("3.1 "));
         assertTrue(fullPlan.indexOf("3.1 ") < fullPlan.indexOf("3.2 "));
-        assertTrue(fullPlan.indexOf("【上一幕正文节选") < fullPlan.indexOf("翻看大纲和已经写过的故事"));
+        assertTrue(fullPlan.indexOf("【上一幕正文节选") < fullPlan.indexOf("前几幕花了多少篇幅"));
 
         // 2. 无 lookup 旧重载输出保持原行为，不带节选块
         String legacyPlan = planner.buildPlanPrompt(cmd, ctx, history, 4, 2, null, List.of());
         assertFalse(legacyPlan.contains("【上一幕正文节选"));
 
         // 3. 剩余预算 = 0 / 只够标题 / 剩余约 80 字（只放得下部分句）：绝不挤掉原有非必选块（如重要经历）
-        int baseLen = legacyPlan.length();
+        // 准入时保留两个块间空行及空格调、语气，不能用合并后的消息反推节选余量。
+        int baseLen = legacyPlan.length() + "\n\n。格调：。语气：。".length();
         budget.setPlanPrefixChars(baseLen);
         String zeroLeft = planner.buildPlanPrompt(cmd, ctx, history, 4, 2, null, List.of(), lookup);
         assertTrue(zeroLeft.contains("整理完所有错题准备应考"), "不能为了节选挤掉原有块");
@@ -1310,7 +1626,7 @@ class MiniArcAssemblyTest {
         budget.setPlanPrefixChars(10000);
         String capped = planner.buildPlanPrompt(cmd, ctx, history, 4, 2, null, List.of(), longLookup);
         int excerptStart = capped.indexOf("【上一幕正文节选，按原章段顺序】");
-        int taskStart = capped.indexOf("\n\n翻看大纲和已经写过的故事");
+        int taskStart = capped.indexOf("\n\n前几幕花了多少篇幅");
         assertTrue(excerptStart >= 0 && taskStart > excerptStart);
         assertTrue(taskStart - excerptStart <= 800, "剩余预算超过 800 时节选块仍须封顶 800 字符");
 
@@ -1349,7 +1665,7 @@ class MiniArcAssemblyTest {
         var authorC2 = new MiniArcPlannerService.Candidate("C2", "AUTHOR", null, "作者资料", "直接插班进了二年级", 3.0, null);
         var rawIdea = new MiniArcPlannerService.ArcIdea("幼儿园开学头一周",
                 "沈清欢瞪他一眼“你才上幼儿园大班”。随后两人一起核对糖藕账本，准备明早去街口出摊。重复词和重复词都在这里。",
-                List.of("二年级"), "童年");
+                List.of("二年级"));
 
         var corrections = List.of(
                 // 合法短修正
@@ -1400,7 +1716,7 @@ class MiniArcAssemblyTest {
         var p1 = new HistoryManuscriptLookupService.Passage(16, 0, fullText.length(), 1, 2, fullText, 5.0);
         var c1 = new MiniArcPlannerService.Candidate("C1", "ORIGINAL", 16, "此前正文原文 · 第16章", fullText, 5.0, p1);
         var rawIdea = new MiniArcPlannerService.ArcIdea("次日",
-                "沈清欢瞪他一眼“你才上幼儿园大班”。两人准备一起去书店买练习册，顺便给家里捎两斤糖藕。", List.of(), "");
+                "沈清欢瞪他一眼“你才上幼儿园大班”。两人准备一起去书店买练习册，顺便给家里捎两斤糖藕。", List.of());
         var corr = new MiniArcPlannerService.CorrectionItem("conception", "“你才上幼儿园大班”", "", "C1", "直接插班进了二年级");
         var selection = new MiniArcPlannerService.MaterialSelection(List.of(c1), List.of(), true,
                 List.of(corr), List.of(), Map.of("C1", new MiniArcPlannerService.CandidateVisibility(prefix, "\n" + foldedTail)));
@@ -1453,7 +1769,7 @@ class MiniArcAssemblyTest {
         var ctx = DefaultArmoryFactory.DynamicContext.builder().usedPromptMap(new java.util.HashMap<>()).build();
         var planner = new MiniArcPlannerService();
         var bible = new MiniArcPlannerService.AuthorBible(MiniArcPlannerService.bibleUnits(cmd.getStoryContextEntity()), List.of("U1"), "hash");
-        var idea = new MiniArcPlannerService.ArcIdea("清晨", "弄堂里相遇。", List.of(), "");
+        var idea = new MiniArcPlannerService.ArcIdea("清晨", "弄堂里相遇。", List.of());
         var selection = new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false);
         java.util.function.IntFunction<String> plan = n -> planner.buildPlanPrompt(cmd, ctx, List.of(), n, 3, bible);
         java.util.function.IntFunction<String> write = n -> planner.prepareWriterHandover(
@@ -1477,5 +1793,632 @@ class MiniArcAssemblyTest {
         ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
         assertEquals(p, plan.apply(1));
         assertEquals(w, write.apply(1));
+    }
+
+    @Test
+    void planReceivesCurrentStatusFactsAndSupersedesOutdatedGradeWithoutBloatingBudget() {
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        budget.setPlanPrefixChars(8000);
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+
+        var story = StoryContextEntity.builder()
+                .theme("都市重生")
+                .protagonist("陆瑾瑜，前世科技公司创始人，重回2002年。")
+                .chapterGoal("""
+                        1-45章（2002年—2008年｜4岁至小学中期）：搬家安顿；与青梅沈清欢分桂花糕、在2008年奥运蝉鸣下许下童年约定。
+                        46-95章（2009年—2013年夏｜小学高年级至初中毕业）：西街小学考场初遇宋知渔。
+                        """).build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var ctx = new DefaultArmoryFactory.DynamicContext();
+
+        var ch3 = ChapterSummaryEntity.builder().chapterNo(3).title("搬家")
+                .summary("一家人搬入东站陈婆子平房，陆瑾瑜插班二年级。").contentLength(2200)
+                .arcReview(ArcReview.builder().startChapter(1).result("搬入东站陈婆子平房，陆瑾瑜插班读二年级。").build()).build();
+        var ch4 = ChapterSummaryEntity.builder().chapterNo(4).title("小菜棚")
+                .timePoint("2002年10月").timePointEvidence("2002年10月").timePointScope("PENDING").build();
+        var ch16 = ChapterSummaryEntity.builder().chapterNo(16).title("亲戚那本")
+                .timePoint("入冬后").timePointEvidence("入冬后").timePointScope("PENDING")
+                .arcReview(ArcReview.builder().startChapter(15).result("孙师傅答应试用赊账宽限方案一个月，李秀娟催陆瑾瑜写作业。").build()).build();
+
+        List<BibleFact> activeFacts = List.of(
+                new BibleFact("陆建军一家的住址", "HOME", "东站陈婆子旧平房", 3, null, "MODEL", "3-1"),
+                new BibleFact("陆建军与李秀娟的就业状态", "IDENTITY", "纺织厂改制后双双下岗", 3, null, "MODEL", "3-2"),
+                new BibleFact("陆瑾瑜的年级", "IDENTITY", "二年级插班生", 3, null, "MODEL", "3-3"),
+                new BibleFact("孙陆汽配铺稳定客赊账宽限试行", "AGREEMENT", "稳定客宽限到月初五，试行一个月", 16, null, "MODEL", "16-3"),
+                new BibleFact("无关远方船票", "ASSET", "海南码头渡船旧票", 2, null, "MODEL", "2-9"));
+
+        // 1. 第 17 章排戏：固定拿到住址、父母就业、主角二年级，以及近期/相关的赊账约定，不带入无关旧票
+        String plan17 = planner.buildPlanPrompt(cmd, ctx, List.of(ch3, ch4, ch16), 17, 3, null, activeFacts);
+        assertTrue(plan17.length() <= 8000);
+        assertTrue(plan17.contains("陆瑾瑜的年级：二年级插班生（第3章）"), plan17);
+        assertTrue(plan17.contains("陆建军一家的住址：东站陈婆子旧平房（第3章）"), plan17);
+        assertTrue(plan17.contains("陆建军与李秀娟的就业状态：纺织厂改制后双双下岗（第3章）"), plan17);
+        assertTrue(plan17.contains("孙陆汽配铺稳定客赊账宽限试行"), plan17);
+        assertFalse(plan17.contains("无关远方船票"), "完全无关的旧资产不得盲目塞入排戏");
+
+        // 2. 第 23 章确立三年级下学期后，第 46 章排戏：
+        //    - 识别人物仍处小学三年级（未达46-95章“小学高年级至初中”门槛），触发 BEHIND 阶段过渡，不硬套2009年；
+        //    - 剔除第 3 章已过期的“二年级插班生”，不回流；
+        //    - 旧摘要没有显式完成记录，阶段目标留待核实。
+        var ch23 = ChapterSummaryEntity.builder().chapterNo(23).title("第二个学生")
+                .timePoint("三年级下学期").timePointEvidence("三年级下学期").timePointScope("PENDING").build();
+        var ch45 = ChapterSummaryEntity.builder().chapterNo(45).title("学期收尾")
+                .summary("五班卡点纸传阅两周，学期收尾。").contentLength(1900)
+                .arcReview(ArcReview.builder().startChapter(44).result("五班卡点纸传阅收尾，学期结束。").build()).build();
+
+        String plan46 = planner.buildPlanPrompt(cmd, ctx, List.of(ch3, ch4, ch16, ch23, ch45), 46, 3, null, activeFacts);
+        assertTrue(plan46.length() <= 8000);
+        assertTrue(plan46.contains("【当前实写所处大纲段（第1-45章）】"), plan46);
+        assertTrue(plan46.contains("【后续待跃迁目标段（第46-95章，尚未进入）】"), plan46);
+        assertTrue(plan46.contains("【当前阶段实际进度核对】"), plan46);
+        assertFalse(plan46.contains("已完成关键事件：搬家安顿"), plan46);
+        assertFalse(plan46.contains("尚未核实目标"), plan46);
+        assertShownOnce(plan46, "奥运蝉鸣下许下童年约定");
+        assertShownOnce(plan46, "三年级下学期（第23章确立");
+        assertTrue(plan46.contains("最近确认的学段尚未达到第46-95章段起点"), plan46);
+        assertFalse(plan46.contains("二年级插班生"), "第23章升三年级后，第3章旧二年级事实不得再回流至排戏");
+    }
+
+    @Test
+    void chapterOnlyOutlineIsAuthorReferenceWhileEvidenceKeepsCurrentStageWording() {
+        var planner = new MiniArcPlannerService();
+        var ctx = new DefaultArmoryFactory.DynamicContext();
+        String outline = """
+                1-10章（2002年—2004年｜小学低年级）：江南旧弄堂苏醒；买旧自行车。
+                11-40章（2005年—2017年｜小学高年级至初中）：进入重点小学；参加奥数。
+                41-50章（2018年—2020年｜高一）：高中开学；数学竞赛。
+                """;
+        var story = StoryContextEntity.builder().protagonist("陆瑾瑜").chapterGoal(outline).build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+
+        // 1. 新书无历史：只展示作者大纲参考段，不称人物已在高一
+        String newBook = planner.buildPlanPrompt(cmd, ctx, List.of(), 1, 2);
+        assertTrue(newBook.contains("【作者大纲参考段原文】"), newBook);
+        assertTrue(newBook.contains("江南旧弄堂苏醒"), newBook);
+        assertFalse(newBook.contains("当前所处阶段"), newBook);
+        assertFalse(newBook.contains("成长阶段：高一"), newBook);
+
+        // 2. 仅章号：有历史但无年份/学籍依据，不称当前所处阶段，也不要求推进到下一阶段起点
+        var ch48 = ChapterSummaryEntity.builder().chapterNo(48).summary("高中开学前的一段日常").build();
+        String chapterOnly = planner.buildPlanPrompt(cmd, ctx, List.of(ch48), 49, 2);
+        assertTrue(chapterOnly.contains("【作者大纲参考段原文】"), chapterOnly);
+        assertTrue(chapterOnly.contains("【作者大纲参考段】"), chapterOnly);
+        assertTrue(chapterOnly.contains("- 作者大纲参考段：第41-50章"), chapterOnly);
+        assertTrue(chapterOnly.contains("高中开学"), chapterOnly);
+        assertFalse(chapterOnly.contains("当前所处阶段"), chapterOnly);
+        assertFalse(chapterOnly.contains("主动推进尚未完成的阶段目标"), chapterOnly);
+        assertTrue(chapterOnly.contains("节奏提醒：按章号已行至作者大纲参考段后段"), chapterOnly);
+
+        // 3. 旧年份后有新学籍：时间块展示一次学段，旧年份不冒充当前，大纲段仍为参考段
+        var oldCh3 = ChapterSummaryEntity.builder().chapterNo(3).timePoint("2002年秋")
+                .timePointEvidence("2002年秋").timePointScope("PENDING")
+                .arcReview(ChapterSummaryEntity.ArcReview.builder().startChapter(1)
+                        .result("陆瑾瑜已在文庙路小学一（2）班落座。").build()).build();
+        var grade = new BibleFact("陆瑾瑜的年级", "IDENTITY", "高一", 48, null, "MODEL", "48-1");
+        var arcOldYear = MiniArcPlannerService.arcContext(story, List.of(oldCh3), 49, List.of(grade));
+        assertTrue(arcOldYear.outlineReferenceOnly(), "超出近期窗口的旧年份不能作为当前对齐依据");
+        assertTrue(arcOldYear.schoolHistory().isBlank(), "旧书历史学籍不升级为当前断言");
+        String oldYear = planner.buildPlanPrompt(cmd, ctx, List.of(oldCh3), 49, 2, null, List.of(grade));
+        assertTrue(oldYear.contains("勿直接冒充当年"), oldYear);
+        assertTrue(oldYear.contains("成长阶段：高一"), oldYear);
+        assertShownOnce(oldYear, "高一（第48章确立");
+        assertFalse(oldYear.contains("实写成长状态："), oldYear);
+        assertTrue(oldYear.contains("【作者大纲参考段原文】"), oldYear);
+        assertFalse(oldYear.contains("当前所处阶段"), oldYear);
+
+        // 4. 可靠证据显示落后：保留原有当前段/后续段窗口与阶段差距提示
+        var ch9Year = ChapterSummaryEntity.builder().chapterNo(9).timePoint("2002年秋")
+                .timePointEvidence("2002年秋").timePointScope("PENDING").build();
+        String behind = planner.buildPlanPrompt(cmd, ctx, List.of(ch9Year), 21, 2);
+        assertTrue(behind.contains("【当前实写所处大纲段（第1-10章）】"), behind);
+        assertTrue(behind.contains("【后续待跃迁目标段（第11-40章，尚未进入）】"), behind);
+        assertTrue(behind.contains("【当前阶段实际进度核对】"), behind);
+        assertTrue(behind.contains("- 当前所处阶段：第1-10章"), behind);
+        assertTrue(behind.contains("阶段差距与过渡：公历年份轴"), behind);
+        String historical = planner.buildPlanPrompt(cmd, ctx, List.of(ch9Year), 23, 2);
+        assertTrue(historical.contains("勿直接冒充当年") && historical.contains("第1-10章"), historical);
+        assertTrue(historical.contains("最后明确年份") && historical.contains("2005"), historical);
+        assertFalse(historical.contains("实写停留在"), historical);
+
+        // 5. 正常已对齐：年份锚在目标段内，仍按当前段措辞
+        var ch40Year = ChapterSummaryEntity.builder().chapterNo(40).timePoint("2018年秋")
+                .timePointEvidence("2018年秋").timePointScope("PENDING").build();
+        String aligned = planner.buildPlanPrompt(cmd, ctx, List.of(ch40Year), 41, 2);
+        assertTrue(aligned.contains("【相关大纲原文】"), aligned);
+        assertTrue(aligned.contains("【当前阶段实际进度核对】"), aligned);
+        assertTrue(aligned.contains("- 当前所处阶段：第41-50章"), aligned);
+        assertFalse(aligned.contains("作者大纲参考段"), aligned);
+
+        // 无大纲、单目标仍可用
+        var noOutlineStory = StoryContextEntity.builder().protagonist("陆瑾瑜").build();
+        var noOutlineCmd = ArmoryCommandEntity.builder().storyContextEntity(noOutlineStory).storyVO(new StoryVO()).build();
+        String noOutline = planner.buildPlanPrompt(noOutlineCmd, ctx, List.of(ch48), 49, 2);
+        assertFalse(noOutline.contains("当前所处阶段"));
+        var ch5 = ChapterSummaryEntity.builder().chapterNo(5).summary("普通一天").build();
+        var singleStory = StoryContextEntity.builder().protagonist("陆瑾瑜").chapterGoal("1-10章：只做一件事。").build();
+        var singleArc = MiniArcPlannerService.arcContext(singleStory, List.of(ch5), 9, List.of());
+        assertEquals(1, singleArc.pendingGoals().size());
+        assertEquals("", StageProgressTracker.renderForPlanPrompt(singleArc.stage(), 9));
+
+        // 排戏与整理对同一参考段的称呼一致
+        assertTrue(StageProgressTracker.renderForSummaryPrompt(singleArc.pendingGoals(), true)
+                .startsWith("【作者大纲参考段待核目标"));
+        assertTrue(StageProgressTracker.renderForSummaryPrompt(singleArc.pendingGoals(), false)
+                .startsWith("【当前阶段待核目标"));
+        String referenceSummaryPrompt = new MiniArcSummaryService(null).buildArcReviewPrompt(
+                null, "1-10章：只做一件事。", "【旧动态设定项（ref 只引用下列 B 编号）】", "[1] 正文", List.of(),
+                2000L, "【作者大纲参考段待核目标】", true);
+        assertTrue(referenceSummaryPrompt.contains("【作者大纲参考段原文短段"), referenceSummaryPrompt);
+        String currentSummaryPrompt = new MiniArcSummaryService(null).buildArcReviewPrompt(
+                null, "1-10章：只做一件事。", "【旧动态设定项（ref 只引用下列 B 编号）】", "[1] 正文", List.of(),
+                2000L, "【当前阶段待核目标】", false);
+        assertTrue(currentSummaryPrompt.contains("【当前相关大纲原文短段"), currentSummaryPrompt);
+    }
+
+    private static final String OLD_VOICE = "四岁幼童口吻，行动受限";
+    private static final String ROLL_CALL = "“三（1）班，陆瑾瑜。”";
+    private static final String CLASS_FACT = "开学后陆瑾瑜进西街小学三（1）班";
+
+    private static StoryContextEntity growthStory(String voice, int from) {
+        var hero = new CharacterDecisionProfile("陆瑾瑜", false, "护住家人", null, "怕连累父母",
+                null, "不伤至亲", "牵挂邻里", null, voice);
+        var friend = new CharacterDecisionProfile("沈清欢", false, "画画", null, null,
+                null, null, null, null, "四岁伙伴口吻");
+        return StoryContextEntity.builder().protagonist("陆瑾瑜，重回童年。")
+                .characterDepthSettings(CharacterDepthSettings.defaults("APPLY"))
+                .characterDecisionProfiles(CharacterDecisionProfileService.adoptAuto(null, List.of(hero, friend), from))
+                .build();
+    }
+
+    private static ChapterSummaryEntity classRecord(int paragraph, String quote) {
+        var fact = new ArcFactChange("陆瑾瑜、沈清欢的班级", "IDENTITY",
+                CLASS_FACT, "SET", null, 68, "35-2", null, 32, 32);
+        var progress = ArcProgress.builder().chapterNo(68).paragraphStart(paragraph).paragraphEnd(paragraph)
+                .outcome("陆瑾瑜报名。").evidence(quote).build();
+        return ChapterSummaryEntity.builder().chapterNo(68).factChanges(List.of(fact))
+                .arcReview(ArcReview.builder().startChapter(68).result("").progress(List.of(progress)).build()).build();
+    }
+
+    private static String growthWriter(MiniArcPlannerService planner, StoryContextEntity story,
+                                       List<ChapterSummaryEntity> history, int start) {
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        return planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, start, 2,
+                new MiniArcPlannerService.AuthorBible(List.of(), List.of(), ""),
+                new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false),
+                new MiniArcPlannerService.ArcIdea("次日", "陆瑾瑜和沈清欢见面", List.of()), "他们约好明天见。");
+    }
+
+    @Test
+    void writerCombinesVisibleSettingAndAuthorNotesWithoutDroppingExceptions() {
+        var story = StoryContextEntity.builder().style("克制。").tone("克制。").perspective("第一人称。")
+                .targetAudience("青年").chapterGoal("终局打捞失船。").build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var ctx = DefaultArmoryFactory.DynamicContext.builder().creativeNotes("慢写启航，略写返航。")
+                .usedPromptMap(new java.util.HashMap<>()).build();
+        var bible = new MiniArcPlannerService.AuthorBible(List.of(
+                new MiniArcPlannerService.BibleUnit("w", "WORLD", "", "航道封闭。\n例外仅限救援。", 1),
+                new MiniArcPlannerService.BibleUnit("p", "PROTAGONIST", "", "领航员听不见汽笛。", 2),
+                new MiniArcPlannerService.BibleUnit("h", "WORLD", "", "海底藏有另一座城。", 3)),
+                List.of("w", "p"), "");
+        var planner = new MiniArcPlannerService();
+        var selection = new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), true);
+        var idea = new MiniArcPlannerService.ArcIdea("傍晚", "返航", List.of());
+        String prompt = planner.buildWriterPrompt(cmd, ctx, List.of(), 1, 3, bible, selection, idea, "");
+        assertTrue(prompt.startsWith("格调与语气：克制。\n叙述视角：第一人称。\n目标读者：青年"), prompt);
+        assertShownOnce(prompt, "慢写启航，略写返航。");
+        assertTrue(prompt.contains("航道封闭。\n例外仅限救援。\n领航员听不见汽笛。"), prompt);
+        assertFalse(prompt.contains("海底藏有") || prompt.contains("终局打捞") || prompt.contains("类型："), prompt);
+        String stats = ctx.getUsedPromptMap().get("mini-arc-write-第1章:blocks-chars");
+        assertTrue(stats.startsWith("叙述与设定=" + prompt.indexOf("\n\n【眼前构想】") + " "), stats);
+        story.setTone("克制。\n遇险时例外。");
+        assertTrue(planner.buildWriterPrompt(cmd, ctx, List.of(), 1, 3, bible, selection, idea, "")
+                .startsWith("格调：克制。\n语气：克制。\n遇险时例外。\n叙述视角：第一人称。"));
+    }
+
+    @Test
+    void writerKeepsUndatedCardsAloneBeforeOpeningIdea() {
+        String prompt = growthWriter(new MiniArcPlannerService(), growthStory(OLD_VOICE, 1), List.of(), 1);
+        assertTrue(prompt.startsWith("【出场人物底色】"), prompt);
+        assertFalse(prompt.contains("建档于") || prompt.contains("【当前人物与成长现状"), prompt);
+        assertTrue(prompt.indexOf("四岁伙伴口吻") < prompt.indexOf("【眼前构想】"), prompt);
+        assertShownOnce(prompt, OLD_VOICE);
+    }
+
+    @Test
+    void writerPlacesDatedCardsAfterCurrentStatusOnlyWhenBothFitOriginalBudget() {
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+        var story = growthStory(OLD_VOICE, 2);
+        var grade = new ArcFactChange("陆瑾瑜的年级", "IDENTITY", "二年级插班生", "SET", "插班二年级", 3, "3-1", null, 1, 1);
+        var home = new ArcFactChange("陆家住址", "HOME", "东站平房", "SET", "搬入东站平房", 3, "3-2", null, 2, 2);
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(3)
+                .arcReview(ArcReview.builder().startChapter(1).result("插班二年级并搬入东站平房").build())
+                .factChanges(List.of(grade, home)).build());
+        String wide = growthWriter(planner, story, history, 4);
+        String status = MiniArcPlannerService.arcContext(story, history, 4).characters().render(false);
+        assertTrue(status.contains("二年级插班生") && status.contains("东站平房"), status);
+        assertTrue(wide.contains(status + "\n【出场人物底色】建档于第 2 章，牵挂指建档时。"), wide);
+        assertTrue(wide.indexOf(status) > wide.indexOf("他们约好明天见。"), wide);
+        for (String field : List.of("陆瑾瑜\n诉求：护住家人", "眼下牵挂：牵挂邻里", "沈清欢\n诉求：画画", "四岁伙伴口吻")) {
+            assertShownOnce(wide, field);
+        }
+        assertFalse(wide.contains(OLD_VOICE), wide);
+        var cards = new CharacterContextAssembler().assembleCompactForWriter(story, List.of("陆瑾瑜", "沈清欢"),
+                4, history, (profile, from) -> OLD_VOICE.equals(profile.expressionBoundary()));
+        int raw = wide.length() + "类型：。格调：。语气：。\n\n".length() + 1
+                + cards.text().strip().length() - cards.miniArcText().strip().length();
+        budget.setTotalPrefixChars(raw);
+        assertEquals(wide, growthWriter(planner, story, history, 4));
+        budget.setTotalPrefixChars(raw - 1);
+        String tight = growthWriter(planner, story, history, 4);
+        assertTrue(tight.contains(status) && !tight.contains("【出场人物底色】"), tight);
+        assertEquals(wide.replace("\n" + cards.miniArcText().strip(), ""), tight);
+    }
+
+    @Test
+    void planningStyleExampleCannotReplaceGrowthEvidence() {
+        var story = growthStory(OLD_VOICE, 1);
+        story.setStyle("对话格式示例：" + ROLL_CALL);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).build();
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+        var history = List.of(classRecord(32, ROLL_CALL));
+        String source = "【第68章班级原文，仅供回查】" + ROLL_CALL;
+        // 事实整条装不下时仍有空间补短引文。作者示例不能冒充实写出处。
+        budget.setPlanPrefixChars(740);
+        String tight = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 100, 2);
+        assertTrue(tight.contains("对话格式示例：" + ROLL_CALL) && !tight.contains(CLASS_FACT), tight);
+        assertShownOnce(tight, source);
+        budget.setPlanPrefixChars(1200);
+        String wide = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 100, 2);
+        assertTrue(wide.contains(CLASS_FACT) && !wide.contains(source), wide);
+    }
+
+    @Test
+    void jointClassSourceReachesBothPromptsWithoutPromotingItOrChangingCards() {
+        var planner = new MiniArcPlannerService();
+        var story = growthStory(OLD_VOICE, 1);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var history = List.of(classRecord(32, ROLL_CALL));
+        for (int start : List.of(100, 101)) {
+            var arc = MiniArcPlannerService.arcContext(story, history, start);
+            assertNull(arc.clock().growthGradeLevel());
+            assertNull(arc.characters().school());
+            assertEquals(List.of("35-2"), arc.activeFacts().stream().map(BibleFact::getFactId).toList());
+            String plan = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, start, 2);
+            String writer = growthWriter(planner, story, history, start);
+            for (String prompt : List.of(plan, writer)) {
+                assertTrue(prompt.contains(ROLL_CALL) ^ prompt.contains(CLASS_FACT), prompt);
+                assertEquals(prompt.indexOf(ROLL_CALL), prompt.lastIndexOf(ROLL_CALL));
+                assertTrue(prompt.contains("第68章"), prompt);
+                assertShownOnce(prompt, "当前精确周岁未");
+                assertFalse(prompt.contains("【当前人物与成长现状"), "只有历史班级时不为未知年龄另开现状栏：" + prompt);
+                assertFalse(prompt.contains("成长阶段：三年级"), prompt);
+            }
+            assertTrue(writer.contains(ROLL_CALL), writer);
+            assertFalse(writer.contains(OLD_VOICE), writer);
+            for (String kept : List.of("护住家人", "怕连累父母", "不伤至亲", "牵挂邻里", "四岁伙伴口吻")) {
+                assertTrue(writer.contains(kept), writer);
+            }
+        }
+        assertTrue(new CharacterContextAssembler().assembleCompactForWriter(
+                story, List.of("陆瑾瑜"), 100, history).text().contains(OLD_VOICE));
+    }
+
+    @Test
+    void confirmedAgeNeverCompetesWithAnUnknownAgeFromTheGrade() {
+        var planner = new MiniArcPlannerService();
+        var story = growthStory(OLD_VOICE, 1);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(3).timePoint("小学二年级").build(),
+                ChapterSummaryEntity.builder().chapterNo(4).timePoint("他四岁").build());
+        String plan = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 5, 2);
+        String writer = growthWriter(planner, story, history, 5);
+        for (String prompt : List.of(plan, writer)) {
+            assertTrue(prompt.contains("4岁（第4章确立）"), prompt);
+            assertFalse(prompt.contains("周岁未"), prompt);
+            assertShownOnce(prompt, "小学二年级（第3章确立");
+        }
+        assertTrue(writer.contains(OLD_VOICE), writer);
+    }
+
+    private static void assertShownOnce(String prompt, String text) {
+        assertTrue(prompt.contains(text), prompt);
+        assertEquals(prompt.indexOf(text), prompt.lastIndexOf(text), prompt);
+    }
+
+    @Test
+    void gradeOnlyHasOneUncertaintyAndNoEmptyPlanningPanel() {
+        var planner = new MiniArcPlannerService();
+        var story = growthStory(OLD_VOICE, 1);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(3).timePoint("小学二年级").build());
+        String plan = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 4, 2);
+        String writer = growthWriter(planner, story, history, 4);
+        for (String prompt : List.of(plan, writer)) {
+            assertShownOnce(prompt, "小学二年级（第3章确立");
+            assertShownOnce(prompt, "精确周岁未");
+            assertFalse(prompt.contains("正文写明") || prompt.contains("以在读阶段为准"), prompt);
+        }
+        assertFalse(plan.contains("【当前人物与成长现状"), plan);
+        assertTrue(writer.contains("成长阶段：小学二年级"), writer);
+        assertFalse(growthWriter(planner, story, List.of(), 1).contains("精确周岁未"));
+    }
+
+    @Test
+    void previousGradeStaysHistoricalForPlannerAndWriter() {
+        var planner = new MiniArcPlannerService();
+        var story = growthStory(OLD_VOICE, 1);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var old = new ArcFactChange("陆瑾瑜的年级", "IDENTITY", "二年级", "SET", null, 2, "2-1", null, 1, 1);
+        var latest = new ArcFactChange("陆瑾瑜的年级", "IDENTITY", "三年级", "SET", null, 5, "2-1", null, 1, 1);
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(2).factChanges(List.of(old))
+                        .arcReview(ArcReview.builder().startChapter(2).build()).build(),
+                ChapterSummaryEntity.builder().chapterNo(5).factChanges(List.of(latest)).build());
+        String plan = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 6, 2);
+        String writer = growthWriter(planner, story, history, 6);
+        for (String prompt : List.of(plan, writer)) {
+            assertShownOnce(prompt, "三年级（第5章确立）");
+            assertShownOnce(prompt, "曾为：二年级");
+            assertShownOnce(prompt, "精确周岁未");
+            assertFalse(prompt.contains("成长阶段：二年级"), prompt);
+        }
+    }
+
+    @Test
+    void oversizedPanelPreservesAgeEvidenceWithoutRepeatingTimeBlock() {
+        for (String prompt : promptsWithoutFullPanel(List.of())) {
+            assertShownOnce(prompt, "第1章曾为4岁");
+            assertShownOnce(prompt, "当前精确周岁未定");
+        }
+    }
+
+    @Test
+    void currentAgeFromFactsIsSharedEvenWhenThePanelDoesNotFit() {
+        var age = new ArcFactChange("陆瑾瑜的年龄", "IDENTITY", "六岁", "SET", null, 6, "6-1", null, 1, 1);
+        for (String prompt : promptsWithoutFullPanel(List.of(age))) {
+            assertFalse(prompt.contains("周岁未"), prompt);
+            assertShownOnce(prompt, "6岁（第6章确立）");
+        }
+    }
+
+    private static List<String> promptsWithoutFullPanel(List<ArcFactChange> changes) {
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        budget.setPlanPrefixChars(3000);
+        budget.setTotalPrefixChars(1600);
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+        var story = growthStory(OLD_VOICE, 1);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var facts = new ArrayList<>(changes);
+        facts.add(new ArcFactChange("陆瑾瑜的住址", "HOME", "很长的地址".repeat(800),
+                "SET", null, 6, "6-2", null, 2, 2));
+        var history = List.of(ChapterSummaryEntity.builder().chapterNo(1).timePoint("他四岁").build(),
+                ChapterSummaryEntity.builder().chapterNo(3).timePoint("小学二年级").build(),
+                ChapterSummaryEntity.builder().chapterNo(6).factChanges(facts)
+                        .arcReview(ArcReview.builder().startChapter(6).build()).build());
+        String plan = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 7, 2);
+        String writer = growthWriter(planner, story, history, 7);
+        for (String prompt : List.of(plan, writer)) {
+            assertFalse(prompt.contains("【当前人物与成长现状"), prompt);
+            assertShownOnce(prompt, "小学二年级（第3章确立）");
+        }
+        assertTrue(plan.length() <= 3000 && writer.length() <= 1600);
+        assertTrue(writer.contains("他们约好明天见。") && !writer.contains(OLD_VOICE), writer);
+        return List.of(plan, writer);
+    }
+
+    @Test
+    void ageLimitedVoiceRequiresNewPersonalEvidenceAndRespectsCardDate() {
+        var planner = new MiniArcPlannerService();
+        var story = growthStory(OLD_VOICE, 1);
+        var grade = ChapterSummaryEntity.builder().chapterNo(3).timePoint("小学二年级").build();
+        var same = ChapterSummaryEntity.builder().chapterNo(4).timePoint("他四岁").build();
+        var older = ChapterSummaryEntity.builder().chapterNo(5).timePoint("他六岁").build();
+        assertTrue(growthWriter(planner, story, List.of(), 1).contains(OLD_VOICE));
+        assertFalse(growthWriter(planner, story, List.of(grade), 4).contains(OLD_VOICE));
+        assertFalse(growthWriter(planner, story, List.of(older), 6).contains(OLD_VOICE));
+        assertTrue(growthWriter(planner, story, List.of(grade, same), 5).contains(OLD_VOICE));
+        assertTrue(growthWriter(planner, story, List.of(older), 100).contains(OLD_VOICE));
+        assertTrue(growthWriter(planner, growthStory(OLD_VOICE, 4), List.of(grade), 5).contains(OLD_VOICE));
+        assertTrue(growthWriter(planner, growthStory("比同伴小两岁，语速慢", 1),
+                List.of(grade), 4).contains("语速慢"));
+    }
+
+    @Test
+    void jointClassRetainsAuthorExpressionAndMixedCardFields() {
+        var planner = new MiniArcPlannerService();
+        for (boolean locked : List.of(true, false)) {
+            var author = new CharacterDecisionProfile("主角陆瑾瑜", locked, "守信", null, null,
+                    null, null, null, null, "四岁口吻，作者指定");
+            var guarded = CharacterDecisionProfileService.adoptAuthor(null, List.of(author), 1);
+            var story = growthStory(OLD_VOICE, 1);
+            story.setCharacterDecisionProfiles(CharacterDecisionProfileService.adoptAuto(
+                    guarded, story.getCharacterDecisionProfiles().profiles(), 1));
+            String writer = growthWriter(planner, story, List.of(classRecord(32, ROLL_CALL)), 100);
+            assertTrue(writer.contains("四岁口吻，作者指定") && writer.contains("守信"), writer);
+            assertTrue(writer.contains("牵挂邻里") && !writer.contains(OLD_VOICE), writer);
+        }
+    }
+
+    @Test
+    void jointClassUsesSpareBudgetOnlyAndDoesNotRepeatAdmittedQuote() {
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        budget.setTotalPrefixChars(1600);
+        budget.setPlanPrefixChars(3000);
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+        var story = growthStory(OLD_VOICE, 1);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var home = new ArcFactChange("陆瑾瑜的住址", "HOME", "很长的地址".repeat(800),
+                "SET", null, 69, "69-1", null, 1, 1);
+        var history = List.of(classRecord(32, ROLL_CALL),
+                ChapterSummaryEntity.builder().chapterNo(69).factChanges(List.of(home)).build());
+        assertTrue(MiniArcPlannerService.arcContext(story, history, 100).characters().render().length() > 3000);
+        String plan = planner.buildPlanPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 100, 2);
+        String writer = growthWriter(planner, story, history, 100);
+        assertTrue(plan.length() <= 3000 && (plan.contains(ROLL_CALL) ^ plan.contains(CLASS_FACT)), plan);
+        assertTrue(writer.length() <= 1600 && writer.contains(ROLL_CALL), writer);
+        assertTrue(writer.contains("他们约好明天见。") && writer.contains("护住家人"), writer);
+        assertFalse(writer.contains(OLD_VOICE));
+        String withTail = planner.buildWriterPrompt(cmd, new DefaultArmoryFactory.DynamicContext(), history, 100, 2,
+                new MiniArcPlannerService.AuthorBible(List.of(), List.of(), ""),
+                new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false),
+                new MiniArcPlannerService.ArcIdea("次日", "陆瑾瑜见面", List.of()), ROLL_CALL);
+        assertTrue(withTail.contains(ROLL_CALL));
+        assertEquals(withTail.indexOf(ROLL_CALL), withTail.lastIndexOf(ROLL_CALL));
+
+        // 只剩此前已装入的材料能放下时，交付继续，过时表达也不能复活。
+        // 按展示合并前的空风格栏和已筛选卡片计算，精简出的字符不用于补出处。
+        var cards = new CharacterContextAssembler().assembleCompactForWriter(story, List.of("陆瑾瑜", "沈清欢"),
+                100, history, (profile, from) -> OLD_VOICE.equals(profile.expressionBoundary()));
+        int noSpare = "类型：。格调：。语气：。\n\n".length() + cards.text().strip().length() + 2
+                + writer.substring(writer.indexOf("【眼前构想】")).length();
+        budget.setTotalPrefixChars(noSpare);
+        String tight = growthWriter(planner, story, history, 100);
+        assertTrue(tight.length() <= noSpare && tight.contains("他们约好明天见。"), tight);
+        assertTrue(tight.contains("护住家人") && !tight.contains(OLD_VOICE) && !tight.contains(ROLL_CALL), tight);
+    }
+
+    @Test
+    void jointClassRejectsPendingConflictingAndUnrelatedRecords() {
+        var first = new BibleFact("陆瑾瑜、沈清欢的班级", "IDENTITY", CLASS_FACT, 68, ROLL_CALL, "MODEL");
+        var other = new BibleFact("陆瑾瑜、沈清欢的班级", "IDENTITY", "陆瑾瑜进三（2）班", 68,
+                "陆瑾瑜进三（2）班。", "MODEL");
+        var pending = new BibleFact("陆瑾瑜、沈清欢的班级", "IDENTITY", CLASS_FACT, 68, ROLL_CALL, "MODEL");
+        pending.setStatus(BibleFact.STATUS_PENDING_REVIEW);
+        var friend = new BibleFact("沈清欢的班级", "IDENTITY", "沈清欢进三（1）班", 68, ROLL_CALL, "MODEL");
+        var wrongOwner = first.copy();
+        wrongOwner.setSubject("沈清欢");
+        var study = new BibleFact("陆瑾瑜的年级", "IDENTITY", "自学三年级竞赛教材", 68, null, "MODEL");
+        for (var list : List.of(List.of(first, other), List.of(pending), List.of(friend), List.of(wrongOwner), List.of(study))) {
+            var status = MiniArcClock.resolveCharacterStatus(List.of(), list, List.of(), "陆瑾瑜", 100, null);
+            assertFalse(status.growthBasis().outdatedVoice(OLD_VOICE, 1));
+            assertNull(status.growthBasis().classSource());
+        }
+        var same = ChapterSummaryEntity.builder().chapterNo(69).timePoint("他四岁").build();
+        var status = MiniArcClock.resolveCharacterStatus(List.of(same), List.of(first), List.of(), "陆瑾瑜", 70, null);
+        assertEquals(ROLL_CALL, status.growthBasis().classSource().quote());
+        assertFalse(status.growthBasis().outdatedVoice(OLD_VOICE, 1));
+    }
+
+    @Test
+    void jointClassWithoutMatchingSourceCannotChangeVoice() {
+        var planner = new MiniArcPlannerService();
+        var story = growthStory(OLD_VOICE, 1);
+        for (var record : List.of(classRecord(31, ROLL_CALL), classRecord(32, "“三（1）班，沈清欢。”"),
+                classRecord(32, "陆瑾瑜在三（2）班，沈清欢在三（1）班。"),
+                classRecord(32, "陆瑾瑜在十三（1）班。"),
+                classRecord(32, "陆瑾瑜在读三年级竞赛教材。"), classRecord(32, "陆瑾瑜翻开课本。"))) {
+            assertTrue(growthWriter(planner, story, List.of(record), 100).contains(OLD_VOICE));
+        }
+    }
+
+    @Test
+    void planTopPanelShowsGrowthAgeSchoolResidenceAndPendingReviewWithoutBreakingBudgetInvariant() {
+        var planner = new MiniArcPlannerService();
+        var budget = new PromptBudgetProperties();
+        budget.setPlanPrefixChars(8000);
+        ReflectionTestUtils.setField(planner, "promptBudgetProperties", budget);
+
+        var story = StoryContextEntity.builder()
+                .theme("都市重生")
+                .protagonist("陆瑾瑜，重回2002年。")
+                .chapterGoal("1-45章（2002年—2008年｜4岁至小学中期）：搬家安顿；买桂花糕。")
+                .build();
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(story).storyVO(new StoryVO()).build();
+        var ctx = new DefaultArmoryFactory.DynamicContext();
+
+        var ch1 = ChapterSummaryEntity.builder().chapterNo(1).title("醒来")
+                .timePoint("2002年春，他四岁").timePointEvidence("2002年春，他四岁").timePointScope("PENDING").build();
+        var ch3 = ChapterSummaryEntity.builder().chapterNo(3).title("入学")
+                .arcReview(ArcReview.builder().startChapter(1).result("插班二年级并搬入东站平房").build())
+                .factChanges(List.of(
+                        new ChapterSummaryEntity.ArcFactChange("陆瑾瑜的年级", "IDENTITY", "二年级插班生", "SET", "插班二年级", 3, "3-3", null, 1, 1),
+                        new ChapterSummaryEntity.ArcFactChange("陆瑾瑜的学校", "IDENTITY", "文庙路小学", "SET", "文庙路小学", 3, "3-4", null, 2, 2),
+                        new ChapterSummaryEntity.ArcFactChange("陆家住址", "HOME", "东站陈婆子平房", "SET", "搬入东站陈婆子平房", 3, "3-1", null, 3, 3)))
+                .build();
+        var ch16 = ChapterSummaryEntity.builder().chapterNo(16).title("铺子新价")
+                .arcReview(ArcReview.builder().startChapter(15).result("铺子里讨论新工价").build())
+                .factChanges(List.of(
+                        new ChapterSummaryEntity.ArcFactChange("汽配铺计件价", "ASSET", "五毛一件", "SET", "五毛一件", 15, "15-1", null, 1, 1),
+                        new ChapterSummaryEntity.ArcFactChange("汽配铺计件单价", "ASSET", "六毛一件", "SET", "六毛一件", 16, "16-1", null, 2, 2,
+                                "汽配铺", "计件单价", BibleFact.STATUS_PENDING_REVIEW, "15-1", "疑似重复")))
+                .build();
+
+        List<ChapterSummaryEntity> history = List.of(ch1, ch3, ch16);
+        List<BibleFact> activeFacts = DynamicBible.currentFacts(history, 17, story);
+        String plan17 = planner.buildPlanPrompt(cmd, ctx, history, 17, 3, null, activeFacts);
+
+        assertTrue(plan17.contains("【当前人物与成长现状（已核实当前有效值）】"), plan17);
+        assertTrue(plan17.contains("成长阶段：二年级插班生（第3章确立"), plan17);
+        assertTrue(plan17.contains("在读学校：文庙路小学（第3章）"), plan17);
+        assertTrue(plan17.contains("第1章曾为4岁") && plan17.contains("当前精确周岁未定"), plan17);
+        assertShownOnce(plan17, "精确周岁未");
+        assertShownOnce(plan17, "二年级插班生（第3章确立");
+        assertTrue(plan17.contains("待核变更提醒") && plan17.contains("15-1"), plan17);
+        assertTrue(plan17.length() <= 8000);
+        // 预算去重验证：已在顶部现状面板完整呈现的住址，不得在下方【相关既有事实与约定】重复打印第二次
+        int firstHome = plan17.indexOf("东站陈婆子平房");
+        assertTrue(firstHome >= 0);
+        assertEquals(-1, plan17.indexOf("东站陈婆子平房", firstHome + 1),
+                "顶部现状面板已呈现的住址事实不得在下方事实块重复占用预算");
+    }
+
+    @Test
+    void planRestoresOrderedObjectQueriesWithoutChangingTheIdea() {
+        var gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn("""
+                {"when":"周末","conception":"一起选书","queries":[
+                  {"陆远山":"选书态度"},
+                  {"purpose":"核对是否已借","character":"沈清欢","item":"几何书"},
+                  "  陆远山 选书态度  ",null,"", "补查价钱"],"outlineRef":"旧格式引用"}
+                """);
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder()
+                .chapterCount(3).build()).storyVO(new StoryVO()).build();
+        var idea = newPlanner(gateway, null).planArc(cmd, new DefaultArmoryFactory.DynamicContext(), "排戏", 1, null);
+        assertEquals("周末", idea.when());
+        assertEquals("一起选书", idea.conception());
+        assertEquals(List.of("陆远山 选书态度", "沈清欢 几何书 核对是否已借", "补查价钱"), idea.queries());
+        verify(gateway, times(1)).complete(any(), any());
+    }
+
+    @Test
+    void planLimitsDistinctQueriesAfterConversion() {
+        var values = new ArrayList<String>();
+        for (int i = 0; i < 21; i++) values.add("{\"甲\":\"问题" + i + "\"}");
+        var gateway = mock(LlmGateway.class);
+        when(gateway.complete(any(), any())).thenReturn(
+                "{\"conception\":\"查询\",\"queries\":[\"甲 问题0\"," + String.join(",", values) + "]}");
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder()
+                .chapterCount(3).build()).storyVO(new StoryVO()).build();
+        var idea = newPlanner(gateway, null).planArc(cmd, new DefaultArmoryFactory.DynamicContext(), "排戏", 1, null);
+        assertEquals(20, idea.queries().size());
+        assertEquals("甲 问题19", idea.queries().get(19));
+        verify(gateway, times(1)).complete(any(), any());
+    }
+
+    @Test
+    void planRetriesIncompleteAnswersAndUnsupportedQueryObjects() {
+        var cmd = ArmoryCommandEntity.builder().storyContextEntity(StoryContextEntity.builder()
+                .chapterCount(3).build()).storyVO(new StoryVO()).build();
+        for (String bad : List.of(
+                "{\"queries\":[{\"人\":\"事\"}]}",
+                "{\"conception\":\"OK\",\"queries\":[{\"人\":\"事\"}]",
+                "{\"conception\":\"OK\",\"queries\":[\"正常\",{\"人\":{\"内层\":\"事\"}}]}",
+                "{\"conception\":\"OK\",\"queries\":[{\"character\":\"甲\"}]}",
+                "{\"conception\":\"OK\",\"queries\":[{\"character\":\"甲\",\"item\":\"书\"}]}",
+                "{\"conception\":\"OK\",\"queries\":[{\"人\":42}]}",
+                "{\"conception\":\"OK\",\"queries\":[{}]}",
+                "{\"conception\":{\"人\":\"事\"},\"queries\":[]}")) {
+            var gateway = mock(LlmGateway.class);
+            when(gateway.complete(any(), any())).thenReturn(bad, "{\"conception\":\"RETRY\"}");
+            var idea = newPlanner(gateway, null).planArc(cmd, new DefaultArmoryFactory.DynamicContext(), "排戏", 1, null);
+            assertEquals("RETRY", idea.conception(), bad);
+            verify(gateway, times(2)).complete(any(), any());
+        }
     }
 }

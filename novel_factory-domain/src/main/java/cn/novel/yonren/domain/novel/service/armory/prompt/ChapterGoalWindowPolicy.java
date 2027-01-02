@@ -2,6 +2,7 @@ package cn.novel.yonren.domain.novel.service.armory.prompt;
 
 import cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser;
 import cn.novel.yonren.domain.novel.service.armory.plan.StoryPacing;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -59,7 +60,8 @@ public final class ChapterGoalWindowPolicy {
         int effectiveEnd = Math.max(startChapter, endChapter);
         OutlineSegmentParser.RawOutlineSpans spans = OutlineSegmentParser.parseRawSpans(chapterGoal);
         if (!spans.isEmpty()) {
-            if (alignment != null && alignment.isBehind()) {
+            // 仅当存在明确落后依据（年份/学籍/阶段比对）时才称当前实写所处段与后续待跃迁段。
+            if (alignment != null && alignment.isBehind() && StringUtils.isNotBlank(alignment.basis())) {
                 String behind = renderBehindFromSpans(chapterGoal, spans, alignment);
                 if (behind != null) {
                     return behind;

@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiPredicate;
 
 /** 设计字段整体入选，不截断条件句；设计卡不进入事实账本。 */
 @Service
@@ -25,7 +26,11 @@ public class CharacterContextAssembler {
             "boundaries", "底线",
             "independentConcerns", "眼下牵挂");
 
-    public record Assembly(String text, List<String> visibleFieldIds, List<String> diagnostics) { }
+    public record Assembly(String text, List<String> visibleFieldIds, List<String> diagnostics, String miniArcText) {
+        public Assembly(String text, List<String> visibleFieldIds, List<String> diagnostics) {
+            this(text, visibleFieldIds, diagnostics, text);
+        }
+    }
 
     public Assembly assemble(StoryContextEntity story, Collection<String> characters, int chapterNo) {
         return assemble(story, characters, chapterNo, null);
@@ -40,7 +45,7 @@ public class CharacterContextAssembler {
         if (profiles.effectiveFromChapter() > chapterNo) return new Assembly("", List.of(), List.of("NOT_YET_EFFECTIVE"));
         String guidance = "\n使用卡字段时，scenes.causality.actors.profileRef 引用 characterId/revision/contentHash/fields；步骤的 action/because 写选择和理由，steps.choice 可补 valueConflict/foregoneOption/cost/expectedRelationshipImpact。不伪造历史 factId。\n";
         int limit = CharacterDepthSettings.contextLimit(story) - guidance.length();
-        return assemble(story, characters, chapterNo, summaries, guidance, limit, false, false);
+        return assemble(story, characters, chapterNo, summaries, guidance, limit, false, false, null);
     }
 
     /**
@@ -53,7 +58,7 @@ public class CharacterContextAssembler {
 
     public Assembly assembleForWriter(StoryContextEntity story, Collection<String> characters,
                                       int chapterNo, List<ChapterSummaryEntity> summaries) {
-        return assembleWriter(story, characters, chapterNo, summaries, false);
+        return assembleWriter(story, characters, chapterNo, summaries, false, null);
     }
 
     /** 轻装正文视图：只保留诉求、忌惮、底线与牵挂，跳过容易把人物写成冷静分析员的学术化决策字段。 */
@@ -63,11 +68,19 @@ public class CharacterContextAssembler {
 
     public Assembly assembleCompactForWriter(StoryContextEntity story, Collection<String> characters,
                                              int chapterNo, List<ChapterSummaryEntity> summaries) {
-        return assembleWriter(story, characters, chapterNo, summaries, true);
+        return assembleCompactForWriter(story, characters, chapterNo, summaries, null);
+    }
+
+    /** 小幕可按每张自动卡的生效章补充判断。其他入口继续沿用原有的漂移检查。 */
+    public Assembly assembleCompactForWriter(StoryContextEntity story, Collection<String> characters,
+                                             int chapterNo, List<ChapterSummaryEntity> summaries,
+                                             BiPredicate<CharacterDecisionProfile, Integer> staleExpression) {
+        return assembleWriter(story, characters, chapterNo, summaries, true, staleExpression);
     }
 
     private Assembly assembleWriter(StoryContextEntity story, Collection<String> characters,
-                                    int chapterNo, List<ChapterSummaryEntity> summaries, boolean compact) {
+                                    int chapterNo, List<ChapterSummaryEntity> summaries, boolean compact,
+                                    BiPredicate<CharacterDecisionProfile, Integer> staleExpression) {
         if (!CharacterDepthSettings.applies(story)) return new Assembly("", List.of(), List.of());
         var profiles = story.getCharacterDecisionProfiles();
         if (profiles == null || profiles.profiles().isEmpty()) return new Assembly("", List.of(), List.of("NO_PROFILES"));
@@ -75,12 +88,13 @@ public class CharacterContextAssembler {
         if (profiles.effectiveFromChapter() > chapterNo) return new Assembly("", List.of(), List.of("NOT_YET_EFFECTIVE"));
         int rawLimit = CharacterDepthSettings.contextLimit(story);
         int limit = compact ? Math.min(rawLimit, CharacterDepthSettings.DIRECT_WRITER_CONTEXT_CHARS) : rawLimit;
-        return assemble(story, characters, chapterNo, summaries, "", limit, true, compact);
+        return assemble(story, characters, chapterNo, summaries, "", limit, true, compact, staleExpression);
     }
 
     private Assembly assemble(StoryContextEntity story, Collection<String> characters,
                               int chapterNo, List<ChapterSummaryEntity> summaries,
-                              String guidance, int limit, boolean writerView, boolean compact) {
+                              String guidance, int limit, boolean writerView, boolean compact,
+                              BiPredicate<CharacterDecisionProfile, Integer> staleExpression) {
         var profiles = story.getCharacterDecisionProfiles();
         boolean hasSummaries = summaries != null && !summaries.isEmpty();
         List<List<CharacterDecisionProfile>> profileGroups = writerView
@@ -110,7 +124,8 @@ public class CharacterContextAssembler {
         if (!compact) {
             content.append("\n人物的欲望、价值、底线和决策习惯参与选择，不覆盖已有认知和能力；不要求全员成长、互动或付出代价。");
         }
-        if (hasSummaries && minCardEffective < chapterNo) {
+        boolean dated = hasSummaries && minCardEffective < chapterNo;
+        if (dated) {
             if (minCardEffective == maxCardEffective) {
                 content.append("\n底色建档于第 ").append(minCardEffective)
                         .append(" 章；若人物年龄、境界或身份已随实写推进，外在表达与行动边界以当前时序与故事状态为准。");
@@ -119,6 +134,7 @@ public class CharacterContextAssembler {
                         .append(" 章；若人物年龄、境界或身份已随实写推进，外在表达与行动边界以当前时序与故事状态为准。");
             }
         }
+        int bodyStart = content.length();
         content.append('\n');
         List<String> visible = new ArrayList<>(), diagnostics = new ArrayList<>();
         Map<Integer, Boolean> staleSafetyValveCache = new HashMap<>();
@@ -134,11 +150,11 @@ public class CharacterContextAssembler {
             var chosenFields = new HashSet<String>();
             for (var source : group) {
                 int cardEffective = CharacterDecisionProfileService.effectiveChapterOf(source, profiles);
-                boolean suppressStaleExpression = hasSummaries
-                        && cardEffective < chapterNo
+                boolean suppressStaleExpression = cardEffective < chapterNo
                         && CharacterDecisionProfileService.isAutoRefreshable(source)
-                        && staleSafetyValveCache.computeIfAbsent(cardEffective,
-                                ch -> CharacterStageProfileService.detectDrift(summaries, ch).triggersStaleSafetyValve());
+                        && ((staleExpression != null && staleExpression.test(source, cardEffective))
+                            || (hasSummaries && staleSafetyValveCache.computeIfAbsent(cardEffective,
+                                ch -> CharacterStageProfileService.detectDrift(summaries, ch).triggersStaleSafetyValve())));
                 for (var field : CharacterDecisionProfileService.fieldEntries(source)) {
                     if ((compact && !COMPACT_WRITER_LABELS.containsKey(field.key())) || chosenFields.contains(field.key())) {
                         continue;
@@ -164,7 +180,13 @@ public class CharacterContextAssembler {
         }
         if (visible.isEmpty()) return new Assembly("", List.of(), diagnostics.isEmpty() ? List.of("NO_VISIBLE_FIELDS") : List.copyOf(diagnostics));
         content.append(guidance);
-        return new Assembly(content.toString(), List.copyOf(visible), List.copyOf(diagnostics));
+        String text = content.toString();
+        if (!compact) return new Assembly(text, List.copyOf(visible), List.copyOf(diagnostics));
+        // 保留原说明的预算成本。小幕只替换说明，同一份已筛选字段原样交付。
+        String date = dated ? (minCardEffective == maxCardEffective ? "" : "最早")
+                + "建档于第 " + minCardEffective + " 章，牵挂指建档时。" : "";
+        String display = "【出场人物底色】" + date + "表达与行动以现状为准，不覆盖即时反应。" + text.substring(bodyStart);
+        return new Assembly(text, List.copyOf(visible), List.copyOf(diagnostics), display);
     }
 
     private static List<List<CharacterDecisionProfile>> selectProfilesForPlanning(List<CharacterDecisionProfile> profiles,
