@@ -18,6 +18,7 @@ import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.quality.DeliveryReviewPolicy;
 import cn.novel.yonren.domain.novel.service.armory.miniarc.ArcDeliveryContract;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcFinaleEvidence;
 import cn.novel.yonren.domain.novel.service.armory.quality.GeneratedProseGuard;
 import cn.novel.yonren.domain.novel.model.aggregate.ChapterPlanAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
@@ -994,7 +995,7 @@ public class ChapterWorker {
         return FinaleVerdict.FORCE_CLOSE;
     }
 
-    /** 末幕终审：只消费作者终局方向、当前有效事实与最近一幕已提交正文，与自然幕末解耦。 */
+    /** 初审和补审共用末幕全文与按作者方向回取的早幕原文。 */
     public FinaleAuditEntity reviewMiniArcFinale(cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module module,
                                                  StoryContextEntity story, DefaultArmoryFactory.DynamicContext context,
                                                  List<ChapterSummaryEntity> summaries, List<ChapterContentEntity> contents) {
@@ -1007,20 +1008,28 @@ public class ChapterWorker {
                 break;
             }
         }
-        if (start == end) {
+        if (summaries.get(summaries.size() - 1).getArcReview() == null) {
             var view = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.view(summaries, end + 1);
             if (view.hasArc()) {
                 start = view.startChapter();
             }
         }
-        var texts = NarrativeEvidenceRange.collectChapterTexts(storyRepository, start, end, summaries, contents, context.getStoryDir());
+        var dir = context.getStoryDir();
+        var texts = NarrativeEvidenceRange.collectChapterTexts(storyRepository, start, end, summaries,
+                dir == null ? contents : List.of(), dir);
+        if (texts.size() != end - start + 1) return null;
         final int arcStart = start;
         var finalArc = summaries.stream().filter(s -> s.getChapterNo() >= arcStart && s.getChapterNo() <= end).toList();
         String goal = StringUtils.right(StringUtils.defaultString(StringUtils.defaultIfBlank(story.getChapterGoal(), story.getOutline())), 1200);
+        var earlier = MiniArcFinaleEvidence.earlier(storyRepository, dir, summaries, contents, start, goal);
+        if (earlier.isEmpty()) {
+            log.warn("末幕终审所需历史正文已变更或缺失，保留待核");
+            return null;
+        }
         String facts = cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.render(
                 cn.novel.yonren.domain.novel.service.armory.miniarc.DynamicBible.currentFacts(summaries, end + 1, story), 800);
         Map<String, String> prompts = new HashMap<>();
-        var audit = finaleReviewService.reviewMiniArc(module, goal, facts, finalArc, texts, prompts);
+        var audit = finaleReviewService.reviewMiniArc(module, goal, facts, finalArc, texts, earlier.get(), prompts);
         recordFinalePrompts(context, prompts);
         return audit;
     }

@@ -822,7 +822,7 @@ class ChapterEditServiceTest {
                     out2.setTimePoint(null);
                     return new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewResult(out2, List.of());
                 };
-        when(summaryService.summarizeArc(any(), anyString(), anyInt(), any(), any(), anyList(), anyMap(), anyList()))
+        when(summaryService.summarizeArc(any(), anyString(), anyInt(), any(), any(), anyList(), anyMap(), anyList(), anyList(), anyBoolean()))
                 .thenAnswer(answer);
         org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", summaryService);
 
@@ -833,7 +833,7 @@ class ChapterEditServiceTest {
         assertSame(summaries.get(0), state.summaries().get(0), "幕首之前未受影响章节摘要原样复用");
 
         // 验证只调了 2 次整幕整理（第2章幕首起 + 后继第5章幕组），且没有按章调用旧轻量摘要
-        verify(summaryService, times(2)).summarizeArc(any(), anyString(), anyInt(), any(), any(), anyList(), anyMap(), anyList());
+        verify(summaryService, times(2)).summarizeArc(any(), anyString(), anyInt(), any(), any(), anyList(), anyMap(), anyList(), anyList(), anyBoolean());
         verify(summaryService, never()).summarize(any(), any(), anyString(), anyInt(), any(), any());
         verify(repository, never()).readChapterPlanItem(any(), anyInt());
 
@@ -904,7 +904,7 @@ class ChapterEditServiceTest {
         out.setChapters(List.of(
                 new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter.CutItem(2, "甲", "新幕一二段"),
                 new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter.CutItem(3, "乙", "新幕三段")));
-        when(miniSummary.summarizeArc(any(), anyString(), eq(3), any(), any(), anyList(), anyMap(), anyList()))
+        when(miniSummary.summarizeArc(any(), anyString(), eq(3), any(), any(), anyList(), anyMap(), anyList(), anyList(), anyBoolean()))
                 .thenReturn(new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcReviewResult(out, List.of()));
         when(miniSummary.mapArtifacts(any(), anyString(), anyList(), any(), any(), any()))
                 .thenReturn(new cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.ArcDomainArtifacts(
@@ -920,7 +920,7 @@ class ChapterEditServiceTest {
         assertNotNull(state.summaries().get(1).getArcStart(), "旧段未改章保留旧格式信息");
         assertEquals("第3章：新幕一二段\n第4章：新幕三段", state.summaries().get(3).getArcReview().getBrief());
         assertEquals(3, state.summaries().get(3).getArcReview().getStartChapter());
-        verify(miniSummary, times(1)).summarizeArc(any(), anyString(), eq(3), any(), any(), anyList(), anyMap(), anyList());
+        verify(miniSummary, times(1)).summarizeArc(any(), anyString(), eq(3), any(), any(), anyList(), anyMap(), anyList(), anyList(), anyBoolean());
     }
 
     @Test
@@ -935,7 +935,7 @@ class ChapterEditServiceTest {
         when(repository.readStoryBible(storyDir)).thenReturn("");
 
         var miniSummary = mock(cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSummaryService.class);
-        when(miniSummary.summarizeArc(any(), anyString(), eq(1), any(), any(), anyList(), anyMap(), anyList()))
+        when(miniSummary.summarizeArc(any(), anyString(), eq(1), any(), any(), anyList(), anyMap(), anyList(), anyList(), anyBoolean()))
                 .thenThrow(new RuntimeException("模拟整理服务连续失败"));
         org.springframework.test.util.ReflectionTestUtils.setField(service, "miniArcSummaryService", miniSummary);
 

@@ -483,10 +483,13 @@ public class ChapterEditService {
         String groupRaw = groupChapters.stream().map(ChapterContentEntity::getContent)
                 .collect(java.util.stream.Collectors.joining("\n\n"));
         String prevTimeLabel = MiniArcClock.timeline(rebuiltPrefix, groupStart);
-        String outlineHint = MiniArcPlannerService.currentOutlineSegmentText(editContext, rebuiltPrefix, groupStart);
-        var activeFacts = DynamicBible.currentFacts(rebuiltPrefix, groupStart, editContext);
+        var arc = MiniArcPlannerService.arcContext(editContext, rebuiltPrefix, groupStart);
+        String outlineHint = arc.outlineHint();
+        var activeFacts = arc.activeFacts();
+        var pendingStageGoals = arc.pendingGoals();
         var review = miniArcSummaryService.summarizeArc(storyVO, groupRaw, groupStart,
-                prevTimeLabel, outlineHint, activeFacts, new LinkedHashMap<>(), MiniArcSplitter.chapterEnds(groupChapters));
+                prevTimeLabel, outlineHint, activeFacts, new LinkedHashMap<>(), MiniArcSplitter.chapterEnds(groupChapters),
+                pendingStageGoals, arc.outlineReferenceOnly());
         var fixedSlices = MiniArcSplitter.split(groupRaw, review.output().getChapters(), groupChapters.size(), groupStart);
 
         StoryClock prevClock = MiniArcClock.latestWrittenClock(rebuiltPrefix);
@@ -528,6 +531,9 @@ public class ChapterEditService {
                 throw new PartialSummary("第 " + m.chapterNo() + " 章回流只生成了残缺摘要，原记忆未覆盖，请重试");
             }
             rebuiltPrefix.add(summary);
+        }
+        if (storyMemoryService != null && storyVO != null) {
+            storyMemoryService.indexMiniArcPassages(storyVO.getModule(), storyDir, groupChapters);
         }
     }
 

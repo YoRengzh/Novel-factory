@@ -48,8 +48,10 @@ public class FinaleReviewService {
             你是小说流水线的终局审查员，负责在故事收官前对照全书级资产生成完结质量审计结论。
             你是外部审计，不是创作者：只依据给定的章节记忆判定，不脑补剧情外的可能性。
             判定宁严勿松：存疑一律视为不通过。""";
+    private static final String MINI_ARC_SYSTEM_PROMPT =
+            "按提供的正文审查全书结局。证据不足时保留待核，明确缺口才判不通过。";
 
-    /** 证据原文引用上限字数（与 prompt 约束一致，超长截断保住子串有效性） */
+    /** 小幕要求整条引文符合上限。旧逐章审查保留原截短规则。 */
     private static final int REVIEW_EVIDENCE_MAX_LENGTH = 80;
 
     private final LlmGateway llmGateway;
@@ -87,32 +89,49 @@ public class FinaleReviewService {
 
         if (textByChapter.size() != stageSummaries.size()) return null;
         String userPrompt = buildUserPrompt(finalStage, openForeshadows, stageSummaries, chapterTextByNo);
-        return reviewText(module, userPrompt, textByChapter, promptSink);
+        return reviewText(module, false, userPrompt, textByChapter, promptSink);
     }
 
     /** 末幕只消费作者终局方向、当前事实与已提交正文，不依赖阶段蓝图。 */
     public FinaleAuditEntity reviewMiniArc(StoryVO.Module module, String direction, String facts,
                                             List<ChapterSummaryEntity> summaries, Map<Integer, String> texts,
                                             Map<String, String> promptSink) {
+        return reviewMiniArc(module, direction, facts, summaries, texts, Map.of(), promptSink);
+    }
+
+    public FinaleAuditEntity reviewMiniArc(StoryVO.Module module, String direction, String facts,
+                                            List<ChapterSummaryEntity> summaries, Map<Integer, String> texts,
+                                            Map<Integer, String> earlier, Map<String, String> promptSink) {
         if (summaries.isEmpty() || summaries.stream().anyMatch(s -> !texts.containsKey(s.getChapterNo()))) {
             return null;
         }
-        StringBuilder sb = new StringBuilder("【作者终局方向】\n").append(direction)
+        StringBuilder sb = new StringBuilder("【作者大纲末段参考】\n").append(direction)
                 .append("\n").append(facts).append("\n只审查全书结局，小幕目标达成不等于全书完结。");
         appendReviewRules(sb);
+        // 校验范围严格等于实际展示的正文，不能把同章未展示的其他句子用于通过审查。
+        Map<Integer, String> visible = new LinkedHashMap<>();
+        if (!earlier.isEmpty()) {
+            sb.append("\n【早幕正文节选】只证明当时发生的事，后续变化以较晚正文为准。未摘录不代表未发生。\n");
+            earlier.forEach((no, text) -> {
+                sb.append("【第").append(no).append("章正文节选】\n").append(text).append("\n");
+                visible.put(no, text);
+            });
+        }
         sb.append("\n【末幕已提交结果】\n");
-        return reviewText(module, appendChapters(sb, summaries, texts), texts, promptSink);
+        for (var s : summaries) visible.put(s.getChapterNo(), texts.get(s.getChapterNo()));
+        return reviewText(module, true, appendChapters(sb, summaries, texts), visible, promptSink);
     }
 
-    private FinaleAuditEntity reviewText(StoryVO.Module module, String userPrompt, Map<Integer, String> textByChapter,
+    private FinaleAuditEntity reviewText(StoryVO.Module module, boolean miniArc, String userPrompt, Map<Integer, String> textByChapter,
                                           Map<String, String> promptSink) {
+        String systemPrompt = miniArc ? MINI_ARC_SYSTEM_PROMPT : REVIEW_SYSTEM_PROMPT;
         try {
             if (promptSink != null) {
-                promptSink.put("system", REVIEW_SYSTEM_PROMPT);
+                promptSink.put("system", systemPrompt);
                 promptSink.put("user", userPrompt);
             }
             String raw = llmGateway.complete(module, LlmCall.builder()
-                    .systemPrompt(REVIEW_SYSTEM_PROMPT)
+                    .systemPrompt(systemPrompt)
                     .userPrompt(userPrompt)
                     .label("finale-audit")
                     .scene(ModelScene.FINALE_REVIEW)
@@ -124,7 +143,7 @@ public class FinaleReviewService {
                 log.warn("终局审查输出无法解析或四维不齐，保留终审待核");
                 return null;
             }
-            return alignAndValidate(output, textByChapter);
+            return alignAndValidate(output, textByChapter, miniArc);
         } catch (Exception e) {
             LlmErrorClassifier.rethrowControlSignal(e);
             log.warn("终局审查异常，保留终审待核", e);
@@ -237,16 +256,17 @@ public class FinaleReviewService {
      * 四维全通过 → overallPass=true；否则按不通过维 + 未处置伏笔拼装 reworkTasks。
      */
     private FinaleAuditEntity alignAndValidate(FinaleAuditOutput output,
-                                               Map<Integer, String> textByChapter) {
-        // 校验用文本预归一化一次（引号一律统一为半角双引号 + 去空白），与 StageExitReviewService 同口径；
-        // ⚠️ 只用于校验——喂给模型的 prompt 仍由 buildUserPrompt 从 stageSummaries 构建原文。
-        Map<Integer, String> normalizedByChapter = new HashMap<>();
-        for (Map.Entry<Integer, String> entry : textByChapter.entrySet()) {
-            normalizedByChapter.put(entry.getKey(), EvidenceMatch.normalize(entry.getValue()));
+                                               Map<Integer, String> textByChapter, boolean miniArc) {
+        Map<Integer, String> sources = textByChapter;
+        if (!miniArc) {
+            sources = new HashMap<>();
+            for (var entry : textByChapter.entrySet()) {
+                sources.put(entry.getKey(), EvidenceMatch.normalize(entry.getValue()));
+            }
         }
         Map<String, FinaleAuditEntity.DimensionResult> byDim = new LinkedHashMap<>();
         for (FinaleAuditEntity.DimensionResult model : output.getDimensions()) {
-            FinaleAuditEntity.DimensionResult dimension = validateDimension(model, textByChapter, normalizedByChapter);
+            FinaleAuditEntity.DimensionResult dimension = validateDimension(model, sources, miniArc);
             if (Boolean.TRUE.equals(model.getMet()) && !Boolean.TRUE.equals(dimension.getMet())) {
                 return null;
             }
@@ -289,24 +309,26 @@ public class FinaleReviewService {
 
     private FinaleAuditEntity.DimensionResult validateDimension(FinaleAuditEntity.DimensionResult model,
                                                                 Map<Integer, String> textByChapter,
-                                                                Map<Integer, String> normalizedByChapter) {
+                                                                boolean miniArc) {
         FinaleAuditEntity.DimensionResult result = FinaleAuditEntity.DimensionResult.builder()
                 .dimension(model.getDimension()).build();
         boolean met = Boolean.TRUE.equals(model.getMet());
         Integer chapterNo = model.getChapterNo();
         String evidence = model.getEvidence();
         if (met) {
-            if (chapterNo == null || !textByChapter.containsKey(chapterNo)) {
+            if (chapterNo == null || textByChapter.get(chapterNo) == null) {
                 met = false;
                 result.setNote("证据校验失败：章节号越界或该章来源缺失");
             } else {
-                // 截断到 prompt 约束的字数上限，保住"前缀仍是原文子串"的有效性
-                evidence = EvidenceMatch.truncate(StringUtils.trimToEmpty(evidence),
-                        REVIEW_EVIDENCE_MAX_LENGTH);
-                // 统一走 EvidenceMatch 收编，此前是裸 indexOf）：
-                // 归一化后整串包含，或按省略号分段后各段全命中——只放宽表述/标点差异，不放宽事实有无。
-                if (evidence.isEmpty()
-                        || !EvidenceMatch.contained(evidence, normalizedByChapter.get(chapterNo))) {
+                String source = textByChapter.get(chapterNo);
+                // 小幕按展示正文逐字核实，省略号也须原样出现，不能截掉未命中的后缀。
+                evidence = miniArc ? StringUtils.stripToEmpty(evidence)
+                        : EvidenceMatch.truncate(evidence, REVIEW_EVIDENCE_MAX_LENGTH);
+                boolean matched = miniArc
+                        ? evidence.codePointCount(0, evidence.length()) <= REVIEW_EVIDENCE_MAX_LENGTH
+                            && evidence.codePoints().anyMatch(Character::isLetterOrDigit) && source.contains(evidence)
+                        : EvidenceMatch.contained(evidence, source);
+                if (!matched) {
                     met = false;
                     evidence = null;
                     result.setNote("证据校验失败：引用非该章允许的证据原文");

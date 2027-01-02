@@ -6,6 +6,7 @@ import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.config.StoryProperties;
 import cn.novel.yonren.domain.novel.model.aggregate.StoryGenerateResultAggregate;
 import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
+import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ConsistencyIndexEntity;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
@@ -45,6 +46,8 @@ import com.alibaba.fastjson2.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
@@ -532,31 +535,70 @@ class MiniArcNodeFlowTest {
     }
 
     @Test
-    void rewritesMissingMechanismOnceAndPublishesOnlyVerifiedDraft() throws Exception {
+    void recordsVerifiedMechanismOnTheFirstDraft() throws Exception {
         String quote = "沈青用照谎银针验出掌柜在说谎。";
-        fake.prose.add("沈青收了钱。");
         fake.prose.add(quote);
         var spec = reviewSpec("验谎", List.of(1), null, List.of(), List.of());
         spec.put("cheatMechanismEvidence", quote);
-        fake.reviewJson.add(reviewSpec("收钱", List.of(1), null, List.of(), List.of()));
-        var inaccurate = reviewSpec("验谎", List.of(1), null, List.of(), List.of());
-        inaccurate.put("cheatMechanismEvidence", "沈青用……银针");
-        fake.reviewJson.add(inaccurate);
         fake.reviewJson.add(spec);
-        var r = generateService.generate(withMechanism());
-        var dir = repo.resolveStoryDirectory(r.getStoryDirName());
-        assertEquals(2, fake.writerUserPrompts.size());
+
+        var dir = repo.resolveStoryDirectory(generateService.generate(withMechanism()).getStoryDirName());
+        var summary = repo.readChapterSummaries(dir).get(0);
+        assertEquals(1, fake.writerUserPrompts.size());
+        assertEquals(1, fake.allCalls.stream().filter(c -> c.getScene() == ModelScene.CHAPTER_SUMMARY).count());
         assertEquals(quote, repo.readChapter(dir, 1).getContent());
-        assertEquals(quote, repo.readChapterSummaries(dir).get(0).getCheatMechanismEvidence());
+        assertEquals(Boolean.TRUE, summary.getCheatMechanismUsed());
+        assertEquals(quote, summary.getCheatMechanismEvidence());
+    }
+
+    static java.util.stream.Stream<Object> invalidMechanismEvidence() {
+        return java.util.stream.Stream.of(null, "沈青用……银针", "照谎银针", List.of("沈青收了钱"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidMechanismEvidence")
+    void missingOrInvalidUsagePublishesWithoutRetry(Object evidence) throws Exception {
+        String text = "沈青收了钱，没碰照谎银针。";
+        fake.prose.add(text);
+        var spec = reviewSpec("收钱", List.of(1), null, List.of(), List.of());
+        spec.put("cheatMechanismEvidence", evidence);
+        fake.reviewJson.add(spec);
+
+        var dir = repo.resolveStoryDirectory(generateService.generate(withMechanism()).getStoryDirName());
+        assertEquals(1, fake.writerUserPrompts.size());
+        assertEquals(1, fake.allCalls.stream().filter(c -> c.getScene() == ModelScene.CHAPTER_SUMMARY).count());
+        assertEquals(text, repo.readChapter(dir, 1).getContent());
+        var summary = repo.readChapterSummaries(dir).get(0);
+        assertNull(summary.getCheatMechanismUsed());
+        assertNull(summary.getCheatMechanismEvidence());
     }
 
     @Test
-    void repeatedMissingMechanismDoesNotLoopOrCommit() throws Exception {
-        var dc = generateService.newDynamicContext(null);
-        assertThrows(IllegalStateException.class, () -> generateService.generate(withMechanism(), null, dc));
-        assertEquals(2, fake.writerUserPrompts.size());
-        assertTrue(repo.readChapterNumbers(dc.getStoryDir()).isEmpty());
-        assertTrue(Files.exists(dc.getRunDir().resolve("mini-arc-1-before-mechanism-retry.txt")));
+    void auditChangeRefreshesSummaryWithoutRequiringOrReusingTheOriginalQuote() throws Exception {
+        String original = "沈青用照谎银针验出掌柜在说谎。";
+        String revised = "沈青收了钱，给掌柜开好收据。";
+        fake.prose.add(original);
+        var first = reviewSpec("验谎", List.of(1), null, List.of(), List.of());
+        first.put("cheatMechanismEvidence", original);
+        fake.reviewJson.add(first);
+        var second = reviewSpec("收钱", List.of(1), null, List.of(), List.of());
+        second.put("cheatMechanismEvidence", original);
+        fake.reviewJson.add(second);
+        props.getAudit().setEnabled(true);
+        when(qualityGate.auditEnabled()).thenReturn(true);
+        when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    inv.<ChapterContentEntity>getArgument(2).setContent(revised);
+                    return GateResult.of(List.of(), 0, 0);
+                });
+
+        var dir = repo.resolveStoryDirectory(generateService.generate(withMechanism()).getStoryDirName());
+        assertEquals(1, fake.writerUserPrompts.size());
+        assertEquals(2, fake.allCalls.stream().filter(c -> c.getScene() == ModelScene.CHAPTER_SUMMARY).count());
+        assertEquals(revised, repo.readChapter(dir, 1).getContent());
+        var summary = repo.readChapterSummaries(dir).get(0);
+        assertNull(summary.getCheatMechanismUsed());
+        assertNull(summary.getCheatMechanismEvidence());
     }
 
     @Test
