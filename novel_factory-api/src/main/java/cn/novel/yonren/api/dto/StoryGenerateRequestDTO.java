@@ -36,17 +36,20 @@ public class StoryGenerateRequestDTO {
     // 全书总章数上限（可选）：传入时覆盖 yml 的 constraints.max-chapter-count，
     // 续写偏移达到该值即视为完结、拒绝继续生成；本批超出部分自动截断
     private Integer maxChapterCount;
-    // 故事设定明确存在金手指/系统时传 true；false/null 时不启用三章频率规则
+    // 故事设定明确存在金手指/系统时传 true；false/null 时不提供使用频率建议
     private Boolean hasCheatMechanism;
 
     /** 金手指/系统名称（如"签到系统"）：一致性索引据此登记机制账本，缺省记"未命名金手指" */
     private String cheatMechanismName;
 
-    /** 金手指使用/有意义提及的最大间隔章数（默认 3、最小 1）：超限触发审校提醒 */
+    /** 建议自然体现金手指的间隔章数（最小 1），不作为交付条件 */
     private Integer cheatUsageInterval;
 
     /** 本批创作要点（导演通道）：自由文本，注入卷/阶段/计划三个规划 prompt 顶部 */
     private String creativeNotes;
+
+    /** 仅在从第 1 章开书的小幕交接给排戏和写手。 */
+    private String openingNotes;
 
     /** 可选人物深度模式；缺省/OFF不新增卡片、上下文或模型调用。 */
     private String characterDepthMode;

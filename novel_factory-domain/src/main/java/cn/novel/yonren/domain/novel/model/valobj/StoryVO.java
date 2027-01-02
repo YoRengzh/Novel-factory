@@ -19,7 +19,7 @@ public class StoryVO {
         private Boolean hasCheatMechanism;
         /** 已确认的金手指/系统名称，便于审计和 Prompt 渲染。 */
         private String cheatMechanismName;
-        /** 金手指使用/有意义提及的最大间隔，默认 3 章。 */
+        /** 金手指建议使用间隔（章），仅供创作参考。 */
         private Integer cheatUsageInterval = 3;
     }
 

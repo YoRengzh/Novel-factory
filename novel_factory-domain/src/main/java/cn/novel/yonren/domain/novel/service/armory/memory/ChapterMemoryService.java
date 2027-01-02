@@ -752,7 +752,7 @@ public class ChapterMemoryService {
                         .findFirst()
                         .ifPresent(m -> sb.append("；机制：").append(m.getName())
                                 .append(m.getUsageInterval() == null ? ""
-                                        : "（使用间隔 " + m.getUsageInterval() + " 章）"));
+                                        : "（建议使用间隔 " + m.getUsageInterval() + " 章）"));
             }
             if (index.getRelations() != null) {
                 index.getRelations().stream()

@@ -20,7 +20,6 @@ import cn.novel.yonren.domain.novel.service.armory.quality.ChapterLengthPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.ParagraphStructurePolicy;
 import cn.novel.yonren.domain.novel.model.valobj.quality.DeliveryReview;
 import cn.novel.yonren.domain.novel.model.valobj.quality.GateResult;
-import cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview;
 import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.quality.DeliveryReviewPolicy;
 import cn.novel.yonren.domain.novel.service.armory.quality.QualityGate;
@@ -276,13 +275,6 @@ public class ChapterCandidateService {
                 }
                 challengerGate = challengerGate.withDeliveryReview(challengerReview);
             }
-            if (!preservesVerifiedMechanismUsage(incumbentGate, incumbentSnapshot, challengerGate, chapterContent)) {
-                log.warn("第 {} 章挑战者能力核验未保留原稿已确认结论，回退原稿与原审校结论", globalNo);
-                candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
-                        "challenger-mechanism-reverted", incumbentSnapshot, best,
-                        "challenger", verdict.reason(), null);
-                return incumbentGate;
-            }
             log.info("第 {} 章挑战者胜出并复审通过（grade {}），采纳候选稿。评审理由：{}",
                     globalNo, challengerGate.grade(), verdict.reason());
             candidateSampleService.record(storyDir, globalNo, incumbentGate.grade().name(),
@@ -302,26 +294,6 @@ public class ChapterCandidateService {
                 chapterContent.setContent(incumbentSnapshot.getContent());
             }
         }
-    }
-
-    private static boolean preservesVerifiedMechanismUsage(GateResult incumbentGate,
-                                                         ChapterContentEntity incumbent,
-                                                         GateResult challengerGate,
-                                                         ChapterContentEntity challenger) {
-        if (incumbentGate == null || incumbentGate.mechanismUsageReview() == null) {
-            return true;
-        }
-        Boolean incumbentUsed = incumbentGate.mechanismUsageReview().usedFor(ChapterManuscript.of(incumbent));
-        if (incumbentUsed == null) {
-            return true;
-        }
-        Boolean challengerUsed = challengerGate == null || challengerGate.mechanismUsageReview() == null
-                ? null
-                : challengerGate.mechanismUsageReview().usedFor(ChapterManuscript.of(challenger));
-        if (Boolean.TRUE.equals(incumbentUsed)) {
-            return Boolean.TRUE.equals(challengerUsed);
-        }
-        return challengerUsed != null;
     }
 
     /**

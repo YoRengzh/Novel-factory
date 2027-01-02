@@ -110,4 +110,14 @@ class StoryCommandAssemblerTest {
         var withInterval = StoryCommandAssembler.toCommand(request, properties).getStoryVO().getFeatures();
         assertEquals(1, withInterval.getCheatUsageInterval());
     }
+
+    @Test
+    void openingNotesRemainSeparateFromBatchNotes() {
+        var request = new StoryGenerateRequestDTO();
+        request.setOpeningNotes("年初四岁，父亲姓陆。");
+        request.setCreativeNotes("描写弄堂");
+        var cmd = StoryCommandAssembler.toCommand(request, properties);
+        assertEquals(request.getOpeningNotes(), cmd.getOpeningNotes());
+        assertEquals(request.getCreativeNotes(), cmd.getCreativeNotes());
+    }
 }

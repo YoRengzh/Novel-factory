@@ -33,6 +33,7 @@ import java.util.concurrent.CompletionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -816,46 +817,20 @@ class ChapterCandidateServiceTest {
     }
 
     @Test
-    void challengerMustPreserveVerifiedMechanismUsageBeforeReplacingIncumbent() {
+    void missingUsageRecordDoesNotVetoAWinningChallenger() {
         stubDeliveryChallengerWins();
         var incumbentGate = lowConfidenceGate.withMechanismUsageReview(
                 cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
                         ChapterManuscript.of(chapterContent),
                         cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.USED));
-        ChapterContentEntity staleDoc = ChapterContentEntity.builder()
-                .chapterNo(1).title("旧挑战稿").content("旧版正文。").build();
-
-        List<GateResult> invalidChallengerGates = List.of(
-                GateResult.of(List.of(), 0, 0),
-                GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
-                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
-                                ChapterManuscript.of(deliveryChallenger()),
-                                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.UNKNOWN)),
-                GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
-                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
-                                ChapterManuscript.of(staleDoc),
-                                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.USED)));
-        for (GateResult badGate : invalidChallengerGates) {
-            when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
-                    .thenReturn(badGate);
-            assertIncumbentRetained(incumbentGate);
-        }
-        verify(candidateSampleService, org.mockito.Mockito.times(invalidChallengerGates.size()))
-                .record(any(), eq(1), anyString(), eq("challenger-mechanism-reverted"),
-                        any(), any(), eq("challenger"), anyString(), any());
-        verify(candidateSampleService, never()).record(any(), anyInt(), anyString(), eq("challenger-adopted"),
-                any(), any(), any(), any(), any());
-
-        GateResult validGate = GateResult.of(List.of(), 0, 0).withMechanismUsageReview(
-                cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.bind(
-                        ChapterManuscript.of(deliveryChallenger()),
-                        cn.novel.yonren.domain.novel.model.valobj.quality.MechanismUsageReview.Status.USED));
+        GateResult validGate = GateResult.of(List.of(), 0, 0);
         when(qualityGate.auditAndReviseIfEnabled(any(), any(), any(), anyList(), any(), anyInt(), any(), any(), any(), any()))
                 .thenReturn(validGate);
 
         GateResult adopted = challenge(incumbentGate);
         assertEquals("挑战稿", chapterContent.getTitle());
         assertSame(validGate, adopted);
+        assertNull(adopted.mechanismUsageReview());
         verify(candidateSampleService).record(any(), eq(1), anyString(), eq("challenger-adopted"),
                 any(), any(), eq("challenger"), anyString(), any());
     }

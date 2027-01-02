@@ -1064,30 +1064,20 @@ class QualityGateTest {
     }
 
     @Test
-    void confirmedMissingMechanismTriggersOneRepairAndUsesTheRevisedEvidence() {
+    void confirmedMissingMechanismIsRecordedWithoutRepairOrBlocking() {
         var gateway = setUpMechanismAudit();
         chapterContent.setContent("她坐在矿井门口等人回来。");
         when(gateway.complete(any(), any(LlmCall.class))).thenReturn("""
                 {"issues":[],"mechanismUsage":{"status":"MISSING","reason":"通读后只见等候，未体现借回声辨路。"}}
-                """, """
-                {"verdicts":[],"continuityChecked":true,"introducedConflicts":[],
-                 "mechanismUsage":{"status":"USED","evidence":"听出下面的回声只从左边传来，便领着矿工绕到了西门"}}
                 """);
-        when(chapterReviseService.revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any()))
-                .thenReturn(new ChapterReviseService.ReviseResult(
-                        RevisionDecisionEntity.builder().accepted(true).build(),
-                        new ChapterContentEntity(3, "修订标题", USED_WITHOUT_NAME)));
 
         var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 3, null);
 
-        assertEquals(GateResult.PassGrade.REVISED_PASS, result.grade());
-        var revised = ChapterManuscript.of(chapterContent);
-        assertEquals(Boolean.TRUE, result.mechanismUsageReview().usedFor(revised));
-        assertEquals(revised.hash(), result.mechanismUsageReview().manuscriptHash());
-        assertEquals("听出下面的回声只从左边传来，便领着矿工绕到了西门", result.mechanismUsageReview().evidenceFor(revised));
-        assertNull(result.mechanismUsageReview().evidenceFor(new ChapterManuscript(3, "原标题", "她坐在矿井门口等人回来。")));
-        verify(gateway, times(2)).complete(any(), any(LlmCall.class));
-        verify(chapterReviseService).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
+        assertEquals(GateResult.PassGrade.CLEAN_PASS, result.grade());
+        assertTrue(result.unresolvedBlocking().isEmpty());
+        assertEquals(Boolean.FALSE, result.mechanismUsageReview().usedFor(ChapterManuscript.of(chapterContent)));
+        verify(gateway).complete(any(), any(LlmCall.class));
+        verify(chapterReviseService, never()).revise(any(), any(), any(), anyList(), any(), any(), any(), anyInt(), any());
     }
 
     @Test
@@ -1108,7 +1098,8 @@ class QualityGateTest {
 
         var result = qualityGate.auditAndReviseIfEnabled(command, item, chapterContent, List.of(), styleStat, 3, null);
 
-        assertEquals(List.of("mechanism"), result.unresolvedBlocking().stream().map(ChapterIssueEntity::getDimension).toList());
+        assertTrue(result.unresolvedBlocking().isEmpty());
+        assertEquals("修订标题", chapterContent.getTitle());
         assertEquals(Boolean.FALSE, result.mechanismUsageReview().usedFor(ChapterManuscript.of(chapterContent)));
         assertNull(result.mechanismUsageReview().usedFor(new ChapterManuscript(3, "原标题", USED_WITHOUT_NAME)));
         verify(gateway, times(2)).complete(any(), any(LlmCall.class));

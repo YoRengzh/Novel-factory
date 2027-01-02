@@ -355,10 +355,9 @@ public final class WriterContextSupport {
         if (hasCheat) {
             String name = StringUtils.defaultIfBlank(StoryCommandAssembler.mechanismIdentifier(features.getCheatMechanismName()),
                     "已声明的核心机制（未命名）");
-            Integer explicitInterval = StoryCommandAssembler.explicitCheatUsageInterval(features.getCheatUsageInterval());
             text.append("主角核心优势：").append(clipAtBoundary(name, 40));
-            if (explicitInterval != null) {
-                text.append("（间隔≤").append(explicitInterval).append("章有一次有意义的体现）");
+            if (features.getCheatUsageInterval() != null) {
+                text.append("（").append(StoryCommandAssembler.mechanismUsageHint(features.getCheatUsageInterval())).append("）");
             }
             text.append("；通过内心判断、认知或信息差与合乎当前外在边界的行动自然改变局面，")
                     .append("不得为展示优势而让角色说出越界超格的台词，仅提及名称、口头宣读或无效复述原理不算。\n");

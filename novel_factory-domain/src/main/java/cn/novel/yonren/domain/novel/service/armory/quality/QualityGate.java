@@ -265,10 +265,9 @@ public class QualityGate {
                     globalNo, chapterRefEvidence);
         }
 
-        // 历史只决定本章是否到期；是否确实遗漏须用当前稿核验。
         StoryVO story = requestParameter.getStoryVO();
-        ChapterIssueEntity mechanismDue = chapterContent == null || !auditEnabled() ? null
-                : consistencyIndexService.mechanismUsageIssues(history, story, globalNo).stream().findFirst().orElse(null);
+        boolean sampleUsage = chapterContent != null && auditEnabled()
+                && consistencyIndexService.shouldSampleMechanismUsage(history, story, globalNo);
         List<ChapterIssueEntity> mechanismIssues = chapterContent == null ? List.of()
                 : mechanismDescriptionIssues(story, history, globalNo, chapterContent.getContent());
         if (!mechanismIssues.isEmpty()) {
@@ -424,7 +423,7 @@ public class QualityGate {
                 sceneCoverageHint), registerContract), characterBoundaryHint);
         AuditEvidence auditEvidence = new AuditEvidence(authorFacts(storyContext, corrections), timeAnchor,
                 historyFacts, WriterContextSupport.recentSynopsis(history, globalNo),
-                secrecyGuard.promptBlock(), secrecyGuard.keywords(), supersededFacts, mechanismDue == null ? null
+                secrecyGuard.promptBlock(), secrecyGuard.keywords(), supersededFacts, !sampleUsage ? null
                         : StringUtils.defaultIfBlank(ConsistencyIndexService.mechanismName(story), "本书设定中的核心能力"))
                 .withVerifiedPlan(hydratedFacts);
         if (preHydratedFacts != null) auditEvidence = auditEvidence.withWriterEnding(reviewItem.getEndingHook());
@@ -470,10 +469,9 @@ public class QualityGate {
             }
             currentSemanticBlocking.addAll(blockingOf(auditResult));
             currentSemanticBlocking.addAll(DeliveryReviewPolicy.blockingIssues(deliveryReview));
-            mechanismReview = bindMechanismReview(mechanismDue, chapterContent,
+            mechanismReview = bindMechanismReview(auditEvidence, chapterContent,
                     auditResult == null ? null : auditResult.getMechanismUsage(),
                     auditResult == null ? null : auditResult.getMechanismUsageEvidence());
-            addConfirmedMechanismIssue(currentSemanticBlocking, mechanismDue, mechanismReview, globalNo);
             minorCount = minorOf(auditResult);
             // P2 审校反馈回灌：语义 MINOR 清单随 GateResult 传出（验证化复审不产出新 MINOR，以首审为准）
             semanticMinors = semanticMinorsOf(auditResult);
@@ -619,14 +617,14 @@ public class QualityGate {
                         : null;
                 boolean needsLlmVerify = auditEnabled() && (hasContinuityCheck
                         || reviseResult.decision().isFullRewrite()
-                        || !currentSemanticBlocking.isEmpty() || deliveryContract != null || mechanismDue != null);
+                        || !currentSemanticBlocking.isEmpty() || deliveryContract != null);
                 ChapterContentEntity selected = rewrite;
                 RevisionReview review = new RevisionReview(deliveryReview, List.of(), List.of(),
                         auditVerifyDegraded, false, false, false, null);
                 if (needsLlmVerify) {
                     review = reviewRevision(story, item, rewrite, currentSemanticBlocking, ledgerPrompt, styleStat,
                             globalNo, verificationContext, hasContinuityCheck,
-                            candidates, deliveryContract, deliveryMode, auditEvidence, mechanismDue);
+                            candidates, deliveryContract, deliveryMode, auditEvidence);
                 }
 
                 if (review.planIntegrityFailed() || review.factConflict() || review.continuityUnchecked()) {
@@ -641,12 +639,6 @@ public class QualityGate {
                     log.warn("第 {} 章第 {}/{} 轮撤回修订，原因：{}", globalNo, attempt, maxAttempts,
                             review.factConflict() ? "引入新的事实矛盾" : "计划完整性复核未通过");
                     continue;
-                }
-                if (mechanismReview != null && mechanismReview.status() == MechanismUsageReview.Status.USED
-                        && review.mechanismUsage() != null
-                        && review.mechanismUsage().status() == MechanismUsageReview.Status.UNKNOWN) {
-                    log.info("第 {} 章修订未能核实原稿已确认的能力使用，保留原稿及待修问题", globalNo);
-                    break;
                 }
                 List<ChapterIssueEntity> nextMechanicalBlocking = blockingOf(rescan);
                 List<ChapterIssueEntity> nextSemanticBlocking = review.blocking();
@@ -733,11 +725,9 @@ public class QualityGate {
                                           List<ChapterIssueEntity> issues, String ledger, StyleStatEntity style,
                                           int chapterNo, RewriteContext context, boolean requireContinuity,
                                           List<String> candidates, DeliveryReviewPolicy.Contract contract,
-                                          Mode mode, AuditEvidence evidence, ChapterIssueEntity mechanismDue) {
+                                          Mode mode, AuditEvidence evidence) {
         var request = contract == null ? null : deliveryRequest(contract, chapter, mode, context);
-        List<ChapterIssueEntity> checks = mechanismDue == null ? issues
-                : issues.stream().filter(issue -> issue != mechanismDue).toList();
-        var verification = verifyRevision(story, item, chapter, checks, ledger, style, chapterNo,
+        var verification = verifyRevision(story, item, chapter, issues, ledger, style, chapterNo,
                 context, candidates, request, evidence);
         boolean degraded = verification == null || verification.degraded();
         DeliveryReview delivery = DeliveryReview.notChecked();
@@ -746,7 +736,7 @@ public class QualityGate {
                     ? DeliveryReviewPolicy.unavailable(request, "DELIVERY_VERIFY_UNAVAILABLE: 修订复验未完成，不能确认当前稿交付")
                     : DeliveryReviewPolicy.ensureBound(verification.deliveryReview(), item, request.manuscript(), request.enforced());
         }
-        List<ChapterIssueEntity> remaining = verification == null ? checks : verification.unfixed();
+        List<ChapterIssueEntity> remaining = verification == null ? issues : verification.unfixed();
         List<ChapterIssueEntity> blocking = new java.util.ArrayList<>();
         boolean planIntegrityFailed = false;
         for (ChapterIssueEntity issue : remaining) {
@@ -757,28 +747,17 @@ public class QualityGate {
             }
         }
         blocking.addAll(DeliveryReviewPolicy.blockingIssues(delivery));
-        MechanismUsageReview usage = bindMechanismReview(mechanismDue, chapter,
+        MechanismUsageReview usage = bindMechanismReview(evidence, chapter,
                 degraded ? null : verification.mechanismUsage(),
                 degraded ? null : verification.mechanismUsageEvidence());
-        addConfirmedMechanismIssue(blocking, mechanismDue, usage, chapterNo);
         return new RevisionReview(delivery, blocking, degraded ? List.of() : verification.explanationIssues(),
                 degraded, planIntegrityFailed, verification != null && verification.introducedFactConflict(),
                 mode == Mode.OFF && requireContinuity && degraded, usage);
     }
 
-    private static MechanismUsageReview bindMechanismReview(ChapterIssueEntity due, ChapterContentEntity chapter,
+    private static MechanismUsageReview bindMechanismReview(AuditEvidence audit, ChapterContentEntity chapter,
                                                           MechanismUsageReview.Status status, String evidence) {
-        return due == null ? null : MechanismUsageReview.bind(ChapterManuscript.of(chapter), status, evidence);
-    }
-
-    private static void addConfirmedMechanismIssue(List<ChapterIssueEntity> blocking, ChapterIssueEntity due,
-                                                   MechanismUsageReview review, int chapterNo) {
-        if (review == null) return;
-        if (review.status() == MechanismUsageReview.Status.MISSING) {
-            blocking.add(due);
-        } else if (review.status() == MechanismUsageReview.Status.UNKNOWN) {
-            log.info("第 {} 章能力使用已到核验间隔，当前稿待核实", chapterNo);
-        }
+        return !audit.checksMechanismUsage() ? null : MechanismUsageReview.bind(ChapterManuscript.of(chapter), status, evidence);
     }
 
     private ChapterAuditService.FixVerification verifyRevision(StoryVO story, ChapterPlanItemEntity item,

@@ -76,14 +76,10 @@ public class BuildStoryContextNode extends AbstractArmorySupport {
         String mechanismName = features != null && Boolean.TRUE.equals(features.getHasCheatMechanism())
                 ? compact(StringUtils.defaultIfBlank(StoryCommandAssembler.mechanismIdentifier(
                         features.getCheatMechanismName()), "未命名金手指"), 40) : "";
-        Integer explicitInterval = StoryCommandAssembler.explicitCheatUsageInterval(
-                features == null ? null : features.getCheatUsageInterval());
-        String usage = explicitInterval == null ? "按剧情需要自然体现"
-                : explicitInterval == 1 ? "每章至少有一次有意义的使用"
-                : "连续 " + explicitInterval + " 章内至少有一次有意义的使用";
+        String usage = StoryCommandAssembler.mechanismUsageHint(features == null ? null : features.getCheatUsageInterval());
         if (!mechanismName.isEmpty()) {
             sb.append("核心机制：故事存在金手指/系统「").append(mechanismName).append("」。\n")
-              .append("写作纪律：").append(usage).append("；普通提及不计。")
+              .append(usage).append("，让能力影响判断、选择或结果。")
               .append("外在生理和身份限制约束行动及公开表达，不抹平设定允许的内在优势。")
               .append("机制按读者理解和实际操作需要说明，既有原理不作无效复述，不限定全书解释次数。\n");
         }

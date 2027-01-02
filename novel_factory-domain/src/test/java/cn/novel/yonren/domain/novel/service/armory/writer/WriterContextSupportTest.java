@@ -135,7 +135,7 @@ class WriterContextSupportTest {
         assertTrue(first.contains("起始年龄=4岁"));
         assertTrue(next.contains("次日清晨"));
         for (String text : List.of(first, next)) {
-            assertTrue(text.contains("主角核心优势：观隙印（间隔≤5章"));
+            assertTrue(text.contains("主角核心优势：观隙印（建议每 5 章左右自然体现一次"));
             assertTrue(text.contains("年龄与身份边界"));
             assertTrue(text.contains("旁人面对超龄或越界言行应有合乎常理的真实反应"));
             assertTrue(text.contains("不得为展示优势而让角色说出越界超格的台词"));
@@ -174,13 +174,13 @@ class WriterContextSupportTest {
         String text = WriterContextSupport.initialFacts(story, List.of(), features);
 
         assertTrue(text.contains("主角核心优势：已声明的核心机制（未命名）"));
-        assertFalse(text.contains("间隔≤3章"), "未声明使用频率时不得强推默认 3 章");
+        assertFalse(text.contains("建议每 3 章左右自然体现一次"), "未声明使用频率时不得强推默认 3 章");
         assertNull(features.getCheatMechanismName());
         assertNull(features.getCheatUsageInterval());
 
         features.setCheatUsageInterval(3);
         String explicitText = WriterContextSupport.initialFacts(story, List.of(), features);
-        assertTrue(explicitText.contains("间隔≤3章"), "显式配置使用频率时仍保留原间隔说明");
+        assertTrue(explicitText.contains("建议每 3 章左右自然体现一次"), "显式配置使用频率时仍保留原间隔说明");
     }
 
     @Test

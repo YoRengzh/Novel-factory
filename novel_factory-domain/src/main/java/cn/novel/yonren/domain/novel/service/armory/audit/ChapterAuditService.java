@@ -440,7 +440,7 @@ public class ChapterAuditService {
 
     private static void appendMechanismUsageCheck(StringBuilder sb, AuditEvidence evidence, String manuscriptLabel) {
         if (!evidence.checksMechanismUsage()) return;
-        sb.append("\n\n【到期能力使用核验】本书设定：").append(evidence.mechanismDefinition())
+        sb.append("\n\n【能力使用记录】本书设定：").append(evidence.mechanismDefinition())
                 .append("\n读完").append(manuscriptLabel).append("，按上述 JSON 格式填写 mechanismUsage，勿另列为 issue 或旧问题 verdict。")
                 .append("格式：{\"status\":\"USED|MISSING|UNKNOWN\",\"evidence\":\"\",\"reason\":\"\"}。")
                 .append("只有既有能力或其既有限制实际影响了信息获得、判断、选择或结果，才填 USED。")
@@ -1548,7 +1548,7 @@ public class ChapterAuditService {
     private FixVerification verifyFixesInternal(StoryVO storyVO, ChapterPlanItemEntity item, String revisedContent,
                                                 List<ChapterIssueEntity> checks, String ledgerPrompt, int globalNo,
                                                 RewriteContext writerContext, AuditEvidence evidence) {
-        if (checks.isEmpty() && writerContext == null && !evidence.checksMechanismUsage()) {
+        if (checks.isEmpty() && writerContext == null) {
             return FixVerification.verified(List.of());
         }
         String diagnostic = null;

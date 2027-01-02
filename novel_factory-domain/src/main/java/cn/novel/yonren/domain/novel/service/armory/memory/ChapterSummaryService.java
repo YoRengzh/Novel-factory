@@ -379,6 +379,7 @@ public class ChapterSummaryService {
                 return null;
             }
             normalizeForeshadowingNewNode(root);
+            if (!root.path("cheatMechanismEvidence").isTextual()) root.remove("cheatMechanismEvidence");
 
             boolean eventsFieldPresent = root.has("eventCandidates") && !root.get("eventCandidates").isNull();
             boolean effectsFieldPresent = root.has("characterEffects") && !root.get("characterEffects").isNull();

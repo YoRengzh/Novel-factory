@@ -146,6 +146,7 @@ class ChapterSummaryServiceTest {
         String body = "旧书上写着回声寻路。她贴壁听了片刻，窄路发出水声，众人绕过塌方。" + tooLong;
         var story = mechanismStory(true);
         for (String field : List.of("", ",\"cheatMechanismEvidence\":null",
+                ",\"cheatMechanismEvidence\":[\"众人绕过塌方\"]",
                 ",\"cheatMechanismEvidence\":\"旧书上写着回声寻路\"",
                 ",\"cheatMechanismEvidence\":\"她贴壁听了片刻…众人绕过塌方\"",
                 ",\"cheatMechanismEvidence\":\"她凭空带人渡海。\"",

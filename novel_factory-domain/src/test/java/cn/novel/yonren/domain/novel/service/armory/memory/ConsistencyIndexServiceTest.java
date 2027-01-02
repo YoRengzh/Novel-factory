@@ -55,7 +55,7 @@ class ConsistencyIndexServiceTest {
     @Test
     void mechanismIntervalOnlyAppliesWhenExplicitlyEnabled() {
         StoryVO disabled = new StoryVO();
-        assertTrue(service.mechanismUsageIssues(List.of(), disabled, 3).isEmpty());
+        assertFalse(service.shouldSampleMechanismUsage(List.of(), disabled, 3));
 
         StoryVO enabled = new StoryVO();
         StoryVO.StoryFeatures features = new StoryVO.StoryFeatures();
@@ -63,8 +63,8 @@ class ConsistencyIndexServiceTest {
         features.setCheatMechanismName("法则解析仪");
         features.setCheatUsageInterval(3);
         enabled.setFeatures(features);
-        assertEquals(1, service.mechanismUsageIssues(List.of(), enabled, 3).size());
-        assertTrue(service.mechanismUsageIssues(List.of(), enabled, 4).isEmpty());
+        assertTrue(service.shouldSampleMechanismUsage(List.of(), enabled, 3));
+        assertFalse(service.shouldSampleMechanismUsage(List.of(), enabled, 4));
     }
 
     @Test
@@ -75,8 +75,8 @@ class ConsistencyIndexServiceTest {
         story.setFeatures(features);
         List<ChapterSummaryEntity> summaries = List.of(
                 ChapterSummaryEntity.builder().chapterNo(2).cheatMechanismUsed(true).build());
-        assertTrue(service.mechanismUsageIssues(summaries, story, 4).isEmpty());
-        assertEquals(1, service.mechanismUsageIssues(summaries, story, 5).size());
+        assertFalse(service.shouldSampleMechanismUsage(summaries, story, 4));
+        assertTrue(service.shouldSampleMechanismUsage(summaries, story, 5));
     }
 
     @Test
@@ -87,42 +87,25 @@ class ConsistencyIndexServiceTest {
                 ChapterSummaryEntity.builder().chapterNo(4).cheatMechanismUsed(false).build());
         var story = mechanismStory("回声寻路", 3);
 
-        assertTrue(service.mechanismUsageIssues(history, story, 4).isEmpty());
-        assertEquals(1, service.mechanismUsageIssues(history, story, 5).size());
+        assertFalse(service.shouldSampleMechanismUsage(history, story, 4));
+        assertTrue(service.shouldSampleMechanismUsage(history, story, 5));
         assertEquals(Boolean.TRUE, legacy.getCheatMechanismUsed());
         assertNull(legacy.getCheatMechanismEvidence());
     }
 
     @Test
-    void mechanismIntervalOne_disablesCheckInsteadOfFlaggingEveryChapter() {
-        // 间隔 1 表达规划层要求每章使用，不应由机械门禁逐字兜底，
-        // 否则 gap % 1 恒为 0 会令未使用章后逐章命中，并与使用额度约束冲突。
-        StoryVO story = new StoryVO();
-        StoryVO.StoryFeatures features = new StoryVO.StoryFeatures();
-        features.setHasCheatMechanism(true);
-        features.setCheatMechanismName("签到系统");
-        features.setCheatUsageInterval(1);
-        story.setFeatures(features);
-
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 1).isEmpty());
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 2).isEmpty());
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 5).isEmpty());
-        assertTrue(service.mechanismUsageIssues(null, story, 5).isEmpty());
+    void intervalOneDoesNotRequestAnAuditSampleEveryChapter() {
+        var story = mechanismStory("签到系统", 1);
+        assertFalse(service.shouldSampleMechanismUsage(List.of(), story, 1));
+        assertFalse(service.shouldSampleMechanismUsage(null, story, 5));
     }
 
-    // ---------- 机制门禁：改为真 BLOCKING 前的两处判据修正 ----------
-
     @Test
-    void mechanismUsageIssueWaivedWhenChapterItselfMentionsIt() {
-        // 检查已上移到质量门内、摘要落盘之前 ⇒ 必须回读正文，否则"本章用了但摘要还没生成"会误判超期
-        StoryVO story = mechanismStory("法则解析仪", 3);
-        String used = "他催动法则解析仪，把残片里的法则纹理一寸寸拓印出来。";
-        String unused = "他只是静静地站着，看着窗外的雪。";
-
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 3, used).isEmpty(),
-                "本章正文已提及机制，不应判超期未使用");
-        assertEquals(1, service.mechanismUsageIssues(List.of(), story, 3, unused).size(),
-                "本章确实没用，才该报");
+    void mentionAloneIsNotUsageEvidence() {
+        var story = mechanismStory("法则解析仪", 3);
+        String text = "书上写着法则解析仪。";
+        assertTrue(service.mentionsMechanism(text, story));
+        assertNull(ConsistencyIndexService.locateMechanismUsageEvidence("法则解析仪", text, "法则解析仪"));
     }
 
     @Test
@@ -131,8 +114,10 @@ class ConsistencyIndexServiceTest {
 
         assertTrue(service.mentionsMechanism("凭着前世记忆，他提前避开了那场争执。", story),
                 "长机制名应允许由连接词拆出的四字以上语义片段命中");
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 1,
-                "幼儿大脑黄金期让他学得比同龄人更快。").isEmpty());
+        String quote = "幼儿大脑黄金期让他学得比同龄人更快。";
+        assertFalse(service.mentionsMechanism(quote, story), "不足八字的说明片段不扩展成别名");
+        assertEquals(quote, ConsistencyIndexService.locateMechanismUsageEvidence(quote, quote,
+                ConsistencyIndexService.mechanismName(story)), "原文引文不依赖别名命中");
         assertFalse(service.mentionsMechanism("他回忆起昨天在幼儿园见过的老师。", story),
                 "不得退化成任意二字或普通词命中");
     }
@@ -143,10 +128,7 @@ class ConsistencyIndexServiceTest {
 
         assertTrue(service.mentionsMechanism("潮汐感知让她找到最近的出口。", story));
         assertTrue(service.mentionsMechanism("她靠地底盐脉的回声定位找到了出口。", story));
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 3,
-                "潮汐感知让她找到最近的出口。").isEmpty());
         assertFalse(service.mentionsMechanism("演练的危险预警结束了。", story));
-        assertEquals(1, service.mechanismUsageIssues(List.of(), story, 3, "演练的危险预警结束了。").size());
     }
 
     @Test
@@ -210,7 +192,6 @@ class ConsistencyIndexServiceTest {
         StoryVO disabled = new StoryVO();
         List<ChapterSummaryEntity> summaries = List.of(described(1), described(2));
         assertTrue(service.mechanismDescriptionIssues(summaries, disabled, 3, true).isEmpty());
-        assertTrue(service.mechanismIssues(disabled, summaries, 3, "代码视界").isEmpty());
     }
 
     @Test
@@ -222,8 +203,7 @@ class ConsistencyIndexServiceTest {
 
         assertTrue(service.mentionsMechanism(usage, story));
         assertTrue(service.describesMechanism(explanation, story));
-        assertTrue(service.mechanismUsageIssues(List.of(), story, 3, usage).isEmpty(),
-                "后续说明不能让实际使用被误报为超期");
+        assertEquals("回声之钥", ConsistencyIndexService.mechanismName(story));
     }
 
     private StoryVO mechanismStory(String name, int interval) {

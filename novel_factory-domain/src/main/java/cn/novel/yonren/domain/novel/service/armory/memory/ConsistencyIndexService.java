@@ -167,13 +167,7 @@ public class ConsistencyIndexService {
         return StoryCommandAssembler.mechanismIdentifier(configured);
     }
 
-    /**
-     * 本章正文是否"有意义提及"了金手指（机制全名或保守拆分别名命中）。
-     *
-     * 用途：本组检查已改为在**质量门内、摘要落盘之前**执行（要能触发修订），
-     * 而摘要还没生成 ⇒ 必须回读正文，否则"本章明明用了金手指、只因摘要滞后"会被判超期未使用，
-     * 白白烧一轮整章修订。
-     */
+    /** 只识别名称或保守拆分出的别名，不能据此认定实际使用。 */
     public boolean mentionsMechanism(String content, StoryVO storyVO) {
         if (blank(content)) return false;
         String name = mechanismName(storyVO);
@@ -201,27 +195,11 @@ public class ConsistencyIndexService {
         return false;
     }
 
-    /**
-     * 金手指超期未使用检测：每个完整间隔只报一次；没有明确金手指设定时始终返回空。
-     *
-     * interval <= 1 直接放行：间隔为 1 会让模运算每章命中。
-     * 每章使用的要求应由规划层表达，机械门禁只做兜底，避免互相矛盾的使用配额。
-     *
-     * @param currentContent 本章正文，可为 null。非空且本章已提及机制时直接放行——本检查在质量门内
-     *                       于摘要落盘前执行，只有回读正文才能避免"本章用了但摘要还没生成"的误判
-     */
-    public List<ChapterIssueEntity> mechanismUsageIssues(List<ChapterSummaryEntity> summaries, StoryVO storyVO,
-                                                         int chapterNo, String currentContent) {
-        if (!cheatRuleEnabled(storyVO)) return List.of();
-        if (mentionsMechanism(currentContent, storyVO)) return List.of();
-        return mechanismUsageIssues(summaries, storyVO, chapterNo);
-    }
-
-    /** 兼容重载：不提供本章正文，仅按摘要判定（摘要已落盘时的口径） */
-    public List<ChapterIssueEntity> mechanismUsageIssues(List<ChapterSummaryEntity> summaries, StoryVO storyVO, int chapterNo) {
-        if (!cheatRuleEnabled(storyVO)) return List.of();
+    /** 仅在已有审校中附带采集引文，间隔不产生质量问题或额外调用。 */
+    public boolean shouldSampleMechanismUsage(List<ChapterSummaryEntity> summaries, StoryVO storyVO, int chapterNo) {
+        if (!cheatRuleEnabled(storyVO)) return false;
         int interval = usageInterval(storyVO);
-        if (interval <= 1) return List.of();
+        if (interval <= 1) return false;
         // 新摘要只在终稿引文核验成功后记 true；旧档的历史布尔值仍兼容，不回写。
         // false / null（已确认未体现 / 未核实）均不能重置使用间隔。
         int lastUsed = summaries == null ? 0 : summaries.stream()
@@ -229,16 +207,7 @@ public class ConsistencyIndexService {
                         && summary.getChapterNo() <= chapterNo && Boolean.TRUE.equals(summary.getCheatMechanismUsed()))
                 .mapToInt(ChapterSummaryEntity::getChapterNo).max().orElse(0);
         int gap = chapterNo - lastUsed;
-        if (gap < interval || gap % interval != 0) return List.of();
-        String name = mechanismName(storyVO);
-        if (blank(name)) name = "已设定的金手指/系统";
-        return List.of(ChapterIssueEntity.builder()
-                .dimension("mechanism")
-                .severity("BLOCKING")
-                .evidence("截至第 " + chapterNo + " 章，连续 " + gap + " 章未记录核心机制的实际作用")
-                .description(name + "在近 " + interval + " 章未体现实际作用")
-                .suggestion("本章在既有能力边界内自然体现其对判断、选择或结果的实际影响，不得新增能力")
-                .build());
+        return gap >= interval && gap % interval == 0;
     }
 
     /**
@@ -277,20 +246,6 @@ public class ConsistencyIndexService {
                         + " 次：首次建立+关键升级），本样本累计 " + all)
                 .suggestion("本章直接用行动展示操作过程和结果，删掉原理性解释段落；如需提醒机制存在，用角色的一个习惯性动作或一句话带过")
                 .build());
-    }
-
-    /**
-     * 机制类门禁的合并入口：供质量门在选定的正文上**重算**（修订稿复审也走这里）。
-     * 两条检查都是 (summaries 历史 + 本章正文) 的纯函数，故每次改稿后都能重跑——
-     * 修订真的清掉问题即闭环，不会永远挂在债上。
-     */
-    public List<ChapterIssueEntity> mechanismIssues(StoryVO storyVO, List<ChapterSummaryEntity> summaries,
-                                                    int chapterNo, String currentContent) {
-        List<ChapterIssueEntity> issues = new ArrayList<>(
-                mechanismUsageIssues(summaries, storyVO, chapterNo, currentContent));
-        issues.addAll(mechanismDescriptionIssues(summaries, storyVO, chapterNo,
-                describesMechanism(currentContent, storyVO)));
-        return issues;
     }
 
     /** 逗号、连接词等可分出名称与说明，但说明片段本身未必是别名。 */
@@ -715,7 +670,7 @@ public class ConsistencyIndexService {
             return n.getName() + "=" + abbreviate(String.valueOf(n.getValue()), 30) + "（第" + n.getChapterNo() + "章）";
         }
         if (value instanceof ConsistencyIndexEntity.MechanismEntry m) {
-            return m.getName() + "（间隔" + m.getUsageInterval() + "章，上次第" + m.getLastUsedChapter() + "章）";
+            return m.getName() + "（建议间隔" + m.getUsageInterval() + "章，上次第" + m.getLastUsedChapter() + "章）";
         }
         if (value instanceof ConsistencyIndexEntity.RelationEntry r) {
             return r.getPair() + "——" + abbreviate(String.valueOf(r.getRelation()), 40)

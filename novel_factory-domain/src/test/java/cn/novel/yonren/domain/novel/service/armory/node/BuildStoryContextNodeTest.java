@@ -94,7 +94,7 @@ class BuildStoryContextNodeTest {
     }
 
     @Test
-    @DisplayName("声明了金手指：名称与使用纪律进故事设定（规划与正文共用，首章就能拿到）")
+    @DisplayName("声明了金手指：名称与使用建议进故事设定（规划与正文共用，首章就能拿到）")
     void rendersCheatMechanismWhenDeclared() throws Exception {
         StoryVO.StoryFeatures features = new StoryVO.StoryFeatures();
         features.setHasCheatMechanism(true);
@@ -106,17 +106,17 @@ class BuildStoryContextNodeTest {
 
         String storyContext = ctx.getStoryContext();
         assertTrue(storyContext.contains("核心机制：故事存在金手指/系统「签到系统」"), storyContext);
-        assertTrue(storyContext.contains("连续 3 章内至少有一次有意义的使用；普通提及不计"), storyContext);
+        assertTrue(storyContext.contains("建议每 3 章左右自然体现一次"), storyContext);
         assertTrue(ctx.getCorePremiseAnchor().contains("主角核心优势：签到系统"));
 
-        // 未显式填写使用频率时，不默认推导 3 章纪律
+        // 未显式填写使用频率时，不默认推导 3 章间隔
         StoryVO.StoryFeatures noInterval = new StoryVO.StoryFeatures();
         noInterval.setHasCheatMechanism(true);
         noInterval.setCheatMechanismName("签到系统");
         noInterval.setCheatUsageInterval(null);
         DefaultArmoryFactory.DynamicContext noIntervalCtx = new DefaultArmoryFactory.DynamicContext();
         node.doApply(commandWithFeatures(noInterval), noIntervalCtx);
-        assertFalse(noIntervalCtx.getStoryContext().contains("连续 3 章"), noIntervalCtx.getStoryContext());
+        assertFalse(noIntervalCtx.getStoryContext().contains("建议每 3 章"), noIntervalCtx.getStoryContext());
         assertTrue(noIntervalCtx.getStoryContext().contains("按剧情需要自然体现"), noIntervalCtx.getStoryContext());
     }
 

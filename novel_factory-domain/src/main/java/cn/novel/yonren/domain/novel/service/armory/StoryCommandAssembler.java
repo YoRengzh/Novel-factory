@@ -77,6 +77,7 @@ public final class StoryCommandAssembler {
                 .resumeStoryDir(request.getResumeStoryDir())
                 .maxChapterCount(request.getMaxChapterCount())
                 .creativeNotes(request.getCreativeNotes())
+                .openingNotes(request.getOpeningNotes())
                 .planningMode(request.getPlanningMode())
                 .build();
 
@@ -130,9 +131,10 @@ public final class StoryCommandAssembler {
         return interval == null ? 3 : Math.max(1, interval);
     }
 
-    /** 仅当作者或历史存档显式给出了使用频率时才返回正整数，未提供时返回 null，不强行默认推导 3 章纪律。 */
-    public static Integer explicitCheatUsageInterval(Integer interval) {
-        return interval == null ? null : Math.max(1, interval);
+    /** 使用频率只是创作偏好。未指定时不补默认间隔。 */
+    public static String mechanismUsageHint(Integer interval) {
+        if (interval == null) return "按剧情需要自然体现";
+        return interval <= 1 ? "建议每章自然体现" : "建议每 " + interval + " 章左右自然体现一次";
     }
 
     static String validateWorldId(String worldId) {
