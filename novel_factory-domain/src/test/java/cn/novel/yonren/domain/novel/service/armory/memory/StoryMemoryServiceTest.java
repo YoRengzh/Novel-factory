@@ -21,6 +21,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.retry.TransientAiException;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.ResourceAccessException;
 
 import java.nio.file.Files;
@@ -690,8 +692,10 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
                 .anyMatch(p -> StoryMemoryService.KIND_BIBLE.equals(p.getPayload().get("kind"))));
     }
 
-    @Test
-    void indexVolumeThenSwitchDimensionsBeforeFirstChapter_preservesCollection(@TempDir Path storyDir) throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"junit-3722940388312969025", "20260401-story-0001", "story-403"})
+    void indexVolumeThenSwitchDimensionsBeforeFirstChapter_preservesCollection(String name, @TempDir Path tempDir) throws Exception {
+        Path storyDir = Files.createDirectory(tempDir.resolve(name));
         Files.writeString(storyDir.resolve("story-bible.txt"), "世界设定：千禧年弄堂。");
         when(chapterMemoryService.buildCharacterLedger(anyList())).thenReturn(List.of());
         when(chapterMemoryService.buildLedger(anyList(), any())).thenReturn(List.of());
@@ -1396,6 +1400,53 @@ class StoryMemoryServiceTest { /*MARKER-CHECK-1*/
         m2.getEmbeddingApi().setBaseUrl("https://api.example.com/v1");
         m2.getEmbeddingApi().setModel("m1");
         assertEquals(service.worldCollectionOf(m2, "shared"), service.worldCollectionOf(m1, " shared "));
+    }
+
+    @Test
+    void embeddingAuthRequiresStatusOrCredentialEvidence() {
+        for (String message : List.of("401", "403 - denied", "HTTP 401", "status code: 403",
+                "invalid_api_key", "Incorrect API key provided", "Authentication failed")) {
+            assertTrue(StoryMemoryService.isEmbeddingAuthFailure(new RuntimeException(message)), message);
+        }
+        for (String message : List.of("novel-memory-20260401-story-0001", "novel-memory-story-403",
+                "向量集合已固定为 401 维，当前为 403 维", "HTTP 500 - request 403", "request id 40123")) {
+            assertFalse(StoryMemoryService.isEmbeddingAuthFailure(new RuntimeException(message)), message);
+        }
+        assertTrue(StoryMemoryService.isEmbeddingAuthFailure(new RuntimeException("wrapped",
+                new HttpClientErrorException(HttpStatus.FORBIDDEN))));
+        assertFalse(StoryMemoryService.isEmbeddingAuthFailure(new RuntimeException("HTTP 401",
+                new HttpClientErrorException(HttpStatus.BAD_REQUEST, "request 403"))));
+    }
+
+    @Test
+    void vectorStoreDenialDoesNotDisableEmbedding(@TempDir Path storyDir) {
+        var module = configuredEmbeddingModule();
+        when(vectorStore.count(anyString())).thenThrow(new HttpClientErrorException(HttpStatus.FORBIDDEN))
+                .thenReturn(1L);
+        service.searchMiniArcPassages(module, storyDir, "查询", 2, 1);
+        service.searchMiniArcPassages(module, storyDir, "查询", 2, 1);
+        verify(embeddingGateway).embedResolved(any(), anyList());
+    }
+
+    @Test
+    void embeddingDenialStopsFurtherSearchAndIndexing(@TempDir Path storyDir) {
+        var module = configuredEmbeddingModule();
+        when(vectorStore.count(anyString())).thenReturn(1L);
+        doThrow(new RuntimeException("wrapped", new HttpClientErrorException(HttpStatus.UNAUTHORIZED)))
+                .when(embeddingGateway).embedResolved(any(), anyList());
+        service.searchMiniArcPassages(module, storyDir, "查询", 2, 1);
+        service.searchMiniArcPassages(module, storyDir, "查询", 2, 1);
+        service.indexChapter(module, storyDir, threeChapters(), 1, null);
+        verify(embeddingGateway).embedResolved(any(), anyList());
+        verify(vectorStore).count(anyString());
+    }
+
+    private StoryVO.Module configuredEmbeddingModule() {
+        var module = module();
+        module.getEmbeddingApi().setBaseUrl("https://example.invalid");
+        module.getEmbeddingApi().setModel("test");
+        module.getEmbeddingApi().setApiKey("test-key");
+        return module;
     }
 
     @Test

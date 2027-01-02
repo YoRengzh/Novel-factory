@@ -17,6 +17,9 @@ public class StoryMemoryProperties {
     /** 总开关：关闭后不索引、不检索，记忆前缀不含唤醒节 */
     private boolean enabled = true;
 
+    /** 仅改变小幕模型选材请求中已经准入的原文展示顺序，不改变编号和程序兜底。 */
+    private boolean miniArcBm25Rerank = false;
+
     /** 集合名前缀：实际集合名 = 前缀 + "-" + 故事目录名 */
     private String collectionPrefix = "novel-memory";
 

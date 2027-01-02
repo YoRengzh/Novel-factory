@@ -2,11 +2,13 @@ package cn.novel.yonren.domain.novel.service.armory.miniarc;
 
 import cn.novel.yonren.domain.novel.adapter.repository.IStoryRepository;
 import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
+import cn.novel.yonren.domain.novel.model.valobj.work.ChapterManuscript;
 import cn.novel.yonren.domain.novel.service.armory.quality.EvidenceMatch;
 import org.apache.commons.lang3.StringUtils;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -24,7 +26,8 @@ import java.util.regex.Pattern;
  */
 public final class HistoryManuscriptLookupService {
 
-    private static final int MAX_WINDOW_CHARS = 900;
+    static final int MAX_WINDOW_CHARS = 900;
+    static final String CHAPTER_SEPARATOR = "\n\n";
     private static final Pattern SPEECH = Pattern.compile("[“「\"]([^”」\"\\n]+)[”」\"]");
     private static final Pattern HAN_SEQUENCE = Pattern.compile("[\\p{IsHan}]{2,}");
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])");
@@ -39,11 +42,76 @@ public final class HistoryManuscriptLookupService {
             "地方", "时间", "今天", "明天", "昨天", "本章", "上一章", "上章", "接着", "随后",
             "第一次", "已经答应", "还欠");
 
-    private final Map<Integer, String> chapters;
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(HistoryManuscriptLookupService.class);
+    private final Path book;
+    private final Map<Integer, String> chapters = new LinkedHashMap<>();
+    private final Map<Integer, String> hashes = new LinkedHashMap<>();
+    private final Map<Integer, ParagraphIndex> indexes = new LinkedHashMap<>();
     private final String shown;
+    private MiniArcBm25 bm25;
 
-    private HistoryManuscriptLookupService(Map<Integer, String> chapters, String alreadyShown) {
-        this.chapters = chapters;
+    /** 按批次惰性建库。新章只追加，改稿、删除或回滚后重新统计。 */
+    MiniArcBm25 bm25() {
+        if (bm25 == null) {
+            var built = new MiniArcBm25();
+            chapters.forEach((no, text) -> built.addChapter(text, chapterParagraphs(no)));
+            bm25 = built;
+        }
+        return bm25;
+    }
+
+    /** 每章单独排序。高 32 位保存 tokens() 的两个 UTF-16 单元，低 32 位保存从 0 开始的段索引。 */
+    private record ParagraphIndex(List<MiniArcSplitter.ParagraphSpan> spans, long[] postings,
+                                  String[] speech, int[] markers) {
+        static ParagraphIndex build(String content) {
+            var spans = MiniArcSplitter.paragraphs(content);
+            int size = spans.stream().mapToInt(s -> s.text().length() - 1).sum();
+            long[] postings = new long[size];
+            // 两个表达式均不跨行。用换行隔开对白，避免不同引文拼成命中词。
+            String[] speech = new String[spans.size()];
+            int[] markers = new int[spans.size()];
+            int at = 0;
+            for (var span : spans) {
+                int p = span.number() - 1;
+                speech[p] = SPEECH.matcher(span.text()).results().map(m -> m.group(1))
+                        .collect(java.util.stream.Collectors.joining("\n"));
+                Matcher matcher = CONDITION_OR_NUMBER.matcher(span.text());
+                while (markers[p] < 8 && matcher.find()) markers[p]++;
+                for (int i = 1; i < span.text().length(); i++) {
+                    postings[at++] = term(span.text(), i) | (span.number() - 1);
+                }
+            }
+            Arrays.sort(postings);
+            return new ParagraphIndex(List.copyOf(spans), postings, speech, markers);
+        }
+
+        private static long term(String s, int i) {
+            return ((long) s.charAt(i - 1) << 48) | ((long) s.charAt(i) << 32);
+        }
+
+        // 0 表示无命中，正数是唯一命中词的序号，负数表示至少两个不同词。
+        int[] matches(Set<String> tokens, Map<String, Integer> frequency) {
+            int[] hits = null;
+            int id = 0;
+            for (String token : tokens) {
+                id++;
+                long key = term(token, 1);
+                int start = Arrays.binarySearch(postings, key);
+                if (start < 0) start = -start - 1;
+                if (start == postings.length || (postings[start] & 0xffffffff00000000L) != key) continue;
+                frequency.merge(token, 1, Integer::sum);
+                if (hits == null) hits = new int[spans.size()];
+                for (int j = start; j < postings.length && (postings[j] & 0xffffffff00000000L) == key; j++) {
+                    int p = (int) postings[j];
+                    hits[p] = hits[p] == 0 || hits[p] == id ? id : -1;
+                }
+            }
+            return hits;
+        }
+    }
+
+    private HistoryManuscriptLookupService(Path storyDir, String alreadyShown) {
+        this.book = storyDir == null ? null : storyDir.toAbsolutePath().normalize();
         this.shown = EvidenceMatch.normalize(alreadyShown);
     }
 
@@ -76,8 +144,7 @@ public final class HistoryManuscriptLookupService {
 
     public static HistoryManuscriptLookupService load(IStoryRepository repository, Path storyDir,
                                                       int currentChapterNo, String alreadyShown) {
-        Map<Integer, String> chapters = new LinkedHashMap<>();
-        var service = new HistoryManuscriptLookupService(chapters, alreadyShown);
+        var service = new HistoryManuscriptLookupService(storyDir, alreadyShown);
         service.appendCommitted(repository, storyDir, 1, Math.max(0, currentChapterNo - 1));
         return service;
     }
@@ -93,21 +160,47 @@ public final class HistoryManuscriptLookupService {
         if (repository == null || storyDir == null || toChapterNo < fromChapterNo) {
             return;
         }
-        for (int chapterNo = fromChapterNo; chapterNo <= toChapterNo; chapterNo++) {
+        if (!storyDir.toAbsolutePath().normalize().equals(book)) {
+            throw new IllegalArgumentException("原文缓存不可跨书或跨分支复用");
+        }
+        for (int chapterNo = Math.max(1, fromChapterNo); chapterNo > 0 && chapterNo <= toChapterNo; chapterNo++) {
             if (!forceReload && chapters.containsKey(chapterNo)) {
                 continue;
             }
             try {
                 ChapterContentEntity chapter = repository.readChapter(storyDir, chapterNo);
-                if (chapter != null && StringUtils.isNotBlank(chapter.getContent())) {
+                if (chapter != null && StringUtils.isNotBlank(chapter.getContent())
+                        && (chapter.getChapterNo() == null || chapter.getChapterNo() == chapterNo)) {
+                    if (chapters.containsKey(chapterNo)) bm25 = null;
+                    indexes.put(chapterNo, ParagraphIndex.build(chapter.getContent()));
                     chapters.put(chapterNo, chapter.getContent());
+                    hashes.put(chapterNo, chapter.getChapterNo() == null ? null : ChapterManuscript.of(chapter).hash());
+                    if (bm25 != null) bm25.addChapter(chapter.getContent(), chapterParagraphs(chapterNo));
                 } else {
-                    chapters.remove(chapterNo);
+                    evict(chapterNo);
+                    if (forceReload) LOG.warn("原文刷新缺测 chapter={}", chapterNo);
                 }
             } catch (Exception unreadable) {
-                // 单章暂不可读跳过，不让候选阶段直接中断
+                // 刷新失败后不再用旧稿。下次追加时允许重新读盘。
+                evict(chapterNo);
+                LOG.warn("原文不可读 chapter={} reason={}", chapterNo, unreadable.getClass().getSimpleName());
             }
         }
+    }
+
+    private void evict(int chapterNo) {
+        if (chapters.remove(chapterNo) != null) bm25 = null;
+        indexes.remove(chapterNo);
+        hashes.remove(chapterNo);
+    }
+
+    String manuscriptHash(int chapterNo) {
+        return hashes.get(chapterNo);
+    }
+
+    /** 回到旧检查点时，后缀的原文、词项和版本同时失效。 */
+    public void discardFrom(int firstUncommittedChapter) {
+        chapters.keySet().stream().filter(n -> n >= firstUncommittedChapter).toList().forEach(this::evict);
     }
 
     /** 当前已缓存的最新章号（无缓存为 0）。 */
@@ -117,11 +210,8 @@ public final class HistoryManuscriptLookupService {
 
     /** 读取已缓存章节的真实非空段落列表（与检索窗口使用同一份正文）。 */
     public List<MiniArcSplitter.ParagraphSpan> chapterParagraphs(int chapterNo) {
-        String content = chapters.get(chapterNo);
-        if (StringUtils.isBlank(content)) {
-            return List.of();
-        }
-        return MiniArcSplitter.paragraphs(content);
+        var index = indexes.get(chapterNo);
+        return index == null ? List.of() : index.spans();
     }
 
     /**
@@ -175,11 +265,14 @@ public final class HistoryManuscriptLookupService {
             return List.of();
         }
         Map<String, Integer> frequency = new LinkedHashMap<>();
-        for (String token : tokens) {
-            for (String content : scope.values()) {
-                if (content.contains(token)) {
-                    frequency.merge(token, 1, Integer::sum);
-                }
+        Map<Integer, int[]> byChapter = new LinkedHashMap<>();
+        for (var entry : scope.entrySet()) {
+            // 编号沿用原有整章词频及段内边界检查。
+            if (identifier) {
+                if (entry.getValue().contains(key)) frequency.merge(key, 1, Integer::sum);
+            } else {
+                int[] hits = indexes.get(entry.getKey()).matches(tokens, frequency);
+                if (hits != null) byChapter.put(entry.getKey(), hits);
             }
         }
         Map<String, Double> weights = new LinkedHashMap<>();
@@ -190,13 +283,13 @@ public final class HistoryManuscriptLookupService {
         List<Passage> all = new ArrayList<>();
         for (var entry : scope.entrySet()) {
             int chapterNo = entry.getKey();
-            if (tokens.stream().noneMatch(entry.getValue()::contains)) {
-                continue;
-            }
-            List<MiniArcSplitter.ParagraphSpan> spans = MiniArcSplitter.paragraphs(entry.getValue());
+            int[] hits = byChapter.get(chapterNo);
+            if (identifier ? !entry.getValue().contains(key) : hits == null) continue;
+            var spans = chapterParagraphs(chapterNo);
             for (int i = 0; i < spans.size(); i++) {
-                if (exact && !(identifier ? exactId.matcher(spans.get(i).text()).find()
-                        : spans.get(i).text().contains(key))) continue;
+                if (exact && (identifier ? !exactId.matcher(spans.get(i).text()).find() : hits[i] == 0)) continue;
+                // 长查询可由不同段共同满足；保留没有命中词的窗口中心以及原始枚举顺序。
+                if (!exact && !hasTwoTerms(hits, Math.max(0, i - 2), Math.min(hits.length - 1, i + 2))) continue;
                 // 以命中段为中心向两侧扩展邻接段，保留问答双方与条件上下文
                 for (int left = Math.max(0, i - 2); left <= i; left++) {
                     for (int right = i; right <= Math.min(spans.size() - 1, i + 2); right++) {
@@ -208,9 +301,10 @@ public final class HistoryManuscriptLookupService {
                         if ((!exact && len < 20) || len > 650) {
                             continue;
                         }
-                        // 避免重复枚举完全包含同一核心窗口的大窗口：要求核心段与边界段之一含查询词
+                        if (!exact && !hasTwoTerms(hits, left, right)) continue;
                         String text = entry.getValue().substring(start, end);
-                        double score = windowScore(text, exact, weights, spans, left, right, i);
+                        double score = windowScore(text, exact, weights, indexes.get(chapterNo),
+                                left, right, identifier || hits[i] != 0);
                         if (score <= 0) {
                             continue;
                         }
@@ -335,10 +429,18 @@ public final class HistoryManuscriptLookupService {
         return a.chapterNo() == b.chapterNo() && a.startOffset() < b.endOffset() && b.startOffset() < a.endOffset();
     }
 
+    private static boolean hasTwoTerms(int[] hits, int left, int right) {
+        int first = 0;
+        for (int i = left; i <= right; i++) {
+            if (hits[i] == 0) continue;
+            if (hits[i] < 0 || first != 0 && first != hits[i]) return true;
+            first = hits[i];
+        }
+        return false;
+    }
+
     private static double windowScore(String text, boolean exact, Map<String, Double> weights,
-                                      List<MiniArcSplitter.ParagraphSpan> spans, int left, int right, int anchor) {
-        String speech = SPEECH.matcher(text).results().map(m -> m.group(1))
-                .collect(java.util.stream.Collectors.joining("\n"));
+                                      ParagraphIndex index, int left, int right, boolean anchorHasToken) {
         int distinct = 0;
         double score = 0;
         for (var entry : weights.entrySet()) {
@@ -347,20 +449,21 @@ public final class HistoryManuscriptLookupService {
                 continue;
             }
             distinct++;
-            score += entry.getValue() * (speech.contains(token) ? 1.8 : 1.0);
+            boolean spoken = false;
+            for (int p = left; p <= right && !spoken; p++) spoken = index.speech()[p].contains(token);
+            score += entry.getValue() * (spoken ? 1.8 : 1.0);
         }
         if (distinct < (exact ? 1 : 2)) {
             return 0;
         }
         // 条件、数量、否定与答复词帮助完整呈现交易/承诺条款；完整问答比孤立半句优先
-        long markers = CONDITION_OR_NUMBER.matcher(text).results().limit(8).count();
-        score += markers * 0.15;
-        boolean anchorHasToken = spans.get(anchor).text().length() > 0
-                && weights.keySet().stream().anyMatch(t -> spans.get(anchor).text().contains(t));
+        int markers = 0;
+        for (int p = left; p <= right && markers < 8; p++) markers += index.markers()[p];
+        score += Math.min(markers, 8) * 0.15;
         if (!anchorHasToken) {
             score -= 1.0;
         }
-        if (left < anchor || right > anchor) {
+        if (left < right) {
             score += 0.2;
         }
         return score;
@@ -372,7 +475,7 @@ public final class HistoryManuscriptLookupService {
         if (content == null) {
             return null;
         }
-        List<MiniArcSplitter.ParagraphSpan> spans = MiniArcSplitter.paragraphs(content);
+        var spans = chapterParagraphs(chapterNo);
         if (paragraphStart < 1 || paragraphEnd < paragraphStart || paragraphEnd > spans.size()) {
             return null;
         }
@@ -406,7 +509,7 @@ public final class HistoryManuscriptLookupService {
             if (content == null) {
                 return null;
             }
-            var spans = MiniArcSplitter.paragraphs(content);
+            var spans = chapterParagraphs(no);
             int first = no == chapterNo ? paragraphStart : 1;
             int last = no == endNo ? paragraphEnd : spans.size();
             if (first < 1 || last < first || last > spans.size()) {
@@ -419,7 +522,7 @@ public final class HistoryManuscriptLookupService {
             }
             toOffset = right;
             if (!text.isEmpty()) {
-                text.append("\n\n");
+                text.append(CHAPTER_SEPARATOR);
             }
             if (right - left > maxChars - text.length()) return null;
             text.append(content, left, right);
@@ -450,7 +553,7 @@ public final class HistoryManuscriptLookupService {
             return null;
         }
         int endAt = at + evidence.length();
-        List<MiniArcSplitter.ParagraphSpan> spans = MiniArcSplitter.paragraphs(content);
+        var spans = chapterParagraphs(chapterNo);
         int pStart = -1;
         int pEnd = -1;
         for (MiniArcSplitter.ParagraphSpan span : spans) {

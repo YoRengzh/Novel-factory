@@ -823,4 +823,59 @@ class EmbeddedVectorStoreTest {
         assertFalse(preWriteRecall.degraded());
         assertTrue(preWriteRecall.hits().stream().anyMatch(h -> h.text().contains("东门铁匣")));
     }
+
+    @Test
+    void miniArcPassagesPersistInEmbeddedNvtbAndServeHybridVectorRecall() throws Exception {
+        Path storyDir = tempDir.resolve("workspace/story-miniarc-nvtb");
+        Files.createDirectories(storyDir.resolve("memory"));
+
+        cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway gateway = new cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway() {
+            @Override
+            public List<float[]> embed(cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module module, List<String> texts) {
+                return embedResolved(module, texts);
+            }
+
+            @Override
+            public List<float[]> embedResolved(cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module module, List<String> texts) {
+                List<float[]> out = new ArrayList<>();
+                for (String t : texts) {
+                    float bike = (t.contains("二八杠") || t.contains("补胎") || t.contains("交通工具") || t.contains("修车")) ? 1.0f : 0.05f;
+                    float exam = (t.contains("奥数") || t.contains("同余") || t.contains("竞赛")) ? 1.0f : 0.05f;
+                    out.add(new float[]{bike, exam});
+                }
+                return out;
+            }
+        };
+        var props = new cn.novel.yonren.domain.novel.config.StoryMemoryProperties();
+        props.setEnabled(true);
+        props.setMinScore(0.5);
+        var memoryService = new cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService(
+                gateway, store, org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService.class), props);
+
+        var module = new cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module();
+        var api = new cn.novel.yonren.domain.novel.model.valobj.StoryVO.Module.EmbeddingApi();
+        api.setBaseUrl("http://nvtb-local");
+        api.setModel("nvtb-mock-2d");
+        api.setApiKey("mock-key");
+        api.setDimensions(2);
+        module.setEmbeddingApi(api);
+
+        var ch1 = cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity.builder()
+                .chapterNo(1).title("补胎").content("陆建军推着凤凰牌二八杠去巷口修车摊补胎，师傅收了两块钱。").build();
+        var ch2 = cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity.builder()
+                .chapterNo(2).title("数论").content("晚自习时陆瑾瑜用同余筛法做出了一道奥数竞赛题。").build();
+        memoryService.indexMiniArcPassages(module, storyDir, List.of(ch1, ch2));
+
+        // 校验 NVTB 二进制文件落盘且重启实例后可按 kind=miniarc_passage 精确语义召回同义表达
+        Path nvbin = storyDir.resolve("memory/vectors/novel-memory-story-miniarc-nvtb.nvbin");
+        assertTrue(Files.exists(nvbin), "小幕段落向量应落盘至故事独立 NVTB 文件");
+        EmbeddedVectorStore restarted = new EmbeddedVectorStore(tempDir.resolve("root"),
+                tempDir.resolve("workspace"), "novel-memory");
+        var restartedService = new cn.novel.yonren.domain.novel.service.armory.memory.StoryMemoryService(
+                gateway, restarted, org.mockito.Mockito.mock(cn.novel.yonren.domain.novel.service.armory.memory.ChapterMemoryService.class), props);
+        var hits = restartedService.searchMiniArcPassages(module, storyDir, "之前家里交通工具修理花了多少钱", 3, 4);
+        assertFalse(hits.isEmpty());
+        assertEquals(1, hits.get(0).chapterNo());
+        assertEquals(1, hits.get(0).paragraphStart());
+    }
 }

@@ -287,6 +287,7 @@ story:
 
     # 故事记忆层（二期跨章剧情记忆 + 三期人物/世界观记忆）：每章检查点把本章摘要/账本/设定
     story-memory:
+      mini-arc-bm25-rerank: false # 小幕选材时按 BM25 重排已准入原文，保留编号、事实及作者材料
       enabled: true          # 总开关：关闭后不索引、不检索，前缀不含唤醒节
       collection-prefix: novel-memory
       top-k: 10              # 检索候选池大小（章节/账本/设定混排，分数降序）。

@@ -2,8 +2,10 @@ package cn.novel.yonren.domain.novel.service.armory.memory;
 
 import cn.novel.yonren.domain.novel.adapter.llm.EmbeddingGateway;
 import cn.novel.yonren.domain.novel.adapter.repository.VectorStore;
+import cn.novel.yonren.domain.novel.model.entity.ChapterContentEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterPlanItemEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
+import cn.novel.yonren.domain.novel.service.armory.miniarc.MiniArcSplitter;
 import cn.novel.yonren.domain.novel.model.entity.StageBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.entity.VolumeBlueprintEntity;
 import cn.novel.yonren.domain.novel.model.valobj.LedgerEntry;
@@ -24,6 +26,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.ai.retry.TransientAiException;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -67,6 +70,8 @@ public class StoryMemoryService {
     public static final String KIND_LEDGER = "ledger";
     public static final String KIND_BIBLE = "bible";
     public static final String KIND_VOLUME = "volume";
+    /** 小幕正文段落级语义窗口点：供三路混合检索的向量通道按段号召回并回原文核实，与旧摘要/账本点隔离。 */
+    public static final String KIND_MINIARC_PASSAGE = "miniarc_passage";
 
     /** 回滚对账只管这三类点；同集合里的卷方向点（volume）由卷生成路径维护，不参与对账也不被删 */
     private static final Set<String> MANAGED_KINDS = Set.of(KIND_CHAPTER, KIND_LEDGER, KIND_BIBLE);
@@ -431,7 +436,7 @@ public class StoryMemoryService {
             writeMetaRecord(storyDir, signature, false, worldCollection);
         } catch (Exception e) {
             markIndexDirtyKeepingSignature(storyDir);
-            if (isEmbeddingAuthFailure(e)) {
+            if (e instanceof EmbeddingAuthFailure) {
                 if (authBrokenSignatures.putIfAbsent(authSig, Boolean.TRUE) == null) {
                     log.warn("Embedding 鉴权失败（401/403），已熔断当前配置的自动向量索引，修复密钥或手动重建后自动恢复：{}",
                             e.getMessage());
@@ -496,7 +501,7 @@ public class StoryMemoryService {
                     texts.size(), collection);
             return true;
         } catch (Exception e) {
-            if (isEmbeddingAuthFailure(e)) {
+            if (e instanceof EmbeddingAuthFailure) {
                 String authSig = embeddingAuthSignature(resolved);
                 if (authBrokenSignatures.putIfAbsent(authSig, Boolean.TRUE) == null) {
                     log.warn("Embedding 鉴权失败（401/403），已熔断当前配置的自动向量索引，修复密钥或手动重建后自动恢复：{}",
@@ -517,24 +522,41 @@ public class StoryMemoryService {
         return baseUrl + "|" + Integer.toHexString(key.hashCode()) + "|" + model;
     }
 
-    static boolean isEmbeddingAuthFailure(Throwable error) {
-        Throwable cursor = error;
-        int depth = 0;
-        while (cursor != null && depth++ < 8) {
-            String msg = cursor.getMessage();
-            if (msg != null) {
-                String lower = msg.toLowerCase(java.util.Locale.ROOT);
-                if (lower.contains("401") || lower.contains("403")
-                        || lower.contains("invalid_api_key")
-                        || lower.contains("incorrect api key")
-                        || lower.contains("unauthorized")
-                        || lower.contains("authentication")) {
-                    return true;
-                }
-            }
-            cursor = cursor.getCause();
+    // 只有嵌入请求本身的鉴权失败才能熔断该配置。向量库和本地校验也可能报 401/403。
+    private List<float[]> embedForMemory(StoryVO.Module resolved, List<String> texts) {
+        try {
+            return embeddingGateway.embedResolved(resolved, texts);
+        } catch (RuntimeException e) {
+            if (isEmbeddingAuthFailure(e)) throw new EmbeddingAuthFailure(e);
+            throw e;
         }
-        return false;
+    }
+
+    private static final class EmbeddingAuthFailure extends RuntimeException {
+        EmbeddingAuthFailure(RuntimeException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    // Spring AI 有时只保留 “401 - ...” 等文本。集合名、请求编号和向量维度都可能包含相同数字。
+    private static final Pattern EMBEDDING_AUTH_MESSAGE = Pattern.compile(
+            "^\\s*(?:401|403)(?:\\s*$|\\s*[-:]|\\s+forbidden\\b)"
+                    + "|\\b(?:http(?:/\\d(?:\\.\\d)?)?|status(?:\\s*code)?)\\s*[:=]?\\s*(?:401|403)\\b"
+                    + "|\\b(?:invalid_api_key|incorrect api key|unauthorized|authentication[ _](?:failed|error|required))\\b",
+            Pattern.CASE_INSENSITIVE);
+
+    static boolean isEmbeddingAuthFailure(Throwable error) {
+        boolean matched = false;
+        int depth = 0;
+        for (Throwable t = error; t != null && depth++ < 8; t = t.getCause()) {
+            if (t instanceof RestClientResponseException response) {
+                int status = response.getStatusCode().value();
+                return status == 401 || status == 403;
+            }
+            String message = t.getMessage();
+            if (message != null && EMBEDDING_AUTH_MESSAGE.matcher(message).find()) matched = true;
+        }
+        return matched;
     }
 
     private boolean needsRebuild(String actual, Path storyDir, List<ChapterSummaryEntity> summaries) {
@@ -1511,7 +1533,7 @@ public class StoryMemoryService {
         List<float[]> vectors = new ArrayList<>(texts.size());
         for (int i = 0; i < texts.size(); i += EMBED_BATCH) {
             List<MemText> batch = texts.subList(i, Math.min(i + EMBED_BATCH, texts.size()));
-            List<float[]> batchVectors = embeddingGateway.embedResolved(resolved, batch.stream().map(MemText::text).toList());
+            List<float[]> batchVectors = embedForMemory(resolved, batch.stream().map(MemText::text).toList());
             if (batchVectors == null || batchVectors.size() != batch.size()) {
                 throw new IllegalStateException("向量数量与待索引文本不匹配");
             }
@@ -1774,7 +1796,165 @@ public class StoryMemoryService {
         return trimmed;
     }
 
-    /** 故事记忆开关是否显式关闭：关闭时调用方应同时跳过直接原文回查与向量检索。 */
+    /** 小幕段落级向量语义命中（仅提供已提交章段坐标与分数，正文内容须经原稿缓存核实回取）。 */
+    public record MiniArcVectorHit(int chapterNo, int paragraphStart, int paragraphEnd,
+                                   double score, String manuscriptHash) {
+    }
+
+    /**
+     * 小幕新提交章节的正文段落窗口增量写入内置 NVTB 向量库（fail-soft，未配置 embedding 或鉴权失败时静默跳过）：
+     * 按真实非空段落组装 350~450 字相邻重叠窗口，携带精准章号、起止段号与稿件哈希，供混合检索向量通道使用。
+     */
+    public void indexMiniArcPassages(StoryVO.Module module, Path storyDir, List<ChapterContentEntity> chapters) {
+        if (!enabled(module, storyDir) || chapters == null || chapters.isEmpty()) {
+            return;
+        }
+        StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        if (!isEmbeddingConfigured(resolved)) {
+            return;
+        }
+        String authSig = embeddingAuthSignature(resolved);
+        if (authBrokenSignatures.containsKey(authSig)) {
+            return;
+        }
+        try {
+            String collection = collectionOf(storyDir);
+            String storyId = storyDir.getFileName().toString();
+            List<MemText> desired = new ArrayList<>();
+            Set<Integer> targetChapters = new HashSet<>();
+            for (ChapterContentEntity ch : chapters) {
+                if (ch == null || ch.getChapterNo() == null || ch.getChapterNo() <= 0
+                        || StringUtils.isBlank(ch.getContent())) {
+                    continue;
+                }
+                targetChapters.add(ch.getChapterNo());
+                desired.addAll(miniArcPassageTexts(storyId, ch));
+            }
+            if (desired.isEmpty()) {
+                return;
+            }
+            Integer existingDim = vectorStore.collectionDimensions(collection);
+            checkDimensions(collection, existingDim, configuredDimensions(resolved));
+            List<VectorPoint> points = embedPoints(resolved, desired);
+            checkDimensions(collection, existingDim, pointDimensions(points));
+            upsertPoints(collection, points);
+        } catch (Exception e) {
+            if (e instanceof EmbeddingAuthFailure) {
+                if (authBrokenSignatures.putIfAbsent(authSig, Boolean.TRUE) == null) {
+                    log.warn("小幕段落向量索引鉴权失败（401/403），已熔断当前配置：{}", e.getMessage());
+                }
+                return;
+            }
+            log.warn("小幕正文段落向量索引跳过（不影响主流程与原文检索）：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 小幕三路混合检索的向量语义通道：仅查 {@link #KIND_MINIARC_PASSAGE} 段落窗口，
+     * 返回章段坐标与相似度，由调用方回到已提交正文核实取文。未配置或不可用时安全返回空表。
+     */
+    public List<MiniArcVectorHit> searchMiniArcPassages(StoryVO.Module module, Path storyDir,
+                                                        String queryText, int beforeChapter, int limit) {
+        if (!enabled(module, storyDir) || StringUtils.isBlank(queryText) || limit <= 0 || beforeChapter <= 1) {
+            return List.of();
+        }
+        StoryVO.Module resolved = effectiveEmbeddingModule(module);
+        if (!isEmbeddingConfigured(resolved)) {
+            return List.of();
+        }
+        String authSig = embeddingAuthSignature(resolved);
+        if (authBrokenSignatures.containsKey(authSig)) {
+            return List.of();
+        }
+        try {
+            String collection = collectionOf(storyDir);
+            if (vectorStore.count(collection) <= 0) {
+                return List.of();
+            }
+            String boundedQuery = StringUtils.abbreviate(queryText.trim(), MAX_QUERY_CHARS);
+            List<float[]> embedded = embedForMemory(resolved, List.of(boundedQuery));
+            if (embedded == null || embedded.isEmpty() || embedded.get(0) == null || embedded.get(0).length == 0) {
+                return List.of();
+            }
+            float[] queryVector = embedded.get(0);
+            checkEmbeddingOutput(configuredDimensions(resolved), queryVector.length);
+            int fetchLimit = Math.min(Math.max(limit * 3, 12), 40);
+            List<ScoredVectorPoint> hits = vectorStore.search(collection, queryVector, fetchLimit,
+                    "kind", List.of(KIND_MINIARC_PASSAGE));
+            double minScore = properties.getMinScore();
+            List<MiniArcVectorHit> out = new ArrayList<>();
+            for (ScoredVectorPoint hit : hits) {
+                if (hit == null || hit.getScore() < minScore || hit.getPayload() == null) continue;
+                Map<String, String> p = hit.getPayload();
+                Integer ch = chapterNoOf(p);
+                Integer ps = parseIntSafe(p.get("paragraphStart"));
+                Integer pe = parseIntSafe(p.get("paragraphEnd"));
+                if (ch == null || ch < 1 || ch >= beforeChapter || ps == null || pe == null || ps < 1 || pe < ps) {
+                    continue;
+                }
+                out.add(new MiniArcVectorHit(ch, ps, pe, hit.getScore(), p.get("manuscriptHash")));
+                if (out.size() >= limit) {
+                    break;
+                }
+            }
+            return List.copyOf(out);
+        } catch (Exception e) {
+            if (e instanceof EmbeddingAuthFailure) {
+                authBrokenSignatures.putIfAbsent(authSig, Boolean.TRUE);
+            }
+            log.warn("RECALL_DEGRADED 小幕段落向量检索失败，自动退回精确与结构化通道：{}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private static boolean isEmbeddingConfigured(StoryVO.Module resolved) {
+        if (resolved == null || resolved.getEmbeddingApi() == null) {
+            return false;
+        }
+        var api = resolved.getEmbeddingApi();
+        return !missingEmbeddingValue(api.getBaseUrl())
+                && !missingEmbeddingValue(api.getModel())
+                && !missingEmbeddingValue(api.getApiKey());
+    }
+
+    private static Integer parseIntSafe(String raw) {
+        if (StringUtils.isBlank(raw)) return null;
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    /** 按真实非空段落组装小幕语义窗口（每窗约 420 字，相邻窗重叠 1 段以保留跨段问答语境）。 */
+    static List<MemText> miniArcPassageTexts(String storyId, ChapterContentEntity chapter) {
+        List<MiniArcSplitter.ParagraphSpan> spans = MiniArcSplitter.paragraphs(chapter.getContent());
+        if (spans.isEmpty()) {
+            return List.of();
+        }
+        String hash = ChapterManuscript.of(chapter).hash();
+        List<MemText> out = new ArrayList<>();
+        int windowIndex = 0;
+        for (var window : MiniArcSplitter.memoryWindows(chapter.getContent(), spans)) {
+            int pStart = window.first();
+            int pEnd = window.last();
+            String text = window.text();
+            Map<String, String> payload = new HashMap<>();
+            payload.put("kind", KIND_MINIARC_PASSAGE);
+            payload.put("storyId", storyId);
+            payload.put("chapterNo", String.valueOf(chapter.getChapterNo()));
+            payload.put("paragraphStart", String.valueOf(pStart));
+            payload.put("paragraphEnd", String.valueOf(pEnd));
+            payload.put("manuscriptHash", hash);
+            payload.put("text", text);
+            out.add(new MemText(storyId + "#miniarc#" + chapter.getChapterNo() + "#" + (windowIndex++), text, payload));
+        }
+        return out;
+    }
+
+    /**
+     * 故事记忆开关是否显式关闭：关闭时调用方应同时跳过直接原文回查与向量检索。
+     */
     public boolean isDisabled() {
         return properties != null && !properties.isEnabled();
     }
