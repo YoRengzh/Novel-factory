@@ -27,20 +27,12 @@
                         <span class="tab-no" data-page-node-id="nH5Km9Lz496smh8RHCDlZU">02</span>
                         <span data-page-node-id="2p1Otw5yGX9zbA7xzZM4Ku">小说库</span>
                     </button>
-                    <button class="nav-tab" data-tab="reference-index">
-                        <span class="tab-no">03</span>
-                        <span>索引管理</span>
-                    </button>
                     <button class="nav-tab" data-tab="assets" data-page-node-id="AssetsTabBox">
-                        <span class="tab-no" data-page-node-id="AssetsTabNo">04</span>
+                        <span class="tab-no" data-page-node-id="AssetsTabNo">03</span>
                         <span data-page-node-id="AssetsTabLabel">资料配置</span>
                     </button>
-                    <button class="nav-tab" data-tab="models" data-page-node-id="GYzdLsq8uHIw5QJOZkfYCy">
-                        <span class="tab-no" data-page-node-id="1rS3kA1RSg2IVFm8dQjTZY">05</span>
-                        <span data-page-node-id="dlByrlRiW95MEuUKxjAaoE">项目模型设置</span>
-                    </button>
                     <button class="nav-tab" data-tab="settings" data-page-node-id="SetTabNo04Box">
-                        <span class="tab-no" data-page-node-id="SetTabNo04">06</span>
+                        <span class="tab-no" data-page-node-id="SetTabNo04">04</span>
                         <span data-page-node-id="SetTabLabel04">设置</span>
                     </button>
                 </nav>
@@ -155,7 +147,7 @@
                                 <label for="chapterGoal" data-page-node-id="YQl4qIMaJorolstli9FRoO">章节目标</label>
                                 <textarea id="chapterGoal" name="chapterGoal" rows="5" placeholder="本章要达成的目标..."></textarea>
                             </div>
-                            <!-- 高级（可选）：导演通道 + 金手指机制门禁。不填 = 与历史行为完全一致 -->
+                            <!-- 高级（可选）：导演通道 + 金手指创作提示 -->
                             <details class="form-group full-width advanced-options" id="advanced-options">
                                 <summary>高级（可选）：开篇设定 / 创作要点 / 金手指</summary>
                                 <div class="advanced-body">
@@ -173,7 +165,7 @@
                                         <input type="checkbox" id="hasCheatMechanism" name="hasCheatMechanism" class="toggle-input">
                                         <span>
                                             <b>故事存在金手指 / 系统</b>
-                                            <span class="toggle-desc">小幕模式会把机制及使用间隔提供给排戏与写手，并根据正文引文记录实际使用。自动审校另行配置。续写沿用建书时保存的设定。</span>
+                                            <span class="toggle-desc">使用间隔仅供排戏和写作参考。系统记录可在正文中核实的引文，缺少引文也会继续生成。续写沿用建书时保存的设定。</span>
                                         </span>
                                     </label>
                                     <div id="cheat-fields" class="cheat-fields hidden">
@@ -183,7 +175,7 @@
                                                    placeholder="如：签到系统（按正文里的叫法填，门禁识别更准）">
                                         </div>
                                         <div>
-                                            <label for="cheatUsageInterval">最多几章不用</label>
+                                            <label for="cheatUsageInterval">建议使用间隔（章）</label>
                                             <input type="number" id="cheatUsageInterval" name="cheatUsageInterval" min="1" max="99" value="3">
                                         </div>
                                     </div>
@@ -461,384 +453,461 @@
                 </div>
             </section>
 
-            <!-- 05 项目模型设置：功能开关 + 场景模型 -->
-            <section id="tab-models" class="tab-content">
-                <div class="content-card" id="feature-toggle-card">
-                    <div class="section-label">QUALITY / SPEED</div>
-                    <h2 class="section-title">功能开关</h2>
-                    <p class="settings-hint">
-                        每个开关控制一个质量环节，也决定每章要多跑几次模型调用——
-                        <b>全开是质量优先档，但单章耗时可能是全关时的数倍</b>。
-                        关掉的环节不会报错，只是少一层检查；预算紧或想快点看到成稿时，先关「候选选优」，收益最大。
-                        保存即生效、跨重启保留；点「恢复默认」回退到程序内置配置。
-                    </p>
-                    <div id="feature-toggles" class="feature-toggles">
-                        <p class="empty-hint">加载中...</p>
-                    </div>
-                    <div id="toggle-status" class="config-status hidden"></div>
-                    <div class="form-actions">
-                        <button type="button" id="btn-save-toggles" class="btn-primary">保 存 开 关</button>
-                        <button type="button" id="btn-reset-toggles" class="btn-secondary">恢复默认</button>
-                    </div>
-                </div>
-
-                <div class="content-card" id="narrative-config-card">
-                    <div class="section-label">PLANNING CADENCE</div>
-                    <div class="list-header">
-                        <h2 class="section-title">写作与规划节奏</h2>
-                        <span id="narrative-override-badge" class="scene-badge hidden">已覆盖</span>
-                    </div>
-                    <p class="settings-hint">
-                        统一采用「蓝图与章纲软引导 + 整章直写 + 覆盖式状态快照摘要」单轨流程，审校与润色改为按需手动操作。
-                        开启单章滚动后，每写完一章都会基于真实正文和最新状态快照规划下一章；关闭则按阶段/批次规划。
-                    </p>
-                    <div class="form-grid narrative-config-grid">
-                        <div class="form-group">
-                            <label class="switch-label" for="narrative_rolling_single_chapter">
-                                <input type="checkbox" id="narrative_rolling_single_chapter">
-                                <span>单章滚动规划（推荐）</span>
-                            </label>
-                            <span class="settings-hint">每章完成后依据实际正文和最新状态快照规划下一章。</span>
-                        </div>
-                    </div>
-                    <div id="narrative-config-status" class="config-status hidden"></div>
-                    <div class="form-actions">
-                        <button type="button" id="btn-save-narrative" class="btn-primary">保存规划节奏</button>
-                        <button type="button" id="btn-reset-narrative" class="btn-secondary">恢复默认</button>
-                    </div>
-                </div>
-
-<div class="content-card" data-page-node-id="QVqcnZIEYXg6Vxgd7yPWud">
-                    <div class="section-label" data-page-node-id="sSR1Tmu4uw419PZ0mJdSw5">SCENE MODELS</div>
-                    <h2 class="section-title" data-page-node-id="m1nbxq44CG3VtAfwuNTpcf">场景模型</h2>
-                    <p class="settings-hint" data-page-node-id="bZref5VnUGT8zfPHK2oAmJ">
-                        <b>一键生成设定集跟随「06 设置」里的全局模型接入。</b>表中场景可独立指定模型 / 输出上限 / 采样温度，以及<b>走哪个中转站</b>（留空 = 跟随全局）。优先级：场景覆盖 &gt; 全局覆盖（06 设置里的接入配置）&gt; 程序内置配置（场景条目缺项回落统一模型）。启用场景级 API 后，模型下拉优先展示该行所选中转站的模型；只有“跟随全局”才使用全局站的列表。<b>选站只决定地址、密钥和协议，不会自动选模型</b>：模型留空仍继承下层模型名，换站后请确认所需模型。“内置默认”列仅供参考，不代表覆盖后的实际配置。保存即生效、跨重启保留。
-                    </p>
-                    <div class="scene-api-switch" data-page-node-id="ScApiSwitchRow1">
-                        <label class="switch-label" for="scene_api_enabled">
-                            <input type="checkbox" id="scene_api_enabled" data-page-node-id="ScApiSwitchBox1">
-                            <span>启用场景级 API（每个场景可独立选择中转站）</span>
-                        </label>
-                        <span class="settings-hint scene-api-hint" id="scene-api-hint">
-                            关闭时：所有场景强制走 06 设置里「模型接入」选中的中转站，场景选站一律不生效；
-                            打开时：每个场景可在下方各行选自己的中转站，模型列表以所选站为准（留空 = 跟随全局）。
-                            ChatGPT 订阅接入使用独立模型列表，不使用中转站 API。
-                        </span>
-                    </div>
-                    <div id="scene-unified-note" class="scene-unified-note hidden" data-page-node-id="R8r8J8KJS0zgnDVcNVYCyZ"></div>
-                    <div id="scene-matrix" class="scene-matrix" data-page-node-id="yaWg65yFuJRXZn1MBhvqYF">
-                        <p class="empty-hint" data-page-node-id="IW9WpfqJFdm848fjhRHDLj">加载中...</p>
-                    </div>
-                    <div id="scene-config-status" class="config-status hidden" data-page-node-id="bqoGkfgwgHVtfeTkQ00EvS"></div>
-                    <div class="form-actions" data-page-node-id="Xai7jBk4wpdQMR1DjCQxtC">
-                        <button type="button" id="btn-save-scene-config" class="btn-primary" data-page-node-id="oWQEa7oqB7EEGdTFLwSew0">保 存 场 景 覆 盖</button>
-                        <button type="button" id="btn-reset-scene-config" class="btn-secondary" data-page-node-id="ev62vZsbh625KunV4opFP3">清 除 场 景 覆 盖</button>
-                    </div>
-                </div>
-
-                <!-- 全局兜底模型：所有场景共用一份，主模型与场景配置都不可用时才启用 -->
-                <div class="content-card" id="fallback-card">
-                    <div class="section-label">FALLBACK</div>
-                    <h2 class="section-title">兜底模型</h2>
-                    <p class="settings-hint">
-                        <b>说明</b>：所有场景共用这一个兜底模型，只有主模型与场景配置都不可用（额度耗尽 / 模型下线 / 参数被拒）时才启用。
-                        兜底的意义是<b>换一个供应商</b>——同供应商的另一个模型常与主模型一起挂，所以这里可以<b>选中转站</b>；
-                        留空则沿用主模型的地址密钥（同供应商时只写模型名即可）。
-                        <b>输出上限建议显式填写</b>：不同模型族的 token 上限差异很大，沿用主模型的值可能直接 400。
-                        留空模型名 = 不启用兜底。
-                    </p>
-                    <div class="form-grid">
-                        <div class="form-group">
-                            <label for="fallback_model">模型名（model）</label>
-                            <input type="text" id="fallback_model" placeholder="留空 = 不启用兜底" autocomplete="off">
-                        </div>
-                        <div class="form-group">
-                            <label for="fallback_maxTokens">最大输出 Token</label>
-                            <input type="number" id="fallback_maxTokens" min="1" placeholder="留空沿用主模型" autocomplete="off">
-                        </div>
-                        <div class="form-group">
-                            <label for="fallback_temperature">采样温度（0~1）</label>
-                            <input type="number" id="fallback_temperature" min="0" max="1" step="0.1" placeholder="留空沿用主模型" autocomplete="off">
-                        </div>
-                        <div class="form-group">
-                            <label for="fallback_provider">中转站（留空沿用主模型）</label>
-                            <select id="fallback_provider">
-                                <option value="">跟随主模型</option>
-                            </select>
-                        </div>
-                        <div class="form-group full-width">
-                            <label class="switch-label" for="fallback_manual_toggle">
-                                <input type="checkbox" id="fallback_manual_toggle">
-                                <span>手动填地址与密钥（不使用中转站）</span>
-                            </label>
-                        </div>
-                        <div id="fallback-manual-panel" class="form-group full-width hidden">
-                            <div class="form-grid">
-                                <div class="form-group full-width">
-                                    <label for="fallback_baseUrl">Base URL（留空沿用主模型）</label>
-                                    <input type="text" id="fallback_baseUrl" placeholder="留空沿用全局地址" autocomplete="off">
-                                </div>
-                                <div class="form-group full-width">
-                                    <label for="fallback_apiKey">API Key（留空沿用主模型 / 保留现有）</label>
-                                    <input type="password" id="fallback_apiKey" placeholder="留空保留现有" autocomplete="new-password">
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div id="fallback-status" class="config-status hidden"></div>
-                    <div class="form-actions">
-                        <button type="button" id="btn-save-fallback" class="btn-primary">保 存 兜 底 模 型</button>
-                        <button type="button" id="btn-reset-fallback" class="btn-secondary">清 除 兜 底 覆 盖</button>
-                    </div>
-                </div>
-
-            </section>
-
-            <!-- 06 设置：模型接入 / 中转站 / 资料检索 / 嵌入 -->
+            <!-- 04 设置：统一收口 模型接入与中转站 / 写作开关与节奏 / 场景模型与兜底 / 检索与向量 / 索引管理 -->
             <section id="tab-settings" class="tab-content">
-<div class="content-card" data-page-node-id="5Av8rDPYjFthtcITvetBGG">
-                    <div class="section-label" data-page-node-id="JfIEFhnRZGoL2mJbUImJKU">SETTINGS</div>
-                    <h2 class="section-title" data-page-node-id="sfCcfegkh2hdiOBSBjTe39">模型接入</h2>
-                    <p class="settings-hint" data-page-node-id="rrPQmPdb0b7IvAC2nZDzCt">
-                        这里配置全局的接口地址与密钥（映射到本机 data/llm-config-override.json），保存即生效、跨重启保留；
-                        可使用 API Key，或通过 Continue with ChatGPT 使用符合条件的 ChatGPT 套餐；登录令牌只保存在本机且不回传页面。
-                    </p>
-                    <form id="llm-config-form" data-page-node-id="ZY2cNi8MuRs5rq4b3UNhpA">
-                        <div class="form-grid" data-page-node-id="ywPMI8GYskyuZUM7pQV323">
-                            <div class="form-group full-width">
-                                <label for="llm_authMode">认证方式</label>
-                                <select id="llm_authMode">
-                                    <option value="api-key">API Key / Token</option>
-                                    <option value="chatgpt">Continue with ChatGPT（订阅授权）</option>
-                                </select>
-                            </div>
-                            <div id="chatgpt-auth-panel" class="form-group full-width hidden">
-                                <div id="chatgpt-auth-status" class="config-status">正在检查 ChatGPT 登录状态…</div>
-                                <div class="form-actions">
-                                    <button type="button" id="btn-chatgpt-login" class="btn-primary">Continue with ChatGPT</button>
-                                    <button type="button" id="btn-chatgpt-logout" class="btn-secondary hidden">退出 ChatGPT 登录</button>
+                <!-- 顶部运行摘要条：一眼看清当前生效模型、场景覆盖与检索方式 -->
+                <div id="settings-summary-bar" class="content-card settings-summary-bar">
+                    <div class="settings-summary-items">
+                        <span id="settings-summary-status" class="settings-pill">正在读取配置…</span>
+                        <span class="settings-summary-item">主模型：<strong id="settings-summary-model" class="mono">—</strong></span>
+                        <span class="settings-summary-sep">|</span>
+                        <span class="settings-summary-item">场景覆盖：<strong id="settings-summary-scenes" class="mono">0 项</strong></span>
+                        <span class="settings-summary-sep">|</span>
+                        <span class="settings-summary-item">资料检索：<strong id="settings-summary-retrieval">—</strong></span>
+                    </div>
+                </div>
+
+                <div class="settings-shell">
+                    <aside class="content-card settings-sidebar" aria-label="设置分组导航">
+                        <div class="section-label settings-sidebar-label">SETTINGS</div>
+                        <nav class="settings-subnav" role="tablist">
+                            <button type="button" class="settings-nav-btn active" role="tab" aria-selected="true"
+                                    data-settings-section="access" aria-controls="settings-pane-access">
+                                <span>1. 模型接入与中转站</span>
+                                <span id="settings-nav-access-dot" class="settings-nav-dot"></span>
+                            </button>
+                            <button type="button" class="settings-nav-btn" role="tab" aria-selected="false"
+                                    data-settings-section="pipeline" aria-controls="settings-pane-pipeline">
+                                <span>2. 写作开关与节奏</span>
+                                <span id="settings-nav-pipeline-badge" class="settings-nav-meta"></span>
+                            </button>
+                            <button type="button" class="settings-nav-btn" role="tab" aria-selected="false"
+                                    data-settings-section="scenes" aria-controls="settings-pane-scenes">
+                                <span>3. 场景模型与兜底</span>
+                                <span id="settings-nav-scenes-badge" class="settings-nav-meta"></span>
+                            </button>
+                            <button type="button" class="settings-nav-btn" role="tab" aria-selected="false"
+                                    data-settings-section="retrieval" aria-controls="settings-pane-retrieval">
+                                <span>4. 检索与向量</span>
+                                <span id="settings-nav-retrieval-badge" class="settings-nav-meta"></span>
+                            </button>
+                            <button type="button" class="settings-nav-btn" role="tab" aria-selected="false"
+                                    data-settings-section="index" aria-controls="settings-pane-index">
+                                <span>5. 索引管理</span>
+                                <span class="settings-nav-meta">高级</span>
+                            </button>
+                        </nav>
+                    </aside>
+
+                    <div class="settings-body">
+                        <!-- 分区 1：模型接入与中转站 -->
+                        <div id="settings-pane-access" class="settings-pane" role="tabpanel">
+                            <div class="content-card" data-page-node-id="5Av8rDPYjFthtcITvetBGG">
+                                <div class="section-label" data-page-node-id="JfIEFhnRZGoL2mJbUImJKU">MODEL ACCESS</div>
+                                <div class="settings-card-head">
+                                    <h2 class="section-title" data-page-node-id="sfCcfegkh2hdiOBSBjTe39">全局模型接入</h2>
+                                    <span class="settings-tip" tabindex="0" aria-label="说明">?
+                                        <span class="settings-tip-pop">保存到本机 data/llm-config-override.json，保存即生效、跨重启保留。可使用 API Key 或 Continue with ChatGPT；令牌仅存本机且不回传页面。一键生成设定集与未覆盖场景均跟随此配置。</span>
+                                    </span>
                                 </div>
-                                <p class="settings-hint">ChatGPT 模式使用官方 Responses API；模型列表来自当前账号。该授权不包含 Embedding，向量检索仍使用下方独立 API Key。</p>
-                            </div>
-                            <div class="form-group full-width" data-page-node-id="ehUJpYpS5rRkcXOGWR04wL">
-                                <label for="llm_provider">中转站（API 供应商）</label>
-                                <select id="llm_provider">
-                                    <option value="">— 请先在中转站管理里添加 —</option>
-                                </select>
-                            </div>
-                            <div class="form-group" data-page-node-id="F3AWguuOGKwqoUr58Qsssx">
-                                <label for="llm_model" data-page-node-id="qKRtb2BmcK3EUjGHyhoMYn">模型名（model）</label>
-                                <input type="text" id="llm_model" placeholder="选中转站后点「获取模型」，或直接输入" autocomplete="off" data-page-node-id="JdKtPhR3f7rxHlf8ruKdF2">
-                            </div>
-                            <div class="form-group" data-page-node-id="FRmqQFFDO0PM9fxWaOyM02">
-                                <label for="llm_maxTokens" data-page-node-id="61SJLrkXJSlZMfE4ycGe8F">最大输出 Token</label>
-                                <input type="number" id="llm_maxTokens" min="1" placeholder="16384" autocomplete="off" data-page-node-id="0jgqJmQMw3lAVECABMBBB9">
-                            </div>
-                            <!-- 手动地址密钥：默认折叠。中转站模式下这两项不生效（优先级低于站），
-                                 只在"临时试一个还没登记的地址"时才需要展开 -->
-                            <div class="form-group full-width">
-                                <label class="switch-label" for="llm_manual_toggle">
-                                    <input type="checkbox" id="llm_manual_toggle">
-                                    <span>手动模式（不使用中转站，直接填地址与密钥）</span>
-                                </label>
-                            </div>
-                            <div id="llm-manual-panel" class="full-width hidden">
-                                <div class="form-grid">
-                                    <div class="form-group full-width" data-page-node-id="ehUJpYpS5rRkcXOGWR04wL">
-                                        <label for="llm_baseUrl" data-page-node-id="EUMPpI57BrjHvKp5FetCky">Base URL（接口地址）</label>
-                                        <input type="text" id="llm_baseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode" autocomplete="off" data-page-node-id="Y4pKmSBIqmyJIeEOcgzNtA">
+                                <p class="settings-hint" data-page-node-id="rrPQmPdb0b7IvAC2nZDzCt">
+                                    一键生成设定集与未单独覆盖的场景都使用这里的全局模型；保存即生效、跨重启保留。
+                                </p>
+                                <form id="llm-config-form" data-page-node-id="ZY2cNi8MuRs5rq4b3UNhpA">
+                                    <div class="form-grid" data-page-node-id="ywPMI8GYskyuZUM7pQV323">
+                                        <div class="form-group full-width">
+                                            <label for="llm_authMode">认证方式</label>
+                                            <select id="llm_authMode">
+                                                <option value="api-key">API Key / Token</option>
+                                                <option value="chatgpt">Continue with ChatGPT（订阅授权）</option>
+                                            </select>
+                                        </div>
+                                        <div id="chatgpt-auth-panel" class="form-group full-width hidden">
+                                            <div id="chatgpt-auth-status" class="config-status">正在检查 ChatGPT 登录状态…</div>
+                                            <div class="form-actions">
+                                                <button type="button" id="btn-chatgpt-login" class="btn-primary">Continue with ChatGPT</button>
+                                                <button type="button" id="btn-chatgpt-logout" class="btn-secondary hidden">退出 ChatGPT 登录</button>
+                                            </div>
+                                            <p class="settings-hint">ChatGPT 模式使用官方 Responses API；模型列表来自当前账号。该授权不包含 Embedding，向量检索请在「4. 检索与向量」配置独立 API Key。</p>
+                                        </div>
+                                        <div class="form-group full-width" data-page-node-id="ehUJpYpS5rRkcXOGWR04wL">
+                                            <label for="llm_provider">中转站（API 供应商）</label>
+                                            <select id="llm_provider">
+                                                <option value="">— 请先在下方中转站管理里添加 —</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group" data-page-node-id="F3AWguuOGKwqoUr58Qsssx">
+                                            <label for="llm_model" data-page-node-id="qKRtb2BmcK3EUjGHyhoMYn">模型名（model）</label>
+                                            <input type="text" id="llm_model" placeholder="选中转站后点「获取模型」，或直接输入" autocomplete="off" data-page-node-id="JdKtPhR3f7rxHlf8ruKdF2">
+                                        </div>
+                                        <div class="form-group" data-page-node-id="FRmqQFFDO0PM9fxWaOyM02">
+                                            <label for="llm_maxTokens" data-page-node-id="61SJLrkXJSlZMfE4ycGe8F">最大输出 Token</label>
+                                            <input type="number" id="llm_maxTokens" min="1" placeholder="16384" autocomplete="off" data-page-node-id="0jgqJmQMw3lAVECABMBBB9">
+                                        </div>
+                                        <!-- 手动地址密钥：默认折叠 -->
+                                        <div class="form-group full-width">
+                                            <label class="switch-label" for="llm_manual_toggle">
+                                                <input type="checkbox" id="llm_manual_toggle">
+                                                <span>手动模式（不使用中转站，直接填地址与密钥）</span>
+                                            </label>
+                                        </div>
+                                        <div id="llm-manual-panel" class="full-width hidden">
+                                            <div class="form-grid">
+                                                <div class="form-group full-width" data-page-node-id="ehUJpYpS5rRkcXOGWR04wL">
+                                                    <label for="llm_baseUrl" data-page-node-id="EUMPpI57BrjHvKp5FetCky">Base URL（接口地址）</label>
+                                                    <input type="text" id="llm_baseUrl" placeholder="https://dashscope.aliyuncs.com/compatible-mode" autocomplete="off" data-page-node-id="Y4pKmSBIqmyJIeEOcgzNtA">
+                                                </div>
+                                                <div class="form-group" data-page-node-id="F3AWguuOGKwqoUr58Qsssx">
+                                                    <label for="llm_protocol" data-page-node-id="AqK3LlmProtocolSelect01">接口协议</label>
+                                                    <select id="llm_protocol" data-page-node-id="AqK3LlmProtocolSelect02">
+                                                        <option value="openai">OpenAI（Chat Completions）</option>
+                                                        <option value="anthropic">Anthropic（Messages）</option>
+                                                        <option value="responses">OpenAI Responses</option>
+                                                    </select>
+                                                </div>
+                                                <div class="form-group" data-page-node-id="z6SAfw3qKuzZEfEVFasqww">
+                                                    <label for="llm_apiKey" data-page-node-id="wH42ezUEAHcZjGgm4JArCn">API Key / Token</label>
+                                                    <input type="password" id="llm_apiKey" placeholder="留空则保留现有 Key" autocomplete="new-password" data-page-node-id="nAqph92MKDzXRalpIhex2c">
+                                                </div>
+                                            </div>
+                                        </div>
                                     </div>
-                                    <div class="form-group" data-page-node-id="F3AWguuOGKwqoUr58Qsssx">
-                                        <label for="llm_protocol" data-page-node-id="AqK3LlmProtocolSelect01">接口协议</label>
-                                        <select id="llm_protocol" data-page-node-id="AqK3LlmProtocolSelect02">
-                                            <option value="openai">OpenAI（Chat Completions）</option>
-                                            <option value="anthropic">Anthropic（Messages）</option>
-                                            <option value="responses">OpenAI Responses</option>
+                                    <div id="llm-config-status" class="config-status hidden" data-page-node-id="9Kj3vWuEFwpTjowTew5Ac3"></div>
+                                    <div class="form-actions" data-page-node-id="Udw1ffZAg3TFqMlLmGMncg">
+                                        <button type="submit" id="btn-save-llm-config" class="btn-primary btn-primary-solid" data-page-node-id="Oyv6v1wWCVYGqE0ouBGfDh">保存配置</button>
+                                        <button type="button" id="btn-reset-llm-config" class="btn-secondary" data-page-node-id="RDgNUqOIer0GGWUe19tVGk">清除覆盖</button>
+                                    </div>
+                                </form>
+                            </div>
+
+                            <!-- 中转站管理：列表常驻，新增/编辑表单按需展开 -->
+                            <div class="content-card" id="provider-card">
+                                <div class="section-label">PROVIDERS</div>
+                                <div class="list-header settings-card-toolbar">
+                                    <div class="settings-card-head">
+                                        <h2 class="section-title">中转站管理</h2>
+                                        <span class="settings-tip" tabindex="0" aria-label="说明">?
+                                            <span class="settings-tip-pop">登记多个 OpenAI 兼容 / Anthropic / Responses 供应商，保存后在上方下拉选用；「获取模型」可一键拉取可用列表。地址带不带 /v1 均可自动适配，密钥仅存本机。</span>
+                                        </span>
+                                    </div>
+                                    <button type="button" id="btn-toggle-provider-form" class="btn-primary btn-primary-solid">+ 添加中转站</button>
+                                </div>
+                                <div id="provider-form-wrap" class="provider-form-wrap hidden">
+                                    <div class="form-grid">
+                                        <div class="form-group">
+                                            <label for="provider_name">名称（便于辨认）</label>
+                                            <input type="text" id="provider_name" placeholder="如：硅基流动 / 本地 one-api" autocomplete="off">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="provider_protocol">接口协议</label>
+                                            <select id="provider_protocol">
+                                                <option value="openai">OpenAI（Chat Completions）</option>
+                                                <option value="anthropic">Anthropic（Messages）</option>
+                                                <option value="responses">OpenAI Responses</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group full-width">
+                                            <label for="provider_baseUrl">Base URL（带不带 /v1 均可）</label>
+                                            <input type="text" id="provider_baseUrl" placeholder="https://api.example.com" autocomplete="off">
+                                        </div>
+                                        <div class="form-group full-width">
+                                            <label for="provider_apiKey">API Key（编辑已有条目时留空 = 保留现有）</label>
+                                            <input type="password" id="provider_apiKey" placeholder="sk-..." autocomplete="new-password">
+                                        </div>
+                                    </div>
+                                    <div class="form-actions">
+                                        <button type="button" id="btn-save-provider" class="btn-primary btn-primary-solid">添加中转站</button>
+                                        <button type="button" id="btn-test-provider" class="btn-secondary">试连并获取模型</button>
+                                        <button type="button" id="btn-cancel-provider" class="btn-secondary hidden">取消编辑</button>
+                                        <button type="button" id="btn-close-provider-form" class="btn-secondary">收起</button>
+                                    </div>
+                                </div>
+                                <div id="provider-list"></div>
+                                <div id="provider-status" class="config-status hidden"></div>
+                            </div>
+                        </div>
+
+                        <!-- 分区 2：写作开关与规划节奏 -->
+                        <div id="settings-pane-pipeline" class="settings-pane hidden" role="tabpanel">
+                            <div class="content-card" id="feature-toggle-card">
+                                <div class="section-label">QUALITY / SPEED</div>
+                                <div class="list-header settings-card-toolbar">
+                                    <div class="settings-card-head">
+                                        <h2 class="section-title">功能开关</h2>
+                                        <span class="settings-tip" tabindex="0" aria-label="说明">?
+                                            <span class="settings-tip-pop">全开为质量优先档，单章耗时可能是全关时的数倍；预算紧或想快速出稿时优先关闭「候选选优」。保存即生效，点「恢复默认」回退内置配置。</span>
+                                        </span>
+                                    </div>
+                                    <div class="settings-seg" id="toggle-preset-group" role="group" aria-label="快捷档位预设">
+                                        <button type="button" data-toggle-preset="fast" title="关闭高耗时检查项，最快出稿">极速草稿</button>
+                                        <button type="button" data-toggle-preset="balanced" title="保留基础审校，关闭候选选优">均衡连载</button>
+                                        <button type="button" data-toggle-preset="quality" title="开启全部质量检查项">质量优先</button>
+                                    </div>
+                                </div>
+                                <p class="settings-hint">
+                                    勾选下方质量环节（也可点右上角预设快速勾选，再点击「保存开关」生效）。
+                                </p>
+                                <div id="feature-toggles" class="feature-toggles">
+                                    <p class="empty-hint">加载中...</p>
+                                </div>
+                                <div id="toggle-status" class="config-status hidden"></div>
+                                <div class="form-actions">
+                                    <button type="button" id="btn-save-toggles" class="btn-primary btn-primary-solid">保存开关</button>
+                                    <button type="button" id="btn-reset-toggles" class="btn-secondary">恢复默认</button>
+                                </div>
+                            </div>
+
+                            <div class="content-card" id="narrative-config-card">
+                                <div class="section-label">PLANNING CADENCE</div>
+                                <div class="list-header">
+                                    <h2 class="section-title">写作与规划节奏</h2>
+                                    <span id="narrative-override-badge" class="scene-badge hidden">已覆盖</span>
+                                </div>
+                                <p class="settings-hint">
+                                    统一采用「蓝图与章纲软引导 + 整章直写 + 覆盖式状态快照摘要」单轨流程，审校与润色改为按需手动操作。
+                                    开启单章滚动后，每写完一章都会基于真实正文和最新状态快照规划下一章；关闭则按阶段/批次规划。
+                                </p>
+                                <div class="form-grid narrative-config-grid">
+                                    <div class="form-group">
+                                        <label class="switch-label" for="narrative_rolling_single_chapter">
+                                            <input type="checkbox" id="narrative_rolling_single_chapter">
+                                            <span>单章滚动规划（推荐）</span>
+                                        </label>
+                                        <span class="settings-hint">每章完成后依据实际正文和最新状态快照规划下一章。</span>
+                                    </div>
+                                </div>
+                                <div id="narrative-config-status" class="config-status hidden"></div>
+                                <div class="form-actions">
+                                    <button type="button" id="btn-save-narrative" class="btn-primary btn-primary-solid">保存规划节奏</button>
+                                    <button type="button" id="btn-reset-narrative" class="btn-secondary">恢复默认</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 分区 3：场景模型与兜底 -->
+                        <div id="settings-pane-scenes" class="settings-pane hidden" role="tabpanel">
+                            <div class="content-card" data-page-node-id="QVqcnZIEYXg6Vxgd7yPWud">
+                                <div class="section-label" data-page-node-id="sSR1Tmu4uw419PZ0mJdSw5">SCENE MODELS</div>
+                                <div class="settings-card-head">
+                                    <h2 class="section-title" data-page-node-id="m1nbxq44CG3VtAfwuNTpcf">场景模型路由</h2>
+                                    <span class="settings-tip" tabindex="0" aria-label="说明">?
+                                        <span class="settings-tip-pop">优先级：场景覆盖 &gt; 全局覆盖（1. 模型接入）&gt; 程序内置配置。选站只决定地址、密钥和协议，不会自动改模型名。点击任意行的「配置」可展开修改模型、Tokens、温度、思考与独立中转站。</span>
+                                    </span>
+                                </div>
+                                <p class="settings-hint" data-page-node-id="bZref5VnUGT8zfPHK2oAmJ">
+                                    未覆盖的场景自动跟随全局配置；点对应行的「配置 ▾」展开详细参数，修改后点底部「保存场景覆盖」生效。
+                                </p>
+                                <div class="scene-api-switch" data-page-node-id="ScApiSwitchRow1">
+                                    <label class="switch-label" for="scene_api_enabled">
+                                        <input type="checkbox" id="scene_api_enabled" data-page-node-id="ScApiSwitchBox1">
+                                        <span>启用场景级 API（每个场景可独立选择中转站）</span>
+                                    </label>
+                                    <span class="settings-hint scene-api-hint" id="scene-api-hint">
+                                        关闭时所有场景走全局中转站；打开时各场景可独立选站（ChatGPT 订阅不使用中转站 API）。
+                                    </span>
+                                </div>
+                                <div id="scene-unified-note" class="scene-unified-note hidden" data-page-node-id="R8r8J8KJS0zgnDVcNVYCyZ"></div>
+                                <div id="scene-matrix" class="scene-matrix" data-page-node-id="yaWg65yFuJRXZn1MBhvqYF">
+                                    <p class="empty-hint" data-page-node-id="IW9WpfqJFdm848fjhRHDLj">加载中...</p>
+                                </div>
+                                <div id="scene-config-status" class="config-status hidden" data-page-node-id="bqoGkfgwgHVtfeTkQ00EvS"></div>
+                                <div class="form-actions" data-page-node-id="Xai7jBk4wpdQMR1DjCQxtC">
+                                    <button type="button" id="btn-save-scene-config" class="btn-primary btn-primary-solid" data-page-node-id="oWQEa7oqB7EEGdTFLwSew0">保存场景覆盖</button>
+                                    <button type="button" id="btn-reset-scene-config" class="btn-secondary" data-page-node-id="ev62vZsbh625KunV4opFP3">清除场景覆盖</button>
+                                </div>
+                            </div>
+
+                            <!-- 全局兜底模型 -->
+                            <div class="content-card" id="fallback-card">
+                                <div class="section-label">FALLBACK</div>
+                                <div class="settings-card-head">
+                                    <h2 class="section-title">兜底模型</h2>
+                                    <span class="settings-tip" tabindex="0" aria-label="说明">?
+                                        <span class="settings-tip-pop">所有场景共用一个兜底模型，仅主模型与场景配置都不可用时启用。建议选不同供应商的中转站并显式填写输出上限；留空模型名即不启用兜底。</span>
+                                    </span>
+                                </div>
+                                <p class="settings-hint">
+                                    主模型不可用时自动切换至此模型；留空模型名 = 不启用兜底。
+                                </p>
+                                <div class="form-grid">
+                                    <div class="form-group">
+                                        <label for="fallback_model">模型名（model）</label>
+                                        <input type="text" id="fallback_model" placeholder="留空 = 不启用兜底" autocomplete="off">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fallback_maxTokens">最大输出 Token</label>
+                                        <input type="number" id="fallback_maxTokens" min="1" placeholder="留空沿用主模型" autocomplete="off">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fallback_temperature">采样温度（0~1）</label>
+                                        <input type="number" id="fallback_temperature" min="0" max="1" step="0.1" placeholder="留空沿用主模型" autocomplete="off">
+                                    </div>
+                                    <div class="form-group">
+                                        <label for="fallback_provider">中转站（留空沿用主模型）</label>
+                                        <select id="fallback_provider">
+                                            <option value="">跟随主模型</option>
                                         </select>
                                     </div>
-                                    <div class="form-group" data-page-node-id="z6SAfw3qKuzZEfEVFasqww">
-                                        <label for="llm_apiKey" data-page-node-id="wH42ezUEAHcZjGgm4JArCn">API Key / Token</label>
-                                        <input type="password" id="llm_apiKey" placeholder="留空则保留现有 Key" autocomplete="new-password" data-page-node-id="nAqph92MKDzXRalpIhex2c">
+                                    <div class="form-group full-width">
+                                        <label class="switch-label" for="fallback_manual_toggle">
+                                            <input type="checkbox" id="fallback_manual_toggle">
+                                            <span>手动填地址与密钥（不使用中转站）</span>
+                                        </label>
                                     </div>
+                                    <div id="fallback-manual-panel" class="form-group full-width hidden">
+                                        <div class="form-grid">
+                                            <div class="form-group full-width">
+                                                <label for="fallback_baseUrl">Base URL（留空沿用主模型）</label>
+                                                <input type="text" id="fallback_baseUrl" placeholder="留空沿用全局地址" autocomplete="off">
+                                            </div>
+                                            <div class="form-group full-width">
+                                                <label for="fallback_apiKey">API Key（留空沿用主模型 / 保留现有）</label>
+                                                <input type="password" id="fallback_apiKey" placeholder="留空保留现有" autocomplete="new-password">
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="fallback-status" class="config-status hidden"></div>
+                                <div class="form-actions">
+                                    <button type="button" id="btn-save-fallback" class="btn-primary btn-primary-solid">保存兜底模型</button>
+                                    <button type="button" id="btn-reset-fallback" class="btn-secondary">清除兜底覆盖</button>
                                 </div>
                             </div>
                         </div>
-                        <div id="llm-config-status" class="config-status hidden" data-page-node-id="9Kj3vWuEFwpTjowTew5Ac3"></div>
-                        <div class="form-actions" data-page-node-id="Udw1ffZAg3TFqMlLmGMncg">
-                            <button type="submit" id="btn-save-llm-config" class="btn-primary" data-page-node-id="Oyv6v1wWCVYGqE0ouBGfDh">保 存 配 置</button>
-                            <button type="button" id="btn-reset-llm-config" class="btn-secondary" data-page-node-id="RDgNUqOIer0GGWUe19tVGk">清 除 覆 盖</button>
-                        </div>
-                    </form>
-                </div>
 
-                <!-- 中转站管理：多协议供应商注册表，保存后可在上方「中转站」下拉选用 -->
-                <div class="content-card" id="provider-card">
-                    <div class="section-label">PROVIDERS</div>
-                    <h2 class="section-title">中转站管理</h2>
-                    <p class="settings-hint">
-                        在这里登记多个供应商（中转站），保存后到上方「模型接入」的中转站下拉选用；
-                        「获取模型」一键拉取该站可用模型名，全局/场景/兜底的模型输入框都会变成可选的下拉。
-                        按站点选择接口协议：OpenAI 兼容站选 OpenAI，Claude 官方或 Anthropic 协议中转选 Anthropic，
-                        gpt-5 系 Responses 中转选 OpenAI Responses。
-                        地址带不带 <b>/v1</b> 都可以，程序自动适配。密钥只保存在本机，界面只显示掩码。
-                    </p>
-                    <div class="form-grid">
-                        <div class="form-group">
-                            <label for="provider_name">名称（便于辨认）</label>
-                            <input type="text" id="provider_name" placeholder="如：硅基流动 / 本地 one-api" autocomplete="off">
+                        <!-- 分区 4：检索与向量 -->
+                        <div id="settings-pane-retrieval" class="settings-pane hidden" role="tabpanel">
+                            <div class="content-card">
+                                <div class="section-label">REFERENCE MODE</div>
+                                <h2 class="section-title">资料检索方式</h2>
+                                <p class="settings-hint">
+                                    <b>LLM 索引选择</b>直接用聊天模型挑选参考资料（默认，免配置 Embedding）；
+                                    <b>向量语义检索</b>按相似度召回跨章记忆与资料，需在下方配置 Embedding API。
+                                </p>
+                                <form id="reference-mode-form">
+                                    <div class="form-grid">
+                                        <div class="form-group full-width">
+                                            <label for="reference_mode">检索方式</label>
+                                            <select id="reference_mode">
+                                                <option value="llm">LLM 索引选择（默认）</option>
+                                                <option value="vector">向量语义检索（需 Embedding API Key）</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <div id="reference-mode-status" class="config-status hidden"></div>
+                                    <div class="form-actions">
+                                        <button type="submit" id="btn-save-reference-mode" class="btn-primary btn-primary-solid">保存检索方式</button>
+                                    </div>
+                                </form>
+                            </div>
+
+                            <div id="embed-card" class="content-card">
+                                <div class="section-label">EMBEDDING</div>
+                                <div class="settings-card-head">
+                                    <h2 class="section-title">向量检索分区</h2>
+                                    <span id="embed-mode-badge" class="scene-badge hidden">当前为 LLM 模式，可留空</span>
+                                    <span class="settings-tip" tabindex="0" aria-label="说明">?
+                                        <span class="settings-tip-pop">Embedding 负责跨章相似情节的向量召回，独立走自己的地址与密钥。维度与向量集合绑定，换维度后需到「5. 索引管理」重建索引，不确定请勿改动维度。</span>
+                                    </span>
+                                </div>
+                                <p class="settings-hint">
+                                    可运行时覆盖地址 / 密钥 / 模型 / 维度，保存即生效；留空字段沿用当前值，API Key 仅显示掩码。
+                                </p>
+                                <form id="embed-form">
+                                    <div class="form-grid">
+                                        <div class="form-group full-width">
+                                            <label for="embed_baseUrl">Base URL（接口地址）</label>
+                                            <input type="text" id="embed_baseUrl" placeholder="留空沿用静态配置" autocomplete="off">
+                                        </div>
+                                        <div class="form-group full-width">
+                                            <label for="embed_apiKey">API Key / Token</label>
+                                            <input type="password" id="embed_apiKey" placeholder="留空则保留现有 Key" autocomplete="new-password">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="embed_model">模型名（model）</label>
+                                            <input type="text" id="embed_model" placeholder="留空沿用静态配置" autocomplete="off">
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="embed_dimensions">向量维度（改前三思）</label>
+                                            <input type="number" id="embed_dimensions" min="1" placeholder="留空沿用静态配置" autocomplete="off">
+                                        </div>
+                                    </div>
+                                    <div id="embed-status" class="config-status hidden"></div>
+                                    <div class="form-actions">
+                                        <button type="submit" id="btn-save-embed" class="btn-primary btn-primary-solid">保存嵌入覆盖</button>
+                                        <button type="button" id="btn-reset-embed" class="btn-secondary">清除嵌入覆盖</button>
+                                    </div>
+                                </form>
+                            </div>
                         </div>
-                        <div class="form-group full-width">
-                            <label for="provider_baseUrl">Base URL</label>
-                            <input type="text" id="provider_baseUrl" placeholder="https://api.example.com（带不带 /v1 均可）" autocomplete="off">
-                        </div>
-                        <div class="form-group">
-                            <label for="provider_protocol">接口协议</label>
-                            <select id="provider_protocol">
-                                <option value="openai">OpenAI（Chat Completions）</option>
-                                <option value="anthropic">Anthropic（Messages）</option>
-                                <option value="responses">OpenAI Responses</option>
-                            </select>
-                        </div>
-                        <div class="form-group full-width">
-                            <label for="provider_apiKey">API Key（编辑已有条目时留空 = 保留现有）</label>
-                            <input type="password" id="provider_apiKey" placeholder="sk-..." autocomplete="new-password">
+
+                        <!-- 分区 5：索引管理（原 03 索引管理完整收编至此） -->
+                        <div id="settings-pane-index" class="settings-pane hidden" role="tabpanel">
+                            <section id="reference-index-manager" class="content-card reference-index-manager" aria-labelledby="reference-index-title">
+                                <div class="section-label">COLLECTION INDEX</div>
+                                <div class="list-header">
+                                    <h2 id="reference-index-title" class="section-title">索引管理</h2>
+                                    <button id="btn-refresh-reference-index" class="btn-secondary" type="button">刷新状态</button>
+                                </div>
+                                <p class="settings-hint">按集合管理参考资料、小说私有记忆和共享世界索引；所属小说只按服务端信息展示。删除仅影响向量索引，不删除正文、摘要、story-bible 或参考资料原文。重建可能产生 Embedding 费用，必须先预览完整影响与成本，再确认执行。</p>
+                                <p id="reference-index-summary" class="reference-index-summary">进入「索引管理」后读取集合状态；不会自动重建。</p>
+                                <div id="reference-index-status" class="reference-index-status hidden" role="status" aria-live="polite"></div>
+                                <div id="reference-index-task" class="reference-index-task hidden" role="status" aria-live="polite"></div>
+                                <div id="reference-index-results" class="reference-index-results hidden" role="status" aria-live="polite"></div>
+                                <section id="reference-index-preview" class="reference-index-preview hidden" aria-label="操作影响与成本" aria-live="polite"></section>
+                                <div class="reference-index-toolbar">
+                                    <label for="reference-index-kind-filter">集合类型
+                                        <select id="reference-index-kind-filter">
+                                            <option value="">全部类型</option>
+                                            <option value="reference">reference · 参考资料</option>
+                                            <option value="story">story · 小说私有记忆</option>
+                                            <option value="world">world · 世界记忆</option>
+                                        </select>
+                                    </label>
+                                    <label for="reference-index-owner-filter">所属小说 / 全局参考资料
+                                        <select id="reference-index-owner-filter"><option value="">全部小说 / 参考资料</option></select>
+                                    </label>
+                                </div>
+                                <div class="reference-index-actions">
+                                    <button id="btn-reference-select-visible" class="btn-secondary" type="button" disabled>选择可见集合</button>
+                                    <button id="btn-reference-clear-selection" class="btn-secondary" type="button" disabled>取消全部选择</button>
+                                    <span id="reference-index-selection" role="status" aria-live="polite">已选择 0 个 · 每批最多 100 个</span>
+                                </div>
+                                <div class="reference-index-actions">
+                                    <button id="btn-delete-reference-index" class="btn-secondary" type="button" disabled>预览删除集合</button>
+                                    <button id="btn-rebuild-reference-index" class="btn-secondary" type="button" disabled>预览重建集合</button>
+                                </div>
+                                <div id="reference-index-collections" class="reference-index-table-wrap"><p class="empty-hint">尚未读取集合。</p></div>
+                                <details id="reference-index-sources-details" class="reference-index-aux">
+                                    <summary>辅助 · 资料来源停用 / 恢复（默认收起）</summary>
+                                    <p class="settings-hint">这是资料检索开关，不是集合删除；不会删除资料原文。</p>
+                                    <div id="reference-index-sources" class="reference-index-list"><p class="empty-hint">尚未读取资料源。</p></div>
+                                </details>
+                                <details id="reference-index-points-details" class="reference-index-aux">
+                                    <summary>辅助 · 只读分块预览（默认收起）</summary>
+                                    <p class="settings-hint">仅供诊断，不提供点级修改或删除。</p>
+                                    <label for="reference-index-inspect-collection">集合
+                                        <select id="reference-index-inspect-collection"><option value="">选择集合，只读查看分块</option></select>
+                                    </label>
+                                    <div class="reference-index-actions"><button id="btn-read-reference-points" class="btn-secondary" type="button" disabled>读取分块</button></div>
+                                    <section id="reference-index-points-panel" class="reference-index-points-panel hidden" aria-labelledby="reference-index-points-title">
+                                        <h3 id="reference-index-points-title" class="reference-index-heading">只读分块预览</h3>
+                                        <p id="reference-index-points-status" class="reference-index-points-status" role="status" aria-live="polite"></p>
+                                        <div id="reference-index-points" class="reference-index-list"></div>
+                                        <div class="reference-index-actions">
+                                            <button id="btn-reference-points-prev" class="btn-secondary" type="button" disabled>上一页</button>
+                                            <span id="reference-index-points-page">第 1 页 · 每页 25 块</span>
+                                            <button id="btn-reference-points-next" class="btn-secondary" type="button" disabled>下一页</button>
+                                        </div>
+                                    </section>
+                                </details>
+                            </section>
                         </div>
                     </div>
-                    <div class="form-actions">
-                        <button type="button" id="btn-save-provider" class="btn-primary">添加中转站</button>
-                        <button type="button" id="btn-cancel-provider" class="btn-secondary hidden">取消编辑</button>
-                        <button type="button" id="btn-test-provider" class="btn-secondary">试连并获取模型（不必先保存）</button>
-                    </div>
-                    <div id="provider-list"></div>
-                    <div id="provider-status" class="config-status hidden"></div>
                 </div>
-
-                <div class="content-card">
-                    <div class="section-label">REFERENCE MODE</div>
-                    <h2 class="section-title">资料检索方式</h2>
-                    <p class="settings-hint">
-                        <b>LLM 索引选择</b>使用聊天模型挑选参考资料，默认启用。
-                        <b>向量语义检索</b>按相似度查找参考资料，需要在下方「向量检索分区」配置 Embedding API Key。
-                    </p>
-                    <form id="reference-mode-form">
-                        <div class="form-grid">
-                            <div class="form-group full-width">
-                                <label for="reference_mode">检索方式</label>
-                                <select id="reference_mode">
-                                    <option value="llm">LLM 索引选择（默认）</option>
-                                    <option value="vector">向量语义检索（需 Embedding API Key）</option>
-                                </select>
-                            </div>
-                        </div>
-                        <div id="reference-mode-status" class="config-status hidden"></div>
-                        <div class="form-actions">
-                            <button type="submit" id="btn-save-reference-mode" class="btn-primary">保 存 检 索 方 式</button>
-                        </div>
-                    </form>
-                </div>
-
-                <div class="content-card">
-                    <div class="section-label">EMBEDDING</div>
-                    <h2 class="section-title">向量检索分区</h2>
-                    <p class="settings-hint">
-                        Embedding 负责「回忆相似情节」的向量召回，与聊天模型相互独立：走自己的 base-url 与 key。
-                        可运行时覆盖地址 / 密钥 / 模型 / 维度——客户端按调用自动重建，保存即生效、跨重启保留，留空字段沿用当前值。
-                        ⚠️ 维度与 Qdrant 集合绑死：换维度后新旧向量不可比、既有索引需重建，不确定就别动维度。API Key 只显示掩码。
-                    </p>
-                    <form id="embed-form">
-                        <div class="form-grid">
-                            <div class="form-group full-width">
-                                <label for="embed_baseUrl">Base URL（接口地址）</label>
-                                <input type="text" id="embed_baseUrl" placeholder="留空沿用静态配置" autocomplete="off">
-                            </div>
-                            <div class="form-group full-width">
-                                <label for="embed_apiKey">API Key / Token</label>
-                                <input type="password" id="embed_apiKey" placeholder="留空则保留现有 Key" autocomplete="new-password">
-                            </div>
-                            <div class="form-group">
-                                <label for="embed_model">模型名（model）</label>
-                                <input type="text" id="embed_model" placeholder="留空沿用静态配置" autocomplete="off">
-                            </div>
-                            <div class="form-group">
-                                <label for="embed_dimensions">向量维度（改前三思）</label>
-                                <input type="number" id="embed_dimensions" min="1" placeholder="留空沿用静态配置" autocomplete="off">
-                            </div>
-                        </div>
-                        <div id="embed-status" class="config-status hidden"></div>
-                        <div class="form-actions">
-                            <button type="submit" id="btn-save-embed" class="btn-primary">保 存 嵌 入 覆 盖</button>
-                            <button type="button" id="btn-reset-embed" class="btn-secondary">清 除 嵌 入 覆 盖</button>
-                        </div>
-                    </form>
-                </div>
-
             </section>
 
-            <!-- 03 索引管理：集合级预览与确认，独立于全局模型设置。 -->
-            <section id="tab-reference-index" class="tab-content">
-                <section id="reference-index-manager" class="content-card reference-index-manager" aria-labelledby="reference-index-title">
-                    <div class="section-label">COLLECTION INDEX</div>
-                    <div class="list-header">
-                        <h2 id="reference-index-title" class="section-title">索引管理</h2>
-                        <button id="btn-refresh-reference-index" class="btn-secondary" type="button">刷新状态</button>
-                    </div>
-                    <p class="settings-hint">按集合管理参考资料、小说私有记忆和共享世界索引；所属小说只按服务端信息展示。删除仅影响向量索引，不删除正文、摘要、story-bible 或参考资料原文。重建可能产生 Embedding 费用，必须先预览完整影响与成本，再确认执行。</p>
-                    <p id="reference-index-summary" class="reference-index-summary">进入「索引管理」后读取集合状态；不会自动重建。</p>
-                    <div id="reference-index-status" class="reference-index-status hidden" role="status" aria-live="polite"></div>
-                    <div id="reference-index-task" class="reference-index-task hidden" role="status" aria-live="polite"></div>
-                    <div id="reference-index-results" class="reference-index-results hidden" role="status" aria-live="polite"></div>
-                    <section id="reference-index-preview" class="reference-index-preview hidden" aria-label="操作影响与成本" aria-live="polite"></section>
-                    <div class="reference-index-toolbar">
-                        <label for="reference-index-kind-filter">集合类型
-                            <select id="reference-index-kind-filter">
-                                <option value="">全部类型</option>
-                                <option value="reference">reference · 参考资料</option>
-                                <option value="story">story · 小说私有记忆</option>
-                                <option value="world">world · 世界记忆</option>
-                            </select>
-                        </label>
-                        <label for="reference-index-owner-filter">所属小说 / 全局参考资料
-                            <select id="reference-index-owner-filter"><option value="">全部小说 / 参考资料</option></select>
-                        </label>
-                    </div>
-                    <div class="reference-index-actions">
-                        <button id="btn-reference-select-visible" class="btn-secondary" type="button" disabled>选择可见集合</button>
-                        <button id="btn-reference-clear-selection" class="btn-secondary" type="button" disabled>取消全部选择</button>
-                        <span id="reference-index-selection" role="status" aria-live="polite">已选择 0 个 · 每批最多 100 个</span>
-                    </div>
-                    <div class="reference-index-actions">
-                        <button id="btn-delete-reference-index" class="btn-secondary" type="button" disabled>预览删除集合</button>
-                        <button id="btn-rebuild-reference-index" class="btn-secondary" type="button" disabled>预览重建集合</button>
-                    </div>
-                    <div id="reference-index-collections" class="reference-index-table-wrap"><p class="empty-hint">尚未读取集合。</p></div>
-                    <details id="reference-index-sources-details" class="reference-index-aux">
-                        <summary>辅助 · 资料来源停用 / 恢复（默认收起）</summary>
-                        <p class="settings-hint">这是资料检索开关，不是集合删除；不会删除资料原文。</p>
-                        <div id="reference-index-sources" class="reference-index-list"><p class="empty-hint">尚未读取资料源。</p></div>
-                    </details>
-                    <details id="reference-index-points-details" class="reference-index-aux">
-                        <summary>辅助 · 只读分块预览（默认收起）</summary>
-                        <p class="settings-hint">仅供诊断，不提供点级修改或删除。</p>
-                        <label for="reference-index-inspect-collection">集合
-                            <select id="reference-index-inspect-collection"><option value="">选择集合，只读查看分块</option></select>
-                        </label>
-                        <div class="reference-index-actions"><button id="btn-read-reference-points" class="btn-secondary" type="button" disabled>读取分块</button></div>
-                        <section id="reference-index-points-panel" class="reference-index-points-panel hidden" aria-labelledby="reference-index-points-title">
-                            <h3 id="reference-index-points-title" class="reference-index-heading">只读分块预览</h3>
-                            <p id="reference-index-points-status" class="reference-index-points-status" role="status" aria-live="polite"></p>
-                            <div id="reference-index-points" class="reference-index-list"></div>
-                            <div class="reference-index-actions">
-                                <button id="btn-reference-points-prev" class="btn-secondary" type="button" disabled>上一页</button>
-                                <span id="reference-index-points-page">第 1 页 · 每页 25 块</span>
-                                <button id="btn-reference-points-next" class="btn-secondary" type="button" disabled>下一页</button>
-                            </div>
-                        </section>
-                    </details>
-                </section>
-
-            </section>
-
-            <!-- 04 资料配置：我的参考资料 / 文风 -->
+            <!-- 03 资料配置：我的参考资料 / 文风 -->
             <section id="tab-assets" class="tab-content">
                 <!-- 我的参考资料：data/references 下的用户自备资料，进向量索引与选择器 -->
                 <div class="content-card" id="user-references-card">
@@ -936,7 +1005,7 @@
             <section class="help-quickstart">
                 <h3>快速开始</h3>
                 <p>引星可以把一个题材构思扩展成小说设定集，再按批次生成章节。作品可以在「小说库」里继续编辑、续写和导出。</p>
-                <p><strong>06 设置 → 配置模型 → 01 生成 → 生成并确认设定集 → 先写 1 章 → 到 02 小说库查看。</strong></p>
+                <p><strong>04 设置 → 配置模型 → 01 生成 → 生成并确认设定集 → 先写 1 章 → 到 02 小说库查看。</strong></p>
             </section>
             <nav class="help-toc" aria-label="使用说明目录">
                 <a href="#help-models">配置模型</a>
@@ -948,14 +1017,14 @@
 
             <section class="help-section">
                 <h3 id="help-models" tabindex="-1">1. 配置模型</h3>
-                <p>打开 <strong>06 设置 → 模型接入</strong>，按以下步骤配置 API 供应商或中转站。</p>
+                <p>打开 <strong>04 设置 → 1. 模型接入与中转站</strong>，按以下步骤配置 API 供应商或中转站。</p>
                 <ol>
-                    <li>在同一页的 <strong>中转站管理</strong> 填写供应商名称、Base URL、接口协议和 API Key。协议按供应商提供的说明选择。</li>
+                    <li>在同一页的 <strong>中转站管理</strong> 点「+ 添加中转站」，填写供应商名称、Base URL、接口协议和 API Key。协议按供应商提供的说明选择。</li>
                     <li>点 <strong>试连并获取模型</strong>，确认能读取模型列表，再点 <strong>添加中转站</strong>。</li>
-                    <li>回到上方的 <strong>模型接入</strong>，选中刚添加的中转站，再选一个该站可用的聊天模型，点 <strong>保存配置</strong>。一键生成设定集使用这里保存的全局模型。</li>
+                    <li>回到上方的 <strong>全局模型接入</strong>，选中刚添加的中转站，再选一个该站可用的聊天模型，点 <strong>保存配置</strong>。一键生成设定集使用这里保存的全局模型。</li>
                 </ol>
                 <p>如果你使用符合条件的 ChatGPT 套餐，可在「认证方式」选择 <strong>Continue with ChatGPT</strong>，按页面提示完成授权，再选择模型并保存。</p>
-                <p>初次使用保留 <strong>LLM 索引选择</strong> 即可。它使用聊天模型从资料目录里挑选相关内容。如果想开启向量语义检索，先在 <strong>06 设置 → 向量检索分区</strong> 配置可用的 Embedding API，再到同页上方的 <strong>资料检索方式</strong> 切换并保存。</p>
+                <p>初次使用保留 <strong>LLM 索引选择</strong> 即可。它使用聊天模型从资料目录里挑选相关内容。如果想开启向量语义检索，到 <strong>04 设置 → 4. 检索与向量</strong> 配置可用的 Embedding API 并切换保存。</p>
             </section>
 
             <section class="help-section">
@@ -984,16 +1053,16 @@
 
             <section class="help-section">
                 <h3 id="help-assets" tabindex="-1">4. 使用自己的资料和模型</h3>
-                <p><strong>04 资料配置</strong> 可以导入本机的 <code>.md</code> 或 <code>.txt</code> 文件，也可以手动编写参考资料和编辑题材文风。适合放写作范例、题材笔记或你希望模型参考的表达方式。系统会按场景挑选相关资料。</p>
-                <p>在 <strong>05 项目模型设置</strong> 中，可以分别为「小幕排戏与选材」「整幕写作」「幕末整理」指定模型和参数，也可以配置兜底模型。初次使用可以先用默认设置，等跑完一小批，再按需要调整。</p>
-                <p><strong>03 索引管理</strong> 用于查看参考资料、小说私有记忆和世界记忆的向量集合。换了 Embedding 模型或维度，需要重新生成这些向量时，可在这里先预览重建范围和影响，再确认操作。</p>
+                <p><strong>03 资料配置</strong> 可以导入本机的 <code>.md</code> 或 <code>.txt</code> 文件，也可以手动编写参考资料和编辑题材文风。适合放写作范例、题材笔记或你希望模型参考的表达方式。系统会按场景挑选相关资料。</p>
+                <p>在 <strong>04 设置 → 3. 场景模型与兜底</strong> 中，可以分别为各生成场景指定模型、参数与中转站，也可以配置兜底模型；在 <strong>2. 写作开关与节奏</strong> 中可切换质量档位和单章滚动规划。</p>
+                <p><strong>04 设置 → 5. 索引管理</strong> 用于查看参考资料、小说私有记忆和世界记忆的向量集合。换了 Embedding 模型或维度，需要重新生成这些向量时，可在这里先预览重建范围和影响，再确认操作。</p>
             </section>
 
             <section class="help-section">
                 <h3 id="help-troubleshooting" tabindex="-1">5. 导出与常见问题</h3>
                 <ul>
                     <li><strong>导出作品。</strong>回到 <strong>02 小说库</strong>，在书籍卡片上选择 <strong>导出TXT</strong>、<strong>导出MD</strong> 或 <strong>导出Word</strong>。下载的是 ZIP 压缩包，解压后每章一个文件。</li>
-                    <li><strong>一键生成设定集刚点击就报 502。</strong>先看 <strong>06 设置 → 资料检索方式</strong>。如果选了「向量语义检索」，检查 Embedding API 的地址、密钥和模型。只配置了聊天模型时，选择 <strong>LLM 索引选择</strong>并保存，再试一次。</li>
+                    <li><strong>一键生成设定集刚点击就报 502。</strong>先看 <strong>04 设置 → 4. 检索与向量</strong>。如果选了「向量语义检索」，检查 Embedding API 的地址、密钥和模型。只配置了聊天模型时，选择 <strong>LLM 索引选择</strong>并保存，再试一次。</li>
                     <li><strong>获取模型失败或提示 401。</strong>检查中转站的 Base URL、接口协议和 API Key，再点「试连并获取模型」。获取列表后，记得到「模型接入」选中模型并保存。</li>
                     <li><strong>生成中途停止。</strong>先看「作业状态」的报错，再到「小说库」确认已经保存到哪一章。处理报错后，从 <strong>续写已有故事</strong> 接着写。</li>
                 </ul>

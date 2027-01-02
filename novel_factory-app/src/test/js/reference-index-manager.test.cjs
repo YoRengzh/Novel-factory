@@ -137,16 +137,21 @@ test('UMD/create/refresh 契约：初始化不请求，两次refresh仅GET，不
     await h.api.refresh(); await h.api.refresh(); assert.deepEqual(h.requests.map(item => [item.method, item.url]), [['GET', BASE], ['GET', BASE]]);
     assert.equal(h.confirmations.length, 0); assert.equal(h.notifications.length, 0);
 });
-test('03 索引管理独立；04 资料、05 模型、06 设置按顺序排列，检索方式位于向量检索分区上方', () => {
+test('顶栏四项按顺序排列；设置中心收口五项分组，检索方式位于向量检索分区上方，索引管理位于独立子页', () => {
     const navs = [...html.matchAll(/<button\b[^>]*data-tab="([^"]+)"[^>]*>\s*<span\b[^>]*>(\d+)<\/span>/g)].map(match => [match[1], match[2]]);
-    assert.deepEqual(navs, [['generate', '01'], ['library', '02'], ['reference-index', '03'], ['assets', '04'], ['models', '05'], ['settings', '06']]);
-    const settings = html.slice(html.indexOf('<section id="tab-settings"'), html.indexOf('<section id="tab-reference-index"'));
-    assert.ok(settings.replace(/<!--[\s\S]*?-->/g, '').trimEnd().endsWith('</section>')); assert.ok(!settings.includes('id="reference-index-manager"'));
-    const referenceMode = settings.indexOf('id="reference-mode-form"');
-    assert.ok(referenceMode >= 0 && referenceMode < settings.indexOf('id="embed-form"'));
-    assert.match(settings, /<select id="reference_mode">\s*<option value="llm">/);
+    assert.deepEqual(navs, [['generate', '01'], ['library', '02'], ['assets', '03'], ['settings', '04']]);
+    const subnavs = [...html.matchAll(/data-settings-section="([^"]+)"/g)].map(match => match[1]);
+    assert.deepEqual(subnavs, ['access', 'pipeline', 'scenes', 'retrieval', 'index']);
+    const settingsStart = html.indexOf('<section id="tab-settings"');
+    const assetsStart = html.indexOf('<section id="tab-assets"');
+    const settings = html.slice(settingsStart, assetsStart);
+    assert.ok(settings.replace(/<!--[\s\S]*?-->/g, '').trimEnd().endsWith('</section>'));
+    const retrievalPane = settings.slice(settings.indexOf('id="settings-pane-retrieval"'), settings.indexOf('id="settings-pane-index"'));
+    const referenceMode = retrievalPane.indexOf('id="reference-mode-form"');
+    assert.ok(referenceMode >= 0 && referenceMode < retrievalPane.indexOf('id="embed-form"'));
+    assert.match(retrievalPane, /<select id="reference_mode">\s*<option value="llm">/);
     assert.equal([...html.matchAll(/id="reference-mode-form"/g)].length, 1);
-    assert.ok(html.indexOf('id="reference-index-manager"') > html.indexOf('id="tab-reference-index"'));
+    assert.ok(settings.indexOf('id="reference-index-manager"') > settings.indexOf('id="settings-pane-index"'));
     for (const id of ['reference-index-sources-details', 'reference-index-points-details']) {
         assert.match(html, new RegExp('<details[^>]*id="' + id + '"[^>]*>')); assert.doesNotMatch(new RegExp('<details[^>]*id="' + id + '"[^>]*>').exec(html)[0], /\bopen\b/);
     }
@@ -154,8 +159,8 @@ test('03 索引管理独立；04 资料、05 模型、06 设置按顺序排列�
     for (const [, id] of source.matchAll(/el\('([^']+)'\)/g)) assert.equal([...html.matchAll(new RegExp('\\bid="' + id + '"', 'g'))].length, 1, id + ' 必须唯一');
     const app = fs.readFileSync(path.join(staticRoot, 'app.js'), 'utf8');
     const nav = app.slice(app.indexOf('// ===== Tab 切换 ====='), app.indexOf('// ===== 生成表单 ====='));
-    assert.match(nav, /btn\.dataset\.tab === 'reference-index' && referenceIndexManager.*referenceIndexManager\.refresh\(\)/);
-    assert.doesNotMatch(nav, /settings' && referenceIndexManager|previewAction|\/operations|\/preview|rebuild/);
+    assert.match(nav, /section === 'index' && referenceIndexManager.*referenceIndexManager\.refresh\(\)/);
+    assert.doesNotMatch(nav, /previewAction|\/operations|\/preview|rebuild/);
     assert.match(app, /window\.ReferenceIndexManager\.create\(\{/); assert.doesNotMatch(source, /canClear|collectionName|JSON\.stringify\(\{\s*collectionId:/);
 });
 test('主表格显示checkbox/name/owners/dim/count/state/actions，不猜内部集合名归属', async () => {

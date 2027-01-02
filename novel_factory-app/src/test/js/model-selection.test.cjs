@@ -246,10 +246,11 @@ function harness(data = config()) {
     const html = fs.readFileSync(path.resolve(__dirname, '../../main/resources/static/index.html'), 'utf8');
     const narrativeCard = document.createElement('div');
     const narrativeStart = html.indexOf('<div class="form-grid narrative-config-grid">');
-    const narrativeEnd = html.indexOf('<div class="content-card"', narrativeStart);
-    assert.ok(narrativeStart >= 0 && narrativeEnd > narrativeStart);
+    const narrativeBtn = html.indexOf('id="btn-reset-narrative"', narrativeStart);
+    const narrativeEnd = html.indexOf('</div>', narrativeBtn) + 6;
+    assert.ok(narrativeStart >= 0 && narrativeBtn > narrativeStart && narrativeEnd > narrativeBtn);
     // 使用实际设置页的选项与按钮，避免测试自行构造出页面没有的选项。
-    narrativeCard.innerHTML = html.slice(narrativeStart, narrativeEnd).trim().replace(/<\/div>\s*$/, '');
+    narrativeCard.innerHTML = html.slice(narrativeStart, narrativeEnd).trim();
     document.body.appendChild(narrativeCard);
     const el = id => { const node = document.getElementById(id); assert.ok(node, '缺少元素 ' + id); return node; };
     el('llm_authMode').innerHTML = '<option value="api-key">API Key</option><option value="chatgpt">ChatGPT</option>';
@@ -650,4 +651,25 @@ test('规划节奏只保存滚动单章选项，旧试验档不会随表单写�
     h.puts()[1].resolve(data);
     await flush();
     assert.equal(h.el('narrative_rolling_single_chapter').checked, true);
+});
+
+test('场景模型行默认折叠配置面板，点配置按钮展开/收起并实时同步摘要', async () => {
+    const h = harness();
+    await flush();
+    const row = h.row('outline');
+    const editor = row.querySelector('.scene-row-editor');
+    const toggle = row.querySelector('.scene-toggle-btn');
+    const summaryModel = row.querySelector('.scene-summary-model');
+    assert.equal(editor.classList.contains('hidden'), true);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    toggle.click();
+    assert.equal(editor.classList.contains('hidden'), false);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+    const modelInput = h.field('outline', 'model');
+    modelInput.value = 'claude-sonnet-4';
+    modelInput.emit('input');
+    assert.equal(summaryModel.textContent, 'claude-sonnet-4');
+    toggle.click();
+    assert.equal(editor.classList.contains('hidden'), true);
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
 });

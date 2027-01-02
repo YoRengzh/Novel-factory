@@ -251,7 +251,7 @@ function harness(overrides = {}) {
         + '\nglobalThis.navigation = { closeBook, syncBookNavigation, clearBookTransientUi, isBookLibraryVisible, isBookChapterVisible, maybeShowSegmentToolbar, runSegmentEdit, loadChapter, loadChapters, saveChapter, navigateChapter, jumpToChapter, openChapterAtEvidence, updateChapterNavigation, setChapterSaving, workspace: bookWorkspace, setBook(dir, no, list) { currentStoryDir = dir; currentChapterNo = no; chapterSequence = list; }, switchChapter(dir, no) { ++chapterOperationToken; currentStoryDir = dir; currentChapterNo = no; setChapterSaving(false); }, dirty(value) { chapterHasUnsavedEdits = value; syncChapterSaveButton(); }, saving(value) { setChapterSaving(value); }, editorFixture() { chapterHasUnsavedEdits = true; chapterSnapshotOnEnter = "原正文"; syncChapterSaveButton(); }, enterEdit() { enterChapterEditMode(false); }, select(value) { segmentSelection = value; }, segmentState() { return { selection: segmentSelection, result: segmentResult, request: segmentRequestToken }; }, state() { return { story: currentStoryDir, chapter: currentChapterNo, sequence: chapterSequence, dirty: chapterHasUnsavedEdits, saving: chapterSaving, snapshot: chapterSnapshotOnEnter, token: storyViewToken }; } };', context);
     const h = { ...dom, api: context.navigation, window: fakeWindow, windowEvents, layoutObservers, timers, requests, fetchRequests, confirmations, notifications, loads, selection };
     h.activate = name => { h.tabs.forEach(tab => tab.classList.toggle('active', tab.dataset.tab === name));
-        for (const tabName of ['generate', 'library', 'reference-index', 'models', 'assets', 'settings']) h.elements['tab-' + tabName].classList.toggle('active', tabName === name); };
+        for (const tabName of ['generate', 'library', 'assets', 'settings']) h.elements['tab-' + tabName].classList.toggle('active', tabName === name); };
     h.open = async () => {
         h.activate('library'); h.api.setBook('book-a', 2, [1, 2, 3]); await h.api.workspace.open('book-a');
         h.elements['library-list'].classList.add('hidden'); h.elements['chapter-view'].classList.remove('hidden');
@@ -423,9 +423,9 @@ test('body返回目录只在library正文显示，目录与其它书内页隐藏
     for (const id of ['btn-back-stories', 'btn-back-chapters', 'chapter-navigation']) hidden(h, id, true, '隐藏整个书内外框 / ' + id);
 });
 
-test('其他全局tab隐藏两个body返回、章节nav和段落浮层；仅reference-index激活refresh', async () => {
+test('其他全局tab隐藏两个body返回、章节nav和段落浮层；仅设置内索引管理子页激活refresh', async () => {
     const h = harness(); await h.open();
-    for (const name of ['generate', 'reference-index', 'models', 'assets', 'settings']) {
+    for (const name of ['generate', 'assets', 'settings']) {
         h.api.select({ text: '旧片段', start: 0 });
         h.elements['segment-toolbar'].classList.remove('hidden'); h.elements['segment-dialog'].classList.remove('hidden');
         h.elements['segment-original'].textContent = '旧预览';
@@ -434,6 +434,11 @@ test('其他全局tab隐藏两个body返回、章节nav和段落浮层；仅refe
         assert.equal(h.api.segmentState().selection, null); assert.equal(h.elements['segment-original'].textContent, '');
         await h.clickTab('library'); hidden(h, 'btn-back-stories', false); hidden(h, 'btn-back-chapters', false);
     }
+    assert.equal(h.loads.filter(value => value === 'reference-refresh').length, 0);
+    await h.clickTab('settings');
+    const indexNavBtn = h.doc.querySelector('.settings-nav-btn[data-settings-section="index"]');
+    assert.ok(indexNavBtn, '设置内必须存在索引管理子页按钮');
+    indexNavBtn.emit('click');
     assert.equal(h.loads.filter(value => value === 'reference-refresh').length, 1);
     assert.equal(h.requests.some(item => item.url.startsWith('/api/reference-index')), false);
 });
@@ -543,7 +548,7 @@ test('8个真实书签click保持互斥与ARIA，跨一级/全局页不重置人
     assert.equal(state.tab, 'authoring'); assert.equal(state.authoringTab, 'narrative'); assert.equal(state.entryDrafts.ITEM, draft);
     assert.equal(state.settings, settings); assert.equal(state.preview, preview); assert.equal(generateInput.value, '生成表单独立输入');
     assert.equal(h.doc.querySelectorAll('[data-authoring-tab]').length, 8); assert.equal(h.doc.querySelectorAll('[data-book-tab]').length, 4);
-    assert.equal(h.doc.querySelectorAll('[data-character-tab]').length, 4); assert.equal(h.tabs.length, 6);
+    assert.equal(h.doc.querySelectorAll('[data-character-tab]').length, 4); assert.equal(h.tabs.length, 4);
 });
 
 test('未知书签或busy中的子页切换被拒绝，不误改全局/一级/人物页state', async () => {
@@ -586,7 +591,7 @@ test('真实syncBookNavigation/resize按workspace实际x更新gutter，退出和
     await h.emitWindow('resize');
     assert.equal(h.elements['book-workspace'].style.getPropertyValue('--book-page-gutter'), '33px', '窄视口仍以rectfixture为准');
     assert.equal(h.elements['book-workspace'].style.getPropertyValue('--book-bookmark-bottom'), '186px');
-    await h.clickTab('models'); await h.emitWindow('resize');
+    await h.clickTab('settings'); await h.emitWindow('resize');
     hidden(h, 'btn-back-stories', true); hidden(h, 'btn-back-chapters', true);
     h.api.closeBook(); h.setRect('#book-workspace', { left: 0, width: 0, height: 0 }); await h.emitWindow('resize');
     hidden(h, 'btn-back-stories', true); hidden(h, 'btn-back-chapters', true); hidden(h, 'book-workspace', true);
@@ -628,7 +633,7 @@ test('退出后的异步段落成功/失败不得重新打开全局弹层或显�
 test('其它全局tab的迟到章节读取不显示body返回/nav也不滚动隐藏正文；退出后迟到目录失效', async () => {
     const chapterWait = deferred(), chaptersWait = deferred();
     const h = harness({ handle: url => url.endsWith('/chapters/2') ? chapterWait.promise : url.endsWith('/chapters') ? chaptersWait.promise : {} });
-    await h.open(); h.api.loadChapter('book-a', 2); await h.clickTab('models');
+    await h.open(); h.api.loadChapter('book-a', 2); await h.clickTab('settings');
     chapterWait.resolve({ chapterNo: 2, title: '第二章', content: '新正文' }); await flush();
     hidden(h, 'btn-back-stories', true); hidden(h, 'btn-back-chapters', true);
     hidden(h, 'chapter-navigation', true); assert.equal(h.elements['chapter-view-title'].scrolled, undefined);

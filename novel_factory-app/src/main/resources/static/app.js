@@ -72,18 +72,43 @@
     btnLogout.addEventListener('click', logout);
 
     // ===== Tab 切换 =====
+    let activeSettingsSection = 'access';
+
+    function switchSettingsSection(section) {
+        if (!section) return;
+        activeSettingsSection = section;
+        document.querySelectorAll('.settings-nav-btn[data-settings-section]').forEach(function (btn) {
+            const active = btn.dataset.settingsSection === section;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.querySelectorAll('.settings-pane').forEach(function (pane) {
+            pane.classList.toggle('hidden', pane.id !== 'settings-pane-' + section);
+        });
+        if (typeof hideModelDropdown === 'function') hideModelDropdown();
+        if (section === 'index' && referenceIndexManager) { referenceIndexManager.refresh(); }
+    }
+
+    document.querySelectorAll('.settings-nav-btn[data-settings-section]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+            switchSettingsSection(btn.dataset.settingsSection);
+        });
+    });
+
     document.querySelectorAll('.nav-tab').forEach(function (btn) {
         btn.addEventListener('click', function () {
             document.querySelectorAll('.nav-tab').forEach(function (b) { b.classList.remove('active'); });
             document.querySelectorAll('.tab-content').forEach(function (c) { c.classList.remove('active'); });
             btn.classList.add('active');
-            document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+            const target = document.getElementById('tab-' + btn.dataset.tab);
+            if (target) target.classList.add('active');
             if (btn.dataset.tab !== 'library') clearBookTransientUi();
             syncBookNavigation();
             if (btn.dataset.tab === 'library') { loadStories(); }
-            // 05 项目模型设置与 06 设置共用同一份配置视图。
-            if (btn.dataset.tab === 'models' || btn.dataset.tab === 'settings') { loadLlmConfig(); }
-            if (btn.dataset.tab === 'reference-index' && referenceIndexManager) { referenceIndexManager.refresh(); }
+            if (btn.dataset.tab === 'settings') {
+                loadLlmConfig();
+                if (activeSettingsSection === 'index' && referenceIndexManager) { referenceIndexManager.refresh(); }
+            }
             if (btn.dataset.tab === 'assets') { loadUserAssets(); }
             // 回到生成页时刷新故事列表：刚写完的故事应能立刻被续写
             if (btn.dataset.tab === 'generate') { loadStoryOptions(); loadMetrics(); }
@@ -2612,6 +2637,44 @@
     const btnSaveProvider = document.getElementById('btn-save-provider');
     const btnProviderCancel = document.getElementById('btn-cancel-provider');
     const btnTestProvider = document.getElementById('btn-test-provider');
+    const providerFormWrap = document.getElementById('provider-form-wrap');
+    const btnToggleProviderForm = document.getElementById('btn-toggle-provider-form');
+    const btnCloseProviderForm = document.getElementById('btn-close-provider-form');
+    const settingsSummaryStatus = document.getElementById('settings-summary-status');
+    const settingsSummaryModel = document.getElementById('settings-summary-model');
+    const settingsSummaryScenes = document.getElementById('settings-summary-scenes');
+    const settingsSummaryRetrieval = document.getElementById('settings-summary-retrieval');
+    const settingsNavAccessDot = document.getElementById('settings-nav-access-dot');
+    const settingsNavPipelineBadge = document.getElementById('settings-nav-pipeline-badge');
+    const settingsNavScenesBadge = document.getElementById('settings-nav-scenes-badge');
+    const settingsNavRetrievalBadge = document.getElementById('settings-nav-retrieval-badge');
+
+    function setProviderFormOpen(open) {
+        if (!providerFormWrap) return;
+        providerFormWrap.classList.toggle('hidden', !open);
+        if (btnToggleProviderForm) {
+            btnToggleProviderForm.textContent = open ? '收起表单' : '+ 添加中转站';
+        }
+    }
+
+    if (btnToggleProviderForm) {
+        btnToggleProviderForm.addEventListener('click', function () {
+            if (!providerFormWrap) return;
+            const willOpen = providerFormWrap.classList.contains('hidden');
+            if (willOpen) {
+                exitProviderEditing(true);
+                setProviderFormOpen(true);
+                if (inputProviderName) inputProviderName.focus();
+            } else {
+                exitProviderEditing();
+            }
+        });
+    }
+    if (btnCloseProviderForm) {
+        btnCloseProviderForm.addEventListener('click', function () {
+            exitProviderEditing();
+        });
+    }
     /** 编辑态：正在改的中转站 id（null=新增） */
     let editingProviderId = null;
     /** 已保存的中转站（id → {name, baseUrl, hasKey, apiKeyMasked}），全表提交的底稿 */
@@ -2718,7 +2781,7 @@
     function renderProviderList() {
         if (!providerListDiv) return;
         if (!savedProviders.length) {
-            providerListDiv.innerHTML = '<p class="empty-hint">还没有登记中转站。填好名称与地址后点「添加 / 更新中转站」。</p>';
+            providerListDiv.innerHTML = '<p class="empty-hint">还没有登记中转站。点右上角「+ 添加中转站」，填好名称与地址后保存。</p>';
             return;
         }
         providerListDiv.innerHTML = savedProviders.map(function (p) {
@@ -2778,7 +2841,7 @@
     }
 
     /** 退出编辑态回「新增」模式：清表单、复位按钮、隐藏取消。保存成功与取消编辑共用 */
-    function exitProviderEditing() {
+    function exitProviderEditing(keepOpen) {
         editingProviderId = null;
         inputProviderName.value = '';
         inputProviderBaseUrl.value = '';
@@ -2787,12 +2850,14 @@
         inputProviderApiKey.placeholder = 'sk-...';
         btnSaveProvider.textContent = '添加中转站';
         btnProviderCancel.classList.add('hidden');
+        if (!keepOpen) setProviderFormOpen(false);
     }
 
     function startEditProvider(id) {
         const p = savedProviders.find(function (x) { return x.id === id; });
         if (!p) return;
         editingProviderId = id;
+        setProviderFormOpen(true);
         inputProviderName.value = p.name || '';
         inputProviderBaseUrl.value = p.baseUrl || '';
         if (inputProviderProtocol) inputProviderProtocol.value = p.protocol || 'openai';
@@ -2803,6 +2868,9 @@
         btnSaveProvider.textContent = '保存修改（' + (p.name || id) + '）';
         btnProviderCancel.classList.remove('hidden');
         providerStatus('正在编辑 ' + (p.name || id) + '：改完点「保存修改」。要添加新中转站请先点「取消编辑」。', 'ok');
+        if (providerFormWrap && providerFormWrap.scrollIntoView) {
+            providerFormWrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
     }
 
     function deleteProvider(id) {
@@ -3243,6 +3311,52 @@
         renderNarrativeConfig(data.narrative);
         renderEmbedding(data.embedding);
         renderReferenceMode(data);
+        updateSettingsSummary(data);
+    }
+
+    function updateSettingsSummary(data) {
+        if (!settingsSummaryStatus) return;
+        const isChatGpt = (data.authMode || 'api-key') === 'chatgpt';
+        const provider = data.providerId
+            ? savedProviders.find(function (p) { return p.id === data.providerId; })
+            : null;
+        const hasAccess = isChatGpt || !!data.configured;
+        settingsSummaryStatus.className = 'settings-pill ' + (hasAccess ? 'is-ok' : 'is-warn');
+        settingsSummaryStatus.textContent = isChatGpt
+            ? '● ChatGPT 订阅模式'
+            : (data.configured ? '● 运行时覆盖生效中' : '● 使用本地默认配置');
+        if (settingsNavAccessDot) {
+            settingsNavAccessDot.classList.toggle('is-ok', hasAccess);
+        }
+        if (settingsSummaryModel) {
+            const modelText = data.model || '沿用静态默认';
+            const viaText = isChatGpt
+                ? 'ChatGPT'
+                : (provider ? (provider.name || provider.id) : (data.baseUrl ? '手动地址' : ''));
+            settingsSummaryModel.textContent = viaText ? (modelText + ' · ' + viaText) : modelText;
+        }
+        const overriddenScenes = (data.scenes || []).filter(function (s) {
+            return s.overridden || s.overrideModel || s.overrideProviderId
+                || s.overrideMaxTokens != null || s.overrideTemperature != null
+                || s.overrideEnableThinking != null || s.overrideReadTimeoutSeconds != null;
+        }).length;
+        if (settingsSummaryScenes) {
+            settingsSummaryScenes.textContent = overriddenScenes + ' 项';
+        }
+        if (settingsNavScenesBadge) {
+            settingsNavScenesBadge.textContent = overriddenScenes ? (overriddenScenes + ' 项') : '跟随全局';
+        }
+        const refMode = data.effectiveReferenceMode || 'llm';
+        const refLabel = refMode === 'vector' ? '向量语义检索' : 'LLM 索引选择';
+        if (settingsSummaryRetrieval) {
+            settingsSummaryRetrieval.textContent = refLabel;
+        }
+        if (settingsNavRetrievalBadge) {
+            settingsNavRetrievalBadge.textContent = refMode === 'vector' ? '向量' : 'LLM';
+        }
+        if (settingsNavPipelineBadge && data.narrative) {
+            settingsNavPipelineBadge.textContent = data.narrative.effectiveRollingSingleChapter ? '单章滚动' : '批次规划';
+        }
     }
 
     // ===== 功能开关（质量/速度档：运行时覆盖 yml 的 enabled 开关）=====
@@ -3307,6 +3421,54 @@
             toggleStatus.textContent = '保存失败：' + err.message;
         })
         .finally(function () { btnSaveToggles.disabled = false; });
+    }
+
+    const togglePresetGroup = document.getElementById('toggle-preset-group');
+
+    function syncToggleRowStates() {
+        if (!featureTogglesDiv) return;
+        featureTogglesDiv.querySelectorAll('[data-toggle-key]').forEach(function (row) {
+            const input = row.querySelector('.toggle-input');
+            if (input) row.classList.toggle('toggle-off', !input.checked);
+        });
+    }
+
+    if (featureTogglesDiv) {
+        featureTogglesDiv.addEventListener('change', function () {
+            syncToggleRowStates();
+            if (togglePresetGroup) {
+                togglePresetGroup.querySelectorAll('button').forEach(function (b) { b.classList.remove('active'); });
+            }
+        });
+    }
+
+    if (togglePresetGroup) {
+        togglePresetGroup.querySelectorAll('[data-toggle-preset]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                const preset = btn.dataset.togglePreset;
+                togglePresetGroup.querySelectorAll('button').forEach(function (b) {
+                    b.classList.toggle('active', b === btn);
+                });
+                if (!featureTogglesDiv) return;
+                featureTogglesDiv.querySelectorAll('[data-toggle-key]').forEach(function (row) {
+                    const input = row.querySelector('.toggle-input');
+                    if (!input) return;
+                    const key = (row.getAttribute('data-toggle-key') || '').toLowerCase();
+                    const text = (row.textContent || '').toLowerCase();
+                    if (preset === 'fast') {
+                        input.checked = false;
+                    } else if (preset === 'quality') {
+                        input.checked = true;
+                    } else {
+                        const isHeavy = key.includes('candidate') || key.includes('blind')
+                            || text.includes('候选选优') || text.includes('盲评');
+                        input.checked = !isHeavy;
+                    }
+                });
+                syncToggleRowStates();
+                showToast('已按「' + btn.textContent + '」勾选，点击「保存开关」生效');
+            });
+        });
     }
 
     if (btnSaveToggles) {
@@ -3383,6 +3545,18 @@
     const referenceModeStatus = document.getElementById('reference-mode-status');
     const btnSaveReferenceMode = document.getElementById('btn-save-reference-mode');
 
+    const embedCardEl = document.getElementById('embed-card');
+    const embedModeBadge = document.getElementById('embed-mode-badge');
+
+    function syncEmbedDimState() {
+        if (!embedCardEl || !inputReferenceMode) return;
+        const isLlm = (inputReferenceMode.value || 'llm') === 'llm';
+        embedCardEl.classList.toggle('embed-dimmed', isLlm);
+        if (embedModeBadge) {
+            embedModeBadge.classList.toggle('hidden', !isLlm);
+        }
+    }
+
     function renderReferenceMode(data) {
         if (!referenceModeForm) return;
         // 直接回显生效值（覆盖优先，未覆盖= yml 静态值）——用户只面对 vector/llm 二选一
@@ -3392,6 +3566,11 @@
         referenceModeStatus.textContent = data.referenceMode
             ? '运行时覆盖生效中（保存前可改回另一方式）'
             : '当前按默认配置运行，改动后保存即生效';
+        syncEmbedDimState();
+    }
+
+    if (inputReferenceMode) {
+        inputReferenceMode.addEventListener('change', syncEmbedDimState);
     }
 
     if (referenceModeForm) {
@@ -3493,10 +3672,8 @@
         } else {
             sceneUnifiedNote.classList.add('hidden');
         }
-        const header = '<div class="scene-row scene-head">'
-            + '<span>场景</span><span>内置默认</span><span>覆盖 · 模型</span>'
-            + '<span>Tokens</span><span>温度</span><span>思考</span><span>中转站</span>'
-            + '<span></span>'
+        const header = '<div class="scene-row scene-head-compact">'
+            + '<span>场景</span><span>当前生效模型</span><span>参数摘要</span><span>操作</span>'
             + '</div>';
         const rows = data.scenes.map(function (s) {
             // 静态模型统一小写展示：yml 里混有 DeepSeek-V4-Pro / qwen3.8-flash 两种写法，
@@ -3512,41 +3689,115 @@
                 + (s.overridden ? '<span class="scene-badge scene-badge-on">已覆盖</span>' : '');
             const disabledAttr = apiOn ? '' : ' disabled';
             const sceneHint = SCENE_HINTS[s.key] || '';
-            return '<div class="scene-row" data-scene-key="' + esc(s.key) + '">'
+            return '<div class="scene-row scene-row-expandable" data-scene-key="' + esc(s.key) + '">'
+                + '<div class="scene-row-summary">'
                 + '<div class="scene-name"><b>' + esc(s.label || s.key) + '</b>'
                 + '<span class="scene-key">' + esc(s.key) + '</span>' + badges
                 + (sceneHint ? '<span class="scene-hint">' + esc(sceneHint) + '</span>' : '')
                 + '</div>'
-                + '<div class="scene-static"><span class="mono" title="程序内置默认值，不代表保存后的实际模型或中转站">'
-                + esc(staticText) + '</span>'
-                + '<span class="scene-static-meta">' + esc(staticMeta.join(' · ')) + '</span></div>'
+                + '<div class="scene-summary-effective">'
+                + '<span class="scene-summary-model"></span>'
+                + '<div class="scene-summary-tags"></div>'
+                + '</div>'
+                + '<div class="scene-summary-params"></div>'
+                + '<div class="scene-row-actions">'
+                + '<button type="button" class="btn-secondary scene-toggle-btn" aria-expanded="false">配置 ▾</button>'
+                + '</div>'
+                + '</div>'
+                + '<div class="scene-row-editor hidden">'
+                + '<div class="scene-editor-grid">'
+                + '<div class="scene-editor-field">'
+                + '<span class="scene-editor-label">覆盖 · 模型</span>'
                 + '<input type="text" class="scene-input" data-field="model" placeholder="留空 = 跟随全局" autocomplete="off"'
                 + (sceneHint ? ' title="' + esc(sceneHint) + '"' : '') + '>'
-                + (s.key === 'chapter-content' ? '<div>' : '')
-                + '<input type="number" class="scene-input" data-field="maxTokens" min="1" placeholder="留空回退" autocomplete="off">'
-                + (s.key === 'chapter-content'
-                    ? '<label class="scene-static-meta"><span>读取超时（秒）</span>'
-                        + '<input type="number" class="scene-input" data-field="readTimeoutSeconds" min="1" max="600" step="1" autocomplete="off">'
-                        + '</label></div>'
-                    : '')
-                + '<input type="number" class="scene-input" data-field="temperature" min="0" max="1" step="0.1" placeholder="留空回退" autocomplete="off">'
-                + '<select class="scene-input" data-field="enableThinking">'
-                + '<option value="">默认</option>'
-                + '<option value="true">开</option>'
-                + '<option value="false">关</option>'
-                + '</select>'
-                // 场景级中转站：选站即接管该场景的地址/密钥/协议（替代原先手填 Base URL/API Key）
+                + '</div>'
+                + '<div class="scene-editor-field">'
+                + '<span class="scene-editor-label">中转站</span>'
                 + '<select class="scene-input" data-field="providerId"' + disabledAttr + '>'
                 + '<option value="">跟随全局</option>'
                 + savedProviders.map(function (p) {
                     return '<option value="' + esc(p.id) + '">' + esc(p.name || p.id) + '</option>';
                 }).join('')
                 + '</select>'
-                + '<button type="button" class="btn-secondary scene-clear" title="清空本行覆盖输入">恢复</button>'
+                + '</div>'
+                + '<div class="scene-editor-field">'
+                + '<span class="scene-editor-label">最大 Tokens</span>'
+                + '<input type="number" class="scene-input" data-field="maxTokens" min="1" placeholder="留空回退" autocomplete="off">'
+                + '</div>'
+                + '<div class="scene-editor-field">'
+                + '<span class="scene-editor-label">采样温度</span>'
+                + '<input type="number" class="scene-input" data-field="temperature" min="0" max="1" step="0.1" placeholder="留空回退" autocomplete="off">'
+                + '</div>'
+                + '<div class="scene-editor-field">'
+                + '<span class="scene-editor-label">思考开关</span>'
+                + '<select class="scene-input" data-field="enableThinking">'
+                + '<option value="">默认</option>'
+                + '<option value="true">开</option>'
+                + '<option value="false">关</option>'
+                + '</select>'
+                + '</div>'
+                + (s.key === 'chapter-content'
+                    ? '<div class="scene-editor-field">'
+                        + '<label class="scene-static-meta"><span>读取超时（秒）</span>'
+                        + '<input type="number" class="scene-input" data-field="readTimeoutSeconds" min="1" max="600" step="1" autocomplete="off">'
+                        + '</label></div>'
+                    : '')
+                + '</div>'
+                + '<div class="scene-editor-foot">'
+                + '<span class="scene-editor-builtin" title="程序内置默认值，不代表保存后的实际模型或中转站">内置默认：'
+                + esc(staticText) + (staticMeta.length ? '（' + esc(staticMeta.join(' · ')) + '）' : '') + '</span>'
+                + '<button type="button" class="btn-secondary scene-clear" title="清空本行覆盖输入">恢复默认</button>'
+                + '</div>'
+                + '</div>'
                 + '</div>';
         }).join('');
         sceneMatrixDiv.innerHTML = header + rows;
-        // 输入值用 property 赋值回填（innerHTML 属性转义不可靠），并绑定行内恢复按钮
+
+        function refreshSceneRowSummary(rowEl, s) {
+            const modelEl = rowEl.querySelector('.scene-summary-model');
+            const tagsEl = rowEl.querySelector('.scene-summary-tags');
+            const paramsEl = rowEl.querySelector('.scene-summary-params');
+            if (!modelEl || !tagsEl || !paramsEl) return;
+            const modelVal = rowEl.querySelector('[data-field="model"]').value.trim();
+            const providerVal = rowEl.querySelector('[data-field="providerId"]').value;
+            const tokensVal = rowEl.querySelector('[data-field="maxTokens"]').value.trim();
+            const tempVal = rowEl.querySelector('[data-field="temperature"]').value.trim();
+            const thinkingVal = rowEl.querySelector('[data-field="enableThinking"]').value;
+            const readTimeoutEl = rowEl.querySelector('[data-field="readTimeoutSeconds"]');
+            const timeoutVal = readTimeoutEl ? readTimeoutEl.value.trim() : '';
+
+            const staticModel = s.staticModel ? String(s.staticModel).toLowerCase() : '未配置';
+            const globalModel = inputModel && inputModel.value ? inputModel.value.trim() : '';
+            modelEl.textContent = modelVal || (globalModel ? (globalModel + '（跟随全局）') : ('默认 · ' + staticModel));
+            modelEl.classList.toggle('is-inherited', !modelVal);
+
+            const tags = [];
+            if (modelVal || tokensVal || tempVal || thinkingVal || timeoutVal || providerVal) {
+                tags.push('<span class="scene-badge scene-badge-on">已配置</span>');
+            } else {
+                tags.push('<span class="scene-badge">跟随全局</span>');
+            }
+            if (providerVal === '__legacy__') {
+                tags.push('<span class="scene-badge scene-badge-api">旧版手动地址</span>');
+            } else if (providerVal) {
+                const p = savedProviders.find(function (x) { return x.id === providerVal; });
+                tags.push('<span class="scene-badge scene-badge-api">' + esc((p && p.name) || providerVal) + '</span>');
+            }
+            tagsEl.innerHTML = tags.join('');
+
+            const parts = [];
+            const effTokens = tokensVal || (s.staticMaxTokens != null ? String(s.staticMaxTokens) : '');
+            const effTemp = tempVal || (s.staticTemperature != null ? String(s.staticTemperature) : '');
+            if (effTokens) parts.push(effTokens + 'tk');
+            if (effTemp !== '') parts.push('t=' + effTemp);
+            if (thinkingVal === 'true') parts.push('思考:开');
+            else if (thinkingVal === 'false') parts.push('思考:关');
+            else if (s.staticEnableThinking != null) parts.push(s.staticEnableThinking ? '思考:开' : '思考:关');
+            if (timeoutVal) parts.push(timeoutVal + 's');
+            paramsEl.textContent = parts.length ? parts.join(' · ') : '沿用默认';
+        }
+
+        // 输入值用 property 赋值回填（innerHTML 属性转义不可靠），并绑定行内恢复与展开按钮
         sceneKeyClears = {};
         data.scenes.forEach(function (s) {
             const rowEl = sceneMatrixDiv.querySelector('[data-scene-key="' + cssEscape(s.key) + '"]');
@@ -3573,9 +3824,25 @@
                 providerSelect.appendChild(legacy);
                 providerSelect.value = '__legacy__';
             }
+            refreshSceneRowSummary(rowEl, s);
+
+            const toggleBtn = rowEl.querySelector('.scene-toggle-btn');
+            const editorEl = rowEl.querySelector('.scene-row-editor');
+            if (toggleBtn && editorEl) {
+                toggleBtn.addEventListener('click', function () {
+                    const willOpen = editorEl.classList.contains('hidden');
+                    editorEl.classList.toggle('hidden', !willOpen);
+                    rowEl.classList.toggle('is-open', willOpen);
+                    toggleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+                    toggleBtn.textContent = willOpen ? '收起 ▴' : '配置 ▾';
+                    if (!willOpen) hideModelDropdown();
+                });
+            }
+
             rowEl.querySelector('.scene-clear').addEventListener('click', function () {
                 rowEl.querySelectorAll('.scene-input').forEach(function (inp) { inp.value = ''; });
                 providerSelect.value = '';
+                refreshSceneRowSummary(rowEl, s);
                 // 该场景只剩一个看不见的密钥覆盖时，下拉本来就是空的——「恢复」此时是
                 // 用户移除它的唯一途径：记入显式清除集合，保存时发 apiKey 空串让后端删掉
                 if (s.overrideHasKey && s.key) {
@@ -3585,11 +3852,18 @@
             });
             // 用户又动了本行任何一个输入 = 撤销「恢复」的清除意图，按正常编辑提交
             rowEl.querySelectorAll('.scene-input').forEach(function (inp) {
-                inp.addEventListener('input', function () { delete sceneKeyClears[s.key]; });
-                inp.addEventListener('change', function () { delete sceneKeyClears[s.key]; });
+                inp.addEventListener('input', function () {
+                    delete sceneKeyClears[s.key];
+                    refreshSceneRowSummary(rowEl, s);
+                });
+                inp.addEventListener('change', function () {
+                    delete sceneKeyClears[s.key];
+                    refreshSceneRowSummary(rowEl, s);
+                });
             });
             // 本行换站：该行的模型框下拉要跟着换成新站的模型（行内站优先于全局站）
             providerSelect.addEventListener('change', function () {
+                refreshSceneRowSummary(rowEl, s);
                 refreshModelDropdown(true);
                 if (inputSceneApiEnabled.checked && providerSelect.value && providerSelect.value !== '__legacy__') {
                     ensureProviderModels(providerSelect.value);
