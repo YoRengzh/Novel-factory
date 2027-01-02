@@ -4,6 +4,7 @@ import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.ArcFactChange;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.ArcStart;
 import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.BibleFact;
+import cn.novel.yonren.domain.novel.model.entity.ChapterSummaryEntity.FactHistoryEntry;
 import cn.novel.yonren.domain.novel.model.entity.StoryContextEntity;
 import cn.novel.yonren.domain.novel.model.valobj.authoring.StoryAuthoringSnapshot;
 import org.apache.commons.lang3.StringUtils;
@@ -202,8 +203,16 @@ public final class DynamicBible {
                         && current.getChapterNo() > entry.sourceChapter())) {
                     continue;
                 }
-                merged.put(mapKey, new BibleFact(current.getKey(), current.getCategory(), entry.after(),
-                        entry.sourceChapter(), entry.evidence(), "AUTHOR", current.getFactId()));
+                BibleFact updated = current.copy();
+                List<FactHistoryEntry> historyEntries = appendHistory(current.getPreviousValues(),
+                        current.getValue(), current.getChapterNo(), current.getEvidence(), entry.after());
+                updated.setValue(entry.after());
+                updated.setChapterNo(entry.sourceChapter());
+                updated.setEvidence(entry.evidence());
+                updated.setSource("AUTHOR");
+                updated.setStatus(BibleFact.STATUS_ACTIVE);
+                updated.setPreviousValues(historyEntries);
+                merged.put(mapKey, updated);
             }
         }
         return List.copyOf(merged.values());
@@ -220,13 +229,16 @@ public final class DynamicBible {
         return "K:" + StringUtils.trimToEmpty(fact.getKey());
     }
 
-    /**
-     * 新整幕流程的当前事实重放：不从“最近一次幕首 bible 快照”重建，不随开新幕丢弃未提及状态。
-     *
-     * <p>无新式幕末记录时以最后一个旧视图作为内存起点；有新旧混合记录时以首个新幕之前的旧视图
-     * 初始化，之后只按顺序重放新变更。返回身份键到事实的有序映射。
-     */
-    public static Map<String, BibleFact> replayFactMap(List<ChapterSummaryEntity> history, int beforeChapter) {
+    /** 重放后的动态事实生命周期视图：分离当前有效事实与疑似冲突待核事实。 */
+    public record LifecycleView(Map<String, BibleFact> active, List<BibleFact> pendingReview) {
+        public LifecycleView {
+            active = active == null ? Map.of() : active;
+            pendingReview = pendingReview == null ? List.of() : List.copyOf(pendingReview);
+        }
+    }
+
+    /** 重放有效事实与待核事实的完整生命周期视图。 */
+    public static LifecycleView replayLifecycle(List<ChapterSummaryEntity> history, int beforeChapter) {
         List<ChapterSummaryEntity> ordered = ordered(history, beforeChapter);
         Integer firstNewStart = null;
         for (ChapterSummaryEntity s : ordered) {
@@ -237,20 +249,21 @@ public final class DynamicBible {
             }
         }
         Map<String, BibleFact> facts = new LinkedHashMap<>();
+        List<BibleFact> pending = new ArrayList<>();
         if (firstNewStart == null) {
             for (BibleFact fact : view(history, beforeChapter).facts()) {
                 if (fact != null && StringUtils.isNotBlank(fact.getKey())) {
-                    BibleFact copy = fact.copy();
+                    BibleFact copy = enrichBinding(fact.copy());
                     copy.setKey(factKey(copy.getKey(), copy.getCategory()));
                     facts.put(identityKey(copy), copy);
                 }
             }
-            return facts;
+            return new LifecycleView(facts, pending);
         }
 
         for (BibleFact base : view(history, firstNewStart).facts()) {
             if (base != null && StringUtils.isNotBlank(base.getKey())) {
-                BibleFact copy = base.copy();
+                BibleFact copy = enrichBinding(base.copy());
                 copy.setKey(factKey(copy.getKey(), copy.getCategory()));
                 facts.put(identityKey(copy), copy);
             }
@@ -262,26 +275,62 @@ public final class DynamicBible {
             for (ArcFactChange change : s.getFactChanges()) {
                 Integer sourceChapter = change != null && change.getChapterNo() != null
                         ? change.getChapterNo() : s.getChapterNo();
-                applyReplayChange(facts, change, sourceChapter);
+                applyReplayChange(facts, pending, change, sourceChapter);
             }
         }
-        return facts;
+        return new LifecycleView(facts, pending);
     }
 
-    /** 带作者纠错叠加的新流程当前动态设定。 */
+    /**
+     * 新整幕流程的当前事实重放：不从“最近一次幕首 bible 快照”重建，不随开新幕丢弃未提及状态。
+     *
+     * <p>无新式幕末记录时以最后一个旧视图作为内存起点；有新旧混合记录时以首个新幕之前的旧视图
+     * 初始化，之后只按顺序重放新变更。返回身份键到当前有效事实的有序映射（待核项不污染有效视图）。
+     */
+    public static Map<String, BibleFact> replayFactMap(List<ChapterSummaryEntity> history, int beforeChapter) {
+        return replayLifecycle(history, beforeChapter).active();
+    }
+
+    /** 获取当前尚未确认的待核动态事实变更列表。 */
+    public static List<BibleFact> pendingReviewFacts(List<ChapterSummaryEntity> history, int beforeChapter) {
+        return replayLifecycle(history, beforeChapter).pendingReview();
+    }
+
+    /** 带作者纠错叠加的新流程当前动态设定（仅返回 ACTIVE 有效项，旧值已记录于 previousValues）。 */
     public static List<BibleFact> currentFacts(List<ChapterSummaryEntity> history, int beforeChapter,
                                                StoryContextEntity story) {
         List<BibleFact> base = new ArrayList<>(replayFactMap(history, beforeChapter).values());
         return withAuthoring(base, story, beforeChapter);
     }
 
-    /** 重放单条已落盘事实变更（SET 保留 factId，END 只移除命中的稳定身份或旧键）。 */
+    /** 重放单条已落盘事实变更（SET 保留 factId 与历史值，END 移出有效视图，PENDING_REVIEW 隔离不覆写）。 */
     public static void applyReplayChange(Map<String, BibleFact> facts, ArcFactChange change, Integer sourceChapter) {
+        applyReplayChange(facts, null, change, sourceChapter);
+    }
+
+    public static void applyReplayChange(Map<String, BibleFact> facts, List<BibleFact> pendingOut,
+                                         ArcFactChange change, Integer sourceChapter) {
         if (facts == null || change == null) {
             return;
         }
         String op = StringUtils.defaultIfBlank(change.getOperation(), "SET").trim().toUpperCase(Locale.ROOT);
         boolean end = "END".equals(op);
+
+        // 待核变更：不覆盖有效记忆，单独记入待核列表供后续确认或人工审阅
+        if (!end && BibleFact.STATUS_PENDING_REVIEW.equalsIgnoreCase(change.getStatus())) {
+            if (pendingOut != null && StringUtils.isNotBlank(change.getKey()) && StringUtils.isNotBlank(change.getValue())) {
+                String cat = StringUtils.defaultIfBlank(change.getCategory(), "OTHER");
+                String cleanKey = factKey(change.getKey(), cat);
+                var binding = FactLifecyclePolicy.resolve(cleanKey, cat, change.getValue(),
+                        change.getSubject(), change.getTopic());
+                pendingOut.add(new BibleFact(cleanKey, cat, change.getValue().trim(), sourceChapter,
+                        change.getEvidence(), "MODEL", StringUtils.trimToNull(change.getFactId()),
+                        binding.subject(), binding.topic(), BibleFact.STATUS_PENDING_REVIEW,
+                        null, change.getCandidateFactId(), change.getReviewReason()));
+            }
+            return;
+        }
+
         if (StringUtils.isNotBlank(change.getFactId())) {
             String mapKey = "F:" + change.getFactId().trim();
             if (end) {
@@ -298,14 +347,25 @@ public final class DynamicBible {
             }
             String category = StringUtils.defaultIfBlank(change.getCategory(),
                     existing == null ? "OTHER" : existing.getCategory());
-            facts.put(mapKey, new BibleFact(key.trim(), category, change.getValue().trim(), sourceChapter,
-                    change.getEvidence(), "MODEL", change.getFactId().trim()));
+            String cleanKey = factKey(key, category);
+            var binding = FactLifecyclePolicy.resolve(cleanKey, category, change.getValue(),
+                    StringUtils.defaultIfBlank(change.getSubject(), existing == null ? null : existing.getSubject()),
+                    StringUtils.defaultIfBlank(change.getTopic(), existing == null ? null : existing.getTopic()));
+
+            // 重放只按落盘编号更新，不重新推断不同编号之间的覆盖关系。
+            List<FactHistoryEntry> historyEntries = existing == null ? null
+                    : appendHistory(existing.getPreviousValues(), existing.getValue(),
+                    existing.getChapterNo(), existing.getEvidence(), change.getValue().trim());
+            facts.put(mapKey, new BibleFact(cleanKey, category, change.getValue().trim(), sourceChapter,
+                    change.getEvidence(), "MODEL", change.getFactId().trim(),
+                    binding.subject(), binding.topic(), BibleFact.STATUS_ACTIVE, historyEntries, null, null));
             return;
         }
         if (StringUtils.isBlank(change.getKey())) {
             return;
         }
-        String key = factKey(change.getKey(), change.getCategory());
+        String category = StringUtils.defaultIfBlank(change.getCategory(), "OTHER");
+        String key = factKey(change.getKey(), category);
         String mapKey = "K:" + key;
         if (end) {
             facts.remove(mapKey);
@@ -314,9 +374,48 @@ public final class DynamicBible {
         if (StringUtils.isBlank(change.getValue())) {
             return;
         }
-        facts.put(mapKey, new BibleFact(key,
-                StringUtils.defaultIfBlank(change.getCategory(), "OTHER"),
-                change.getValue().trim(), sourceChapter, change.getEvidence(), "MODEL", null));
+        BibleFact existing = facts.get(mapKey);
+        var binding = FactLifecyclePolicy.resolve(key, category, change.getValue(),
+                StringUtils.defaultIfBlank(change.getSubject(), existing == null ? null : existing.getSubject()),
+                StringUtils.defaultIfBlank(change.getTopic(), existing == null ? null : existing.getTopic()));
+        List<FactHistoryEntry> historyEntries = existing == null ? null
+                : appendHistory(existing.getPreviousValues(), existing.getValue(),
+                existing.getChapterNo(), existing.getEvidence(), change.getValue().trim());
+        facts.put(mapKey, new BibleFact(key, category, change.getValue().trim(), sourceChapter,
+                change.getEvidence(), "MODEL", null,
+                binding.subject(), binding.topic(), BibleFact.STATUS_ACTIVE, historyEntries, null, null));
+    }
+
+    private static BibleFact enrichBinding(BibleFact fact) {
+        if (fact == null) return null;
+        var binding = FactLifecyclePolicy.resolve(fact);
+        if (StringUtils.isBlank(fact.getSubject())) fact.setSubject(binding.subject());
+        if (StringUtils.isBlank(fact.getTopic())) fact.setTopic(binding.topic());
+        if (StringUtils.isBlank(fact.getStatus())) fact.setStatus(BibleFact.STATUS_ACTIVE);
+        return fact;
+    }
+
+    private static List<FactHistoryEntry> appendHistory(List<FactHistoryEntry> existingHistory,
+                                                        String oldValue, Integer oldChapterNo,
+                                                        String oldEvidence, String newValue) {
+        List<FactHistoryEntry> result = new ArrayList<>();
+        if (existingHistory != null) {
+            for (FactHistoryEntry e : existingHistory) {
+                if (e != null && StringUtils.isNotBlank(e.getValue())) {
+                    result.add(new FactHistoryEntry(e.getValue(), e.getChapterNo(), e.getEvidence()));
+                }
+            }
+        }
+        if (StringUtils.isNotBlank(oldValue) && !oldValue.trim().equals(StringUtils.trimToEmpty(newValue))) {
+            boolean dupLast = !result.isEmpty() && oldValue.trim().equals(result.get(result.size() - 1).getValue());
+            if (!dupLast) {
+                result.add(new FactHistoryEntry(oldValue.trim(), oldChapterNo, oldEvidence));
+            }
+        }
+        if (result.size() > 5) {
+            result = new ArrayList<>(result.subList(result.size() - 5, result.size()));
+        }
+        return result.isEmpty() ? null : List.copyOf(result);
     }
 
     /** 先放作者纠错、约定和近期状态，长篇初始资料排在最后。 */

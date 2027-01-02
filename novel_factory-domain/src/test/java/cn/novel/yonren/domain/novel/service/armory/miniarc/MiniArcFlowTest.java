@@ -19,11 +19,13 @@ import cn.novel.yonren.types.exception.AppException;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -1321,5 +1323,428 @@ class MiniArcFlowTest {
         assertEquals(1, changes.size(), "带 key：前缀和带展示注记的改名都必须继续拒收");
         assertEquals("陆瑾瑜的错题本", changes.get(0).getKey());
         assertEquals("五毛钱横格本，左右分栏并补了三道题", changes.get(0).getValue());
+    }
+
+    @Test
+    void mergedShortChapterPreservesYearAnchorAndAllChapterTimeNodes() {
+        // 场景 1：前半章含明确年份锚，后半章合入短章仅为无年份无月季弱词（如“三天后”）-> 主时间保住年份锚，双节点皆入 chapterTimeNodes
+        String rawWeakTail = "2002年10月，汽配铺刚挂起蓝底招牌。\n\n三天后，铺子里头一回来了农用三轮车。";
+        var cutsWeak = List.of(
+                new MiniArcSplitter.CutItem(1, "挂牌", "挂起招牌", "2002年10月", 1),
+                new MiniArcSplitter.CutItem(2, "开张", "来了三轮车", "三天后", 2));
+        var mergedWeak = MiniArcSplitter.split(rawWeakTail, cutsWeak, 1, 4).get(0);
+        var summaryWeak = ChapterSummaryEntity.builder().chapterNo(4).build();
+        MiniArcClock.bindChapterTime(summaryWeak, mergedWeak, cutsWeak, List.of(), null);
+        assertEquals("2002年10月", summaryWeak.getTimePoint(), "合章后后半段弱时间词不得吞掉前半段年份锚");
+        assertEquals(1, summaryWeak.getTimeParagraph());
+        assertNotNull(summaryWeak.getChapterTimeNodes());
+        assertEquals(2, summaryWeak.getChapterTimeNodes().size());
+
+        // 场景 2：前半章含年份锚，后半章含同年月季词（如“十一月中旬”）-> chapterTimeNodes 保留两者，四状态时钟与 planTimeline 均可读到年份锚
+        String rawSeasonTail = "2002年10月，小菜棚刚搭好。\n\n十一月中旬，头茬小白菜冒了芽。";
+        var cutsSeason = List.of(
+                new MiniArcSplitter.CutItem(1, "搭棚", "搭好菜棚", "2002年10月", 1),
+                new MiniArcSplitter.CutItem(2, "出芽", "小白菜冒芽", "十一月中旬", 2));
+        var mergedSeason = MiniArcSplitter.split(rawSeasonTail, cutsSeason, 1, 4).get(0);
+        var summarySeason = ChapterSummaryEntity.builder().chapterNo(4).build();
+        MiniArcClock.bindChapterTime(summarySeason, mergedSeason, cutsSeason, List.of(), null);
+        assertEquals("十一月中旬", summarySeason.getTimePoint());
+        assertEquals(2, summarySeason.getChapterTimeNodes().size());
+        String timeline = MiniArcClock.planTimeline(List.of(summarySeason), 5, 4);
+        assertTrue(timeline.contains("2002年10月") && timeline.contains("十一月中旬"), timeline);
+        var clockState = MiniArcClock.resolveWorldTimeState(List.of(summarySeason), List.of(), "陆瑾瑜", 5, 4);
+        assertEquals(Integer.valueOf(2002), clockState.trustedYear());
+        assertTrue(clockState.trustedAnchor().contains("2002年10月"), clockState.trustedAnchor());
+    }
+
+    @Test
+    void worldTimeStateTracksFourDimensionsAndSupersedesOutdatedProtagonistGrade() {
+        var ch1 = ChapterSummaryEntity.builder().chapterNo(1).timePoint("二零零二年的春末")
+                .timePointEvidence("二零零二年的春末").timePointScope("PENDING").build();
+        var ch3 = arcEnd(1, 3, List.of(
+                new ArcFactChange("陆瑾瑜的年级", "IDENTITY", "二年级插班生", "SET", "直接插班进了二年级", 3, "3-3", null, 38, 38)),
+                "搬家并插班二年级");
+        var ch4 = ChapterSummaryEntity.builder().chapterNo(4).timePoint("2002年10月")
+                .timePointEvidence("2002年10月").timePointScope("PENDING").build();
+        var ch16 = arcEnd(15, 16, List.of(), "入冬定规矩");
+        ch16.setTimePoint("入冬后");
+        ch16.setTimePointEvidence("入冬后");
+        ch16.setTimePointScope("PENDING");
+        var ch23 = ChapterSummaryEntity.builder().chapterNo(23).timePoint("三年级下学期")
+                .timePointEvidence("三年级下学期").timePointScope("PENDING").build();
+
+        List<ChapterSummaryEntity> before17 = List.of(ch1, ch3, ch4, ch16);
+        List<BibleFact> facts17 = DynamicBible.currentFacts(before17, 17, null);
+        var state17 = MiniArcClock.resolveWorldTimeState(before17, facts17, "陆瑾瑜", 17, 15);
+        assertEquals(Integer.valueOf(2002), state17.trustedYear());
+        assertEquals("入冬后（第16章）", state17.currentSceneTime());
+        assertEquals(Integer.valueOf(2), state17.growthGradeLevel());
+        assertTrue(state17.growthState().contains("二年级插班生") && state17.growthState().contains("第3章确立"),
+                state17.growthState());
+        assertEquals(1, MiniArcPlannerService.filterSupersededGrowthFacts(facts17, "陆瑾瑜", state17.growthEffectiveChapter()).size());
+
+        List<ChapterSummaryEntity> before39 = List.of(ch1, ch3, ch4, ch16, ch23);
+        List<BibleFact> facts39 = DynamicBible.currentFacts(before39, 39, null);
+        var state39 = MiniArcClock.resolveWorldTimeState(before39, facts39, "陆瑾瑜", 39, 37);
+        assertTrue(state39.trustedAnchor().contains("2002年10月") && state39.trustedAnchor().contains("勿直接冒充当年"),
+                state39.trustedAnchor());
+        assertEquals(Integer.valueOf(3), state39.growthGradeLevel());
+        assertEquals(Integer.valueOf(23), state39.growthEffectiveChapter());
+        assertTrue(state39.growthState().contains("三年级下学期") && state39.growthState().contains("第23章确立"),
+                state39.growthState());
+        // 第 3 章的二年级旧事实应被第 23 章的三年级学段自动压制过滤
+        assertTrue(MiniArcPlannerService.filterSupersededGrowthFacts(facts39, "陆瑾瑜", state39.growthEffectiveChapter()).isEmpty());
+    }
+
+    @Test
+    void factLifecycleEvolvesSameExclusiveSlotIsolatesAmbiguousConflictAndProtectsDistinctSlots() {
+        var ch3 = arcEnd(1, 3, List.of(
+                new ArcFactChange("陆瑾瑜的年级", "IDENTITY", "二年级插班生", "SET", "插班进了二年级", 3, "3-3", null, 1, 1),
+                new ArcFactChange("陆瑾瑜的学校", "IDENTITY", "文庙路小学", "SET", "进入文庙路小学读书", 3, "3-4", null, 2, 2)),
+                "入学");
+        var ch21 = arcEnd(20, 21, List.of(
+                new ArcFactChange("汽配铺计件价", "ASSET", "五毛一件", "SET", "按五毛一件算计件价", 21, "21-1", null, 1, 1)),
+                "定计件价");
+        List<BibleFact> before23 = DynamicBible.currentFacts(List.of(ch3, ch21), 23, null);
+        assertEquals(3, before23.size());
+
+        // 1. 正文换说法（只提“开学升学”与主角名），summarizeArc 仍按主体+互斥槽位把原 3-3 召回进 B 表
+        var gateway = mock(LlmGateway.class);
+        String raw23 = "新学期开学，陆瑾瑜升入了小学三年级。\n铺子里老周说汽配铺计件单价改成了六毛一件。";
+        when(gateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"chapters":[{"end":2,"title":"新学期","summary":"陆瑾瑜升入三年级，计件单价有新说法"}],
+                 "result":"升入小学三年级",
+                 "factUpdates":[
+                   {"ref":null,"key":"陆瑾瑜在读年级","subject":"陆瑾瑜","topic":"在读年级","category":"IDENTITY","value":"小学三年级","operation":"SET","paragraphStart":1,"paragraphEnd":1,"evidence":"陆瑾瑜升入了小学三年级"},
+                   {"ref":null,"key":"汽配铺计件单价","category":"ASSET","value":"六毛一件","operation":"SET","paragraphStart":2,"paragraphEnd":2,"evidence":"汽配铺计件单价改成了六毛一件"}
+                 ]}""");
+        var service = new MiniArcSummaryService(gateway);
+        var review = service.summarizeArc(null, raw23, 23, null, "", before23, null, List.of());
+        assertTrue(review.oldFactRefs().stream().anyMatch(r -> "3-3".equals(r.fact().getFactId())),
+                "即使换说法，同主体受控槽位旧项 3-3 仍须进入整理候选 B 表");
+
+        var slices = MiniArcSplitter.split(raw23, review.output().getChapters(), 1, 23);
+        var artifacts = service.mapArtifacts(review, raw23, slices, null, null, "");
+        assertNotNull(artifacts.factChanges());
+        assertEquals(2, artifacts.factChanges().size());
+
+        // 2. 漏 ref 的“陆瑾瑜在读年级”自动演进回原 factId=3-3；旧值退入 previousValues；学校 3-4 绝不被覆盖
+        ArcFactChange gradeChange = artifacts.factChanges().get(0);
+        assertEquals("3-3", gradeChange.getFactId());
+        assertEquals(BibleFact.STATUS_ACTIVE, gradeChange.getStatus());
+
+        // 3. 非互斥槽位“汽配铺计件单价”与既有 21-1 高度相近但漏 ref：转入 PENDING_REVIEW，不覆写原 21-1
+        ArcFactChange priceChange = artifacts.factChanges().get(1);
+        assertEquals(BibleFact.STATUS_PENDING_REVIEW, priceChange.getStatus());
+        assertEquals("21-1", priceChange.getCandidateFactId());
+        assertNotNull(priceChange.getReviewReason());
+
+        List<ChapterSummaryEntity> afterHistory = List.of(ch3, ch21, arcEnd(23, 23, artifacts.factChanges(), "升三年级"));
+        List<BibleFact> activeAfter = DynamicBible.currentFacts(afterHistory, 24, null);
+        List<BibleFact> pendingAfter = DynamicBible.pendingReviewFacts(afterHistory, 24);
+        assertEquals(3, activeAfter.size(), "待核项不污染有效记忆，且升级不产生双份年级");
+        BibleFact evolvedGrade = activeAfter.stream().filter(f -> "3-3".equals(f.getFactId())).findFirst().orElseThrow();
+        assertEquals("小学三年级", evolvedGrade.getValue());
+        assertNotNull(evolvedGrade.getPreviousValues());
+        assertEquals("二年级插班生", evolvedGrade.getPreviousValues().get(0).getValue());
+        assertEquals("文庙路小学", activeAfter.stream().filter(f -> "3-4".equals(f.getFactId())).findFirst().orElseThrow().getValue(),
+                "在读年级更新不得影响在读学校");
+        assertEquals("五毛一件", activeAfter.stream().filter(f -> "21-1".equals(f.getFactId())).findFirst().orElseThrow().getValue(),
+                "待核项不得静默覆盖原计件价");
+        assertEquals(1, pendingAfter.size());
+        assertEquals("21-1", pendingAfter.get(0).getCandidateFactId());
+        assertTrue(MiniArcSummaryService.renderOldFactBlock(List.of(new MiniArcSummaryService.OldFactRef("B1", evolvedGrade)))
+                .contains("曾为：二年级插班生"));
+    }
+
+    @Test
+    void stageGoalUpdatesPersistAndPreventEndlessStall() {
+        var story = StoryContextEntity.builder()
+                .protagonist("陆瑾瑜，重回2002年。")
+                .chapterGoal("""
+                        1-10章（2002年—2004年｜小学低年级）：江南旧弄堂苏醒；蓝皮书启蒙与越级自学；躲非典板蓝根；搬家安顿；买旧自行车。
+                        11-20章（2005年—2007年｜小学高年级）：进入重点小学。
+                        """).build();
+        var pendingAtStart = StageProgressTracker.pendingGoalsForSummary(story, List.of(), 1, List.of(), "陆瑾瑜");
+        assertEquals(5, pendingAtStart.size());
+
+        var gateway = mock(LlmGateway.class);
+        String raw = "陆瑾瑜醒来后在弄堂里搬进新租平房，靠《华罗庚数学》自学，全城抢购板蓝根时一家人顺利躲过。";
+        when(gateway.complete(any(), any(LlmCall.class))).thenReturn("""
+                {"chapters":[{"end":1,"title":"安顿","summary":"重回四岁并安顿下来"}],
+                 "result":"一家安顿并完成启蒙",
+                 "factUpdates":[],
+                 "stageGoals":[
+                   {"id":"G1","status":"COMPLETED","note":"陆瑾瑜醒来后在弄堂里"},
+                   {"id":"G2","status":"COMPLETED","note":"靠《华罗庚数学》自学"},
+                   {"id":"G3","status":"COMPLETED","note":"全城抢购板蓝根时一家人顺利躲过"},
+                   {"id":"G4","status":"SKIPPED","note":"搬进新租平房"},
+                   {"id":"G5","status":"COMPLETED","note":"并不存在的买车经过"},
+                   {"id":"G99","status":"COMPLETED","note":"非法编号应忽略"}
+                 ]}""");
+        var service = new MiniArcSummaryService(gateway);
+        var review = service.summarizeArc(null, raw, 9, null, "1-10章", List.of(), null, List.of(), pendingAtStart);
+        var slices = MiniArcSplitter.split(raw, review.output().getChapters(), 1, 9);
+        var artifacts = service.mapArtifacts(review, raw, slices, null, null, "");
+        assertNotNull(artifacts.stageGoalUpdates());
+        assertEquals(4, artifacts.stageGoalUpdates().size(), "应精确接纳 4 条合法编号并过滤 G99");
+
+        var ch9 = ChapterSummaryEntity.builder().chapterNo(9).title("安顿").summary("一家安顿")
+                .arcReview(MiniArcSummaryService.buildArcReview(slices, artifacts, null, null)).build();
+        var parsed = cn.novel.yonren.domain.novel.service.armory.memory.OutlineSegmentParser.parse(story.getChapterGoal());
+        var snap = StageProgressTracker.evaluate(parsed, null, List.of(ch9), 10);
+        assertNotNull(snap);
+        assertFalse(snap.goals().get(3).isClosed());
+        assertFalse(snap.goals().get(4).isClosed());
+        assertTrue(snap.stallRisk(), "第 10/10 章且 3/5 目标已完成，应触发防滞留提示而非死磕最后一项");
+        String rendered = StageProgressTracker.renderForPlanPrompt(snap, 10);
+        assertTrue(rendered.contains("已完成关键事件：") && rendered.contains("江南旧弄堂苏醒（第9章）"), rendered);
+        assertTrue(rendered.contains("已跳过，未确认完成：") && rendered.contains("搬家安顿（第9章）"), rendered);
+        assertTrue(rendered.contains("买旧自行车"), rendered);
+        assertTrue(rendered.contains("防滞留提示"), rendered);
+        assertTrue(rendered.contains("作者大纲参考段"), rendered);
+        assertFalse(rendered.contains("主动把时间与成长推进至下一阶段起点"),
+                "仅按章号选段时不得要求直接推进到下一阶段起点：" + rendered);
+    }
+
+    @Test
+    void factProposalReviewTracesEachProposalWithoutChangingLedgerBehavior() throws Exception {
+        String raw = "甲把旧书摊搬到东巷口。\n乙答应周五还回借走的代数书。\n沈清欢去后墙旁听。丙把校徽别在外套上。\n丁说以后每天晨跑两圈。";
+        var slices = MiniArcSplitter.split(raw, List.of(new MiniArcSplitter.CutItem(4, "搬迁", "旧书摊与日常")), 1, 4);
+
+        var b1 = fact("1-1", "旧书摊位置", "HOME", "西街口", 1);
+        var b2 = fact("1-2", "借书约定", "AGREEMENT", "周一归还", 1);
+        var b3 = fact("45-1", "陈爱华试互审", "AGREEMENT", "问能否试一个月", 45);
+        b3.setSubject("陆瑾瑜");
+        var b4 = fact("6-2", "沈清欢的身份", "IDENTITY", "一（2）班学生，斜后方邻座", 6);
+        b4.setSubject("沈清欢");
+        b4.setTopic("班级与在校关系");
+        var before = List.of(b1, b2, b3, b4);
+
+        var out = new MiniArcSummaryService.ArcReviewOutput();
+        out.setResult("旧书摊搬完，借书约定已结束");
+        out.setProgress(List.of(new MiniArcSummaryService.ProgressItem("旧书摊", "搬到东巷口", 1, 1)));
+        out.setTimePoint("2003年春");
+        out.setTimeParagraph(1);
+        out.setFactUpdates(List.of(
+                // 1 有效新增
+                new MiniArcSummaryService.FactUpdateItem(null, "新招牌位置", "HOME", "东巷口", "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。"),
+                // 2 有效更新旧项
+                new MiniArcSummaryService.FactUpdateItem("B1", "旧书摊位置", "HOME", "东巷口", "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。"),
+                // 3 有效结束旧项（附带说明不得当成新值）
+                new MiniArcSummaryService.FactUpdateItem("B2", "借书约定", "AGREEMENT", "附带说明：书已归还", "END",
+                        2, 2, "乙答应周五还回借走的代数书。"),
+                // 4 与旧项当前值相同
+                new MiniArcSummaryService.FactUpdateItem("B1", "旧书摊位置", "HOME", "东巷口", "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。"),
+                // 5 与本次已接纳新增重复
+                new MiniArcSummaryService.FactUpdateItem(null, "新招牌位置", "HOME", "东巷口", "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。"),
+                // 6 旧项缺引文
+                new MiniArcSummaryService.FactUpdateItem("B1", "旧书摊位置", "HOME", "北街口", "SET",
+                        3, 3, null),
+                // 7 无效 ref
+                new MiniArcSummaryService.FactUpdateItem("B99", "旧书摊位置", "HOME", "某处", "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。"),
+                // 8 缺 key
+                new MiniArcSummaryService.FactUpdateItem(null, "   ", "OTHER", "某值", "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。"),
+                // 9 复合主体/事项不符
+                new MiniArcSummaryService.FactUpdateItem("B3", "陈爱华试互审", "AGREEMENT", null, "END",
+                        3, 3, "丙把校徽别在外套上。", "李老师", "试互审"),
+                // 10 身份待核（新值未保留在读班级）
+                new MiniArcSummaryService.FactUpdateItem("B4", "沈清欢的身份", "IDENTITY", "坐后墙那排旁听", "SET",
+                        3, 3, "沈清欢去后墙旁听。", "沈清欢", "班级与在校关系"),
+                // 11 SET 缺新值
+                new MiniArcSummaryService.FactUpdateItem(null, "空值项", "OTHER", null, "SET",
+                        1, 1, "甲把旧书摊搬到东巷口。")));
+        var review = new MiniArcSummaryService.ArcReviewResult(out, List.of(
+                new MiniArcSummaryService.OldFactRef("B1", b1),
+                new MiniArcSummaryService.OldFactRef("B2", b2),
+                new MiniArcSummaryService.OldFactRef("B3", b3),
+                new MiniArcSummaryService.OldFactRef("B4", b4)));
+        var service = new MiniArcSummaryService(null);
+        var artifacts = service.mapArtifacts(review, raw, slices, null, null, "旧书摊");
+        var changes = artifacts.factChanges();
+        assertNotNull(changes);
+        assertEquals(4, changes.size());
+        assertEquals("4-1", changes.get(0).getFactId());
+        assertEquals("新招牌位置", changes.get(0).getKey());
+        assertEquals(BibleFact.STATUS_ACTIVE, changes.get(0).getStatus());
+        assertEquals("1-1", changes.get(1).getFactId());
+        assertEquals("东巷口", changes.get(1).getValue());
+        assertEquals("1-2", changes.get(2).getFactId());
+        assertEquals("END", changes.get(2).getOperation());
+        assertNull(changes.get(2).getValue());
+        assertEquals("4-2", changes.get(3).getFactId());
+        assertEquals(BibleFact.STATUS_PENDING_REVIEW, changes.get(3).getStatus());
+        assertEquals("6-2", changes.get(3).getCandidateFactId());
+        assertEquals("旧书摊搬完，借书约定已结束", artifacts.result());
+        assertEquals(1, artifacts.progress().size());
+        assertEquals("2003年春", review.output().getTimePoint());
+
+        var trace = artifacts.factProposalReview();
+        assertNotNull(trace);
+        assertEquals(11, trace.total());
+        assertEquals(11, trace.entries().size());
+        for (int i = 0; i < trace.entries().size(); i++) {
+            assertEquals(i + 1, trace.entries().get(i).index(), "提案按原序号逐一对账");
+        }
+        var e1 = trace.entries().get(0);
+        assertEquals("ADDED", e1.outcome());
+        assertNull(e1.ref());
+        assertEquals("4-1", e1.targetFactId());
+        assertEquals("新招牌位置", e1.targetKey());
+        assertEquals("东巷口", e1.proposedValue());
+        assertEquals(Integer.valueOf(4), e1.chapterNo());
+        assertEquals(Integer.valueOf(1), e1.localParagraphStart());
+
+        var e2 = trace.entries().get(1);
+        assertEquals("UPDATED", e2.outcome());
+        assertEquals("B1", e2.ref());
+        assertEquals("1-1", e2.targetFactId());
+        assertEquals("旧书摊位置", e2.targetKey());
+        assertEquals("西街口", e2.oldValue());
+        assertEquals("东巷口", e2.proposedValue());
+        assertEquals(Integer.valueOf(1), e2.oldChapterNo());
+        assertEquals(Integer.valueOf(4), e2.chapterNo());
+        assertEquals(Integer.valueOf(1), e2.localParagraphStart());
+
+        var e3 = trace.entries().get(2);
+        assertEquals("ENDED", e3.outcome());
+        assertEquals("END", e3.operation());
+        assertEquals("1-2", e3.targetFactId());
+        assertEquals("周一归还", e3.oldValue());
+        assertNull(e3.proposedValue(), "END 无新值，附带的说明不得记为拟写值");
+        assertEquals(Integer.valueOf(2), e3.localParagraphStart());
+
+        var e4 = trace.entries().get(3);
+        assertEquals("SAME_VALUE", e4.outcome());
+        assertEquals("东巷口", e4.proposedValue());
+        assertNull(e4.chapterNo(), "未核实来源不附章内位置");
+
+        var e5 = trace.entries().get(4);
+        assertEquals("DUPLICATE_SKIPPED", e5.outcome());
+        assertEquals(Integer.valueOf(4), e5.chapterNo());
+
+        var e6 = trace.entries().get(5);
+        assertEquals("REJECTED", e6.outcome());
+        assertTrue(e6.reason().startsWith("引文或段号失败："), e6.reason());
+        assertNull(e6.chapterNo());
+
+        var e7 = trace.entries().get(6);
+        assertEquals("REJECTED", e7.outcome());
+        assertTrue(e7.reason().contains("无效引用：ref 未命中"), e7.reason());
+
+        var e8 = trace.entries().get(7);
+        assertEquals("REJECTED", e8.outcome());
+        assertTrue(e8.reason().contains("无效引用：缺少 key"), e8.reason());
+
+        var e9 = trace.entries().get(8);
+        assertEquals("REJECTED", e9.outcome());
+        assertTrue(e9.reason().contains("主体或事项不符"), e9.reason());
+        assertEquals("45-1", e9.targetFactId());
+        assertEquals("问能否试一个月", e9.oldValue());
+
+        var e10 = trace.entries().get(9);
+        assertEquals("PENDING_REVIEW", e10.outcome());
+        assertEquals("B4", e10.ref());
+        assertEquals("4-2", e10.targetFactId());
+        assertEquals("6-2", e10.candidateFactId());
+        assertEquals("一（2）班学生，斜后方邻座", e10.oldValue());
+        assertEquals(Integer.valueOf(6), e10.oldChapterNo());
+        assertTrue(e10.reason().contains("未保留在读班级"), e10.reason());
+        assertEquals(Integer.valueOf(4), e10.chapterNo());
+        assertEquals(Integer.valueOf(3), e10.localParagraphStart());
+
+        var e11 = trace.entries().get(10);
+        assertEquals("REJECTED", e11.outcome());
+        assertTrue(e11.reason().contains("缺少新值"), e11.reason());
+
+        // 账本行为保持不变：新增与更新生效、END 退出、待核不覆盖原值
+        var prior = arcEnd(1, 1, List.of(
+                new ArcFactChange("旧书摊位置", "HOME", "西街口", "SET", "西街口", 1, "1-1", null, 1, 1),
+                new ArcFactChange("借书约定", "AGREEMENT", "周一归还", "SET", "周一归还", 1, "1-2", null, 2, 2),
+                new ArcFactChange("陈爱华试互审", "AGREEMENT", "问能否试一个月", "SET", "问能否试一个月", 1, "45-1", null, 3, 3),
+                new ArcFactChange("沈清欢的身份", "IDENTITY", "一（2）班学生，斜后方邻座", "SET",
+                        "一（2）班学生，斜后方邻座", 1, "6-2", null, 4, 4)), "起账");
+        var afterHistory = List.of(prior, arcEnd(4, 4, changes, "搬迁"));
+        var activeAfter = DynamicBible.currentFacts(afterHistory, 5, null);
+        assertEquals("东巷口", activeAfter.stream().filter(f -> "1-1".equals(f.getFactId())).findFirst().orElseThrow().getValue());
+        assertTrue(activeAfter.stream().anyMatch(f -> "4-1".equals(f.getFactId())));
+        assertTrue(activeAfter.stream().noneMatch(f -> "1-2".equals(f.getFactId())));
+        assertEquals("一（2）班学生，斜后方邻座",
+                activeAfter.stream().filter(f -> "6-2".equals(f.getFactId())).findFirst().orElseThrow().getValue());
+        var pendingAfter = DynamicBible.pendingReviewFacts(afterHistory, 5);
+        assertEquals(1, pendingAfter.size());
+        assertEquals("6-2", pendingAfter.get(0).getCandidateFactId());
+
+        // 零提案与全部拒收可区分
+        var emptyOut = new MiniArcSummaryService.ArcReviewOutput();
+        emptyOut.setFactUpdates(List.of());
+        var emptyArt = service.mapArtifacts(new MiniArcSummaryService.ArcReviewResult(emptyOut, List.of()),
+                raw, slices, null, null, "");
+        assertEquals(0, emptyArt.factProposalReview().total());
+        assertTrue(emptyArt.factProposalReview().entries().isEmpty());
+
+        var rejectedOut = new MiniArcSummaryService.ArcReviewOutput();
+        rejectedOut.setFactUpdates(List.of(new MiniArcSummaryService.FactUpdateItem(
+                "B99", "不存在", "OTHER", "某值", "SET", 1, 1, "甲把旧书摊搬到东巷口。")));
+        var rejectedArt = service.mapArtifacts(new MiniArcSummaryService.ArcReviewResult(rejectedOut, List.of()),
+                raw, slices, null, null, "");
+        assertNull(rejectedArt.factChanges());
+        assertEquals(1, rejectedArt.factProposalReview().total());
+        assertEquals(1, rejectedArt.factProposalReview().entries().size());
+        assertEquals("REJECTED", rejectedArt.factProposalReview().entries().get(0).outcome());
+
+        // 复盘写入运行记录为可选信息；写入失败不抛出、不影响事务
+        Path dir = Files.createTempDirectory("miniarc-trace-record");
+        var save = cn.novel.yonren.domain.novel.service.armory.node.GenerateMiniArcNode.class.getDeclaredMethod(
+                "saveArcRunRecord", Path.class, int.class, int.class,
+                MiniArcPlannerService.ArcIdea.class, MiniArcPlannerService.CorrectionDecision.class,
+                MiniArcPlannerService.MaterialSelection.class, Map.class, long.class, List.class,
+                MiniArcSummaryService.FactProposalReview.class);
+        save.setAccessible(true);
+        var idea = new MiniArcPlannerService.ArcIdea("2003年春", "搬迁旧书摊", List.of());
+        var selection = new MiniArcPlannerService.MaterialSelection(List.of(), List.of(), false);
+        save.invoke(null, dir, 4, 4, idea, null, selection, Map.of(), 1L, List.of(), trace);
+        String json = Files.readString(dir.resolve("mini-arc-4-record.json"));
+        assertTrue(json.contains("factProposalReview"), json);
+        assertTrue(json.contains("\"total\":11"), json);
+        assertTrue(json.contains("DUPLICATE_SKIPPED"), json);
+        Path blocker = Files.createTempFile("miniarc-record-blocker", ".tmp");
+        assertDoesNotThrow(() -> save.invoke(null, blocker, 4, 4, idea, null, selection,
+                Map.of(), 1L, List.of(), trace));
+    }
+
+    @Test
+    void repeatedMergesPreserveOriginalCutsAndAllEvidence() {
+        String raw = "  2002年10月 A\r\n\r\n B \r\n三天后 C  \r\n";
+        var cuts = List.of(
+                new MiniArcSplitter.CutItem(1, " ", "A", "2002年10月", 1, "A"),
+                new MiniArcSplitter.CutItem(2, "第二段", "B", null, null, "B"),
+                new MiniArcSplitter.CutItem(3, "第三段", "C", "三天后", 3, "C"));
+        var combined = MiniArcSplitter.split(raw, cuts, 2, 1, 1100);
+        assertEquals(1, combined.size());
+        var s = combined.get(0);
+        assertEquals("第二段", s.title());
+        assertEquals("A；B；C", s.summary());
+        assertEquals(List.of(1, 2, 3), cuts.stream().map(MiniArcSplitter.CutItem::getEnd).toList());
+        assertEquals(List.of("A", "B", "C"), cuts.stream()
+                .map(MiniArcSplitter.CutItem::getCheatMechanismEvidence).toList());
+        var bound = ChapterSummaryEntity.builder().chapterNo(1).build();
+        MiniArcClock.bindChapterTime(bound, s, cuts, List.of(), null);
+        assertEquals(2, bound.getChapterTimeNodes().size());
+        assertEquals("2002年10月", bound.getTimePoint());
+        assertTrue(MiniArcSplitter.verifyLossless(raw, combined));
+        assertFalse(MiniArcSplitter.verifyLossless(raw.replace(" B ", " X "), combined));
+        assertFalse(MiniArcSplitter.verifyLossless(raw + "D", combined));
+        var invalid = new MiniArcSplitter.ChapterSlice(1, 1, 3, "题", "摘要", s.content(), -1, s.endOffset());
+        assertFalse(MiniArcSplitter.verifyLossless(raw, List.of(invalid)));
+        var fixed = MiniArcSplitter.split(raw, cuts, 3, 1);
+        assertEquals(3, fixed.size());
+        assertFalse(MiniArcSplitter.verifyLossless(raw, List.of(fixed.get(0), fixed.get(2))));
     }
 }

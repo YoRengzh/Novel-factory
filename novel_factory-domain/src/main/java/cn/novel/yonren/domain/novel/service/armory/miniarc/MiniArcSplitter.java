@@ -1,5 +1,6 @@
 package cn.novel.yonren.domain.novel.service.armory.miniarc;
 
+import cn.novel.yonren.domain.novel.model.entity.ArmoryCommandEntity;
 import cn.novel.yonren.types.utils.ChapterTitleNormalizer;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.AllArgsConstructor;
@@ -16,12 +17,20 @@ import java.util.Map;
 /**
  * 整幕正文确定性分章工具：按非空自然段编号，依据整理模型给出的段尾切点按原串偏移切割。
  *
- * <p>不修改正文文字，不塞入标题或编号，不设章长硬门槛。切点超量时只合并相邻片段，
+ * <p>不修改正文文字，不塞入标题或编号，按交付上限和配置的短章阈值合并相邻切片，
  * 切割结果必须能无损拼回原稿（含对话、空行与最后一段）。
  */
 public final class MiniArcSplitter {
 
     private MiniArcSplitter() {
+    }
+
+    /** 排戏估算本幕能否触顶，与实际分章共用同一短章合并下限。 */
+    public static int minChapterChars(ArmoryCommandEntity command) {
+        var story = command == null ? null : command.getStoryVO();
+        Long target = story != null && story.getDefaults() != null ? story.getDefaults().getTotalCount() : null;
+        long base = target != null && target > 0 ? target : 2000L;
+        return (int) Math.max(1L, Math.round(base * 0.55));
     }
 
     /** 模型返回的单条切点建议（end 为自然段号，1 起闭区间）。 */
@@ -49,6 +58,26 @@ public final class MiniArcSplitter {
         public CutItem(Integer end) {
             this(end, null, null);
         }
+    }
+
+    /** 向量索引与 BM25 共用切窗。相邻窗口重叠一段，单段超长时仍保证前进。 */
+    public record MemoryWindow(int first, int last, String text) {}
+
+    public static List<MemoryWindow> memoryWindows(String content, List<ParagraphSpan> spans) {
+        List<MemoryWindow> windows = new ArrayList<>();
+        for (int i = 0; i < spans.size();) {
+            int end = i;
+            int chars = spans.get(i).text().length();
+            while (end + 1 < spans.size() && chars + spans.get(end + 1).text().length() + 1 <= 420) {
+                chars += spans.get(++end).text().length() + 1;
+            }
+            ParagraphSpan first = spans.get(i), last = spans.get(end);
+            String raw = content.substring(first.start(), last.end());
+            windows.add(new MemoryWindow(first.number(), last.number(), StringUtils.abbreviate(raw.strip(), 600)));
+            if (end == spans.size() - 1) break;
+            i = end > i ? end : i + 1;
+        }
+        return windows;
     }
 
     /** 非空自然段在原串中的精确位置（半开区间 [start, end)，不含行尾换行）。 */
@@ -142,7 +171,7 @@ public final class MiniArcSplitter {
         int limit = Math.max(1, maxDeliverable);
         List<CutItem> cuts = normalizeCuts(suggestions, spans);
         while (cuts.size() > limit) {
-            cuts = mergeShortestPair(spans, cuts);
+            mergeShortestPair(spans, cuts);
         }
         if (minChapterChars > 0) {
             while (cuts.size() > 1) {
@@ -150,7 +179,7 @@ public final class MiniArcSplitter {
                 if (shortIndex < 0) {
                     break;
                 }
-                cuts = mergeIndexWithShorterNeighbor(spans, cuts, shortIndex);
+                mergeIndexWithShorterNeighbor(spans, cuts, shortIndex);
             }
         }
 
@@ -193,7 +222,7 @@ public final class MiniArcSplitter {
         return cuts;
     }
 
-    private static List<CutItem> mergeShortestPair(List<ParagraphSpan> spans, List<CutItem> cuts) {
+    private static void mergeShortestPair(List<ParagraphSpan> spans, List<CutItem> cuts) {
         int bestIndex = 0;
         long bestLength = Long.MAX_VALUE;
         int fromPara = 1;
@@ -206,7 +235,7 @@ public final class MiniArcSplitter {
             }
             fromPara = cuts.get(i).getEnd() + 1;
         }
-        return mergePairAt(cuts, bestIndex);
+        mergePairAt(cuts, bestIndex);
     }
 
     private static int shortestBelow(List<ParagraphSpan> spans, List<CutItem> cuts, int minChapterChars) {
@@ -224,44 +253,45 @@ public final class MiniArcSplitter {
         return shortestIdx;
     }
 
-    private static List<CutItem> mergeIndexWithShorterNeighbor(List<ParagraphSpan> spans,
+    private static void mergeIndexWithShorterNeighbor(List<ParagraphSpan> spans,
                                                                List<CutItem> cuts, int index) {
         if (index <= 0) {
-            return mergePairAt(cuts, 0);
+            mergePairAt(cuts, 0);
+            return;
         }
         if (index >= cuts.size() - 1) {
-            return mergePairAt(cuts, cuts.size() - 2);
+            mergePairAt(cuts, cuts.size() - 2);
+            return;
         }
         int leftFrom = index == 1 ? 1 : cuts.get(index - 2).getEnd() + 1;
         long leftLen = sliceLength(spans, leftFrom, cuts.get(index - 1).getEnd());
         int rightFrom = cuts.get(index).getEnd() + 1;
         long rightLen = sliceLength(spans, rightFrom, cuts.get(index + 1).getEnd());
-        return mergePairAt(cuts, leftLen <= rightLen ? index - 1 : index);
+        mergePairAt(cuts, leftLen <= rightLen ? index - 1 : index);
     }
 
     private static long sliceLength(List<ParagraphSpan> spans, int fromPara, int toPara) {
         return (long) spans.get(toPara - 1).end() - spans.get(fromPara - 1).start();
     }
 
-    private static List<CutItem> mergePairAt(List<CutItem> cuts, int leftIndex) {
-        List<CutItem> result = new ArrayList<>(cuts);
-        CutItem first = result.get(leftIndex);
-        CutItem second = result.get(leftIndex + 1);
+    private static void mergePairAt(List<CutItem> cuts, int leftIndex) {
+        // 只改 normalizeCuts 创建的局部列表，不改整理原答。时间和能力引文按最终章界从原答逐条绑定。
+        CutItem first = cuts.get(leftIndex);
+        CutItem second = cuts.get(leftIndex + 1);
         String title = StringUtils.trimToNull(first.getTitle());
         if (title == null) {
             title = StringUtils.trimToNull(second.getTitle());
         }
         String summary = mergeSummary(first.getSummary(), second.getSummary());
-        result.set(leftIndex, new CutItem(second.getEnd(), title, summary));
-        result.remove(leftIndex + 1);
-        return result;
+        cuts.set(leftIndex, new CutItem(second.getEnd(), title, summary));
+        cuts.remove(leftIndex + 1);
     }
 
     private static String mergeSummary(String a, String b) {
         String left = StringUtils.trimToEmpty(a);
         String right = StringUtils.trimToEmpty(b);
         if (left.isEmpty()) return right;
-        if (right.isEmpty() || left.equals(right) || left.contains(right)) return left;
+        if (right.isEmpty() || left.contains(right)) return left;
         if (right.contains(left)) return right;
         return left + ("。！？；".indexOf(left.charAt(left.length() - 1)) >= 0 ? "" : "；") + right;
     }
@@ -275,7 +305,6 @@ public final class MiniArcSplitter {
         if (slices == null || slices.isEmpty()) {
             return false;
         }
-        StringBuilder rebuilt = new StringBuilder();
         int expectedPara = 1;
         for (int i = 0; i < slices.size(); i++) {
             ChapterSlice s = slices.get(i);
@@ -283,12 +312,10 @@ public final class MiniArcSplitter {
                     || s.endParagraph() > spans.size()) {
                 return false;
             }
-            if (!raw.substring(s.startOffset(), s.endOffset()).equals(s.content())) {
-                return false;
-            }
             int expectedStart = spans.get(s.startParagraph() - 1).start();
             int expectedEnd = spans.get(s.endParagraph() - 1).end();
-            if (s.startOffset() != expectedStart || s.endOffset() != expectedEnd) {
+            if (s.startOffset() != expectedStart || s.endOffset() != expectedEnd
+                    || !raw.substring(expectedStart, expectedEnd).equals(s.content())) {
                 return false;
             }
             int prevEnd = i == 0 ? 0 : slices.get(i - 1).endOffset();
@@ -296,14 +323,11 @@ public final class MiniArcSplitter {
             if (!gap.isBlank()) {
                 return false;
             }
-            rebuilt.append(gap).append(s.content());
             expectedPara = s.endParagraph() + 1;
         }
-        if (expectedPara != spans.size() + 1 || !raw.substring(slices.get(slices.size() - 1).endOffset()).isBlank()) {
-            return false;
-        }
-        rebuilt.append(raw, slices.get(slices.size() - 1).endOffset(), raw.length());
-        return rebuilt.toString().equals(raw);
+        // 每段已按原串偏移逐字比对，章间只允许空白；末章必须覆盖最后一个非空段。
+        return expectedPara == spans.size() + 1
+                && raw.substring(slices.get(slices.size() - 1).endOffset()).isBlank();
     }
 
     /** 人工编辑和审校换稿已有章界，只需转换为整理时的累计段号。 */

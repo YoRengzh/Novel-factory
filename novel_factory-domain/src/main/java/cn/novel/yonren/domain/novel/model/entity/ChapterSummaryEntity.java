@@ -269,6 +269,22 @@ public class ChapterSummaryEntity {
     /** 小幕时间原话在本章内的非空段号，从 1 起。旧书可空。 */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private Integer timeParagraph;
+    /** 短章合并时保留本章内全部经正文逐字核实的有序时间节点，防止章末弱时间词覆盖章首年份或学段锚。 */
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private List<ChapterTimeNode> chapterTimeNodes;
+
+    /** 章内已核实的单个时间节点（按本章内段号升序保存）。 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ChapterTimeNode {
+        private Integer paragraph;
+        private String timePoint;
+        private String evidence;
+        private String scope;
+    }
 
     /** 小幕模式：仅当本章写出的变化足以收束当前小幕时填写（必须附正文逐字依据）。 */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
@@ -304,6 +320,9 @@ public class ChapterSummaryEntity {
         private List<String> bibleUnitIds;
         /** 底稿片段编号对应的作者原文指纹；作者修订后指纹变化即重新筛选。 */
         private String bibleSourceHash;
+        /** 本幕经整理核实的阶段目标状态增量（COMPLETED / IN_PROGRESS / SKIPPED）；旧档为 null 时自动回退只读推算。 */
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        private List<StageGoalUpdate> stageGoalUpdates;
 
         public List<ArcProgress> progressOrEmpty() {
             return progress == null ? List.of() : progress;
@@ -312,6 +331,29 @@ public class ChapterSummaryEntity {
         public List<ArcNearSource> nearSourcesOrEmpty() {
             return nearSources == null ? List.of() : nearSources;
         }
+
+        public List<StageGoalUpdate> stageGoalUpdatesOrEmpty() {
+            return stageGoalUpdates == null ? List.of() : stageGoalUpdates;
+        }
+    }
+
+    /** 大纲阶段目标的显式状态增量：由幕末整理按正文实写更新，支持替换字面猜测与跨阶段防卡死。 */
+    @Data
+    @Builder(toBuilder = true)
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class StageGoalUpdate {
+        /** 所属大纲段键，如 "1-45" */
+        private String stageKey;
+        /** 对应的阶段目标原文短语 */
+        private String goal;
+        /** COMPLETED / IN_PROGRESS / SKIPPED */
+        private String status;
+        /** 状态确立章号 */
+        private Integer chapterNo;
+        /** 简短实写依据或替代路径说明 */
+        private String evidence;
     }
 
     /** 上一幕留下的原文段落位置；跨章时首尾段号分别相对所在章。 */
@@ -374,13 +416,18 @@ public class ChapterSummaryEntity {
         }
     }
 
-    /** 动态设定表中的一条稳定事实。 */
+    /** 动态设定表中的一条稳定事实（支持主体/事项归属、生命周期状态、历史值溯源与待核隔离）。 */
     @Data
-    @Builder
+    @Builder(toBuilder = true)
     @NoArgsConstructor
     @AllArgsConstructor
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class BibleFact {
+        public static final String STATUS_ACTIVE = "ACTIVE";
+        public static final String STATUS_SUPERSEDED = "SUPERSEDED";
+        public static final String STATUS_RESOLVED = "RESOLVED";
+        public static final String STATUS_PENDING_REVIEW = "PENDING_REVIEW";
+
         /** 精确匹配键（旧项无 factId 时原键替换/结束，不做模糊合并） */
         private String key;
         /** 栏目：IDENTITY/HOME/ASSET/RELATION/AGREEMENT/OTHER */
@@ -395,19 +442,65 @@ public class ChapterSummaryEntity {
         private String source;
         /** 稳定身份编号（由程序按首次来源章与变更序号分配；旧数据可为空，空时按原键兼容） */
         private String factId;
+        /** 事项归属主体（如人物名/家庭/店铺）；旧数据可为空，读取时可由策略确定性推断 */
+        private String subject;
+        /** 规范事项名（如在读年级/在读学校/常驻住址/职业岗位）；旧数据可为空 */
+        private String topic;
+        /** 生命周期状态：ACTIVE / SUPERSEDED / RESOLVED / PENDING_REVIEW；旧数据为 null 视为 ACTIVE */
+        private String status;
+        /** 历次被更替前的旧值记录（旧值退出当前有效记忆后留痕溯源） */
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        private List<FactHistoryEntry> previousValues;
+        /** 待核状态时指向疑似相关的既有 factId，不覆盖原记录 */
+        private String candidateFactId;
+        /** 待核原因说明 */
+        private String reviewReason;
 
         public BibleFact(String key, String category, String value, Integer chapterNo, String evidence, String source) {
             this(key, category, value, chapterNo, evidence, source, null);
         }
 
-        public BibleFact copy() {
-            return new BibleFact(key, category, value, chapterNo, evidence, source, factId);
+        public BibleFact(String key, String category, String value, Integer chapterNo, String evidence, String source,
+                         String factId) {
+            this(key, category, value, chapterNo, evidence, source, factId, null, null, null, null, null, null);
         }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+        public boolean isPendingReview() {
+            return STATUS_PENDING_REVIEW.equalsIgnoreCase(status);
+        }
+
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        @com.alibaba.fastjson2.annotation.JSONField(serialize = false)
+        public boolean isActive() {
+            return status == null || STATUS_ACTIVE.equalsIgnoreCase(status);
+        }
+
+        public BibleFact copy() {
+            List<FactHistoryEntry> historyCopy = previousValues == null ? null
+                    : previousValues.stream().map(e -> e == null ? null
+                            : new FactHistoryEntry(e.getValue(), e.getChapterNo(), e.getEvidence())).toList();
+            return new BibleFact(key, category, value, chapterNo, evidence, source, factId,
+                    subject, topic, status, historyCopy, candidateFactId, reviewReason);
+        }
+    }
+
+    /** 动态事实被更新前的历史值快照。 */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class FactHistoryEntry {
+        private String value;
+        private Integer chapterNo;
+        private String evidence;
     }
 
     /** 事实变更：SET 替换或新增，END 结束；有 factId 按身份定位，无 factId 按原键兼容。 */
     @Data
-    @Builder
+    @Builder(toBuilder = true)
     @NoArgsConstructor
     @AllArgsConstructor
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -427,10 +520,27 @@ public class ChapterSummaryEntity {
         /** 起止段号分别相对来源首章、末章（1 起，闭区间） */
         private Integer paragraphStart;
         private Integer paragraphEnd;
+        /** 事项归属主体（可选） */
+        private String subject;
+        /** 规范事项名（可选） */
+        private String topic;
+        /** ACTIVE / PENDING_REVIEW / RESOLVED；旧档为 null 视同常规 SET/END */
+        private String status;
+        /** 待核变更疑似关联的既有 factId */
+        private String candidateFactId;
+        /** 待核原因 */
+        private String reviewReason;
 
         public ArcFactChange(String key, String category, String value, String operation, String evidence,
                              Integer chapterNo) {
             this(key, category, value, operation, evidence, chapterNo, null, null, null, null);
+        }
+
+        public ArcFactChange(String key, String category, String value, String operation, String evidence,
+                             Integer chapterNo, String factId, Integer endChapterNo,
+                             Integer paragraphStart, Integer paragraphEnd) {
+            this(key, category, value, operation, evidence, chapterNo, factId, endChapterNo, paragraphStart, paragraphEnd,
+                    null, null, null, null, null);
         }
     }
 
